@@ -9191,6 +9191,15 @@ async function compatibleChat(
       if (input.retry) return input.retry(canRetry, retryElapsedMs);
       return apiError(502, "upstream_error", "The model provider refused the service's key. Try again later.", { upstreamStatus: response.status }, quotaHeaders(allowance));
     }
+    // ENG-978: any other 4xx (400, 422, ...) may be one provider's parser or validator refusing a
+    // request another provider takes: the request goes on to the next eligible upstream, which
+    // answers or gives its own refusal; it reaches the client only when none is left.
+    if (!ours && input.retry) {
+      const canRetry = retryAvailable(input.retry);
+      const retryElapsedMs = c.now() - started;
+      await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, visibleError: !canRetry, refusal: refusalRecord });
+      return input.retry(canRetry, retryElapsedMs);
+    }
     const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, ...(ours ? { upstreamError: true, visibleError: true } : {}), refusal: refusalRecord });
     return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : refusal.message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }

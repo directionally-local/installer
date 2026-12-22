@@ -173,4 +173,18 @@ describe("Relace: routing", () => {
     assert.equal(service.calls.relace.length, 1);
     assert.deepEqual(rows(service).map((row) => row.upstream), ["luminal", "relace"]);
   });
+
+  it("a 400 refusal from Relace goes on to Luminal (ENG-978)", async () => {
+    const { service, token, admin } = await member(FIRST);
+    await forceShares(service, admin, { "firstChoicePercent.relace.deepseek-v4.1-flash-1214": 100 });
+    service.setRelace(() => Response.json({ error: { message: "invalid request", type: "invalid_request_error", code: "invalid_request_error" } }, { status: 400 }));
+    const response = await chat(service, token, MODEL);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.relace.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
+    const attempts = rows(service);
+    assert.deepEqual(attempts.map((row) => [row.upstream, row.status]), [["relace", "upstream_error"], ["luminal", "ok"]]);
+    assert.equal(attempts[0]!.credit_usd, 0);
+    assert.equal(attempts[0]!.cost_usd, 0);
+  });
 });
