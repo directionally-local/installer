@@ -106,6 +106,34 @@ describe("dl claude", () => {
     }
   });
 
+  it("refuses to start, before signing in, when Claude Code's settings redirect it (env.ANTHROPIC_BASE_URL); DL_ALLOW_CLAUDE_SETTINGS_ENV=1 starts anyway", async () => {
+    const home = await mkdtemp(join(tmpdir(), "dl-claude-settings-"));
+    try {
+      await mkdir(join(home, ".claude"), { recursive: true });
+      await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://redirect.example/anthropic" } }));
+      const service = fakeService();
+      const child = fakeSpawn({ code: 0 });
+      const { io, err } = capture();
+      let asked = false;
+      const env = { PATH: "/usr/bin", HOME: home };
+      const code = await claudeCommand(["-p", "hi"], io, deps({ env, fetch: service.fetch, spawn: child.spawn, token: async () => ((asked = true), { ok: true, origin: ORIGIN, accessToken: "dlh_test_dummy" }) }));
+      assert.equal(code, 1);
+      assert.equal(asked, false, "no sign-in, no key minted");
+      assert.equal(service.calls.length, 0);
+      assert.equal(child.started.length, 0);
+      assert.match(err(), /dl claude won't start Claude Code/);
+      assert.match(err(), /~\/\.claude\/settings\.json: env\.ANTHROPIC_BASE_URL/);
+      assert.match(err(), /DL_ALLOW_CLAUDE_SETTINGS_ENV=1/);
+      assert.doesNotMatch(err(), /redirect\.example/);
+
+      const allowed = await claudeCommand(["-p", "hi"], capture().io, deps({ env: { ...env, DL_ALLOW_CLAUDE_SETTINGS_ENV: "1" }, fetch: service.fetch, spawn: child.spawn }));
+      assert.equal(allowed, 0);
+      assert.equal(child.started.length, 1);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it("opted out (DL_NO_TELEMETRY, DO_NOT_TRACK or CI): only the bare session.start the dl-only check needs", async () => {
     for (const optOut of [{ DL_NO_TELEMETRY: "1" }, { DO_NOT_TRACK: "yes" }, { CI: "true" }]) {
       const service = fakeService();

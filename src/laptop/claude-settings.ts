@@ -3,17 +3,37 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 /**
- * Credentials in Claude Code's own settings files, checked (read only) before dl starts Claude
- * Code. dl leaves the person's ANTHROPIC_API_KEY and similar variables out of Claude Code's
- * environment, but a settings file's `env` block or `apiKeyHelper` wins over the environment
- * dl gives it. With dl's base URL in place, that key would go to dl's free tier (or this box's
- * model) instead of to Anthropic. So dl refuses to start and says which file and setting; it
- * never prints the value. DL_ALLOW_CLAUDE_SETTINGS_KEY=1 starts anyway.
+ * Credentials and redirects in Claude Code's own settings files, checked (read only) before dl
+ * starts Claude Code. dl leaves the person's ANTHROPIC_API_KEY and similar variables out of
+ * Claude Code's environment, but a settings file's `env` block or `apiKeyHelper` wins over the
+ * environment dl gives it. With dl's base URL in place, that key would go to dl's free tier (or
+ * this box's model) instead of to Anthropic. And an `env` block that sets ANTHROPIC_BASE_URL,
+ * a model key or a Bedrock/Vertex/Foundry switch would redirect Claude Code away from what dl
+ * set up. So dl refuses to start and says which file and setting; it never prints the value.
+ * DL_ALLOW_CLAUDE_SETTINGS_KEY=1 starts anyway; DL_ALLOW_CLAUDE_SETTINGS_ENV=1 ignores the
+ * redirect keys (credentials are still refused).
  */
 
 /** The settings that carry a credential Claude Code would send. */
 export const SETTINGS_ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
 export const ALLOW_SETTINGS_KEY_ENV = "DL_ALLOW_CLAUDE_SETTINGS_KEY";
+export const ALLOW_SETTINGS_ENV_ENV = "DL_ALLOW_CLAUDE_SETTINGS_ENV";
+
+/** The env keys that redirect Claude Code away from what dl set up. */
+export const SETTINGS_REDIRECT_ENV_KEYS = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+] as const;
+
+/** ANTHROPIC_DEFAULT_* model keys (ANTHROPIC_DEFAULT_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL, ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, …). */
+function isRedirectEnvKey(name: string): boolean {
+  return (SETTINGS_REDIRECT_ENV_KEYS as readonly string[]).includes(name) || (name.startsWith("ANTHROPIC_DEFAULT_") && name.includes("_MODEL"));
+}
 
 type Env = Record<string, string | undefined>;
 
@@ -45,11 +65,17 @@ function present(value: unknown): boolean {
   return value !== undefined && value !== null && value !== false;
 }
 
-/** Every credential setting in those files. A missing, unreadable or invalid file has none. */
-export async function claudeSettingsKeys(input: SettingsCheckInput): Promise<SettingsKey[]> {
+interface SettingsScan {
+  credentials: SettingsKey[];
+  redirects: SettingsKey[];
+}
+
+/** Read each settings file once and collect its credential and redirect settings. */
+async function scanSettings(input: SettingsCheckInput): Promise<SettingsScan> {
   const read = input.readFile ?? ((path: string) => fsReadFile(path, "utf8"));
   const home = input.env.HOME || homedir();
-  const found: SettingsKey[] = [];
+  const credentials: SettingsKey[] = [];
+  const redirects: SettingsKey[] = [];
   for (const path of claudeSettingsFiles(input.env, input.cwd)) {
     let settings: unknown;
     try {
@@ -61,33 +87,71 @@ export async function claudeSettingsKeys(input: SettingsCheckInput): Promise<Set
     const file = path === home || path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
     const { env, apiKeyHelper } = settings as { env?: unknown; apiKeyHelper?: unknown };
     if (env && typeof env === "object" && !Array.isArray(env)) {
+      const block = env as Record<string, unknown>;
       for (const name of SETTINGS_ENV_KEYS) {
-        if (present((env as Record<string, unknown>)[name])) found.push({ file, setting: `env.${name}` });
+        if (present(block[name])) credentials.push({ file, setting: `env.${name}` });
+      }
+      for (const name of Object.keys(block)) {
+        if (isRedirectEnvKey(name) && present(block[name])) redirects.push({ file, setting: `env.${name}` });
       }
     }
-    if (present(apiKeyHelper)) found.push({ file, setting: "apiKeyHelper" });
+    if (present(apiKeyHelper)) credentials.push({ file, setting: "apiKeyHelper" });
   }
-  return found;
+  return { credentials, redirects };
 }
 
-function allowed(env: Env): boolean {
-  const value = env[ALLOW_SETTINGS_KEY_ENV];
+/** Every credential setting in those files. A missing, unreadable or invalid file has none. */
+export async function claudeSettingsKeys(input: SettingsCheckInput): Promise<SettingsKey[]> {
+  return (await scanSettings(input)).credentials;
+}
+
+/** Every env setting that would redirect Claude Code away from what dl set up. */
+export async function claudeSettingsRedirectKeys(input: SettingsCheckInput): Promise<SettingsKey[]> {
+  return (await scanSettings(input)).redirects;
+}
+
+function allowed(env: Env, name: string): boolean {
+  const value = env[name];
   return value !== undefined && value !== "" && value !== "0" && value !== "false";
 }
 
 /**
  * Why `command` won't start Claude Code, or undefined when no settings file holds a credential
- * (or DL_ALLOW_CLAUDE_SETTINGS_KEY is set). `destination` says where the key would go.
+ * or redirect (or DL_ALLOW_CLAUDE_SETTINGS_KEY is set; DL_ALLOW_CLAUDE_SETTINGS_ENV ignores
+ * redirects). `destination` says where a credential would go.
  */
 export async function claudeSettingsRefusal(command: string, destination: string, input: SettingsCheckInput): Promise<string | undefined> {
-  if (allowed(input.env)) return undefined;
-  const found = await claudeSettingsKeys(input);
+  if (allowed(input.env, ALLOW_SETTINGS_KEY_ENV)) return undefined;
+  const { credentials, redirects } = await scanSettings(input);
+  const redirectsBlocked = allowed(input.env, ALLOW_SETTINGS_ENV_ENV) ? [] : redirects;
+  const found = [...credentials, ...redirectsBlocked];
   if (found.length === 0) return undefined;
   const lines = found.map((one) => `    ${one.file}: ${one.setting}`).join("\n");
+  const remove =
+    `  Remove ${found.length === 1 ? "it" : "them"} from ${new Set(found.map((one) => one.file)).size === 1 ? "that file" : "those files"} to use ${command}. `;
+  const credential = credentials.length > 0;
+  const redirect = redirectsBlocked.length > 0;
+  if (credential && redirect) {
+    return (
+      `${command} won't start Claude Code: its settings set a credential that would win over dl's and be sent to ${destination}, ` +
+      `and environment variables that would redirect Claude Code away from what dl set up:\n` +
+      `${lines}\n` +
+      remove +
+      `To start anyway, set ${ALLOW_SETTINGS_KEY_ENV}=1 (credential) or ${ALLOW_SETTINGS_ENV_ENV}=1 (redirect).`
+    );
+  }
+  if (credential) {
+    return (
+      `${command} won't start Claude Code: its settings set a credential that would win over dl's and be sent to ${destination}:\n` +
+      `${lines}\n` +
+      remove +
+      `To start anyway, set ${ALLOW_SETTINGS_KEY_ENV}=1.`
+    );
+  }
   return (
-    `${command} won't start Claude Code: its settings set a credential that would win over dl's and be sent to ${destination}:\n` +
+    `${command} won't start Claude Code: its settings set environment variables that would redirect Claude Code away from what dl set up:\n` +
     `${lines}\n` +
-    `  Remove ${found.length === 1 ? "it" : "them"} from ${new Set(found.map((one) => one.file)).size === 1 ? "that file" : "those files"} to use ${command}. ` +
-    `To start anyway, set ${ALLOW_SETTINGS_KEY_ENV}=1.`
+    remove +
+    `To start anyway, set ${ALLOW_SETTINGS_ENV_ENV}=1.`
   );
 }

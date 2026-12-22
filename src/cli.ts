@@ -117,7 +117,9 @@ On your laptop:
   dl claude [ARGS]        your own Claude Code on your dl plan (DeepSeek), with your dl sign-in;
                           ARGS go to claude as they are. Needs claude installed. Your ~/.claude settings aren't touched;
                           it won't start if they set an Anthropic key or apiKeyHelper
-                          (DL_ALLOW_CLAUDE_SETTINGS_KEY=1 starts anyway)
+                          (DL_ALLOW_CLAUDE_SETTINGS_KEY=1 starts anyway), or settings that
+                          redirect Claude Code (ANTHROPIC_BASE_URL, model keys, Bedrock/Vertex/
+                          Foundry; DL_ALLOW_CLAUDE_SETTINGS_ENV=1 starts anyway)
   dl opencode [ARGS]      your own OpenCode on your dl plan, with your dl sign-in; ARGS go to
                           opencode as they are. Needs opencode installed. Your OpenCode config
                           files aren't touched
