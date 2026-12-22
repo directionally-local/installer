@@ -538,6 +538,7 @@ Device-code style; the CLI never sees a password or pastes a key.
   "days": [{"day": "2026-11-30", "countedTokens": 210000, "realTokens": 3300000}],
   "tools": [{"tool": "claude-code", "requests": 300, "countedTokens": 900000, "realTokens": 14000000}],
   "plan": "starter", "plansEnforced": true,
+  "budget": {"usedUnits": 1254000, "limitUnits": 4273333, "left": 47103479, "sharePct": 29.3, "usedShare": 0.2934, "spent": 19563183},
   "gpt6Bonus": null,
   "cachedTokenWeight": 0.02
 }
@@ -549,6 +550,7 @@ Device-code style; the CLI never sees a password or pastes a key.
   fallback Kimi → DeepSeek, bonus used up → DeepSeek, provider failover).
 - `models[]`: the plan's models (always listed, with their bar) and any other model used that
   week. `models[].limit`: the same object as `/web/account` `limits[]` (this week only), or null.
+- `budget`: the shared weekly budget for this week only (this week's request): `{usedUnits, limitUnits, left, sharePct, usedShare, spent}` (ENG-882, `planBudgetUsageView`). `usedUnits` and `limitUnits` are whole budget units; `spent = round(usedUnits / countedFactor)` and `left = round(max(0, limitUnits - usedUnits) / countedFactor)` are real tokens at the plan mix (the same currency, so the CLI prints `left` directly); `usedShare` is 0..1 and `sharePct = min(100, floor(1000 * usedShare) / 10)`. Null on a past week or when there is none to show: no paid plan, a one-model plan (Lite or Fast-only), trial/trialing, uncapped DeepSeek, shared budget off or stacked.
 - `gpt6Bonus`: this week's bonus `{usdPerWeek, usedUsd, leftUsd, label, line}` while the account
   holds it, else null.
 - `budgetRates` (ENG-985, on `GET /v1/usage`, whose payload is `planUsageView`): what each
@@ -577,6 +579,16 @@ Device-code style; the CLI never sees a password or pastes a key.
   requests paid from a bonus grant or top-up pack, recorded in separate display-only meters
   (`topup_usage*`). `countedUsed`/`models[].limit`, the Free plan bar and all caps read only the
   plan meter.
+
+### GET /v1/usage (API key, server key or tool key)
+
+The caller's plan usage this week: the same `planUsageView` payload as `/web/usage` for the
+current week (no `?week=`).
+
+- `budget`: the shared weekly budget `{usedUnits, limitUnits, left, sharePct, usedShare, spent}`
+  (ENG-882, `planBudgetUsageView`), or null under the same guards as /web/account (no paid plan,
+  Lite/Fast-only one-model plan, trial/trialing, uncapped DeepSeek, shared budget off/stacked).
+  `left` and `spent` are real tokens at the plan mix; `usedUnits` and `limitUnits` are budget units.
 
 ### GET /web/usage/live?after=<id> (web token): the connect page's live box
 

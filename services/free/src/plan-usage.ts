@@ -14,7 +14,7 @@ import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODE
 import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
-type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean; planCostGuard?: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> };
+type Config = PlanSettingsConfig & Gpt6BonusSettingsConfig & { cachedTokenWeight: number; paidPlans: boolean; planCostGuard?: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>>; planBudgetOn?: boolean };
 
 /** How the numbers are converted, for "how we get ~62M" and the real-to-counted line. */
 export function mixView(cachedTokenWeight: number) {
@@ -133,6 +133,10 @@ export function planUsageView(input: {
   packs?: ReadonlyArray<{ tokens: number; used: number; left: number; expiresAt: number }>;
   /** ENG-514: the effective uncapped state, when the test applies to this account. */
   deepseekTest?: DeepseekTestEffective;
+  /** ENG-882: a trial or trialing plan is shown instead of the shared budget. */
+  trial?: boolean;
+  /** ENG-882: the shared budget is off for this account (planBudgetOn false, or planStackedUntil). */
+  budgetOn?: boolean;
   now: number;
 }) {
   const { state, meters, now } = input;
@@ -315,6 +319,8 @@ export function planUsageView(input: {
     planExtra: planExtraView(state.extra),
     /** ENG-514: the effective uncapped state while the test applies, else null. */
     deepseekCapState: deepseekCapStateView(input.deepseekTest, now),
+    /** ENG-882: the shared weekly budget for this week, or null when there is none to show. */
+    budget: planBudgetUsageView({ state, config, trial: input.trial === true, uncapped: input.deepseekTest?.uncapped === true, budgetOn: input.budgetOn ?? (config.planBudgetOn !== false) }),
     bonus,
   };
 }
@@ -391,10 +397,11 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
  * page floors it to a percentage); `spent` is those used units as real tokens at the plan mix
  * (round(usedUnits / countedFactor), the usedReal budgetRefusal prints).
  *
- * Null when there is no shared budget to show: no paid plan, a trial or a trialing plan (their
- * own meter is on the page), an uncapped DeepSeek week (ENG-514), the shared budget turned off
- * (planBudgetOn false, or the per-account stacked caps, ENG-331), or a Fast-only account (its
- * single DeepSeek allowance is its own meter, not a shared budget).
+ * Null when there is no shared budget to show: no paid plan, a one-model plan (Lite: its single
+ * DeepSeek allowance is its own meter, `planSharesBudget` false), a trial or a trialing plan
+ * (their own meter is on the page), an uncapped DeepSeek week (ENG-514), the shared budget
+ * turned off (planBudgetOn false, or the per-account stacked caps, ENG-331), or a Fast-only
+ * account (its single DeepSeek allowance is its own meter, not a shared budget).
  */
 export function planBudgetView(input: {
   state: PlanState;
@@ -410,14 +417,41 @@ export function planBudgetView(input: {
   if (input.budgetOn === false || input.trial === true || input.uncapped === true) return null;
   const plan = standardPlanOf(state);
   if (plan === undefined) return null;
+  // ENG-882: a one-model plan (Lite) is not a shared budget; every endpoint showing `budget` agrees.
+  if (!planSharesBudget(plan)) return null;
   const meter = capacityBudgetMeter(state, config, state.extra);
   if (meter === undefined || meter.units <= 0) return null;
-  const usedUnits = Math.round(planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits));
+  const usedUnits = Math.round(planBudgetUsed(plan, state.counted ?? {}, config, state.budgetDrawnUnits));
   return {
     usedUnits,
     limitUnits: meter.units,
     usedShare: Math.min(1, usedUnits / meter.units),
     spent: Math.round(usedUnits / countedFactor(config.cachedTokenWeight)),
+  };
+}
+
+/**
+ * ENG-882: the shared weekly budget as /v1/usage, /web/usage and /admin/account show it: the
+ * planBudgetView fields plus `left` (real tokens at the plan mix left this week, never negative:
+ * round(max(0, limitUnits - usedUnits) / countedFactor), the same currency as `spent`, because the
+ * CLI prints it directly as real tokens) and `sharePct` (usedShare as a percentage floored to one
+ * decimal, capped at 100). Null under the same guards as planBudgetView.
+ */
+export function planBudgetUsageView(input: {
+  state: PlanState;
+  config: Config;
+  trial?: boolean;
+  uncapped?: boolean;
+  budgetOn?: boolean;
+}): { usedUnits: number; limitUnits: number; left: number; sharePct: number; usedShare: number; spent: number } | null {
+  const base = planBudgetView(input);
+  if (base === null) return null;
+  const usedShare = base.usedShare ?? 0;
+  return {
+    ...base,
+    usedShare,
+    left: Math.round(Math.max(0, base.limitUnits - base.usedUnits) / countedFactor(input.config.cachedTokenWeight)),
+    sharePct: Math.min(100, Math.floor(1000 * usedShare) / 10),
   };
 }
 
