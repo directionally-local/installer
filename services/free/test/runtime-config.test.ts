@@ -75,6 +75,7 @@ describe("runtime settings (units)", () => {
       planCostGuardByPlan: {},
       deepseekUncappedTest: false,
       planStackedUntil: {},
+      holidayBoost: null,
       requireGithubActivity: true,
       fullMinAccountAgeDays: 90,
       fullMinPublicRepos: 3,

@@ -25,6 +25,25 @@ import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier
 /** The team tier guard and type are re-exported here so callers read plans from one module (ENG-189). */
 export { isTeamTier, type TeamTier } from "./team-plans.js";
 
+/** ENG-1012: a time-boxed multiplier on every PAID plan's weekly caps. Unix ms, start inclusive, end exclusive; multiplier 1 = off. */
+export interface HolidayBoostConfig {
+  startAt: number;
+  endAt: number;
+  multiplier: number;
+}
+/** The active holiday boost at `now`, or undefined outside [startAt, endAt) (or when off / multiplier <= 1). */
+export function holidayBoostAt(config: { holidayBoost?: HolidayBoostConfig | null }, now: number): { multiplier: number; startAt: number; endsAt: number } | undefined {
+  const boost = config.holidayBoost;
+  if (!boost || typeof boost !== "object") return undefined;
+  if (typeof boost.multiplier !== "number" || !(boost.multiplier > 1)) return undefined;
+  if (now < boost.startAt || now >= boost.endAt) return undefined;
+  return { multiplier: boost.multiplier, startAt: boost.startAt, endsAt: boost.endAt };
+}
+/** The multiplier for paid plan caps at `now`: holidayBoost.multiplier while active, else 1. */
+export function paidBoostMultiplier(config: { holidayBoost?: HolidayBoostConfig | null }, now: number): number {
+  return holidayBoostAt(config, now)?.multiplier ?? 1;
+}
+
 /** The standard plans, cheapest first: Lite ($3) is the entry plan (ENG-454). */
 export const STANDARD_PLANS = ["lite", "starter", "plus", "max"] as const;
 /**
@@ -203,7 +222,7 @@ export const PLAN_COST_DEFAULTS: Readonly<Record<PlanCostKey, number>> = {
  * the live cached-token weight, and the team tiers. `teamTiers` is optional so pure unit tests
  * that pass PLAN_DEFAULTS and a weight still typecheck; when absent the defaults are used.
  */
-export type PlanLimitsConfig = PlanSettingsConfig & { cachedTokenWeight: number; teamTiers?: TeamTiersConfig };
+export type PlanLimitsConfig = PlanSettingsConfig & { cachedTokenWeight: number; teamTiers?: TeamTiersConfig; holidayBoost?: HolidayBoostConfig | null };
 
 /**
  * The owner's numbers (25 Nov 2026), real tokens a week at the plan mix. A standard plan's ONE
@@ -346,13 +365,20 @@ export interface PlanExtra {
  * budget / (10/3)), exactly as planBudget.plus gives 450M Hy4 and 90M GLM. Kimi is its own weekly
  * allowance on top (ENG-310). A model set to 0 tokens is left out.
  */
-export function teamPlanLimits(plan: TeamTier, config: PlanLimitsConfig): PlanModelLimit[] {
+export function teamPlanLimits(plan: TeamTier, config: PlanLimitsConfig, now: number = Date.now()): PlanModelLimit[] {
   const tier = (config.teamTiers ?? TEAM_TIER_DEFAULTS)[plan];
-  const real: Readonly<Record<PlanModelKey, number>> = {
+  const raw: Readonly<Record<PlanModelKey, number>> = {
     deepseek: tier.realDeepseekTokens,
     kimi: tier.realKimiTokens,
     hy4: Math.round(tier.realDeepseekTokens / PLAN_MODEL_RATES.hy4),
     glm: Math.round(tier.realDeepseekTokens / PLAN_MODEL_RATES.glm),
+  };
+  const boost = paidBoostMultiplier(config, now);
+  const real: Readonly<Record<PlanModelKey, number>> = {
+    deepseek: raw.deepseek * boost,
+    kimi: raw.kimi * boost,
+    hy4: raw.hy4 * boost,
+    glm: raw.glm * boost,
   };
   return PLAN_MODELS[plan]
     .map((key) => {
@@ -364,10 +390,10 @@ export function teamPlanLimits(plan: TeamTier, config: PlanLimitsConfig): PlanMo
 }
 
 /** A plan's models and their limits, the default model first. A model set to 0 tokens is left out. */
-export function planLimits(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit[] {
+export function planLimits(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): PlanModelLimit[] {
   // A team tier's allowance is its own per-seat numbers (ENG-189). A team tier change applies
   // immediately, so there is no pro-rata extra to add: `extra` is ignored.
-  if (isTeamTier(plan)) return teamPlanLimits(plan, config);
+  if (isTeamTier(plan)) return teamPlanLimits(plan, config, now);
   return PLAN_MODELS[plan]
     .map((key) => {
       // ENG-751: the Fast line's one model is the Ultra Fast entry (Fireworks ultra-fast route, the
@@ -377,15 +403,16 @@ export function planLimits(plan: Plan, config: PlanLimitsConfig, extra?: PlanExt
       const baseReal = config[`planTokens.${plan}.${key}` as keyof PlanSettingsConfig];
       // With an upgrade extra, the week's allowance is the base plan's plus the pro-rated share of
       // the difference, never the target plan's whole allowance (ENG-416).
-      const realTokens = extra === undefined ? baseReal : (extra.baseModelRealTokens[model.id] ?? 0) + (extra.modelRealTokens[model.id] ?? 0);
+      const raw = extra === undefined ? baseReal : (extra.baseModelRealTokens[model.id] ?? 0) + (extra.modelRealTokens[model.id] ?? 0);
+      const realTokens = raw * paidBoostMultiplier(config, now);
       return { model: model.id, name: displayName(model), realTokens, countedTokens: countedLimit(realTokens, config.cachedTokenWeight) };
     })
     .filter((limit) => limit.realTokens > 0);
 }
 
 /** One model's limit on a plan, or undefined when the plan doesn't include it. */
-export function planLimitFor(plan: Plan, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit | undefined {
-  return planLimits(plan, config, extra).find((limit) => limit.model === modelId);
+export function planLimitFor(plan: Plan, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): PlanModelLimit | undefined {
+  return planLimits(plan, config, extra, now).find((limit) => limit.model === modelId);
 }
 
 // ─── Both plans at once (ENG-751), and several subscriptions (ENG-753) ──────
@@ -495,7 +522,7 @@ function grantTakesExtra(grant: PlanGrant & { tier: Plan }, extra: PlanExtra | u
   return extra.subscriptionId === undefined || grant.subscriptionId === extra.subscriptionId;
 }
 
-export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit[] {
+export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): PlanModelLimit[] {
   const grants = capacityGrants(capacity);
   // Standard models first, then the Ultra Fast entry (the order the single-plan UI has always used).
   const ordered = [...grants.filter((grant) => !isFastPlan(grant.tier)), ...grants.filter((grant) => isFastPlan(grant.tier))];
@@ -506,7 +533,7 @@ export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig,
     const grantConfig = withSeats(config, grant.seats);
     const grantExtra = grantTakesExtra(grant, extra, extraApplied) ? extra : undefined;
     if (grantExtra !== undefined) extraApplied = true;
-    for (const limit of planLimits(grant.tier, grantConfig, grantExtra)) {
+    for (const limit of planLimits(grant.tier, grantConfig, grantExtra, now)) {
       const existing = totals.get(limit.model);
       if (existing) existing.realTokens += limit.realTokens;
       else {
@@ -522,8 +549,8 @@ export function capacityLimits(capacity: PlanCapacity, config: PlanLimitsConfig,
 }
 
 /** One model's summed limit under a capacity, or undefined when no grant includes it. */
-export function capacityLimitFor(capacity: PlanCapacity, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra): PlanModelLimit | undefined {
-  return capacityLimits(capacity, config, extra).find((limit) => limit.model === modelId);
+export function capacityLimitFor(capacity: PlanCapacity, modelId: string, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): PlanModelLimit | undefined {
+  return capacityLimits(capacity, config, extra, now).find((limit) => limit.model === modelId);
 }
 
 /**
@@ -531,7 +558,7 @@ export function capacityLimitFor(capacity: PlanCapacity, modelId: string, config
  * budget (scaled by its own seats, with `extra` on its target grant) summed into one budget with
  * the existing rates. Undefined for a Fast-only account. A single plan returns exactly planBudget.
  */
-export function capacityBudget(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } | undefined {
+export function capacityBudget(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } | undefined {
   const grants = capacityGrants(capacity).filter((grant) => !isFastPlan(grant.tier));
   if (grants.length === 0) return undefined;
   let realUnits = 0;
@@ -540,14 +567,14 @@ export function capacityBudget(capacity: PlanCapacity, config: PlanLimitsConfig,
     const grantConfig = withSeats(config, grant.seats);
     const grantExtra = grantTakesExtra(grant, extra, extraApplied) ? extra : undefined;
     if (grantExtra !== undefined) extraApplied = true;
-    realUnits += planBudget(grant.tier, grantConfig, grantExtra).realUnits;
+    realUnits += planBudget(grant.tier, grantConfig, grantExtra, now).realUnits;
   }
   return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
 }
 
 /** The budget meter a reservation enforces across a capacity: summed size and the budget models' rates. */
-export function capacityBudgetMeter(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra): { units: number; rates: Readonly<Record<string, number>> } | undefined {
-  const budget = capacityBudget(capacity, config, extra);
+export function capacityBudgetMeter(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): { units: number; rates: Readonly<Record<string, number>> } | undefined {
+  const budget = capacityBudget(capacity, config, extra, now);
   if (budget === undefined) return undefined;
   const rates: Record<string, number> = {};
   for (const grant of capacityGrants(capacity)) {
@@ -564,7 +591,8 @@ export function capacityBudgetMeter(capacity: PlanCapacity, config: PlanLimitsCo
  */
 export function capacityCostCeiling(
   capacity: PlanCapacity,
-  config: PlanSettingsConfig & { cachedTokenWeight: number; planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> },
+  config: PlanSettingsConfig & { cachedTokenWeight: number; planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>>; holidayBoost?: HolidayBoostConfig | null },
+  now: number = Date.now(),
 ): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
   const grants = capacityGrants(capacity)
     .filter((grant) => !isFastPlan(grant.tier))
@@ -574,7 +602,7 @@ export function capacityCostCeiling(
   let plan: string | undefined;
   for (const grant of grants) {
     const grantConfig = withSeats(config, grant.seats);
-    const ceiling = planCostCeiling(grant.tier, grantConfig);
+    const ceiling = planCostCeiling(grant.tier, grantConfig, now);
     if (ceiling === undefined) continue;
     limitRealTokens += ceiling.limitRealTokens;
     if (mode === undefined) {
@@ -687,7 +715,7 @@ export function budgetAsker(askedModelId: string, servedModelId: string): string
  * DeepSeek, Hy4 and GLM spend from. A Fast plan has no budget setting: its DeepSeek allowance is
  * its whole weekly cap.
  */
-export function planBudgetRealTokens(plan: Plan, config: PlanLimitsConfig): number {
+function planBudgetRawRealTokens(plan: Plan, config: PlanLimitsConfig): number {
   // A team tier's shared weekly budget is its real DeepSeek allowance (ENG-189); Kimi is its own
   // allowance on top (ENG-310).
   if (isTeamTier(plan)) return (config.teamTiers ?? TEAM_TIER_DEFAULTS)[plan].realDeepseekTokens;
@@ -695,11 +723,16 @@ export function planBudgetRealTokens(plan: Plan, config: PlanLimitsConfig): numb
   return config[`planBudget.${plan}` as keyof PlanSettingsConfig];
 }
 
+export function planBudgetRealTokens(plan: Plan, config: PlanLimitsConfig, now: number = Date.now()): number {
+  return planBudgetRawRealTokens(plan, config) * paidBoostMultiplier(config, now);
+}
+
 /** A plan's weekly budget in budget units (counted, what is enforced) and the rates that spend it (budget models only). */
-export function planBudget(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
+export function planBudget(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): { realUnits: number; countedUnits: number; rates: Readonly<Record<BudgetModelKey, number>> } {
   // With an upgrade extra, the week's budget is the base plan's plus the pro-rated share of the
   // difference, never the target plan's whole budget (ENG-416).
-  const realUnits = extra === undefined ? planBudgetRealTokens(plan, config) : extra.baseBudgetRealTokens + extra.budgetRealTokens;
+  const raw = extra === undefined ? planBudgetRawRealTokens(plan, config) : extra.baseBudgetRealTokens + extra.budgetRealTokens;
+  const realUnits = raw * paidBoostMultiplier(config, now);
   return { realUnits, countedUnits: countedLimit(realUnits, config.cachedTokenWeight), rates: PLAN_MODEL_RATES };
 }
 
@@ -719,9 +752,9 @@ export function planBudgetUsed(plan: Plan, counted: Readonly<Record<string, numb
  * and the rate each budget model on the plan spends (never Kimi, ENG-310). The per-model meters
  * stay as the safety net.
  */
-export function planBudgetMeter(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra): { units: number; rates: Readonly<Record<string, number>> } {
+export function planBudgetMeter(plan: Plan, config: PlanLimitsConfig, extra?: PlanExtra, now: number = Date.now()): { units: number; rates: Readonly<Record<string, number>> } {
   return {
-    units: planBudget(plan, config, extra).countedUnits,
+    units: planBudget(plan, config, extra, now).countedUnits,
     rates: Object.fromEntries(PLAN_MODELS[plan].filter(isBudgetModelKey).map((key) => [PLAN_MODEL_KEYS[key], PLAN_MODEL_RATES[key]])),
   };
 }
@@ -742,10 +775,10 @@ export function planDefaultModel(_plan: Plan): string {
  * standard account is never told to upgrade to a Fast plan, and a Fast account only ever sees
  * the bigger Fast plans.
  */
-export function upgradeFor(plan: Plan, modelId: string, config: PlanLimitsConfig): { plan: Plan; limit: PlanModelLimit } | undefined {
-  const mine = planLimitFor(plan, modelId, config)?.realTokens ?? 0;
+export function upgradeFor(plan: Plan, modelId: string, config: PlanLimitsConfig, now: number = Date.now()): { plan: Plan; limit: PlanModelLimit } | undefined {
+  const mine = planLimitFor(plan, modelId, config, undefined, now)?.realTokens ?? 0;
   for (const next of upgradesAfter(plan)) {
-    const limit = planLimitFor(next, modelId, config);
+    const limit = planLimitFor(next, modelId, config, undefined, now);
     if (limit && limit.realTokens > mine) return { plan: next, limit };
   }
   return undefined;
@@ -886,10 +919,11 @@ export function worstLiveRoute(key: BudgetModelKey | "kimi", config: PlanSetting
  * the mode. Undefined for the Fast line, the Free plan, a plan with no positive cap, or "off".
  * The cap is a real-token count, so it is the same for every cache profile and upstream.
  */
-export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> }): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
+export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>>; holidayBoost?: HolidayBoostConfig | null }, now: number = Date.now()): { limitRealTokens: number; mode: CostGuardMode; plan: string } | undefined {
   if (!(STANDARD_PLANS as readonly string[]).includes(plan)) return undefined;
-  const limitRealTokens = config[`planCost.${plan}` as PlanCostKey] as number | undefined;
-  if (limitRealTokens === undefined || limitRealTokens <= 0) return undefined;
+  const raw = config[`planCost.${plan}` as PlanCostKey] as number | undefined;
+  if (raw === undefined || raw <= 0) return undefined;
+  const limitRealTokens = raw * paidBoostMultiplier(config, now);
   // ENG-631: a plan's own mode wins (e.g. Lite "enforce" while the rest stay "observe"); with no
   // entry the global mode applies, so an empty map is exactly today's behaviour.
   const mode = config.planCostGuardByPlan?.[plan as StandardPlan] ?? config.planCostGuard;
@@ -915,11 +949,11 @@ export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planC
  */
 export function costRefusal(
   plan: PaidPlan,
-  config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> },
+  config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>>; holidayBoost?: HolidayBoostConfig | null },
   now: number,
 ): { status: 402; code: "plan_limit"; message: string; details: Record<string, unknown> } {
   const resetsAt = new Date(weekEnd(now)).toISOString();
-  const realLimit = planCostCeiling(plan, config)?.limitRealTokens ?? (config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0;
+  const realLimit = planCostCeiling(plan, config, now)?.limitRealTokens ?? ((config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0) * paidBoostMultiplier(config, now);
   return {
     status: 402,
     code: "plan_limit",
@@ -935,9 +969,10 @@ export function costRefusal(
  */
 export function planCostAtWorstRoute(
   plan: PaidPlan,
-  config: PlanSettingsConfig & { cachedTokenWeight: number },
+  config: PlanSettingsConfig & { cachedTokenWeight: number; holidayBoost?: HolidayBoostConfig | null },
+  now: number = Date.now(),
 ): { capRealTokens: number; provider: Provider; usdPerMillionReal: number; usdPerWeek: number; usdPerMonth: number } {
-  const capRealTokens = (config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0;
+  const capRealTokens = ((config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0) * paidBoostMultiplier(config, now);
   const route = worstLiveRoute("deepseek", config);
   const usdPerWeek = (capRealTokens / 1_000_000) * route.usdPerMillionReal;
   return { capRealTokens, provider: route.provider, usdPerMillionReal: route.usdPerMillionReal, usdPerWeek, usdPerMonth: usdPerWeek * WEEKS_PER_MONTH };

@@ -14,7 +14,7 @@
  * reflected without a migration.
  */
 
-import { isFastPlan, isPaidPlan, planBudgetRealTokens, planLimitFor, planLimits, type PaidPlan, type Plan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
+import { isFastPlan, isPaidPlan, planBudgetRealTokens, planLimitFor, planLimits, type HolidayBoostConfig, type PaidPlan, type Plan, type PlanExtra, type PlanSettingsConfig, type PlanTier } from "./plans.js";
 import { isUpgrade } from "./plan-prices.js";
 import { WEEK_MS, weekStart } from "./week.js";
 
@@ -87,7 +87,7 @@ export function recordPlanUpgrade(sql: PlanExtraSql, input: { from: PlanTier | u
  * in the same week: the account gets its current plan's own full allowance, not a share of a
  * bigger plan's).
  */
-export function planExtraFor(row: PlanExtraRow | undefined, plan: Plan, config: PlanSettingsConfig & { cachedTokenWeight: number }): PlanExtra | undefined {
+export function planExtraFor(row: PlanExtraRow | undefined, plan: Plan, config: PlanSettingsConfig & { cachedTokenWeight: number; holidayBoost?: HolidayBoostConfig | null }): PlanExtra | undefined {
   // Only an individual plan upgrade gets an extra (ENG-416): a team tier never builds one (ENG-189).
   if (!isPaidPlan(plan)) return undefined;
   if (!row) return undefined;
@@ -99,12 +99,13 @@ export function planExtraFor(row: PlanExtraRow | undefined, plan: Plan, config: 
   if (!isPaidPlan(row.target_tier) || row.target_tier !== plan) return undefined;
   const fraction = clamp01(row.fraction);
   if (fraction <= 0) return undefined;
-  const baseBudgetRealTokens = planBudgetRealTokens(base, config);
-  const budgetRealTokens = Math.max(0, planBudgetRealTokens(plan, config) - baseBudgetRealTokens) * fraction;
+  const plain = { ...config, holidayBoost: null };
+  const baseBudgetRealTokens = planBudgetRealTokens(base, plain);
+  const budgetRealTokens = Math.max(0, planBudgetRealTokens(plan, plain) - baseBudgetRealTokens) * fraction;
   const baseModelRealTokens: Record<string, number> = {};
   const modelRealTokens: Record<string, number> = {};
-  for (const limit of planLimits(plan, config)) {
-    const baseReal = planLimitFor(base, limit.model, config)?.realTokens ?? 0;
+  for (const limit of planLimits(plan, plain)) {
+    const baseReal = planLimitFor(base, limit.model, plain)?.realTokens ?? 0;
     baseModelRealTokens[limit.model] = baseReal;
     const extra = Math.max(0, limit.realTokens - baseReal) * fraction;
     if (extra > 0) modelRealTokens[limit.model] = extra;

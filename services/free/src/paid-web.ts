@@ -272,8 +272,8 @@ async function freePlanUsage(c: Ctx, accountNumber: number, thisWeek: boolean) {
 }
 
 /** A plan's line ("DeepSeek V4.1 Flash ~62M/week (95.5% caching applied). ...") at the live settings. */
-function planLine(plan: PlanId, config: PlanSettingsConfig & { cachedTokenWeight: number }): string {
-  return planDescription(planLimits(plan, config));
+function planLine(plan: PlanId, config: PlanSettingsConfig & { cachedTokenWeight: number }, now: number = Date.now()): string {
+  return planDescription(planLimits(plan, config, undefined, now));
 }
 
 /**
@@ -1664,6 +1664,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
         trial: trial !== null || current?.trialing === true,
         uncapped,
         budgetOn: gate.config.planBudgetOn !== false && !(stackedUntil !== undefined && c.now() < stackedUntil),
+        now: c.now(),
       })
     : null;
   // Extra tokens (ENG-428): what admin grants and DeepSeek top-up packs still hold, in REAL tokens.
@@ -2226,7 +2227,7 @@ async function limitsReached(c: Ctx, accountNumber: number, plan: PlanId, config
     return base;
   };
   // ENG-751/ENG-753: every grant's limits, each scaled by its own seats inside capacityLimits.
-  return capacityLimits(state, config, state.extra)
+  return capacityLimits(state, config, state.extra, c.now())
     .filter((limit) => limit.countedTokens > 0 && planCounted(limit.model) >= limit.countedTokens)
     .map((limit) => limit.name);
 }
