@@ -149,6 +149,44 @@ export const METER_SCHEMA = [
      failover   INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (week_start, provider)
    ) WITHOUT ROWID`,
+  // ENG-872: a paid account that lapses to Free while Stripe retries its failed renewal is held
+  // to the Free plan's weekly cap on its own counter, starting fresh at the lapse, so pre-lapse
+  // paid usage never counts against the Free fallback and lapse usage never lands on the paid
+  // week (model_usage, budget_usage, plan_cost_usage). Keyed by the lapse's start so a new lapse
+  // starts at 0, and by week so it resets with the Free week (Monday 00:00 UTC).
+  `CREATE TABLE IF NOT EXISTS lapse_usage (
+     lapse_start INTEGER NOT NULL,
+     week_start  INTEGER NOT NULL,
+     model       TEXT NOT NULL,
+     counted     INTEGER NOT NULL DEFAULT 0,
+     prompt      INTEGER NOT NULL DEFAULT 0,
+     cached      INTEGER NOT NULL DEFAULT 0,
+     output      INTEGER NOT NULL DEFAULT 0,
+     requests    INTEGER NOT NULL DEFAULT 0,
+     failovers   INTEGER NOT NULL DEFAULT 0,
+     cost_usd    REAL NOT NULL DEFAULT 0,
+     trial_counted INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (lapse_start, week_start, model)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS lapse_usage_daily (
+     lapse_start INTEGER NOT NULL,
+     day         INTEGER NOT NULL,
+     model       TEXT NOT NULL,
+     counted     INTEGER NOT NULL DEFAULT 0,
+     prompt      INTEGER NOT NULL DEFAULT 0,
+     cached      INTEGER NOT NULL DEFAULT 0,
+     output      INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (lapse_start, day, model)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS lapse_tool_usage (
+     lapse_start INTEGER NOT NULL,
+     week_start  INTEGER NOT NULL,
+     tool        TEXT NOT NULL,
+     counted     INTEGER NOT NULL DEFAULT 0,
+     real        INTEGER NOT NULL DEFAULT 0,
+     requests    INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (lapse_start, week_start, tool)
+   ) WITHOUT ROWID`,
 ];
 
 /** One settled request, as the meters record it. */
@@ -233,6 +271,55 @@ export function recordMeter(sql: MeterSql, record: MeterRecord): void {
 }
 
 /**
+ * ENG-872: records a request served under the Free lapse (a failed renewal being retried) in its
+ * own lapse meter. Nothing goes into model_usage, budget_usage or plan_cost_usage: the paid
+ * week's meters stay the pre-lapse paid usage only, so a later restore resumes the week exactly
+ * where it was. `budget` and `bonus` are ignored (a lapse serves Free, not a paid budget).
+ */
+export function recordLapseMeter(sql: MeterSql, lapseStart: number, record: MeterRecord): void {
+  const week = weekStart(record.now);
+  const day = dayStart(record.now);
+  const prompt = record.usage?.promptTokens ?? 0;
+  const cached = record.usage?.cachedTokens ?? 0;
+  const output = record.usage?.completionTokens ?? 0;
+  const counted = Math.max(0, Math.round(record.counted));
+  sql.exec(
+    `INSERT INTO lapse_usage (lapse_start, week_start, model, counted, prompt, cached, output, requests, failovers, cost_usd, trial_counted) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)
+     ON CONFLICT (lapse_start, week_start, model) DO UPDATE SET counted = counted + excluded.counted, prompt = prompt + excluded.prompt, cached = cached + excluded.cached,
+       output = output + excluded.output, requests = requests + 1, failovers = failovers + excluded.failovers, cost_usd = cost_usd + excluded.cost_usd`,
+    lapseStart,
+    week,
+    record.model,
+    counted,
+    prompt,
+    cached,
+    output,
+    record.failover ? 1 : 0,
+    Math.max(0, record.costUsd),
+  );
+  sql.exec(
+    `INSERT INTO lapse_usage_daily (lapse_start, day, model, counted, prompt, cached, output) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (lapse_start, day, model) DO UPDATE SET counted = counted + excluded.counted, prompt = prompt + excluded.prompt, cached = cached + excluded.cached, output = output + excluded.output`,
+    lapseStart,
+    day,
+    record.model,
+    counted,
+    prompt,
+    cached,
+    output,
+  );
+  sql.exec(
+    `INSERT INTO lapse_tool_usage (lapse_start, week_start, tool, counted, real, requests) VALUES (?, ?, ?, ?, ?, 1)
+     ON CONFLICT (lapse_start, week_start, tool) DO UPDATE SET counted = counted + excluded.counted, real = real + excluded.real, requests = requests + 1`,
+    lapseStart,
+    week,
+    record.tool,
+    counted,
+    prompt + output,
+  );
+}
+
+/**
  * Records a request paid from a bonus grant or top-up pack (ENG-689) in the display-only top-up
  * meters: the same math and columns as recordMeter's first inserts, never the plan's meters.
  */
@@ -312,6 +399,9 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM plan_cost_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM cost_guard WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM key_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM lapse_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM lapse_usage_daily WHERE day < ?", cutoff);
+  sql.exec("DELETE FROM lapse_tool_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM deepseek_test_spend WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM deepseek_test_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM conversation_cache WHERE week_start < ?", weekCutoff);
@@ -336,6 +426,12 @@ export function creditMeter(sql: MeterSql, model: string, counted: number, now: 
 export function countedThisWeek(sql: MeterSql, model: string, now: number): number {
   const row = sql.exec<{ counted: number; trial_counted: number }>("SELECT counted, trial_counted FROM model_usage WHERE week_start = ? AND model = ?", weekStart(now), model).toArray()[0];
   return row ? Math.max(0, row.counted - row.trial_counted) : 0;
+}
+
+/** ENG-872: counted tokens this week on one model under the current Free lapse (its own counter). */
+export function lapseCountedThisWeek(sql: MeterSql, lapseStart: number, model: string, now: number): number {
+  const row = sql.exec<{ counted: number }>("SELECT counted FROM lapse_usage WHERE lapse_start = ? AND week_start = ? AND model = ?", lapseStart, weekStart(now), model).toArray()[0];
+  return row ? Math.max(0, row.counted) : 0;
 }
 
 /**
@@ -437,8 +533,10 @@ export function costGuardCounts(sql: MeterSql, now: number): Array<{ weekStart: 
  * fresh input in full and cached input at `cachedTokenWeight`. Output isn't known yet; the
  * one-request overshoot this leaves is the same as the dollar caps'.
  */
-export function inFlightOn(sql: MeterSql, model: string, cachedShare: number | undefined, cachedTokenWeight: number): { count: number; counted: number; usd: number } {
-  const rows = sql.exec<{ prompt_estimate: number | null; cost_estimate: number | null }>("SELECT prompt_estimate, cost_estimate FROM reservations WHERE model = ?", model).toArray();
+export function inFlightOn(sql: MeterSql, model: string, cachedShare: number | undefined, cachedTokenWeight: number, lapseStart: number | null = null): { count: number; counted: number; usd: number } {
+  // ENG-872: a lapse request is held to the lapse counter alone, a paid/Free request to the plan
+  // week alone, so each counts only its own reservations in flight (`lapse_start IS ?`).
+  const rows = sql.exec<{ prompt_estimate: number | null; cost_estimate: number | null }>("SELECT prompt_estimate, cost_estimate FROM reservations WHERE model = ? AND lapse_start IS ?", model, lapseStart).toArray();
   const share = cachedShare ?? PLAN_CACHED_SHARE;
   let counted = 0;
   let usd = 0;
@@ -682,17 +780,32 @@ export interface MeterSnapshot {
   };
 }
 
-export function meterSnapshot(sql: MeterSql, now: number): MeterSnapshot {
+interface MeterTables {
+  /** One of the meter tables (model_usage or lapse_usage), which share these columns. */
+  models: string;
+  daily: string;
+  tools: string;
+  /** An extra WHERE condition placed before the week/day filter (e.g. "lapse_start = ?"); empty for none. */
+  where?: string;
+}
+
+const PLAN_METER_TABLES: MeterTables = { models: "model_usage", daily: "model_usage_daily", tools: "tool_usage" };
+const LAPSE_METER_TABLES: MeterTables = { models: "lapse_usage", daily: "lapse_usage_daily", tools: "lapse_tool_usage", where: "lapse_start = ?" };
+
+/** This week's per-model, per-day and per-tool rows from one set of meter tables (plan or lapse). */
+function meterRows(sql: MeterSql, now: number, tables: MeterTables, params: readonly unknown[]): Pick<MeterSnapshot, "models" | "days" | "tools"> {
   const week = weekStart(now);
+  const and = tables.where !== undefined ? `${tables.where} AND ` : "";
   const models = sql
     .exec<{ model: string; counted: number; prompt: number; cached: number; output: number; requests: number; failovers: number; cost_usd: number; trial_counted: number }>(
-      "SELECT model, counted, prompt, cached, output, requests, failovers, cost_usd, trial_counted FROM model_usage WHERE week_start = ? ORDER BY model",
+      `SELECT model, counted, prompt, cached, output, requests, failovers, cost_usd, trial_counted FROM ${tables.models} WHERE ${and}week_start = ? ORDER BY model`,
+      ...params,
       week,
     )
     .toArray()
     .map((row) => ({ model: row.model, counted: row.counted, prompt: row.prompt, cached: row.cached, output: row.output, requests: row.requests, failovers: row.failovers, costUsd: row.cost_usd, trialCounted: row.trial_counted ?? 0 }));
   const daily = sql
-    .exec<{ day: number; model: string; counted: number; prompt: number; output: number }>("SELECT day, model, counted, prompt, output FROM model_usage_daily WHERE day >= ? ORDER BY day", week)
+    .exec<{ day: number; model: string; counted: number; prompt: number; output: number }>(`SELECT day, model, counted, prompt, output FROM ${tables.daily} WHERE ${and}day >= ? ORDER BY day`, ...params, week)
     .toArray();
   const days: MeterSnapshot["days"] = [];
   for (let day = week; day < week + 7 * DAY_MS && day <= now; day += DAY_MS) {
@@ -705,9 +818,15 @@ export function meterSnapshot(sql: MeterSql, now: number): MeterSnapshot {
     });
   }
   const tools = sql
-    .exec<{ tool: string; counted: number; real: number; requests: number }>("SELECT tool, counted, real, requests FROM tool_usage WHERE week_start = ? ORDER BY counted DESC", week)
+    .exec<{ tool: string; counted: number; real: number; requests: number }>(`SELECT tool, counted, real, requests FROM ${tables.tools} WHERE ${and}week_start = ? ORDER BY counted DESC`, ...params, week)
     .toArray()
     .map((row) => ({ tool: row.tool, counted: row.counted, real: row.real, requests: row.requests }));
+  return { models, days, tools };
+}
+
+/** This week's display-only top-up meters (ENG-689): grants and packs paid, never read by cap math. */
+function topupSnapshot(sql: MeterSql, now: number): MeterSnapshot["topup"] {
+  const week = weekStart(now);
   const topupModels = sql
     .exec<{ model: string; counted: number; prompt: number; cached: number; output: number; requests: number; failovers: number }>(
       "SELECT model, counted, prompt, cached, output, requests, failovers FROM topup_usage WHERE week_start = ? ORDER BY model",
@@ -732,5 +851,14 @@ export function meterSnapshot(sql: MeterSql, now: number): MeterSnapshot {
     .exec<{ tool: string; counted: number; real: number; requests: number }>("SELECT tool, counted, real, requests FROM topup_tool_usage WHERE week_start = ? ORDER BY counted DESC", week)
     .toArray()
     .map((row) => ({ tool: row.tool, counted: row.counted, real: row.real, requests: row.requests }));
-  return { weekStart: week, models, days, tools, bonusUsd: bonusUsdThisWeek(sql, now), topup: { models: topupModels, days: topupDays, tools: topupTools } };
+  return { models: topupModels, days: topupDays, tools: topupTools };
+}
+
+export function meterSnapshot(sql: MeterSql, now: number): MeterSnapshot {
+  return { weekStart: weekStart(now), ...meterRows(sql, now, PLAN_METER_TABLES, []), bonusUsd: bonusUsdThisWeek(sql, now), topup: topupSnapshot(sql, now) };
+}
+
+/** ENG-872: this week's usage under the current Free lapse (its own meter, in the /usage snapshot's shape). */
+export function lapseMeterSnapshot(sql: MeterSql, lapseStart: number, now: number): MeterSnapshot {
+  return { weekStart: weekStart(now), ...meterRows(sql, now, LAPSE_METER_TABLES, [lapseStart]), bonusUsd: 0, topup: topupSnapshot(sql, now) };
 }

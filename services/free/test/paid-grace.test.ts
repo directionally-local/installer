@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { buy, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { freePlanCountedLimit } from "../src/free-plan.js";
+import { weekStart } from "../src/week.js";
 // After the harness: account-object.js loads cloudflare:workers, which the harness resolves.
 const { PRO_GRACE_MS } = await import("../src/account-object.js");
 
@@ -39,6 +42,22 @@ function makeKey(service: Service, token: string, name = "cc") {
 
 function chat(service: Service, key: string, model = MODEL) {
   return service.request("POST", "/v1/chat/completions", { token: key, body: { model, messages: [{ role: "user", content: "hello" }] } });
+}
+
+/** The account's own SQLite database (the harness's FakeState); call after accountObject(). */
+function accountDb(service: Service, account: number): DatabaseSync {
+  return (service.namespaces.ACCOUNT as any).instances.get(`acct:${account}`).state.db as DatabaseSync;
+}
+
+/** The Free plan's default weekly cap (10M real at 95.5% caching) in counted tokens: 641,000. */
+const FREE_LIMIT = freePlanCountedLimit({ freePlanWeeklyRealTokens: 10_000_000, cachedTokenWeight: 0.02 });
+/** 50M real tokens at the plan mix, in counted tokens, as a paying account's heavy week uses. */
+const PAID_50M_COUNTED = Math.round(50_000_000 * 0.0641);
+
+function seedWeek(db: DatabaseSync, week: number, counted: number) {
+  db.prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted, prompt, cached, output, requests, failovers, cost_usd, trial_counted) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0.5, 0)").run(week, MODEL, counted, 50_000_000, 47_750_000, 300_000);
+  db.prepare("INSERT OR REPLACE INTO budget_usage (week_start, model, units) VALUES (?, ?, ?)").run(week, MODEL, 123);
+  db.prepare("INSERT OR REPLACE INTO plan_cost_usage (week_start, real_tokens, usd) VALUES (?, ?, ?)").run(week, 50_000_000, 1.5);
 }
 
 function renewalInvoice(session: { customer: string | null }, sub: { id: string; metadata: Record<string, string>; current_period_end: number }, id: string, price: string, amount = 700) {
@@ -170,5 +189,173 @@ describe("past_due access grace (ENG-872)", () => {
     await service.settle();
     const deepseek = await chat(service, key);
     assert.equal(deepseek.status, 200, await deepseek.clone().text());
+  });
+
+  it("a lapsed account gets its own fresh Free allowance: pre-lapse paid usage never refuses it, and lapse usage never touches the paid week", async () => {
+    const { service, stripe } = await world({ FREE_PLAN: "on", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" });
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const { session, account, token } = await paidAccount(service, stripe);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const made = await makeKey(service, token);
+    assert.equal(made.status, 201, await made.clone().text());
+    const key = ((await made.json()) as { key: string }).key;
+    const { periodEndMs } = await failRenewal(service, session, sub, "in_lapse_meter");
+
+    const lapseStart = periodEndMs + PRO_GRACE_MS;
+    service.clock.now = lapseStart + 60_000;
+    const week = weekStart(service.clock.now);
+    const db = accountDb(service, account);
+    // 50M real tokens of paid-week usage (plus budget and cost-guard usage) before the card failed.
+    seedWeek(db, week, PAID_50M_COUNTED);
+    assert.ok(PAID_50M_COUNTED > FREE_LIMIT, "the paid week is far past the Free cap");
+
+    // planState.counted is the lapse counter (fresh at 0), not the paid week's 50M.
+    const state = await person.planState(service.clock.now, [MODEL]);
+    assert.equal(state.tier, "none");
+    assert.equal(state.freePlan, true);
+    assert.equal(state.lapseStart, lapseStart);
+    assert.equal(state.counted[MODEL], 0, "the lapse starts its own Free allowance fresh");
+
+    // DeepSeek is served (200), never refused at the Free cap by the pre-lapse paid usage.
+    const deepseek = await chat(service, key);
+    assert.equal(deepseek.status, 200, await deepseek.clone().text());
+    await service.settle();
+    // Kimi falls back to DeepSeek with the Free notice, held to the same lapse counter.
+    const kimi = await chat(service, key, KIMI);
+    assert.equal(kimi.status, 200, await kimi.clone().text());
+    assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash 1214\./);
+    await service.settle();
+
+    // The usage is on the lapse counter only; the paid week's meter, budget and cost guard are
+    // exactly what they were before the lapse.
+    const lapseRow = db.prepare("SELECT SUM(counted) AS counted, SUM(requests) AS requests FROM lapse_usage WHERE lapse_start = ? AND week_start = ?").get(lapseStart, week) as { counted: number; requests: number };
+    assert.ok(lapseRow.counted > 0, "lapse usage recorded in the lapse meter");
+    assert.equal(lapseRow.requests, 2);
+    const paidRow = db.prepare("SELECT counted FROM model_usage WHERE week_start = ? AND model = ?").get(week, MODEL) as { counted: number };
+    assert.equal(paidRow.counted, PAID_50M_COUNTED, "lapse usage never lands on the paid week's meter");
+    assert.equal((db.prepare("SELECT units FROM budget_usage WHERE week_start = ? AND model = ?").get(week, MODEL) as { units: number }).units, 123, "the paid budget is untouched");
+    assert.equal((db.prepare("SELECT real_tokens FROM plan_cost_usage WHERE week_start = ?").get(week) as { real_tokens: number }).real_tokens, 50_000_000, "the paid cost guard is untouched");
+
+    // The pages show the lapse counter while lapsed (/web/usage and /web/account).
+    const stateAfter = await person.planState(service.clock.now, [MODEL]);
+    assert.equal(stateAfter.counted[MODEL], lapseRow.counted);
+    // Web sessions last 7 days; sign in again after the week of grace so both pages are reachable.
+    const web = (await emailSignIn(service, "pat@example.com")).token;
+    const usage = (await (await service.request("GET", "/web/usage", { token: web, headers: DL })).json()) as any;
+    assert.equal(usage.freePlan?.plan, "free");
+    assert.equal(usage.freePlan.countedUsed, lapseRow.counted);
+    assert.equal(usage.totals.requests, 2);
+    assert.equal(usage.models[0].countedTokens, lapseRow.counted);
+    const accountView = (await (await service.request("GET", "/web/account", { token: web, headers: DL })).json()) as any;
+    assert.equal(accountView.freePlan?.plan, "free");
+    assert.equal(accountView.freePlan.countedUsed, lapseRow.counted);
+  });
+
+  it("the Free cap during the lapse is enforced on the lapse counter only", async () => {
+    const { service, stripe } = await world({ FREE_PLAN: "on" });
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const { session, account, token } = await paidAccount(service, stripe);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const made = await makeKey(service, token);
+    const key = ((await made.json()) as { key: string }).key;
+    const { periodEndMs } = await failRenewal(service, session, sub, "in_lapse_cap");
+
+    const lapseStart = periodEndMs + PRO_GRACE_MS;
+    service.clock.now = lapseStart + 60_000;
+    const week = weekStart(service.clock.now);
+    const db = accountDb(service, account);
+    // The paid week is over the Free cap, and would refuse the request if the cap read it.
+    seedWeek(db, week, FREE_LIMIT * 5);
+    // One counted token left on the lapse counter: served, and its usage takes it over the cap.
+    db.prepare("INSERT INTO lapse_usage (lapse_start, week_start, model, counted, requests) VALUES (?, ?, ?, ?, 1)").run(lapseStart, week, MODEL, FREE_LIMIT - 1);
+
+    const first = await chat(service, key);
+    assert.equal(first.status, 200, await first.clone().text());
+    await service.settle();
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402);
+    const error = ((await refused.json()) as any).error;
+    assert.equal(error.code, "free_plan_limit");
+    // Only the lapse counter moved; the paid week is still exactly as seeded.
+    assert.equal((db.prepare("SELECT counted FROM model_usage WHERE week_start = ? AND model = ?").get(week, MODEL) as { counted: number }).counted, FREE_LIMIT * 5);
+    const lapseCounted = (db.prepare("SELECT counted FROM lapse_usage WHERE lapse_start = ? AND week_start = ? AND model = ?").get(lapseStart, week, MODEL) as { counted: number }).counted;
+    assert.ok(lapseCounted > FREE_LIMIT, "the lapse counter is what reached the cap");
+    assert.equal((await person.planState(service.clock.now, [MODEL])).counted[MODEL], lapseCounted);
+  });
+
+  it("a day-10 restore resumes the paid plan on the pre-lapse paid-week meter only", async () => {
+    const { service, stripe } = await world({ FREE_PLAN: "on" });
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const { session, account, token } = await paidAccount(service, stripe);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const made = await makeKey(service, token);
+    const key = ((await made.json()) as { key: string }).key;
+    const { invoice, periodEndMs } = await failRenewal(service, session, sub, "in_restore");
+
+    const lapseStart = periodEndMs + PRO_GRACE_MS;
+    service.clock.now = lapseStart + 60_000;
+    const lapseWeek = weekStart(service.clock.now);
+    const db = accountDb(service, account);
+    seedWeek(db, lapseWeek, PAID_50M_COUNTED);
+
+    // Use Free during the lapse.
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+
+    // Pay on day 10: the paid plan returns and the lapse ends.
+    service.clock.now = periodEndMs + 10 * DAY_MS;
+    assert.equal((await webhook(service, "invoice.paid", invoice)).body.outcome, "plan_active");
+    assert.equal(await person.paidPlan(service.clock.now), "starter", "the plan is restored on day 10");
+    assert.equal(await person.lapsedFree(service.clock.now), false, "the lapse is over");
+    assert.equal(await person.trialAccess(service.clock.now), false, "trialAccess covers the lapse only");
+
+    // The paid week's meter holds the pre-lapse paid usage only: no lapse request was written there.
+    const total = (db.prepare("SELECT SUM(counted) AS counted FROM model_usage").get() as { counted: number }).counted;
+    assert.equal(total, PAID_50M_COUNTED, "model_usage is the pre-lapse paid usage only");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM model_usage WHERE week_start = ?").get(weekStart(service.clock.now)) as { n: number }).n, 0, "the restored week starts clean");
+    assert.equal((await person.planState(service.clock.now, [MODEL])).counted[MODEL], 0, "the paid week meter after restore is the pre-lapse paid usage only");
+
+    // A paid request after the restore lands on the paid week's meter (and not the lapse meter).
+    const lapseBefore = (db.prepare("SELECT SUM(counted) AS counted FROM lapse_usage").get() as { counted: number }).counted;
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const paidWeekNow = (db.prepare("SELECT counted FROM model_usage WHERE week_start = ? AND model = ?").get(weekStart(service.clock.now), MODEL) as { counted: number }).counted;
+    assert.ok(paidWeekNow > 0, "the restored paid request is on the paid meter");
+    assert.equal((db.prepare("SELECT SUM(counted) AS counted FROM lapse_usage").get() as { counted: number }).counted, lapseBefore, "the lapse meter is unchanged after restore");
+  });
+
+  it("a lapsed account is treated as on Free for trialAccess, CLI sign-in approval, key creation and key listing", async () => {
+    // Tool keys off and a small per-account limit: only a lapsed account treated as Free (paid)
+    // can create a dl_sk key and list the paid key limit.
+    const { service, stripe } = await world({ FREE_PLAN: "on", TOOL_KEYS: "off", TOOL_KEYS_MAX: "2" });
+    const { session, account, token } = await paidAccount(service, stripe);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const made = await makeKey(service, token, "first");
+    assert.equal(made.status, 201, await made.clone().text());
+    const { periodEndMs } = await failRenewal(service, session, sub, "in_access");
+
+    // In the 3-day grace the paid plan is still on; trialAccess is the no-plan Free path, so false.
+    service.clock.now = periodEndMs + 60_000;
+    assert.equal(await person.paidPlan(service.clock.now), "starter");
+    assert.equal(await person.trialAccess(service.clock.now), false);
+
+    // Lapsed: trialAccess is true, so key creation, key listing and CLI sign-in approval treat it as Free.
+    service.clock.now = periodEndMs + PRO_GRACE_MS + 60_000;
+    assert.equal(await person.trialAccess(service.clock.now), true, "trialAccess includes the lapse");
+    const web = (await emailSignIn(service, "pat@example.com")).token;
+    const second = await makeKey(service, web, "second");
+    assert.equal(second.status, 201, await second.clone().text());
+    const listed = (await (await service.request("GET", "/web/api-keys", { token: web, headers: DL })).json()) as { keys: unknown[]; max: number };
+    assert.equal(listed.keys.length, 2);
+    assert.equal(listed.max, 10, "the paid tool-key limit while lapsed (not the Free account's 2)");
+    const start = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", deviceName: "box" } })).json()) as any;
+    const approved = await service.request("POST", `/web/cli-login/${start.userCode}/approve`, { token: web, headers: DL });
+    assert.equal(approved.status, 200, await approved.clone().text());
   });
 });

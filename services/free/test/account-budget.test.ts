@@ -174,6 +174,7 @@ describe("ENG-444: /web/account budget", () => {
       trial: null,
       converting: false,
       freePlan: false,
+      lapseStart: null,
       costTokensUsed: 0,
       costUsdUsed: 0,
       deepseekTestSpendUsd: 0,

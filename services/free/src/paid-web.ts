@@ -1732,7 +1732,9 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // The free trial's meter (trials.ts), or null: counted used of its limit, and as real tokens at 95.5% caching.
     trial,
     // The Free plan's week (free-plan.ts), or null for an account not on it (or with a paid plan).
-    freePlan: tier === null && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, meters: bars.meters, now: c.now() }) : null,
+    // ENG-872: keyed on the effective plan state, so a paid account in its Free lapse (billing
+    // still says past_due) shows the lapse meter here too, as /web/usage does.
+    freePlan: bars.state.tier === "none" && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, meters: bars.meters, now: c.now() }) : null,
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,
