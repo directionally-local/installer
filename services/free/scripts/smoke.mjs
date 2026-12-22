@@ -45,6 +45,14 @@
 //     routes) need SMOKE_FAST_API_KEY. Staging requires it; on prod both route probes are skipped
 //     with a WARNING while the secret is absent (the capped Fast test account is pending), and
 //     run as soon as it is set.
+//   - Free-plan checks (ENG-982): free-plan:available reads `freePlan.available` from GET
+//     /v1/plans (staging requires true; on prod `available === false` is a WARNING skip because
+//     the global weekly Free pool legitimately fills during the week, while a missing freePlan,
+//     a non-boolean or a non-200 fails). free-plan:deepseek sends a 1-token chat completion on
+//     DEEPSEEK with SMOKE_FREE_API_KEY (200, non-empty choices, no x-dl-fallback; any 4xx
+//     including 402 free_capacity_full fails at once). Staging requires SMOKE_FREE_API_KEY; on
+//     prod a missing key skips the chat probe with a WARNING (the freePlan.available read still
+//     runs).
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
 //     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
 //     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
@@ -69,6 +77,7 @@
 // dl-test):
 //   SMOKE_API_KEY | SMOKE_API_KEY_FILE                standard plan/account key (DeepSeek, Kimi, Hy4, GLM)
 //   SMOKE_FAST_API_KEY | SMOKE_FAST_API_KEY_FILE      key on a Fast plan (Ultra Fast DeepSeek)
+//   SMOKE_FREE_API_KEY | SMOKE_FREE_API_KEY_FILE      key on the Free plan (free-plan:deepseek, ENG-982)
 //   SMOKE_STRIPE_TEST_KEY | ..._FILE                  staging only: set once staging's Stripe test
 //                                                     secrets exist; then checkout must pass hard
 //   SMOKE_ADMIN_TOKEN | SMOKE_ADMIN_TOKEN_FILE        admin bearer JWT (typ admin)
@@ -392,6 +401,7 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     waitProbesSeconds: Number.isFinite(args.waitProbes) && args.waitProbes > 0 ? args.waitProbes : 0,
     apiKey: credential(env, "SMOKE_API_KEY"),
     fastApiKey: credential(env, "SMOKE_FAST_API_KEY"),
+    freeApiKey: credential(env, "SMOKE_FREE_API_KEY"),
     adminToken: credential(env, "SMOKE_ADMIN_TOKEN"),
     adminRefreshToken: credential(env, "SMOKE_ADMIN_REFRESH_TOKEN"),
     statusReadKey: credential(env, "SMOKE_STATUS_READ_KEY"),
@@ -524,8 +534,10 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
 
   // 3. /v1/plans matches the decisions log.
   let catalog;
+  let plansResponse = null;
   await guard("plans", async () => {
     const { response, body, text } = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/plans"), {}, config.timeoutMs);
+    plansResponse = { status: response.status, body, text };
     if (response.status !== 200) return { ok: false, detail: `GET /v1/plans ${statusLine(response.status)} ${firstLine(text, 100)}` };
     if (body && typeof body === "object") catalog = body;
     const problems = planCatalogErrors(body);
@@ -714,6 +726,73 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       latency = Math.max(0, Math.round(clock() - started));
       const message = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
       return result(false, message);
+    }
+  });
+
+  // 5d. Free-plan checks (ENG-982): the Free plan offer on /v1/plans and a 1-token completion on
+  // the Free probe key. A Free-plan-only breakage (capacity refusal 402, admission, refusal copy,
+  // broken freePlan.available) fails here instead of never failing a probe.
+  let freePlanFullOnProd = false;
+  await guard("free-plan:available", async () => {
+    if (!plansResponse) return { ok: false, detail: "GET /v1/plans was not fetched" };
+    if (plansResponse.status !== 200) return { ok: false, detail: `GET /v1/plans ${statusLine(plansResponse.status)} ${firstLine(plansResponse.text, 100)}` };
+    const freePlan = plansResponse.body?.freePlan;
+    if (!freePlan || typeof freePlan !== "object") return { ok: false, detail: "GET /v1/plans 200 but no freePlan object" };
+    if (typeof freePlan.available !== "boolean") return { ok: false, detail: `freePlan.available is ${JSON.stringify(freePlan.available)}, expected a boolean` };
+    if (freePlan.available === true) return { ok: true, detail: "freePlan.available=true" };
+    // Prod's global weekly pool legitimately fills during the week: a WARNING skip, not a failure.
+    if (!config.staging) {
+      freePlanFullOnProd = true;
+      return { ok: true, detail: "freePlan.available=false (capacity full this week)" };
+    }
+    return { ok: false, detail: "freePlan.available=false (capacity full this week)" };
+  });
+  if (freePlanFullOnProd) {
+    // The guard recorded a placeholder PASS; replace it with a loud WARNING skip.
+    const placeholder = checks.pop();
+    if (placeholder?.name !== "free-plan:available") throw new Error("free-plan:available placeholder missing");
+    skipped.push({ name: "free-plan:available", detail: "WARNING: freePlan.available=false (capacity full this week); the Free plan is full on prod, not a failure (ENG-982)" });
+  }
+  const skipFreeOnProd = !config.staging && !config.freeApiKey;
+  if (skipFreeOnProd) {
+    skipped.push({ name: "free-plan:deepseek", detail: "WARNING: SMOKE_FREE_API_KEY is not set; the Free plan probe is skipped on prod (ENG-982)" });
+  } else await guard("free-plan:deepseek", async () => {
+    if (!config.freeApiKey) return { ok: false, detail: "missing SMOKE_FREE_API_KEY (or SMOKE_FREE_API_KEY_FILE)" };
+    const init = { method: "POST", headers: { authorization: `Bearer ${config.freeApiKey}`, "content-type": "application/json" }, body: JSON.stringify({ model: DEEPSEEK, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) };
+    const url = joinUrl(config.apiBase, "/v1/chat/completions");
+    const maxRetries = 2;
+    let retries = 0;
+    for (let attempt = 0; ; attempt++) {
+      let transient = false;
+      let failure = "";
+      try {
+        const { response, body, text } = await fetchJson(fetchImpl, url, init, config.timeoutMs);
+        const status = response.status;
+        const fallback = response.headers.get("x-dl-fallback");
+        if (status !== 200) {
+          // ENG-982: on prod, when /v1/plans already said freePlan.available=false, a 402
+          // free_capacity_full is the expected refusal (the weekly Free pool is full), not a failure.
+          if (!config.staging && freePlanFullOnProd && status === 402 && body?.error?.code === "free_capacity_full") {
+            return { ok: true, detail: `${DEEPSEEK}: 402 free_capacity_full (capacity full this week; matches freePlan.available=false)` };
+          }
+          const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
+          failure = `${DEEPSEEK}: ${statusLine(status)} ${error}`;
+          // 4xx (incl. 402 free_capacity_full) is a real Free-plan breakage: fail at once.
+          transient = status >= 500;
+        } else if (fallback) {
+          return { ok: false, detail: `${DEEPSEEK}: fell back to ${fallback} (x-dl-fallback)` };
+        } else if (!Array.isArray(body?.choices) || body.choices.length === 0) {
+          return { ok: false, detail: `${DEEPSEEK}: 200 but response has no choices` };
+        } else {
+          return { ok: true, detail: `${DEEPSEEK}: 200${retries > 0 ? ` retried ${retries}x` : ""}` };
+        }
+      } catch (error) {
+        failure = `${DEEPSEEK}: ${error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error))}`;
+        transient = true;
+      }
+      if (!transient || attempt >= maxRetries) return { ok: false, detail: `${failure}${retries > 0 ? ` retried ${retries}x` : ""}` };
+      retries++;
+      await sleepFn(250 * 2 ** attempt);
     }
   });
 

@@ -20,10 +20,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 
 /** Secrets/vars the CI deploy workflow reads from the GitHub environment (staging or production). */
-export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_STATUS_READ_KEY", "PRODUCT_ENG_WEBHOOK_URL"];
+export const REQUIRED_CI_VARS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_FREE_API_KEY", "SMOKE_STATUS_READ_KEY", "PRODUCT_ENG_WEBHOOK_URL"];
 
-/** CI vars that are optional on prod (--allow-no-admin): no prod Fast test grant (ENG-802). */
-export const PROD_OPTIONAL_CI_VARS = ["SMOKE_FAST_API_KEY"];
+/** CI vars that are optional on prod (--allow-no-admin): no prod Fast test grant (ENG-802); the Free probe key warns while absent (ENG-982). */
+export const PROD_OPTIONAL_CI_VARS = ["SMOKE_FAST_API_KEY", "SMOKE_FREE_API_KEY"];
 
 /** One-of groups: the smoke suite accepts either an admin bearer or an admin refresh token. */
 export const REQUIRED_CI_ONE_OF = [["SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_ADMIN_TOKEN"]];

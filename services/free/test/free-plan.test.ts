@@ -360,6 +360,10 @@ describe("the Free plan: switched off (the default)", () => {
     const service = await world();
     const body = await plans(service);
     assert.equal(body.freePlan, undefined);
+    const publicPlans = await service.request("GET", "/v1/plans");
+    assert.equal(publicPlans.status, 200);
+    const publicBody = (await publicPlans.json()) as Record<string, any>;
+    assert.equal("freePlan" in publicBody, false);
     assert.equal(body.trials.noCard.available, true);
     const signin = await github(service, { id: 8001, login: "nofree", email: "nofree@example.com" });
     assert.equal(signin.status, 403);
@@ -954,6 +958,30 @@ describe("the Free plan: switched on", () => {
     assert.equal(await service.directory().resolveIdentity("github", "8071", service.clock.now), undefined, "no account");
     const free = service.directory().ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM free_plans").toArray()[0] as { n: number };
     assert.equal(free.n, 1, "only the first account's free_plans row");
+  });
+
+  it("GET /v1/plans carries freePlan while the switch is on, and flips available/capacityFull once the weekly dollar cap is reached", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const open = await service.request("GET", "/v1/plans");
+    assert.equal(open.status, 200);
+    const openBody = (await open.json()) as Record<string, any>;
+    assert.equal(openBody.freePlan.enabled, true);
+    assert.equal(openBody.freePlan.available, true);
+    assert.equal(openBody.freePlan.capacityFull, false);
+    assert.equal(openBody.freePlan.tokensPerWeek, 10_000_000);
+    assert.equal(openBody.freePlan.countedTokensPerWeek, 641_000);
+
+    const capped = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+    await setConfig(capped, { freePlan: "on" });
+    const { key } = await freeAccount(capped, { id: 8041, login: "capv1", email: "capv1@example.com" });
+    assert.equal((await chat(capped, key)).status, 200);
+    await capped.settle();
+    const full = await capped.request("GET", "/v1/plans");
+    assert.equal(full.status, 200);
+    const fullBody = (await full.json()) as Record<string, any>;
+    assert.equal(fullBody.freePlan.available, false);
+    assert.equal(fullBody.freePlan.capacityFull, true);
   });
 
   it("keeps a sign-up link's campaign on a Free account and counts its steps (ENG-477)", async () => {

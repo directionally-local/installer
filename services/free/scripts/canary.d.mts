@@ -79,6 +79,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   apiToken: string;
   apiKey: string;
   fastApiKey: string;
+  freeApiKey: string;
   claudeKey: string;
   slackWebhook: string;
   githubToken: string;

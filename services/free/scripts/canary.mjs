@@ -17,8 +17,12 @@
 //   3. Gate for 10 min (CANARY_GATE_SECONDS, 600):
 //      - every 30s (CANARY_PROBE_INTERVAL_SECONDS), forced probes on the new version with
 //        `Cloudflare-Workers-Version-Overrides: <script>="<new>"`: GET /health, GET /v1/plans,
-//        a 1-token chat request on every model id /v1/plans lists, and one 1-token
-//        POST /anthropic/v1/messages request. /health is probed on the host that actually routes
+//        a 1-token chat request on every model id /v1/plans lists, one 1-token
+//        POST /anthropic/v1/messages request, and the Free-plan probe (ENG-982): GET /v1/plans
+//        `freePlan.available` (staging fails on false; prod records ok with a capacity-full
+//        detail while the weekly Free pool is full) plus one 1-token chat request on the Free
+//        probe key (SMOKE_FREE_API_KEY; staging fails when it is missing, prod notes a warning
+//        and skips only the chat part). /health is probed on the host that actually routes
 //        it to the Worker (prod: the free.directionallylocal.com custom domain; api.dl.new only
 //        routes /v1/* and /anthropic/*), derived from the wrangler config's routes;
 //      - every 2 min (CANARY_TRAFFIC_INTERVAL_SECONDS), a Cloudflare GraphQL
@@ -64,6 +68,7 @@
 //   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   wrangler + Workers analytics (GraphQL)
 //   SMOKE_API_KEY | SMOKE_API_KEY_FILE            standard plan/tool key for the model probes
 //   SMOKE_FAST_API_KEY | ..._FILE                 key on a Fast plan for the Fast model ids
+//   SMOKE_FREE_API_KEY | ..._FILE                 key on the Free plan for the free-plan probe (ENG-982)
 //   SMOKE_CLAUDE_KEY | ..._FILE                   optional; the /anthropic probe key (defaults to SMOKE_API_KEY)
 //   PRODUCT_ENG_WEBHOOK_URL                       Slack incoming webhook for the #product-eng post
 //   plus the SMOKE_* credentials smoke.mjs needs (passed through to it)
@@ -464,6 +469,7 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     apiToken: String(env.CLOUDFLARE_API_TOKEN ?? "").trim(),
     apiKey,
     fastApiKey: credential(env, "SMOKE_FAST_API_KEY"),
+    freeApiKey: credential(env, "SMOKE_FREE_API_KEY"),
     claudeKey,
     slackWebhook: String(env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL ?? "").trim(),
     githubToken: String(env.GITHUB_TOKEN ?? "").trim(),
@@ -987,7 +993,8 @@ function firstLine(value, max = 140) {
 
 /**
  * One forced-probe round on the new version: /health, /v1/plans, a 1-token chat request on every
- * model id /v1/plans lists, and one /anthropic/v1/messages 1-token request.
+ * model id /v1/plans lists, one /anthropic/v1/messages 1-token request, and the Free-plan probe
+ * (ENG-982: /v1/plans freePlan.available + one 1-token chat request on SMOKE_FREE_API_KEY).
  * Returns { results: [{ name, ok, detail }], modelList, notes }.
  */
 export async function runProbeRound({ config, versionId, modelList = [], fetchImpl = fetch }) {
@@ -1064,6 +1071,49 @@ export async function runProbeRound({ config, versionId, modelList = [], fetchIm
       }
       if (!Array.isArray(body?.content)) return { name, ok: false, detail: "POST /anthropic/v1/messages 200 but no content in the body" };
       return { name, ok: true, detail: "POST /anthropic/v1/messages 200" };
+    })(),
+  );
+
+  tasks.push(
+    (async () => {
+      // ENG-982: the Free-plan probe. Staging fails on freePlan.available === false or a missing
+      // SMOKE_FREE_API_KEY; prod treats available=false as ok (the weekly Free pool can be full)
+      // and a missing key as a notes warning that skips only the chat part.
+      const name = "free-plan";
+      const freePlan = plans.body?.freePlan;
+      if (plans.status !== 200) return { name, ok: false, detail: plans.error ? `GET /v1/plans ${firstLine(plans.error)}` : `GET /v1/plans ${plans.status} ${firstLine(plans.text, 80)}` };
+      if (!freePlan || typeof freePlan !== "object") return { name, ok: false, detail: "GET /v1/plans 200 but no freePlan object" };
+      if (typeof freePlan.available !== "boolean") return { name, ok: false, detail: `freePlan.available is ${JSON.stringify(freePlan.available)}, expected a boolean` };
+      if (freePlan.available === false && config.staging) return { name, ok: false, detail: "freePlan.available=false (capacity full this week)" };
+      if (!present(config.freeApiKey)) {
+        if (config.staging) return { name, ok: false, detail: "missing SMOKE_FREE_API_KEY" };
+        notes.push("WARNING: SMOKE_FREE_API_KEY is not set; the Free plan chat probe is skipped on prod (ENG-982)");
+        return { name, ok: true, detail: freePlan.available === false ? "freePlan.available=false (capacity full this week); chat probe skipped (no SMOKE_FREE_API_KEY)" : "freePlan.available=true; chat probe skipped (no SMOKE_FREE_API_KEY)" };
+      }
+      const model = "deepseek/deepseek-v4.1-flash-1214";
+      const { status, headers, body, text, error } = await fetchJson(
+        fetchImpl,
+        `${base}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: { ...override, authorization: `Bearer ${config.freeApiKey}`, "content-type": "application/json", "user-agent": PROBE_USER_AGENT },
+          body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
+        },
+        timeoutMs,
+      );
+      if (status !== 200) {
+        // ENG-982: on prod, when /v1/plans already said freePlan.available=false, a 402
+        // free_capacity_full is the expected refusal (the weekly Free pool is full), not a failure.
+        if (!config.staging && freePlan.available === false && status === 402 && body?.error?.code === "free_capacity_full") {
+          return { name, ok: true, detail: `${model}: 402 free_capacity_full (capacity full this week; matches freePlan.available=false)` };
+        }
+        const message = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
+        return { name, ok: false, detail: error ? `${model}: ${firstLine(error)}` : `${model}: ${status} ${message}` };
+      }
+      if (!Array.isArray(body?.choices) || body.choices.length === 0) return { name, ok: false, detail: `${model}: 200 but no choices in the body` };
+      const fallback = headers.get("x-dl-fallback");
+      if (fallback) return { name, ok: false, detail: `${model}: fell back to ${fallback} (x-dl-fallback)` };
+      return { name, ok: true, detail: freePlan.available === false ? `${model}: 200; freePlan.available=false (capacity full this week)` : `${model}: 200` };
     })(),
   );
 
