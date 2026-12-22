@@ -31,7 +31,7 @@ import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./account
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, pruneMeters, readMeta, recordCostGuard, recordKeyUsage, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, cacheHealthThisWeek, cacheSignal, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, priorConversationCache, pruneMeters, readMeta, recordCacheHealth, recordConversationCache, recordCostGuard, recordKeyUsage, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type CacheSignal, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -47,7 +47,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { BUDGET_UNITS, budgetRate, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, usdPerMillionReal, withSeats, type PaidPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
+import { BUDGET_UNITS, budgetRate, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, STANDARD_PLANS, usdPerMillionReal, withSeats, type PaidPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
@@ -1529,6 +1529,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return costGuardCounts(this.ctx.storage.sql, now);
   }
 
+  /** ENG-992: this week's cache-health counts per serving provider (cold/hit/miss/failover). */
+  async cacheHealth(now: number): Promise<{ weekStart: string; providers: Array<{ provider: string; requests: number; cold: number; hit: number; miss: number; failover: number }> }> {
+    return { weekStart: new Date(weekStart(now)).toISOString(), providers: cacheHealthThisWeek(this.ctx.storage.sql, now) };
+  }
+
   /**
    * Replaces a reservation with what was really used. `charged` undefined means the provider
    * reported no usage: the request is charged an estimate (`noUsage`), never the reservation.
@@ -1620,6 +1625,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const providerUsd = reservation.uncapped === 1 && reservation.model === DEEPSEEK_MODEL && providerUsage && providerPrices
       ? (input.credit?.reportedUsd ?? costAtPrices(providerUsage, providerPrices))
       : 0;
+    let settledCacheSignal: CacheSignal | undefined;
     this.ctx.storage.transactionSync(() => {
       this.#charge(row.github_id, input.reservationId, reservation.source, reservation.pool, finalCharged, finalCost, input.now, reservation.model);
       this.#addTokens(reservation.pool, finalRaw, input.now);
@@ -1679,6 +1685,20 @@ export class AccountObject extends DurableObject<AccountEnv> {
           row.github_id,
         );
       }
+      // ENG-992: provider-side cache health on a settled paid-plan DeepSeek request. Counts only,
+      // never content; no accounting change (the guard still counts the reported real tokens).
+      if (reservation.model === DEEPSEEK_MODEL && reservation.source === "weekly" && reservation.uncapped !== 1 && input.record?.status === "ok" && input.record.conversation && input.usage) {
+        const planTier = this.#plan(input.now);
+        const tier = tierOf(planTier === "pro", readMeta(this.ctx.storage.sql, META.tier));
+        if ((STANDARD_PLANS as readonly string[]).includes(tier)) {
+          const provider = input.record.upstream ?? "openrouter";
+          const prev = priorConversationCache(this.ctx.storage.sql, input.record.conversation.key, input.now);
+          const signal = cacheSignal(prev, { promptTokens: input.usage.promptTokens, cachedTokens: input.usage.cachedTokens, failover: input.meter?.failover === true });
+          recordCacheHealth(this.ctx.storage.sql, input.now, provider, signal);
+          recordConversationCache(this.ctx.storage.sql, input.now, input.record.conversation.key, provider, input.usage.promptTokens, input.usage.cachedTokens, input.record.at ?? input.now);
+          settledCacheSignal = signal;
+        }
+      }
     });
     // ENG-514: one ledger row per provider attempt. Only the first settlement of a reservation
     // writes it (a repeat finds no reservation and returns above), and only when the caller named
@@ -1727,8 +1747,11 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         weekStart: weekStart(record.at),
       };
     }
+    const recordForWrite = input.record
+      ? { ...input.record, ...(providerAttempt ? { providerAttempt } : {}), ...(settledCacheSignal ? { cacheSignal: settledCacheSignal } : {}) }
+      : undefined;
     const alerts = await this.#writeRecord(
-      providerAttempt && input.record ? { ...input, record: { ...input.record, providerAttempt } } : input,
+      recordForWrite ? { ...input, record: recordForWrite } : input,
       input.usage ?? estimate?.usage,
       finalCharged,
       finalCost,

@@ -473,6 +473,8 @@ export interface RequestRecord {
   trustSession?: string;
   /** ENG-514: the provider attempt this record settles, for the global ledger (provider-ledger.ts). */
   providerAttempt?: ProviderAttempt;
+  /** ENG-992: provider-side cache signal of this request (set by AccountObject.settle); null/absent for rows before it shipped or requests not checked. */
+  cacheSignal?: "cold" | "hit" | "miss" | "failover";
   /** ENG-862: per-attempt timings (ms since epoch); NULL means unobserved, never 0. */
   receivedAtMs?: number | null;
   settleAtMs?: number | null;
@@ -971,6 +973,9 @@ export interface CacheShareFigures {
   cachedTokens: number;
   cachedShare: number | null;
   people: number;
+  continuations: number;
+  zeroCacheMisses: number;
+  failoverRequests: number;
 }
 
 export type CacheShare = {
@@ -980,6 +985,7 @@ export type CacheShare = {
   models: ({ harness: string; model: string } & CacheShareFigures)[];
   upstreams: ({ harness: string; model: string; upstream: string } & CacheShareFigures)[];
   people: ({ githubId: number; harness: string } & CacheShareFigures)[];
+  providers: ({ upstream: string } & CacheShareFigures)[];
 };
 
 /** One row of the raw request log (GET /admin/requests): counts and routing only, no content. */
@@ -1886,6 +1892,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["moderation_decisions", "error", "TEXT"],
   // The client's session id (any coding agent that sends one), for the token allocator's session counts.
   ["requests", "session_key", "TEXT"],
+  // ENG-992: provider-side cache signal of the request (cold/hit/miss/failover); NULL for rows before it shipped.
+  ["requests", "cache_signal", "TEXT"],
   // Which coding agent a use description came from (UseClient); NULL for rows stored before it was kept.
   ["use_descriptions", "client", "TEXT"],
   // Why a dl.new refund request wasn't eligible (paid-web.ts refundRequest); NULL when it was.
@@ -5847,8 +5855,8 @@ export class DirectoryObject extends DurableObject {
     const sql = this.ctx.storage.sql;
     const excluded = JSON.stringify(input.extraExcludedGithubIds);
     const rows = sql
-      .exec<{ harness: string | null; model: string; upstream: string; github_id: number; prompt_tokens: number; cached_tokens: number; status: string }>(
-        `SELECT harness, model, upstream, github_id, prompt_tokens, cached_tokens, status
+      .exec<{ harness: string | null; model: string; upstream: string; github_id: number; prompt_tokens: number; cached_tokens: number; status: string; cache_signal: string | null }>(
+        `SELECT harness, model, upstream, github_id, prompt_tokens, cached_tokens, status, cache_signal
            FROM requests
           WHERE at >= ? AND at < ? AND is_admin = 0 AND prompt_tokens > 0
             AND github_id NOT IN (SELECT account FROM internal_accounts)
@@ -5858,17 +5866,21 @@ export class DirectoryObject extends DurableObject {
         excluded,
       )
       .toArray();
-    type Group = { prompt: number; cached: number; requests: number; errors: number; people: Map<number, number> };
-    const blank = (): Group => ({ prompt: 0, cached: 0, requests: 0, errors: 0, people: new Map() });
+    type Group = { prompt: number; cached: number; requests: number; errors: number; people: Map<number, number>; continuations: number; zeroCacheMisses: number; failoverRequests: number };
+    const blank = (): Group => ({ prompt: 0, cached: 0, requests: 0, errors: 0, people: new Map(), continuations: 0, zeroCacheMisses: 0, failoverRequests: 0 });
     const byHarness = new Map<string, Group>();
     const byModel = new Map<string, Group>();
     const byUpstream = new Map<string, Group>();
+    const byProvider = new Map<string, Group>();
     const byPerson = new Map<number, { harness: string; group: Group }>();
     const add = (group: Group, row: (typeof rows)[number]) => {
       group.prompt += row.prompt_tokens;
       group.cached += row.cached_tokens;
       group.requests += 1;
       if (row.status !== "ok") group.errors += 1;
+      if (row.cache_signal === "hit" || row.cache_signal === "miss" || row.cache_signal === "failover") group.continuations += 1;
+      if (row.cache_signal === "miss") group.zeroCacheMisses += 1;
+      if (row.cache_signal === "failover") group.failoverRequests += 1;
       group.people.set(row.github_id, (group.people.get(row.github_id) ?? 0) + row.prompt_tokens);
     };
     const groupFor = <K>(map: Map<K, Group>, key: K): Group => {
@@ -5881,12 +5893,16 @@ export class DirectoryObject extends DurableObject {
       add(groupFor(byHarness, harness), row);
       add(groupFor(byModel, `${harness}\u0000${row.model}`), row);
       add(groupFor(byUpstream, `${harness}\u0000${row.model}\u0000${row.upstream}`), row);
+      add(groupFor(byProvider, row.upstream), row);
       let person = byPerson.get(row.github_id);
       if (!person) byPerson.set(row.github_id, (person = { harness, group: blank() }));
       person.group.prompt += row.prompt_tokens;
       person.group.cached += row.cached_tokens;
       person.group.requests += 1;
       if (row.status !== "ok") person.group.errors += 1;
+      if (row.cache_signal === "hit" || row.cache_signal === "miss" || row.cache_signal === "failover") person.group.continuations += 1;
+      if (row.cache_signal === "miss") person.group.zeroCacheMisses += 1;
+      if (row.cache_signal === "failover") person.group.failoverRequests += 1;
     }
     const figures = (group: Group) => ({
       requests: group.requests,
@@ -5895,6 +5911,9 @@ export class DirectoryObject extends DurableObject {
       cachedTokens: group.cached,
       cachedShare: share(group.cached, group.prompt),
       people: group.people.size,
+      continuations: group.continuations,
+      zeroCacheMisses: group.zeroCacheMisses,
+      failoverRequests: group.failoverRequests,
     });
     const table = <T>(map: Map<string, Group>, split: (key: string) => T): Array<T & ReturnType<typeof figures>> =>
       [...map.entries()]
@@ -5917,6 +5936,7 @@ export class DirectoryObject extends DurableObject {
         return { harness: harness!, model: model!, upstream: upstream! };
       }),
       people,
+      providers: table(byProvider, (key) => ({ upstream: key })),
     };
   }
 
@@ -7109,8 +7129,8 @@ export class DirectoryObject extends DurableObject {
       const requestId = this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
-                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
         record.githubId,
         record.isAdmin ? 1 : 0,
@@ -7147,6 +7167,7 @@ export class DirectoryObject extends DurableObject {
         record.lastContentMs ?? null,
         record.attemptEndMs ?? null,
         record.speedTier ?? null,
+        record.cacheSignal ?? null,
       ).one().id;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);

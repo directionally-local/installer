@@ -16,6 +16,9 @@ interface Figures {
   cachedTokens: number;
   cachedShare: number | null;
   people: number;
+  continuations: number;
+  zeroCacheMisses: number;
+  failoverRequests: number;
 }
 
 interface CacheShare {
@@ -26,6 +29,7 @@ interface CacheShare {
   models: Array<{ harness: string; model: string } & Figures>;
   upstreams: Array<{ harness: string; model: string; upstream: string } & Figures>;
   people: Array<{ githubId: number; harness: string } & Figures>;
+  providers: Array<{ upstream: string } & Figures>;
 }
 
 function seed(
@@ -78,9 +82,9 @@ describe("GET /admin/cache-share", () => {
     const body = (await response.json()) as CacheShare;
     assert.equal(body.days, 7);
     assert.deepEqual(body.tools, [
-      { harness: "claude-code", requests: 1, errors: 0, promptTokens: 200_000, cachedTokens: 190_000, cachedShare: 0.95, people: 1 },
-      { harness: "opencode", requests: 3, errors: 1, promptTokens: 51_000, cachedTokens: 10_000, cachedShare: 0.1961, people: 2 },
-      { harness: "autopilot", requests: 1, errors: 0, promptTokens: 10_000, cachedTokens: 9_000, cachedShare: 0.9, people: 1 },
+      { harness: "claude-code", requests: 1, errors: 0, promptTokens: 200_000, cachedTokens: 190_000, cachedShare: 0.95, people: 1, continuations: 0, zeroCacheMisses: 0, failoverRequests: 0 },
+      { harness: "opencode", requests: 3, errors: 1, promptTokens: 51_000, cachedTokens: 10_000, cachedShare: 0.1961, people: 2, continuations: 0, zeroCacheMisses: 0, failoverRequests: 0 },
+      { harness: "autopilot", requests: 1, errors: 0, promptTokens: 10_000, cachedTokens: 9_000, cachedShare: 0.9, people: 1, continuations: 0, zeroCacheMisses: 0, failoverRequests: 0 },
     ]);
   });
 
@@ -90,7 +94,7 @@ describe("GET /admin/cache-share", () => {
     const response = await service.request("GET", "/admin/cache-share", { headers: { cookie: await adminCookie(service) } });
     const body = (await response.json()) as CacheShare;
     const luminal = body.upstreams.find((row) => row.upstream === "luminal");
-    assert.deepEqual(luminal, { harness: "opencode", model: MODEL, upstream: "luminal", requests: 1, errors: 0, promptTokens: 20_000, cachedTokens: 4_000, cachedShare: 0.2, people: 1 });
+    assert.deepEqual(luminal, { harness: "opencode", model: MODEL, upstream: "luminal", requests: 1, errors: 0, promptTokens: 20_000, cachedTokens: 4_000, cachedShare: 0.2, people: 1, continuations: 0, zeroCacheMisses: 0, failoverRequests: 0 });
     assert.deepEqual(body.models.map((row) => [row.harness, row.model, row.requests]), [
       ["claude-code", MODEL, 1],
       ["opencode", MODEL, 3],
