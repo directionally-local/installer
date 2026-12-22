@@ -15,6 +15,7 @@ import {
   deriveHealthBase,
   evaluateGate,
   isExceptionStatus,
+  isTransientVersionNotFound,
   matchesDeployFreeJob,
   matchesDeployFreeRun,
   modelProbesFromPlans,
@@ -2429,6 +2430,189 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.match(joined, /source sha 02d9a91/);
     assert.match(joined, /workflow metadata sha 0b9126e/);
     assert.match(joined, /differs from source sha/);
+  });
+
+  // ENG-959: the split `versions deploy` right after `versions upload` can fail with Cloudflare
+  // error 100146 ("The requested Worker version could not be found") while the new version propagates.
+  const TRANSIENT_100146 = "Cloudflare API error code 100146: The requested Worker version could not be found";
+
+  function makeSplitDeployExec(splitResults: Array<{ code: number; stdout: string; stderr: string }>) {
+    const base = makeExec();
+    const calls: string[][] = [];
+    let splitAttempts = 0;
+    const exec = async (args: string[]) => {
+      calls.push(args);
+      if (args.includes("versions") && args.includes("deploy") && args.some((arg) => arg.includes("@5%"))) {
+        const result = splitResults[Math.min(splitAttempts, splitResults.length - 1)]!;
+        splitAttempts += 1;
+        return result;
+      }
+      return base.exec(args);
+    };
+    return { exec, calls, splitAttempts: () => splitAttempts };
+  }
+
+  it("split deploy retries transient 100146 twice, then succeeds on the 3rd attempt and promotes", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeSplitDeployExec([
+      { code: 1, stdout: "", stderr: TRANSIENT_100146 },
+      { code: 1, stdout: "", stderr: TRANSIENT_100146 },
+      { code: 0, stdout: "deployed", stderr: "" },
+    ]);
+    const clock = makeClock();
+    const start = clock.now();
+    const sleeps: number[] = [];
+    const logs: string[] = [];
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        await clock.sleep(ms);
+      },
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.stage, "done");
+    const splitDeploys = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.some((arg) => arg.includes("@5%")));
+    assert.equal(splitDeploys.length, 3, "split deploy ran 3 times");
+    assert.ok(splitDeploys.every((args) => args.includes(`${NEW}@5%`) && args.includes(`${OLD}@95%`)));
+    const promote = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${NEW}@100%`));
+    assert.equal(promote.length, 1, "promoted after the gate");
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`)), false, "no rollback");
+    assert.deepEqual(sleeps.slice(0, 2), [400, 800], "400ms then 800ms backoff");
+    assert.ok(clock.now() - start >= 400 + 800, "elapsed includes the 400+800ms backoff");
+    const retryLines = logs.filter((line) => line.includes("split deploy hit transient 100146"));
+    assert.equal(retryLines.length, 2);
+    assert.match(retryLines[0]!, /attempt 1\/3\)?, retrying in 400ms/);
+    assert.match(retryLines[1]!, /attempt 2\/3\)?, retrying in 800ms/);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("split deploy does not retry a non-transient error and takes the existing rollback path", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeSplitDeployExec([{ code: 1, stdout: "", stderr: "Authentication error" }]);
+    const clock = makeClock();
+    const sleeps: number[] = [];
+    const logs: string[] = [];
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        await clock.sleep(ms);
+      },
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed deploy"); },
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "deploy");
+    const splitDeploys = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.some((arg) => arg.includes("@5%")));
+    assert.equal(splitDeploys.length, 1, "no retry on a non-transient error");
+    assert.equal(sleeps.includes(400) || sleeps.includes(800), false, "no retry backoff");
+    assert.equal(logs.some((line) => line.includes("split deploy hit transient 100146")), false);
+    const rollbacks = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`));
+    assert.equal(rollbacks.length, 1, "rollback ran once");
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /Authentication error/);
+  });
+
+  it("split deploy failing with 100146 on all 3 attempts rolls back once and returns stage deploy", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeSplitDeployExec([{ code: 1, stdout: "", stderr: TRANSIENT_100146 }]);
+    const clock = makeClock();
+    const sleeps: number[] = [];
+    const logs: string[] = [];
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        await clock.sleep(ms);
+      },
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed deploy"); },
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "deploy");
+    const splitDeploys = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.some((arg) => arg.includes("@5%")));
+    assert.equal(splitDeploys.length, 3, "3 attempts total");
+    assert.deepEqual(sleeps.slice(0, 2), [400, 800]);
+    assert.equal(logs.filter((line) => line.includes("split deploy hit transient 100146")).length, 2, "one log line per retry");
+    const rollbacks = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`));
+    assert.equal(rollbacks.length, 1, "rollback ran once");
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /100146/);
+  });
+
+  it("a cancellation requested during the first transient failure stops further split deploy retries", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeSplitDeployExec([{ code: 1, stdout: "", stderr: TRANSIENT_100146 }]);
+    const clock = makeClock();
+    const slack: string[] = [];
+    let cancelFn: ((signal: string) => Promise<void>) | null = null;
+    let triggered = false;
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: async (ms: number) => {
+        await clock.sleep(ms);
+        if (!triggered && cancelFn) {
+          triggered = true;
+          await cancelFn("SIGTERM");
+        }
+      },
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a cancel"); },
+      log: () => {},
+      onCancelReady: (fn: (signal: string) => Promise<void>) => { cancelFn = fn; },
+    });
+    assert.equal(triggered, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "cancelled");
+    const splitDeploys = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.some((arg) => arg.includes("@5%")));
+    assert.equal(splitDeploys.length, 1, "no retry after cancellation was requested");
+    const rollbacks = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`));
+    assert.equal(rollbacks.length, 1, "the cancel handler puts the current version back at 100% once");
+    assert.equal(slack.length, 1, "exactly one Slack post on cancel");
+    assert.match(slack[0]!, /CANCELLED \(prod\)/);
+  });
+});
+
+describe("isTransientVersionNotFound (ENG-959)", () => {
+  it("matches the real Cloudflare 100146 text and the not-found wording, case-insensitively", () => {
+    assert.equal(isTransientVersionNotFound(new Error("wrangler versions deploy (split) failed (exit 1): Cloudflare API error code 100146: The requested Worker version could not be found")), true);
+    assert.equal(isTransientVersionNotFound(new Error("Cloudflare API error code 100146: something else")), true);
+    assert.equal(isTransientVersionNotFound(new Error("The requested WORKER VERSION COULD NOT BE FOUND")), true);
+    assert.equal(isTransientVersionNotFound(new Error("worker version could not be found")), true);
+  });
+
+  it("rejects non-100146 errors and undefined/plain objects", () => {
+    assert.equal(isTransientVersionNotFound(new Error("Authentication error")), false);
+    assert.equal(isTransientVersionNotFound(new Error("wrangler versions deploy (split) failed (exit 1): deploy exploded")), false);
+    assert.equal(isTransientVersionNotFound(new Error("Cloudflare API error code 10000: Authentication error")), false);
+    assert.equal(isTransientVersionNotFound(undefined), false);
+    assert.equal(isTransientVersionNotFound(null), false);
+    assert.equal(isTransientVersionNotFound({}), false);
+    assert.equal(isTransientVersionNotFound({ message: "Authentication error" }), false);
+    assert.equal(isTransientVersionNotFound({ code: 100146 }), false);
+    assert.equal(isTransientVersionNotFound("Authentication error"), false);
+    assert.equal(isTransientVersionNotFound(100146), false);
   });
 });
 
