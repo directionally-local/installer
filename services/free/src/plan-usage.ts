@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, BUDGET_MODELS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planLimits, planName, rateDisplay, rateText, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, BUDGET_MODELS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planSharesBudget, planLimits, planName, rateDisplay, rateText, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
 import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
@@ -106,7 +106,9 @@ function pct(part: number, whole: number): number | null {
 export function planBudgetRates(state: Pick<PlanState, "tier" | "seats" | "kept" | "plans">, config: Config): Record<string, string> {
   const rates: Record<string, string> = {};
   for (const grant of capacityGrants(state)) {
-    if (isFastPlan(grant.tier)) continue;
+    // ENG-993 (Ash review): a one-model plan never shares a budget (Lite, the Fast line), so it
+    // sends no rates: a rate would label its only model "shared budget" on dl usage.
+    if (isFastPlan(grant.tier) || !planSharesBudget(grant.tier)) continue;
     const included = new Set(planLimits(grant.tier, withSeats(config, grant.seats)).map((limit) => limit.model));
     for (const key of BUDGET_MODELS) {
       const model = PLAN_MODEL_KEYS[key];

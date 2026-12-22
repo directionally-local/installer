@@ -61,8 +61,8 @@ describe("Lite plan: the numbers (ENG-454)", () => {
       planUsageView({ state: state as any, meters: { models: [], weekStart: NOW, days: [], tools: [], bonusUsd: 0 } as any, config, bonus: { granted: false, fullyClaimed: false }, now: NOW });
     // Plus: DeepSeek, Hy4 and GLM count in the shared budget; Kimi never does
     assert.deepEqual(usage({ tier: "plus", seats: 1 }).budgetRates, { [MODEL]: "1x", [HY4]: "0.667x", [GLM]: "3.33x" });
-    // Lite: DeepSeek only (no Hy4 / GLM rates advertised)
-    assert.deepEqual(usage({ tier: "lite", seats: 1 }).budgetRates, { [MODEL]: "1x" });
+    // Lite: a one-model plan, no shared budget (planSharesBudget false), so no rates
+    assert.deepEqual(usage({ tier: "lite", seats: 1 }).budgetRates, {});
     // Fast-only: no shared budget at all
     assert.deepEqual(usage({ tier: "fast20", seats: 1 }).budgetRates, {});
     // Free: none

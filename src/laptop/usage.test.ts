@@ -239,6 +239,24 @@ describe("dl usage", () => {
     assert.doesNotMatch(usageText({ login: "sina", plan: "Plus", models: [] }), /Your plan/);
   });
 
+  it("ENG-985: a Lite account (budget sent, budgetRates {}) prints the Weekly budget line but never a shared-budget label or rates line", () => {
+    const view = usageView({ login: "sina" }, {
+      plan: "lite",
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 25_000_000, usedAtPlanMix: 5_000_000, countedLimit: 1_602_500, countedUsed: 320_500 }],
+      budget: { usedUnits: 320_500, limitUnits: 1_602_500, left: 20_000_000, sharePct: 20 },
+      budgetRates: {},
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, countedFactor: 0.0641 },
+      resetsAt: RESET,
+    });
+    assert.ok(view.budget, "the budget line is shown");
+    assert.equal(view.models[0]?.shared, undefined, "Lite's only model is not a shared-budget model");
+    const text = usageText(view);
+    assert.match(text, /Weekly budget: 20% used · 5M of 25M spent · 20M left this week/);
+    assert.doesNotMatch(text, /shared budget/);
+    assert.doesNotMatch(text, /One weekly budget; each model counts at its rate/);
+    assert.match(text, /DeepSeek {4}5M of 25M used\n/);
+  });
+
   it("shows a near-limit week as the service sends it, without clamping", async () => {
     const me = { ...freeMe, week: { tokensPerWeek: 10_000_000, usedAtMix: 9_500_000, leftAtMix: 500_000, resetsAt: RESET } };
     const fake = fakeFetch({ "GET /v1/me": { status: 200, body: me }, "GET /v1/usage": { status: 200, body: freeUsage } });
