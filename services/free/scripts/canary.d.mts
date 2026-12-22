@@ -2,6 +2,32 @@ export const ASH_MENTION: string;
 export const PROBE_USER_AGENT: string;
 export const DEFAULT_MIN_REQUESTS: number;
 export const GRAPHQL_URL: string;
+export const CLOUDFLARE_API_BASE: string;
+export function zoneRoutesFromConfig(wranglerConfig: Record<string, unknown>): Array<{ pattern: string; zoneId: string; zoneName: string }>;
+export function planZoneRouteSync(
+  configuredPatterns: readonly string[],
+  existingRoutes: ReadonlyArray<{ pattern?: string; script?: string | null }>,
+  scriptName: string,
+): {
+  create: string[];
+  unchanged: string[];
+  conflicts: Array<{ pattern: string; script: string }>;
+  removed: string[];
+  ignored: string[];
+};
+export function syncWorkerRoutes(options: {
+  config: { wranglerConfig: Record<string, any>; apiToken: string; scriptName: string };
+  fetchImpl?: typeof fetch;
+  log?: (line: string) => void;
+}): Promise<{
+  ok: boolean;
+  created: string[];
+  unchanged: string[];
+  conflicts: Array<{ pattern: string; script: string }>;
+  removed: string[];
+  warnings: string[];
+  error?: string;
+}>;
 export const TRAFFIC_QUERY: string;
 export function parseArgs(argv: string[]): {
   config: string;

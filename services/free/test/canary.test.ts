@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ASH_MENTION,
+  CLOUDFLARE_API_BASE,
   PROBE_USER_AGENT,
   buildCanaryUploadMessage,
   buildSlackText,
@@ -26,6 +27,7 @@ import {
   parseUploadedVersionId,
   parseVersionList,
   pickNewVersionId,
+  planZoneRouteSync,
   readConfig,
   readStateFile,
   resolveCanarySourceSha,
@@ -34,9 +36,11 @@ import {
   runCleanup,
   runProbeRound,
   summarizeTraffic,
+  syncWorkerRoutes,
   versionOverrideHeader,
+  zoneRoutesFromConfig,
 } from "../scripts/canary.mjs";
-import { stagingConfig } from "../scripts/staging-config.mjs";
+import { STAGING_ROUTES, stagingConfig } from "../scripts/staging-config.mjs";
 
 /**
  * ENG-803: the canary gate's decision function, its parsing helpers, the forced-probe round and
@@ -896,12 +900,20 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
   return { exec, calls };
 }
 
-function makeFetch(options: { plansStatus?: number | ((call: number) => number); chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void } = {}) {
+function makeFetch(options: { plansStatus?: number | ((call: number) => number); chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; zoneRoutes?: Array<{ id?: string; pattern: string; script: string }>; zoneRoutePages?: Array<Array<{ pattern: string; script: string }>>; zoneLookupStatus?: number; zoneRoutesStatus?: number; routeCreateStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void; onRouteCreate?: (body: { pattern: string; script?: string }) => void; onRoutePost?: (url: string, init: any, body: { pattern: string; script?: string }) => void; onRouteEvent?: (event: { method: string; url: string; pattern?: string }) => void } = {}) {
   const trafficRows = options.trafficRows ?? [
     { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
     { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
   ];
   let plansCalls = 0;
+  const prodConfig = JSON.parse(readFileSync(PROD_CONFIG, "utf8"));
+  const defaultZoneRoutes = [
+    ...prodConfig.routes
+      .filter((route: any) => route && !route.custom_domain && typeof route.pattern === "string")
+      .map((route: any, index: number) => ({ id: `route-prod-${index}`, pattern: route.pattern as string, script: "directionallylocal-free" })),
+    ...STAGING_ROUTES.map((route, index) => ({ id: `route-staging-${index}`, pattern: route.pattern, script: "directionallylocal-free-staging" })),
+  ];
+  const stateRoutes = (options.zoneRoutes ?? defaultZoneRoutes).map((route, index) => ({ id: route.id ?? `route-${index}`, pattern: route.pattern, script: route.script }));
   return async (url: string | URL, init: any = {}) => {
     const href = String(url);
     if (href.startsWith("https://hooks.slack.test/")) {
@@ -923,6 +935,45 @@ function makeFetch(options: { plansStatus?: number | ((call: number) => number);
       options.onGraphql?.();
       if (options.graphqlStatus && options.graphqlStatus !== 200) return new Response("forbidden", { status: options.graphqlStatus });
       return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: trafficRows }] } }, errors: null }), { status: 200 });
+    }
+    if (href.startsWith(`${CLOUDFLARE_API_BASE}/zones?name=`)) {
+      options.onRouteEvent?.({ method: "GET", url: href });
+      if (options.zoneLookupStatus && options.zoneLookupStatus !== 200) {
+        return new Response(JSON.stringify({ success: false, errors: [{ message: "forbidden" }], result: null }), { status: options.zoneLookupStatus });
+      }
+      const name = decodeURIComponent(/[?&]name=([^&]+)/.exec(href)?.[1] ?? "dl.new");
+      return new Response(JSON.stringify({ success: true, errors: [], result: [{ id: "zone-dl-new", name }] }), { status: 200 });
+    }
+    if (href.startsWith(`${CLOUDFLARE_API_BASE}/zones/`) && href.includes("/workers/routes")) {
+      const method = String(init.method ?? "GET").toUpperCase();
+      if (method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}"));
+        options.onRouteEvent?.({ method, url: href, pattern: body.pattern });
+        options.onRoutePost?.(href, init, body);
+        if (options.routeCreateStatus && options.routeCreateStatus !== 200) {
+          return new Response(JSON.stringify({ success: false, errors: [{ message: "forbidden" }], result: null }), { status: options.routeCreateStatus });
+        }
+        const created = { id: `route-new-${stateRoutes.length + 1}`, pattern: String(body.pattern), script: String(body.script ?? "") };
+        stateRoutes.push(created);
+        options.onRouteCreate?.(body);
+        return new Response(JSON.stringify({ success: true, errors: [], result: created }), { status: 200 });
+      }
+      options.onRouteEvent?.({ method, url: href });
+      if (options.zoneRoutesStatus && options.zoneRoutesStatus !== 200) {
+        return new Response(JSON.stringify({ success: false, errors: [{ message: "forbidden" }], result: null }), { status: options.zoneRoutesStatus });
+      }
+      const page = Number(/[?&]page=(\d+)/.exec(href)?.[1] ?? 1);
+      if (options.zoneRoutePages) {
+        const result = options.zoneRoutePages[page - 1] ?? [];
+        return new Response(
+          JSON.stringify({ success: true, errors: [], result, result_info: { page, per_page: 100, total_pages: options.zoneRoutePages.length } }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: true, errors: [], result: stateRoutes, result_info: { page: 1, per_page: 100, total_pages: 1 } }),
+        { status: 200 },
+      );
     }
     if (href.startsWith("https://api.github.com/repos/")) {
       options.onGithub?.(href, init);
@@ -955,6 +1006,342 @@ function makeClock() {
 }
 
 const fastArgs = [`--config=${PROD_CONFIG}`, "--gate-seconds=2", "--probe-interval-seconds=1", "--traffic-interval-seconds=1", "--min-requests=1"];
+
+describe("Workers route sync (ENG-977)", () => {
+  const prodConfig = JSON.parse(readFileSync(PROD_CONFIG, "utf8"));
+  const prodZoneRoutes: string[] = prodConfig.routes
+    .filter((route: any) => route && !route.custom_domain && typeof route.pattern === "string")
+    .map((route: any) => route.pattern as string);
+
+  function prodZoneRoutesExcept(missing: string) {
+    return prodZoneRoutes
+      .filter((pattern) => pattern !== missing)
+      .map((pattern, index) => ({ id: `route-prod-${index}`, pattern, script: "directionallylocal-free" }));
+  }
+
+  it("zoneRoutesFromConfig keeps only zone routes, never custom domains, trims and skips incomplete entries", () => {
+    const routes = zoneRoutesFromConfig({
+      routes: [
+        { pattern: "admin.directionallylocal.com", custom_domain: true },
+        { pattern: " free.directionallylocal.com ", custom_domain: true },
+        { pattern: "api.dl.new/v1/*", zone_name: "dl.new" },
+        { pattern: " api.dl.new/mcp ", zone_name: " dl.new " },
+        { pattern: "api.dl.new/kimi/*", zone_id: " zone-123 " },
+        { pattern: "", zone_name: "dl.new" },
+        { pattern: "no-zone.example/*" },
+        null,
+      ],
+    });
+    assert.deepEqual(routes, [
+      { pattern: "api.dl.new/v1/*", zoneId: "", zoneName: "dl.new" },
+      { pattern: "api.dl.new/mcp", zoneId: "", zoneName: "dl.new" },
+      { pattern: "api.dl.new/kimi/*", zoneId: "zone-123", zoneName: "" },
+    ]);
+    assert.deepEqual(zoneRoutesFromConfig({}), []);
+    assert.deepEqual(zoneRoutesFromConfig(null as unknown as Record<string, unknown>), []);
+  });
+
+  it("planZoneRouteSync: no-op when every configured route already exists for the Worker", () => {
+    const existing = prodZoneRoutes.map((pattern) => ({ pattern, script: "directionallylocal-free" }));
+    existing.push({ pattern: "api.dl.new/*", script: "dlnew-website" });
+    const plan = planZoneRouteSync(prodZoneRoutes, existing, "directionallylocal-free");
+    assert.deepEqual(plan.create, []);
+    assert.deepEqual([...plan.unchanged].sort(), [...prodZoneRoutes].sort());
+    assert.deepEqual(plan.conflicts, []);
+    assert.deepEqual(plan.removed, []);
+    assert.deepEqual(plan.ignored, ["api.dl.new/*"]);
+  });
+
+  it("planZoneRouteSync: creates a missing route (the ENG-970 api.dl.new/mcp case)", () => {
+    const existing = [
+      { pattern: "api.dl.new/v1/*", script: "directionallylocal-free" },
+      { pattern: "api.dl.new/anthropic/*", script: "directionallylocal-free" },
+      { pattern: "api.dl.new/*", script: "dlnew-website" },
+    ];
+    const plan = planZoneRouteSync(prodZoneRoutes, existing, "directionallylocal-free");
+    assert.deepEqual(plan.create, ["api.dl.new/mcp"]);
+    assert.deepEqual(plan.unchanged, ["api.dl.new/v1/*", "api.dl.new/anthropic/*"]);
+    assert.deepEqual(plan.conflicts, []);
+    assert.deepEqual(plan.removed, []);
+    assert.deepEqual(plan.ignored, ["api.dl.new/*"]);
+  });
+
+  it("planZoneRouteSync: a pattern owned by another script is a conflict, never created or modified", () => {
+    const existing = [
+      ...prodZoneRoutesExcept("api.dl.new/mcp"),
+      { pattern: "api.dl.new/mcp", script: "dlnew-website" },
+    ];
+    const plan = planZoneRouteSync(prodZoneRoutes, existing, "directionallylocal-free");
+    assert.deepEqual(plan.create, []);
+    assert.deepEqual(plan.conflicts, [{ pattern: "api.dl.new/mcp", script: "dlnew-website" }]);
+  });
+
+  it("planZoneRouteSync: routes of this Worker missing from the config are removed; other scripts are ignored", () => {
+    const configured = ["api.dl.new/v1/*", "api.dl.new/mcp"];
+    const existing = [
+      { pattern: "api.dl.new/v1/*", script: "directionallylocal-free" },
+      { pattern: "api.dl.new/mcp", script: "directionallylocal-free" },
+      { pattern: "api.dl.new/admin/*", script: "directionallylocal-free" },
+      { pattern: "api.dl.new/*", script: "dlnew-website" },
+    ];
+    const plan = planZoneRouteSync(configured, existing, "directionallylocal-free");
+    assert.deepEqual(plan.create, []);
+    assert.deepEqual(plan.unchanged, configured);
+    assert.deepEqual(plan.removed, ["api.dl.new/admin/*"]);
+    assert.deepEqual(plan.ignored, ["api.dl.new/*"]);
+  });
+
+  it("planZoneRouteSync: dedupes and trims configured patterns", () => {
+    const plan = planZoneRouteSync(["api.dl.new/mcp", " api.dl.new/mcp ", ""], [], "directionallylocal-free");
+    assert.deepEqual(plan.create, ["api.dl.new/mcp"]);
+    assert.deepEqual(plan.conflicts, []);
+  });
+
+  it("syncWorkerRoutes: no zone routes in the config makes no network request", async () => {
+    let calls = 0;
+    const result = await syncWorkerRoutes({
+      config: {
+        scriptName: "directionallylocal-free",
+        apiToken: "cf-token-value",
+        wranglerConfig: { routes: [{ pattern: "free.directionallylocal.com", custom_domain: true }] },
+      },
+      fetchImpl: (async () => {
+        calls += 1;
+        throw new Error("no fetch expected");
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.created, []);
+    assert.deepEqual(result.warnings, []);
+    assert.equal(calls, 0);
+  });
+
+  it("syncWorkerRoutes: creates only the missing pattern for the Worker, leaves existing routes alone, idempotent on re-run", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const existing = prodZoneRoutesExcept("api.dl.new/mcp");
+    existing.push({ id: "route-site", pattern: "api.dl.new/*", script: "dlnew-website" } as any);
+    const posts: Array<{ url: string; init: any; body: { pattern: string; script?: string } }> = [];
+    const fetchImpl = makeFetch({
+      zoneRoutes: existing,
+      onRoutePost: (url, init, body) => posts.push({ url, init, body }),
+    }) as unknown as typeof fetch;
+    const first = await syncWorkerRoutes({ config, fetchImpl });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.deepEqual(first.created, ["api.dl.new/mcp"]);
+    assert.deepEqual(first.removed, []);
+    assert.deepEqual(first.conflicts, []);
+    assert.deepEqual(first.warnings, []);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.url, `${CLOUDFLARE_API_BASE}/zones/zone-dl-new/workers/routes`);
+    assert.deepEqual(posts[0]!.body, { pattern: "api.dl.new/mcp", script: "directionallylocal-free" });
+    assert.equal(posts[0]!.init.headers.authorization, "Bearer cf-token-value");
+    const second = await syncWorkerRoutes({ config, fetchImpl });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.deepEqual(second.created, []);
+    assert.equal(posts.length, 1, "second run is a no-op: no POST");
+  });
+
+  it("syncWorkerRoutes: a zone_id route skips the zone-name lookup", async () => {
+    const urls: string[] = [];
+    const config = {
+      scriptName: "directionallylocal-free",
+      apiToken: "cf-token-value",
+      wranglerConfig: { routes: [{ pattern: "api.dl.new/x/*", zone_id: "zone-direct" }] },
+    };
+    const fetchImpl = makeFetch({
+      zoneRoutes: [],
+      onRouteEvent: (event) => urls.push(`${event.method} ${event.url}`),
+    }) as unknown as typeof fetch;
+    const result = await syncWorkerRoutes({ config, fetchImpl });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.created, ["api.dl.new/x/*"]);
+    assert.equal(urls.some((url) => url.includes("/zones?name=")), false);
+    assert.equal(urls.some((url) => url.includes("/zones/zone-direct/workers/routes")), true);
+  });
+
+  it("syncWorkerRoutes: removed and conflicting routes only warn (no create, no delete)", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const existing = prodZoneRoutesExcept("api.dl.new/mcp");
+    existing.push({ id: "route-other", pattern: "api.dl.new/mcp", script: "other-script" } as any);
+    existing.push({ id: "route-old", pattern: "api.dl.new/legacy/*", script: "directionallylocal-free" } as any);
+    const posts: unknown[] = [];
+    const logs: string[] = [];
+    const fetchImpl = makeFetch({ zoneRoutes: existing, onRoutePost: (...args) => posts.push(args) }) as unknown as typeof fetch;
+    const result = await syncWorkerRoutes({ config, fetchImpl, log: (line) => logs.push(line) });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.created, []);
+    assert.equal(posts.length, 0);
+    assert.deepEqual(result.conflicts, [{ pattern: "api.dl.new/mcp", script: "other-script" }]);
+    assert.deepEqual(result.removed, ["api.dl.new/legacy/*"]);
+    assert.equal(result.warnings.length, 2);
+    const joined = logs.join("\n");
+    assert.match(joined, /WARNING: Workers route api\.dl\.new\/mcp exists for script other-script, not directionallylocal-free; leaving it untouched/);
+    assert.match(joined, /WARNING: Workers route api\.dl\.new\/legacy\/\* is assigned to directionallylocal-free but is no longer in the wrangler config; not deleting it/);
+  });
+
+  it("syncWorkerRoutes: follows paginated Workers routes responses", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const fetchImpl = makeFetch({
+      zoneRoutePages: [
+        [
+          { pattern: "api.dl.new/v1/*", script: "directionallylocal-free" },
+          { pattern: "api.dl.new/anthropic/*", script: "directionallylocal-free" },
+        ],
+        [{ pattern: "api.dl.new/mcp", script: "directionallylocal-free" }],
+      ],
+    }) as unknown as typeof fetch;
+    const result = await syncWorkerRoutes({ config, fetchImpl });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.created, []);
+    assert.deepEqual([...result.unchanged].sort(), [...prodZoneRoutes].sort());
+  });
+
+  it("syncWorkerRoutes: API failures return ok:false with the reason", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const noToken = await syncWorkerRoutes({ config: { ...config, apiToken: "" }, fetchImpl: makeFetch() as unknown as typeof fetch });
+    assert.equal(noToken.ok, false);
+    assert.match(String(noToken.error), /CLOUDFLARE_API_TOKEN/);
+
+    const lookup = await syncWorkerRoutes({ config, fetchImpl: makeFetch({ zoneLookupStatus: 403 }) as unknown as typeof fetch });
+    assert.equal(lookup.ok, false);
+    assert.match(String(lookup.error), /zone lookup/i);
+    assert.match(String(lookup.error), /403/);
+
+    const listed = await syncWorkerRoutes({ config, fetchImpl: makeFetch({ zoneRoutesStatus: 500 }) as unknown as typeof fetch });
+    assert.equal(listed.ok, false);
+    assert.match(String(listed.error), /routes list/i);
+
+    const create = await syncWorkerRoutes({
+      config,
+      fetchImpl: makeFetch({ zoneRoutes: prodZoneRoutesExcept("api.dl.new/mcp"), routeCreateStatus: 403 }) as unknown as typeof fetch,
+    });
+    assert.equal(create.ok, false);
+    assert.match(String(create.error), /api\.dl\.new\/mcp/);
+    assert.match(String(create.error), /403/);
+    assert.deepEqual(create.created, []);
+  });
+
+  it("runCanary: a new wrangler route is created after promote to 100%, never during the split (ENG-977)", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const existing = prodZoneRoutesExcept("api.dl.new/mcp");
+    const timeline: string[] = [];
+    const { exec, calls } = makeExec();
+    const wrappedExec = async (args: string[]) => {
+      const result = await exec(args);
+      if (args.includes("versions") && args.includes("deploy")) timeline.push(`deploy:${args.filter((arg) => /^[0-9a-f-]{36}@\d+%$/.test(arg)).join(",")}`);
+      return result;
+    };
+    const posts: Array<{ url: string; init: any; body: { pattern: string; script?: string } }> = [];
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec: wrappedExec,
+      fetchImpl: makeFetch({
+        zoneRoutes: existing,
+        onSlack: (text) => slack.push(text),
+        onRoutePost: (url, init, body) => {
+          posts.push({ url, init, body });
+          timeline.push(`route-post:${body.pattern}`);
+        },
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.stage, "done");
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.body.pattern, "api.dl.new/mcp");
+    assert.equal(posts[0]!.body.script, "directionallylocal-free");
+    assert.equal(posts[0]!.init.headers.authorization, "Bearer cf-token-value");
+    assert.equal(posts.some((post) => post.body.pattern.includes("directionallylocal.com")), false, "custom domains are not zone routes");
+    const promoteIndex = timeline.indexOf(`deploy:${NEW}@100%`);
+    assert.ok(promoteIndex >= 0, timeline.join(" | "));
+    assert.ok(timeline.indexOf("route-post:api.dl.new/mcp") > promoteIndex, timeline.join(" | "));
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.some((args) => args.includes(`${OLD}@100%`)), false, "no rollback");
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+    assert.equal(slack[0]!.includes("Route sync:"), false);
+  });
+
+  it("runCanary: unchanged routes are a no-op (zero route POSTs)", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec } = makeExec();
+    let posts = 0;
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onRoutePost: () => { posts += 1; }, onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(posts, 0);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+    assert.equal(slack[0]!.includes("Route sync:"), false);
+  });
+
+  it("runCanary: a route sync failure after promote rolls back to current@100% and posts to #product-eng", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ zoneRoutes: prodZoneRoutesExcept("api.dl.new/mcp"), routeCreateStatus: 403, onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => {
+        throw new Error("smoke must not run after a failed route sync");
+      },
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "routes");
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.ok(deploys.at(-1)!.includes(`${OLD}@100%`), "rolled back to the old version");
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, new RegExp(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /routes:/);
+    assert.match(slack[0]!, /api\.dl\.new\/mcp/);
+  });
+
+  it("runCanary: removed routes warn in the log and in the promoted Slack post, without failing the deploy", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const existing = prodZoneRoutes.map((pattern, index) => ({ id: `route-prod-${index}`, pattern, script: "directionallylocal-free" }));
+    existing.push({ id: "route-old", pattern: "api.dl.new/legacy/*", script: "directionallylocal-free" });
+    const { exec } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    let posts = 0;
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ zoneRoutes: existing, onRoutePost: () => { posts += 1; }, onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(posts, 0);
+    assert.match(logs.join("\n"), /WARNING: Workers route api\.dl\.new\/legacy\/\* is assigned to directionallylocal-free but is no longer in the wrangler config; not deleting it/);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+    assert.match(slack[0]!, /Route sync: route api\.dl\.new\/legacy\/\* is assigned to directionallylocal-free but is no longer in the wrangler config\./);
+  });
+});
 
 describe("runCanary (fake wrangler, fetch and clock)", () => {
 
