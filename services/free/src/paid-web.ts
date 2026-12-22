@@ -728,9 +728,10 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   // ENG-607: the Checkout's touches, backfilling a first touch and moving the last one forward.
   // After the claim, never before: a Checkout claimed by another account on a race must not leave
   // its touch (or a first-touch backfill) on the account that didn't get it. A touch write never
-  // fails the claim.
+  // fails the claim. ENG-988: the claim never stamps a visitor id; a new account already got it at
+  // sign-up.
   try {
-    await dir.noteTouches({ account: accountNumber, firstTouch: checkout.firstTouch ?? undefined, lastTouch: checkout.lastTouch ?? undefined, ...(checkout.visitorId ? { visitorId: checkout.visitorId } : {}), now: c.now() });
+    await dir.noteTouches({ account: accountNumber, firstTouch: checkout.firstTouch ?? undefined, lastTouch: checkout.lastTouch ?? undefined, now: c.now() });
   } catch (error) {
     console.error("touches: claim", error instanceof Error ? error.name : "error");
   }
@@ -1093,7 +1094,7 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
   // ENG-607: this sign-in's touches (a returning account keeps its first touch; the last moves on).
   // Attribution only: a touch write never fails the sign-in.
   try {
-    await dir.noteTouches({ account: accountNumber, ...touches, ...(visitor ? { visitorId: visitor } : {}), now: c.now() });
+    await dir.noteTouches({ account: accountNumber, ...touches, now: c.now() });
   } catch (error) {
     console.error("touches: sign-in", error instanceof Error ? error.name : "error");
   }
@@ -1382,7 +1383,7 @@ async function githubSession(c: Ctx): Promise<Response> {
     }
     // ENG-607: a returning account keeps its first touch; this sign-in's touch moves the last on.
     try {
-      await directory(c).noteTouches({ account: started.account, ...touches, ...(visitor ? { visitorId: visitor } : {}), now: c.now() });
+      await directory(c).noteTouches({ account: started.account, ...touches, now: c.now() });
     } catch (error) {
       console.error("touches: free plan sign-in", error instanceof Error ? error.name : "error");
     }
@@ -1408,14 +1409,6 @@ async function githubSession(c: Ctx): Promise<Response> {
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
   if (body.trial === true && !body.sessionId && !hasBought) {
     const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), ...(visitor ? { visitorId: visitor } : {}) });
-    if (started instanceof Response) return started;
-    if (visitor) {
-      try {
-        await directory(c).noteTouches({ account: started.account, visitorId: visitor, now: c.now() });
-      } catch (error) {
-        console.error("touches: trial sign-in", error instanceof Error ? error.name : "error");
-      }
-    }
     if (started instanceof Response) return started;
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
@@ -2355,8 +2348,6 @@ async function linkCliLoginInstall(c: Ctx, accountNumber: number, userCode: stri
     await recordFunnel(c, { id: `cli:${userCode}`, at: c.now(), event: "cli_started", account: accountNumber, ...(visitorId ? { visitor: visitorId } : {}) });
     const installId = await auth(c).cliLoginInstall(userCode);
     if (installId !== null) await directory(c).linkInstall(installId, accountNumber);
-    // ENG-988: an account with no visitor id yet takes the one the CLI sign-in carried.
-    if (visitorId !== null) await directory(c).noteTouches({ account: accountNumber, visitorId, now: c.now() });
   } catch (error) {
     console.error("cli login install link failed", error instanceof Error ? error.name : "error");
   }

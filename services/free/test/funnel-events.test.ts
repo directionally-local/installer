@@ -849,7 +849,7 @@ describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
 
   it("keeps the landing path for the new public pages and drops private ones (ENG-988)", async () => {
     const service = await world();
-    const publicPaths = ["/free", "/vs/openrouter", "/caching", "/teams", "/install", "/start", "/bill", "/support"];
+    const publicPaths = ["/free", "/vs/openrouter", "/caching", "/teams", "/install", "/start", "/bill", "/support", "/blog", "/grok", "/codex", "/opencode", "/cline", "/pi"];
     for (let i = 0; i < publicPaths.length; i += 1) {
       const path = publicPaths[i];
       const visitorId = `3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e${String(i).padStart(2, "0")}`;
@@ -879,6 +879,29 @@ describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
       assert.ok(stored, `web_visit row for ${path}`);
       assert.equal(stored.props, null, `${path} must not be kept: ${stored.props}`);
     }
+  });
+
+  it("does not stamp a visitor id on a returning sign-in, only at sign-up (ENG-988)", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    const visitorOf = (githubId: number) => directoryDb(service).prepare("SELECT visitor_id FROM people WHERE github_id = ?").get(githubId)!.visitor_id;
+    // A sign-up with no visitor id: the account has none.
+    const first = await github(service, { id: 8150, login: "ret1", email: "ret1@example.com", createdAt }, "/signin");
+    assert.equal(first.status, 200, await first.clone().text());
+    const acct = parseAccountId(((await first.json()) as any).account.accountId);
+    assert.ok(acct, "account id");
+    assert.equal(visitorOf(acct), null, "no visitor id at sign-up");
+    // A returning sign-in that carries a visitor id: the account still has none.
+    const again = await github(service, { id: 8150, login: "ret1", email: "ret1@example.com", createdAt }, "/signin", { visitorId: VID });
+    assert.equal(again.status, 200, await again.clone().text());
+    assert.equal(visitorOf(acct), null, "a returning sign-in never stamps a visitor id");
+    // A new account signed up with the same visitor id keeps it.
+    const fresh = await github(service, { id: 8151, login: "ret2", email: "ret2@example.com", createdAt }, "/signin", { visitorId: VID });
+    assert.equal(fresh.status, 200, await fresh.clone().text());
+    const freshAcct = parseAccountId(((await fresh.json()) as any).account.accountId);
+    assert.ok(freshAcct, "new account id");
+    assert.equal(visitorOf(freshAcct), VID, "a new account keeps the visitor id from sign-up");
   });
 
   it("joins a paid checkout by visitor id: checkout_started and paid carry it from the page's checkout body", async () => {

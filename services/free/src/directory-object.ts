@@ -2637,7 +2637,7 @@ export class DirectoryObject extends DurableObject {
       const levelValues = [level, reason, sig?.accountAgeDays ?? null, sig?.publicRepos ?? null, sig?.followers ?? null, sig?.contributions ?? null, sig?.restrictedContributions ?? null, sig ? input.now : null] as const;
       const visitorId = cleanVisitorId(input.visitorId) ?? null;
       const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean, createdLevel: Level = level): AdmitResult => {
-        if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, input.githubId);
+        if (created && visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, input.githubId);
         if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via, level: createdLevel } });
         // ENG-88: where a new account came from, kept once and never overwritten by a later sign-in.
         if (created && input.signupCampaign) {
@@ -4161,14 +4161,11 @@ export class DirectoryObject extends DurableObject {
    * ENG-607: records a sign-in's first and last touch on the account, in one transaction. Used
    * both for creation (the first write) and for later sign-ins (the last touch moves forward only).
    */
-  async noteTouches(input: { account: number; firstTouch?: Touch; lastTouch?: Touch; visitorId?: string; now: number }): Promise<void> {
+  async noteTouches(input: { account: number; firstTouch?: Touch; lastTouch?: Touch; now: number }): Promise<void> {
     const sql = this.ctx.storage.sql;
-    const visitorId = cleanVisitorId(input.visitorId) ?? null;
     this.ctx.storage.transactionSync(() => {
       writeTouch(sql, input.account, input.firstTouch);
       writeTouch(sql, input.account, input.lastTouch);
-      // ENG-988: the first visitor id an account is seen with is kept; a later one never replaces it.
-      if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, input.account);
     });
   }
 
@@ -4848,7 +4845,6 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) {
-        if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, existing);
         return { ok: false as const, reason: "existing" as const, account: existing };
       }
       const taken = takeNoCardTrial(sql, { githubId: input.githubId, emailNorm: input.emailNorm, config: input.config, now: input.now });
@@ -4871,7 +4867,6 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) {
-        if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, existing);
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
@@ -4921,7 +4916,6 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) {
-        if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, existing);
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
@@ -6807,7 +6801,6 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
       if (existing !== undefined) {
-        if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, existing);
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
@@ -7322,9 +7315,9 @@ export class DirectoryObject extends DurableObject {
         )
         .toArray()[0];
       // The account's first served request (the row this insert created), for the funnel.
-      // ENG-988: the first funnel rows carry the account's visitor id (people.visitor_id) too.
-      const firstVisitor = totals?.requests === 1 || record.status === "ok" ? (this.ctx.storage.sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM people WHERE github_id = ?", record.githubId).toArray()[0]?.visitor_id ?? undefined) : undefined;
       if (totals?.requests === 1) {
+        // ENG-988: the first funnel row carries the account's visitor id (people.visitor_id).
+        const firstVisitor = this.ctx.storage.sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM people WHERE github_id = ?", record.githubId).toArray()[0]?.visitor_id ?? undefined;
         // ENG-88: the same event, once, on the person. The UPDATE is inside the existing write
         // path (no extra round trip, nothing new that could slow the request).
         this.ctx.storage.sql.exec("UPDATE people SET first_request_at = ? WHERE github_id = ? AND first_request_at IS NULL", record.at, record.githubId);
@@ -7347,10 +7340,14 @@ export class DirectoryObject extends DurableObject {
           at: record.at,
           event: "first_ok_request",
           account: record.githubId,
-          ...(firstVisitor ? { visitor: firstVisitor } : {}),
           props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
         });
-        if (firstOk) this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
+        if (firstOk) {
+          // ENG-988: the first_ok row takes the account's visitor id (people.visitor_id) once, off the
+          // hot path: only the first ok request runs this.
+          this.ctx.storage.sql.exec("UPDATE funnel_events SET visitor = (SELECT visitor_id FROM people WHERE github_id = ?) WHERE id = ? AND visitor IS NULL AND (SELECT visitor_id FROM people WHERE github_id = ?) IS NOT NULL", record.githubId, `first_ok:${record.githubId}`, record.githubId);
+          this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
+        }
       }
       this.ctx.storage.sql.exec(
         `INSERT INTO upstream_daily (day, upstream, requests, errors, prompt_tokens, cached_tokens, completion_tokens, cash_usd, credit_usd) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)

@@ -3513,7 +3513,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
     // Attribution only: a touch write never fails the sign-in.
     if (!started.created) {
       try {
-        await directory(c).noteTouches({ account: started.account, lastTouch: touchFromCampaign(signupCampaign, c.now()), ...(visitorId ? { visitorId } : {}), now: c.now() });
+        await directory(c).noteTouches({ account: started.account, lastTouch: touchFromCampaign(signupCampaign, c.now()), now: c.now() });
       } catch (error) {
         console.error("touches: device sign-in", error instanceof Error ? error.name : "error");
       }
