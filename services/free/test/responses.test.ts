@@ -334,7 +334,7 @@ describe("chat answers → Responses", () => {
     assert.equal(cut.at(-1)!.type, "response.failed");
     assert.equal(cut.at(-1)!.response.error.code, "server_error");
     const errored = await events(toResponsesStream(chunkStream([delta({ content: "a" }), { error: { message: "Provider said: org-abc secret prompt", code: "invalid_request_error" } }]), answerOptions()));
-    assert.deepEqual([errored.at(-1)!.type, errored.at(-1)!.response.error.message], ["response.failed", "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`."]);
+    assert.deepEqual([errored.at(-1)!.type, errored.at(-1)!.response.error.message], ["response.failed", "The model provider couldn't take this request. Send your message again; if it keeps happening, try again in a minute."]);
     assert.ok(!JSON.stringify(errored).includes("org-abc") && !JSON.stringify(errored).includes("secret prompt"), "never the provider's message");
     const limit = await events(toResponsesStream(chunkStream([delta({ content: "a" }), delta({}, "length"), usageChunk(5, 5)]), answerOptions()));
     assert.equal(limit.at(-1)!.type, "response.incomplete");
@@ -368,7 +368,7 @@ describe("refusals", () => {
     assert.deepEqual(streamFailure(429, { code: "rate_limited", message: "Slow down.", retryable: true }, 7), { code: "rate_limit_exceeded", message: "Slow down.", dlCode: "rate_limited", retryAfter: 7 });
     assert.equal(streamFailure(503, { code: "upstream_unavailable", message: "Busy; retrying…" }).code, "server_error");
     assert.deepEqual(streamFailure(402, { code: "quota_exceeded", message: "You've used this week's allowance." }, 30), { code: "invalid_prompt", message: "You've used this week's allowance.", dlCode: "quota_exceeded" });
-    assert.equal(streamFailure(400, { code: "upstream_error", message: "The model provider refused the request: the conversation is longer than the model's context window. Compact it or start a new one." }).code, "context_length_exceeded");
+    assert.equal(streamFailure(400, { code: "upstream_error", message: "The conversation is longer than this model's context window. Compact it, or switch to a model with a longer context." }).code, "context_length_exceeded");
     assert.equal(streamFailure(400, { code: "upstream_error", message: "The model provider's content policy refused the request." }).code, "content_policy_violation");
   });
 

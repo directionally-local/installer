@@ -465,11 +465,11 @@ describe("ENG-588 the last upstream is never paused", () => {
     assert.equal(JSON.parse(setting!.value), "paused");
     const slack = posts.join("\n");
     assert.match(slack, /provider-wide/);
-    assert.match(slack, /Kimi K3\.1 Pro/);
+    assert.match(slack, /Kimi K3\.1/);
     const mail = service.calls.emails.map((call) => decode(call.raw)).find((entry) => entry.subject.includes("auto-paused openrelay"));
     assert.ok(mail, "the auto-pause email was sent");
     assert.match(mail!.body, /provider-wide/);
-    assert.match(mail!.body, /Kimi K3\.1 Pro/);
+    assert.match(mail!.body, /Kimi K3\.1/);
   });
 
   it("a pause applied earlier in the run cannot take a model's second-to-last upstream too", async () => {

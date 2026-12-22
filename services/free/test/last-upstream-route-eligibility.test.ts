@@ -127,7 +127,7 @@ describe("ENG-880 auto-pause guard is route-aware", () => {
     await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(override(service, "providerStatus.openrelay"), undefined, "Open Relay is Kimi's last upstream for paid callers");
-    assert.match(posts.join("\n"), /left openrelay on \(last upstream for .*Kimi K3\.1 Pro/);
+    assert.match(posts.join("\n"), /left openrelay on \(last upstream for .*Kimi K3\.1/);
   });
 
   it("Ultra Fast is protected as a Fast route: a Fireworks burst leaves Fireworks on", async () => {

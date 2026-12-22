@@ -78,7 +78,7 @@ describe("scrubUpstream", () => {
   it("drops an upstream error's metadata and maps its message to dl's own; dl's own refusal fields stay", () => {
     const upstream = { error: { message: "boom: provider org-abc prompt", code: 502, metadata: { provider_name: "SomeHost", raw: "x" } } };
     assert.equal(scrubUpstream(upstream, true), true);
-    assert.deepEqual(upstream, { error: { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`.", code: 502 } });
+    assert.deepEqual(upstream, { error: { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, try again in a minute.", code: 502 } });
     const ours = { error: { code: "plan_limit", message: "Used up.", resetsAt: "2026-12-07T00:00:00.000Z", upstream: "openrelay", provider: "openrelay", pro: { priceUsd: 20 } } };
     const copy = structuredClone(ours);
     assert.equal(scrubUpstream(ours), false);
@@ -102,7 +102,7 @@ describe("scrubUpstream", () => {
     // An upstream error chunk keeps its shape, with dl's words for the message.
     const failed = { id: "c1", choices: [], error: { message: "Provider said: org-abc secret prompt" }, metrics: {} };
     scrubUpstream(failed, true);
-    assert.deepEqual(failed, { id: "c1", choices: [], error: { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`." } });
+    assert.deepEqual(failed, { id: "c1", choices: [], error: { message: "The model provider couldn't take this request. Send your message again; if it keeps happening, try again in a minute." } });
   });
 
   it("passes a clean answer byte for byte", async () => {
