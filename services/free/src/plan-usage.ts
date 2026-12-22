@@ -397,10 +397,11 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
  * page floors it to a percentage); `spent` is those used units as real tokens at the plan mix
  * (round(usedUnits / countedFactor), the usedReal budgetRefusal prints).
  *
- * Null when there is no shared budget to show: no paid plan, a trial or a trialing plan (their
- * own meter is on the page), an uncapped DeepSeek week (ENG-514), the shared budget turned off
- * (planBudgetOn false, or the per-account stacked caps, ENG-331), or a Fast-only account (its
- * single DeepSeek allowance is its own meter, not a shared budget).
+ * Null when there is no shared budget to show: no paid plan, a one-model plan (Lite: its single
+ * DeepSeek allowance is its own meter, `planSharesBudget` false), a trial or a trialing plan
+ * (their own meter is on the page), an uncapped DeepSeek week (ENG-514), the shared budget
+ * turned off (planBudgetOn false, or the per-account stacked caps, ENG-331), or a Fast-only
+ * account (its single DeepSeek allowance is its own meter, not a shared budget).
  */
 export function planBudgetView(input: {
   state: PlanState;
@@ -416,6 +417,8 @@ export function planBudgetView(input: {
   if (input.budgetOn === false || input.trial === true || input.uncapped === true) return null;
   const plan = standardPlanOf(state);
   if (plan === undefined) return null;
+  // ENG-882: a one-model plan (Lite) is not a shared budget; every endpoint showing `budget` agrees.
+  if (!planSharesBudget(plan)) return null;
   const meter = capacityBudgetMeter(state, config, state.extra);
   if (meter === undefined || meter.units <= 0) return null;
   const usedUnits = Math.round(planBudgetUsed(plan, state.counted ?? {}, config, state.budgetDrawnUnits));
@@ -429,8 +432,10 @@ export function planBudgetView(input: {
 
 /**
  * ENG-882: the shared weekly budget as /v1/usage, /web/usage and /admin/account show it: the
- * planBudgetView fields plus `left` (units left, never negative) and `sharePct` (usedShare as a
- * percentage floored to one decimal, capped at 100). Null under the same guards as planBudgetView.
+ * planBudgetView fields plus `left` (real tokens at the plan mix left this week, never negative:
+ * round(max(0, limitUnits - usedUnits) / countedFactor), the same currency as `spent`, because the
+ * CLI prints it directly as real tokens) and `sharePct` (usedShare as a percentage floored to one
+ * decimal, capped at 100). Null under the same guards as planBudgetView.
  */
 export function planBudgetUsageView(input: {
   state: PlanState;
@@ -445,7 +450,7 @@ export function planBudgetUsageView(input: {
   return {
     ...base,
     usedShare,
-    left: Math.max(0, base.limitUnits - base.usedUnits),
+    left: Math.round(Math.max(0, base.limitUnits - base.usedUnits) / countedFactor(input.config.cachedTokenWeight)),
     sharePct: Math.min(100, Math.floor(1000 * usedShare) / 10),
   };
 }

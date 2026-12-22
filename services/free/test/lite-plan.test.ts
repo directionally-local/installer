@@ -146,6 +146,8 @@ describe("Lite plan: no GPT-6 launch bonus (ENG-454)", () => {
       now: NOW,
     });
     assert.equal(usage.bonus.enabled, false);
+    // ENG-882: Lite's one DeepSeek allowance is its own meter, not a shared budget.
+    assert.equal(usage.budget, null);
   });
 });
 

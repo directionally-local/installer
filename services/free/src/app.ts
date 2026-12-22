@@ -10463,7 +10463,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const person = account(c, githubId);
     const gate = await runtime(c);
     const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS, gate.config), person.meters(c.now(), at)]);
-    return json({ githubId, state, meters, usage: planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at }) });
+    // ENG-882: this admin meter view keeps its original shape (no `budget`): it can read an
+    // earlier ?at= week and does not apply the trial/stacked guards the usage endpoints do.
+    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at });
+    return json({ githubId, state, meters, usage });
   }
 
   // DELETE /admin/people/:githubId/grants/:grantId (ENG-141): removes one token grant, the undo

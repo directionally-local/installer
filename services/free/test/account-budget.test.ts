@@ -36,7 +36,7 @@ async function world(vars: Record<string, string> = {}) {
  * the billing mirror /web/account reads (`plan.id`, `plan.status`) has it (setPlanTier alone is
  * only the meter's meta and leaves `billing().tier` null).
  */
-async function subscribe(service: Service, tier: "starter" | "plus" | "max" | "fast20", githubId = 100, extra: { trial?: { trialing: boolean; trialEnd: number | null } } = {}): Promise<void> {
+async function subscribe(service: Service, tier: "lite" | "starter" | "plus" | "max" | "fast20", githubId = 100, extra: { trial?: { trialing: boolean; trialEnd: number | null } } = {}): Promise<void> {
   await service.account(githubId).applySubscription({ subscriptionId: `sub_${githubId}`, state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier, ...extra });
   assert.equal(await service.account(githubId).setPlanTier(tier), true);
 }
@@ -136,6 +136,14 @@ describe("ENG-444: /web/account budget", () => {
     const noPlanMe = await accountView(noPlan, noPlanWeb);
     assert.equal(noPlanMe.budget, null);
 
+    // (a2) a Lite plan: one model (DeepSeek only), so no shared budget (ENG-882).
+    const lite = await world();
+    await subscribe(lite, "lite");
+    const liteWeb = await webSession(lite, { id: 100, login: "alice" });
+    const liteMe = await accountView(lite, liteWeb);
+    assert.equal(liteMe.plan.id, "lite");
+    assert.equal(liteMe.budget, null);
+
     // (b) a Fast-only plan.
     const fast = await world();
     await subscribe(fast, "fast20");
@@ -179,5 +187,8 @@ describe("ENG-444: /web/account budget", () => {
     assert.equal(planBudgetView({ state, config: cfg, trial: true }), null);
     assert.equal(planBudgetView({ state, config: cfg, uncapped: true }), null);
     assert.equal(planBudgetView({ state: { ...state, tier: "none", plans: [] }, config: cfg }), null);
+    // Lite is a one-model plan (planSharesBudget false): not a shared budget.
+    const lite = { ...state, tier: "lite" as const, plans: [{ tier: "lite" as const, seats: 1 }] };
+    assert.equal(planBudgetView({ state: lite, config: cfg }), null);
   });
 });
