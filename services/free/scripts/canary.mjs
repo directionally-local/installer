@@ -36,6 +36,11 @@
 //      webhook secret, mentioning Ash) with the version ids, the check that failed and the
 //      numbers, and exit 1. Pass -> `<new>@100%`, run the existing smoke suite (smoke.mjs); a
 //      smoke failure rolls back the same way. A failed upload also posts (nothing moved).
+//      ENG-977: after promote to 100% (never during the 5% split, where the old version has no
+//      handler for a brand-new route) the wrangler config's zone routes are diffed against the
+//      zone's Workers routes via the Cloudflare API: missing patterns are created, routes removed
+//      from the config or pointing at another script only warn, and it is a no-op when unchanged.
+//      A route-sync failure rolls back like a smoke failure.
 //   6. If the diff touches `migrations` in the wrangler config, or the commit carries a
 //      `Deploy: full` trailer, or the dispatch input `full_deploy` is set (--migrations-changed)
 //      a split cannot be used (Durable Objects code can't run two versions safely across a
@@ -78,6 +83,8 @@ export const PROBE_USER_AGENT = "dl-canary-probe";
 export const DEFAULT_MIN_REQUESTS = 200;
 
 export const GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql";
+
+export const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
 
 export const TRAFFIC_QUERY = `query CanaryTraffic($account: String!, $script: String!, $from: Time!, $to: Time!) {
   viewer {
@@ -216,6 +223,204 @@ export function deriveHealthBase(wranglerConfig) {
     return `https://${customHosts[0]}`;
   }
   return undefined;
+}
+
+/**
+ * ENG-977: the zone routes declared in a wrangler config (routes with zone_name or zone_id and
+ * no custom_domain). Custom domains are not Workers zone routes (`/zones/<id>/workers/routes`).
+ * Returns [{ pattern, zoneId, zoneName }].
+ */
+export function zoneRoutesFromConfig(wranglerConfig) {
+  const routes = Array.isArray(wranglerConfig?.routes) ? wranglerConfig.routes : [];
+  const out = [];
+  for (const route of routes) {
+    if (!route || typeof route !== "object" || route.custom_domain) continue;
+    const pattern = typeof route.pattern === "string" ? route.pattern.trim() : "";
+    if (!pattern) continue;
+    const zoneId = typeof route.zone_id === "string" ? route.zone_id.trim() : "";
+    const zoneName = typeof route.zone_name === "string" ? route.zone_name.trim() : "";
+    if (!zoneId && !zoneName) continue;
+    out.push({ pattern, zoneId, zoneName });
+  }
+  return out;
+}
+
+/**
+ * ENG-977: diff one zone's configured route patterns against the zone's existing Workers routes
+ * (`GET /zones/<id>/workers/routes`). Missing patterns are created; a pattern already assigned
+ * to another script is a conflict (left untouched); routes assigned to this Worker that are no
+ * longer in the config are reported as removed (warned, never deleted).
+ */
+export function planZoneRouteSync(configuredPatterns, existingRoutes, scriptName) {
+  const configured = [];
+  const seen = new Set();
+  for (const value of Array.isArray(configuredPatterns) ? configuredPatterns : []) {
+    const pattern = typeof value === "string" ? value.trim() : "";
+    if (!pattern || seen.has(pattern)) continue;
+    seen.add(pattern);
+    configured.push(pattern);
+  }
+  const existing = [];
+  for (const route of Array.isArray(existingRoutes) ? existingRoutes : []) {
+    if (!route || typeof route !== "object") continue;
+    const pattern = typeof route.pattern === "string" ? route.pattern.trim() : "";
+    if (!pattern) continue;
+    existing.push({ pattern, script: route.script == null ? "" : String(route.script) });
+  }
+  const existingByPattern = new Map();
+  for (const route of existing) if (!existingByPattern.has(route.pattern)) existingByPattern.set(route.pattern, route);
+  const configuredSet = new Set(configured);
+  const create = [];
+  const unchanged = [];
+  const conflicts = [];
+  for (const pattern of configured) {
+    const match = existingByPattern.get(pattern);
+    if (!match) create.push(pattern);
+    else if (match.script === scriptName) unchanged.push(pattern);
+    else conflicts.push({ pattern, script: match.script });
+  }
+  const removed = [];
+  const ignored = [];
+  const seenRemoved = new Set();
+  for (const route of existing) {
+    if (configuredSet.has(route.pattern)) continue;
+    if (route.script === scriptName) {
+      if (!seenRemoved.has(route.pattern)) {
+        seenRemoved.add(route.pattern);
+        removed.push(route.pattern);
+      }
+    } else if (!ignored.includes(route.pattern)) {
+      ignored.push(route.pattern);
+    }
+  }
+  return { create, unchanged, conflicts, removed, ignored };
+}
+
+function cloudflareApiError(label, response) {
+  const detail = response?.body?.errors?.[0]?.message
+    ? `: ${firstLine(response.body.errors[0].message, 160)}`
+    : response?.text
+      ? `: ${firstLine(response.text, 120)}`
+      : "";
+  return `${label} answered ${response?.status ?? 0}${detail}`;
+}
+
+async function resolveCloudflareZoneId(zoneName, { apiToken, fetchImpl }) {
+  const url = `${CLOUDFLARE_API_BASE}/zones?name=${encodeURIComponent(zoneName)}&per_page=50`;
+  const response = await fetchJson(fetchImpl, url, { headers: { authorization: `Bearer ${apiToken}`, accept: "application/json" } }, 20_000);
+  if (response.error) throw new Error(`could not resolve Cloudflare zone ${zoneName}: ${firstLine(response.error)}`);
+  if (response.status !== 200 || !response.body || response.body.success === false) {
+    throw new Error(cloudflareApiError(`Cloudflare zone lookup for ${zoneName}`, response));
+  }
+  const result = Array.isArray(response.body.result) ? response.body.result : [];
+  const zone = result.find((entry) => entry && typeof entry.id === "string" && entry.id);
+  if (!zone) throw new Error(`Cloudflare zone ${zoneName} was not found`);
+  if (zone.name && String(zone.name).toLowerCase() !== zoneName.toLowerCase()) {
+    throw new Error(`Cloudflare zone lookup for ${zoneName} returned ${zone.name}`);
+  }
+  return zone.id;
+}
+
+async function listCloudflareWorkerRoutes(zoneId, { apiToken, fetchImpl }) {
+  const routes = [];
+  for (let page = 1; page <= 20; page += 1) {
+    const url = `${CLOUDFLARE_API_BASE}/zones/${encodeURIComponent(zoneId)}/workers/routes?per_page=100&page=${page}`;
+    const response = await fetchJson(fetchImpl, url, { headers: { authorization: `Bearer ${apiToken}`, accept: "application/json" } }, 20_000);
+    if (response.error) throw new Error(`could not list Workers routes for zone ${zoneId}: ${firstLine(response.error)}`);
+    if (response.status !== 200 || !response.body || response.body.success === false || !Array.isArray(response.body.result)) {
+      throw new Error(cloudflareApiError(`Cloudflare Workers routes list for zone ${zoneId}`, response));
+    }
+    for (const route of response.body.result) {
+      if (!route || typeof route !== "object") continue;
+      const pattern = typeof route.pattern === "string" ? route.pattern.trim() : "";
+      if (!pattern) continue;
+      routes.push({ pattern, script: route.script == null ? "" : String(route.script) });
+    }
+    const totalPages = Number(response.body.result_info?.total_pages ?? 1);
+    if (!Number.isFinite(totalPages) || totalPages <= page) break;
+  }
+  return routes;
+}
+
+async function createCloudflareWorkerRoute(zoneId, pattern, scriptName, { apiToken, fetchImpl }) {
+  const url = `${CLOUDFLARE_API_BASE}/zones/${encodeURIComponent(zoneId)}/workers/routes`;
+  const response = await fetchJson(
+    fetchImpl,
+    url,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ pattern, script: scriptName }),
+    },
+    20_000,
+  );
+  if (response.error) throw new Error(`could not create Workers route ${pattern}: ${firstLine(response.error)}`);
+  if (response.status !== 200 || !response.body || response.body.success === false) {
+    throw new Error(cloudflareApiError(`Cloudflare Workers route create for ${pattern}`, response));
+  }
+  return response.body.result ?? null;
+}
+
+/**
+ * ENG-977: create the wrangler config's missing zone routes in their Cloudflare zones after the
+ * new version is at 100%. Idempotent (a no-op when routes are unchanged) and never deletes or
+ * modifies an existing route: conflicts and routes removed from the config only produce warnings.
+ * Never throws; returns { ok, created, unchanged, conflicts, removed, warnings, error? }.
+ */
+export async function syncWorkerRoutes({ config, fetchImpl = fetch, log = () => {} }) {
+  const result = { ok: true, created: [], unchanged: [], conflicts: [], removed: [], warnings: [] };
+  const configured = zoneRoutesFromConfig(config?.wranglerConfig);
+  if (configured.length === 0) {
+    log("canary: no zone routes in the wrangler config; route sync skipped");
+    return result;
+  }
+  const apiToken = String(config?.apiToken ?? "").trim();
+  if (!apiToken) return { ...result, ok: false, error: "CLOUDFLARE_API_TOKEN is not set; cannot sync Workers routes" };
+  const scriptName = String(config?.scriptName ?? "").trim();
+  if (!scriptName) return { ...result, ok: false, error: "the wrangler config has no Worker name; cannot sync Workers routes" };
+
+  const groups = new Map();
+  for (const route of configured) {
+    const key = route.zoneId ? `id:${route.zoneId}` : `name:${route.zoneName}`;
+    const group = groups.get(key) ?? { zoneId: route.zoneId, zoneName: route.zoneName, patterns: [] };
+    if (!group.patterns.includes(route.pattern)) group.patterns.push(route.pattern);
+    groups.set(key, group);
+  }
+
+  for (const group of groups.values()) {
+    let zoneId = group.zoneId;
+    try {
+      if (!zoneId) zoneId = await resolveCloudflareZoneId(group.zoneName, { apiToken, fetchImpl });
+      const existing = await listCloudflareWorkerRoutes(zoneId, { apiToken, fetchImpl });
+      const plan = planZoneRouteSync(group.patterns, existing, scriptName);
+      for (const conflict of plan.conflicts) {
+        const warning = `route ${conflict.pattern} exists for script ${conflict.script || "(none)"}, not ${scriptName}`;
+        result.warnings.push(warning);
+        log(`canary: WARNING: Workers route ${conflict.pattern} exists for script ${conflict.script || "(none)"}, not ${scriptName}; leaving it untouched`);
+      }
+      for (const pattern of plan.removed) {
+        const warning = `route ${pattern} is assigned to ${scriptName} but is no longer in the wrangler config`;
+        result.warnings.push(warning);
+        log(`canary: WARNING: Workers route ${pattern} is assigned to ${scriptName} but is no longer in the wrangler config; not deleting it`);
+      }
+      result.unchanged.push(...plan.unchanged);
+      result.conflicts.push(...plan.conflicts);
+      result.removed.push(...plan.removed);
+      let createdInZone = 0;
+      for (const pattern of plan.create) {
+        await createCloudflareWorkerRoute(zoneId, pattern, scriptName, { apiToken, fetchImpl });
+        result.created.push(pattern);
+        createdInZone += 1;
+        log(`canary: created Workers route ${pattern} -> ${scriptName} (zone ${zoneId})`);
+      }
+      log(`canary: Workers routes in sync for zone ${zoneId}: ${plan.unchanged.length} unchanged, ${createdInZone} created, ${plan.removed.length} removed, ${plan.conflicts.length} conflicts`);
+    } catch (error) {
+      const message = firstLine(error?.message || String(error), 300);
+      log(`canary: route sync failed for zone ${group.zoneName || group.zoneId}: ${message}`);
+      return { ...result, ok: false, error: message };
+    }
+  }
+  return result;
 }
 
 /** The canary configuration from env + argv (reads the wrangler config for name/routes). */
@@ -676,7 +881,9 @@ export function buildSlackText(info) {
   const counts = countsLine(info);
   if (info.outcome === "promoted") {
     const gate = info.mode === "split" ? `after a clean ${Math.round(info.gateSeconds / 60)}-minute 5% gate` : `after a clean ${Math.round(info.gateSeconds / 60)}-minute forced-probe gate (full deploy)`;
-    return `services/free canary promoted (${envLabel}): \`${newId}\` is at 100% ${gate}. Previous version \`${currentId}\`. ${counts}.${info.runUrl ? ` Run: ${info.runUrl}` : ""}`;
+    const routeWarnings = Array.isArray(info.routeWarnings) ? info.routeWarnings.filter((line) => present(line)) : [];
+    const routeNote = routeWarnings.length > 0 ? ` Route sync: ${routeWarnings.join("; ")}.` : "";
+    return `services/free canary promoted (${envLabel}): \`${newId}\` is at 100% ${gate}. Previous version \`${currentId}\`. ${counts}.${routeNote}${info.runUrl ? ` Run: ${info.runUrl}` : ""}`;
   }
   if (info.outcome === "upload_failed") {
     const lines = [`${ASH_MENTION} services/free canary FAILED TO UPLOAD (${envLabel}): no traffic moved; the Worker stays on \`${currentId}\`@100%.`];
@@ -1469,9 +1676,9 @@ export async function runCanary(config, deps = {}) {
   let mode = config.migrationsChanged || !currentVersionId ? "full" : "split";
   let gateSeconds = mode === "split" ? config.gateSeconds : config.fullGateSeconds;
 
-  const notifySlack = async (outcome, { summary, failures = [], newTraffic, currentTraffic, rollback, probeRequestsOk } = {}) => {
+  const notifySlack = async (outcome, { summary, failures = [], newTraffic, currentTraffic, rollback, probeRequestsOk, routeWarnings } = {}) => {
     if (config.noSlack) return;
-    const text = buildSlackText({ outcome, environment: config.environment, mode, gateSeconds, currentVersionId, newVersionId, failures, summary, newTraffic, currentTraffic, rollback, runUrl, probeRequestsOk });
+    const text = buildSlackText({ outcome, environment: config.environment, mode, gateSeconds, currentVersionId, newVersionId, failures, summary, newTraffic, currentTraffic, rollback, runUrl, probeRequestsOk, routeWarnings });
     const posted = await postSlack(config.slackWebhook, text, fetchImpl);
     if (!posted.posted) log(`canary: Slack post failed: ${posted.error}`);
     else log(`canary: Slack ${outcome} post sent to #product-eng`);
@@ -1615,6 +1822,30 @@ export async function runCanary(config, deps = {}) {
     return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
   }
 
+  // ENG-977: `wrangler versions upload` + `versions deploy` does not create new zone routes from
+  // the wrangler config (staging's plain `wrangler deploy` does). Sync them now that the new
+  // version is at 100% — never during the 5% split, where the old version has no handler for a
+  // brand-new route. Missing patterns are created; removed routes only warn.
+  log("canary: syncing Workers routes from the wrangler config");
+  const routes = await syncWorkerRoutes({ config, fetchImpl: d.fetchImpl, log });
+  if (!routes.ok) {
+    log(`canary: ROUTE SYNC FAILED: ${routes.error}`);
+    const rollback = await doRollback("route sync failed after promotion");
+    await notifyRollback({
+      summary: `The canary passed and \`${newVersionId}\` was promoted to 100%, then syncing the Workers routes from the wrangler config failed (${routes.error}); the deploy was rolled back automatically.`,
+      failures: [{ check: "routes", detail: firstLine(routes.error, 300) }],
+      newTraffic: gate.newTraffic,
+      currentTraffic: gate.currentTraffic,
+      rollback,
+      probeRequestsOk: gate.probeOkRequests,
+    });
+    return { ok: false, stage: "routes", currentVersionId, newVersionId, gate };
+  }
+  if (cancel.requested) {
+    await cancelRun(cancel.signal);
+    return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
+  }
+
   if (!config.skipSmoke) {
     log("canary: running the post-deploy smoke suite");
     const smoke = runSmokeStep(config, d, log);
@@ -1631,7 +1862,7 @@ export async function runCanary(config, deps = {}) {
     log("canary: smoke passed");
   }
 
-  await notifySlack("promoted", { newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, probeRequestsOk: gate.probeOkRequests });
+  await notifySlack("promoted", { newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, probeRequestsOk: gate.probeOkRequests, routeWarnings: routes.warnings });
   saveState({ phase: "done" });
   log(`canary: DONE ${newVersionId} at 100% (previous ${currentVersionId ?? "none"})`);
   return { ok: true, stage: "done", mode, currentVersionId, newVersionId, gate };
