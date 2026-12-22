@@ -24,6 +24,10 @@
  * library-shaped request (openai-sdk, ai-sdk, node, …) that carries an X-Title gets
  * `tool:<library>/<title-token>` so the admin tool report can show which app is behind the
  * library's User-Agent. Names only: a short normalized product token, never the header as sent.
+ *
+ * The common `tool:other/<token>` clients seen in /admin/tool-usage after 22 Dec are named here
+ * as real agents: hermes (Hermes Agent), workbuddy, axonhub and manescode. Browsers (mozilla) and
+ * HTTP libraries (go-http-client) stay `other/<token>` and do not count as coding agents.
  */
 
 /** Known tools, in the order they are tested; the first match names the request. */
@@ -52,9 +56,13 @@ const TOOLS: ReadonlyArray<readonly [name: string, pattern: RegExp]> = [
   ["kimi", /kimi/i],
   ["copilot", /copilot/i],
   ["gemini", /gemini/i],
-  ["omp", /\bomp\b/i],
-  ["pi", /\bpi\b/i],
+  ["omp", /\bomp\b|oh[-_ ]my[-_ ]pi/i],
+  ["pi", /\bpi\b|\bpi[-_]?(agent|cli)\b/i],
   ["deepseek-harness", /deepseek[-_ ]?harness/i],
+  ["hermes", /hermes[-_ ]?agent|\bhermes\b/i],
+  ["workbuddy", /workbuddy|work[-_ ]?buddy/i],
+  ["axonhub", /axonhub/i],
+  ["manescode", /manescode/i],
   ["minimax-code", /minimax/i],
   ["ai-sdk", /\bai-sdk\b/i],
   ["litellm", /litellm/i],

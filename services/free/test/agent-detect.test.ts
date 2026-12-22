@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { foldCohorts, foldTopCounts, requestAgent } from "../src/agent-picks.js";
-import { toolName } from "../src/tool-keys.js";
+import { toolLabel, toolName } from "../src/tool-keys.js";
 
 /**
  * Which coding agent a request counts under (agent-picks.ts requestAgent), and the per-sign-up
@@ -30,6 +30,23 @@ describe("requestAgent", () => {
   it("counts a claude/ User-Agent as claude-code", () => {
     assert.equal(agent({ "user-agent": "claude/1.2.3" }), "claude-code");
     assert.equal(toolName(new Headers({ "user-agent": "claude/1.2.3" })), "claude");
+  });
+
+  it("names the common other/<token> clients and leaves browsers and HTTP libraries as other", () => {
+    assert.equal(agent({ "x-title": "hermes-agent" }), "hermes");
+    assert.equal(agent({ "x-title": "Hermes Agent" }), "hermes");
+    assert.equal(agent({ "x-title": "workbuddy" }), "workbuddy");
+    assert.equal(agent({ "x-title": "axonhub" }), "axonhub");
+    assert.equal(agent({ "x-title": "manescode" }), "manescode");
+    assert.equal(agent({ "x-title": "pi" }), "pi");
+    assert.equal(agent({ "x-title": "omp" }), "omp");
+    assert.equal(agent({ "x-title": "ai-sdk" }), "ai-sdk");
+    // Browsers stay other: a Mozilla/5.0 title or User-Agent is not a coding agent.
+    assert.equal(agent({ "x-title": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36" }), "other");
+    assert.equal(agent({ "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36" }), "other");
+    // HTTP libraries stay other too.
+    assert.equal(agent({ "user-agent": "Go-http-client/1.1" }), "other");
+    assert.equal(toolLabel(new Headers({ "x-title": "Hermes Agent" })), "hermes");
   });
 });
 
