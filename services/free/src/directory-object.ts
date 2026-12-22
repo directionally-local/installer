@@ -4845,12 +4845,25 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      if (input.signals) {
+        sql.exec(
+          "UPDATE people SET account_age_days = ?, public_repos = ?, followers = ?, contributions = ?, restricted_contributions = ?, signals_at = ? WHERE github_id = ?",
+          input.signals.accountAgeDays,
+          input.signals.publicRepos,
+          input.signals.followers,
+          input.signals.contributions,
+          input.signals.restrictedContributions,
+          input.now,
+          account,
+        );
+        this.#storeExtraSignals(account, input.signals);
+      }
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.login, input.now);
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });

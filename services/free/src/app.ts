@@ -3491,6 +3491,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
         batchFlagged: level.batchFlagged === true,
         networkLimited: !signupsLeft && level.level !== "full",
         ...(accountAgeDays === undefined ? {} : { accountAgeDays }),
+        ...(level.signals ? { signals: level.signals } : {}),
       },
       ...(signupCampaign ? { signupCampaign } : {}),
     });
@@ -3844,7 +3845,7 @@ async function readSignals(c: Ctx, user: { id: number; createdAt: number | undef
  * activity, the creation-batch check), the per-network sign-up limit (past it, only an account
  * that is Full on its own signals), and whether GitHub failed open. Never throws.
  */
-export async function trialAccountCheck(c: Ctx, user: { id: number; createdAt: number | undefined; publicRepos: number | undefined }, accessToken: string): Promise<{ level: Level; levelReason: string; batchFlagged: boolean; networkLimited: boolean; accountAgeDays: number | null }> {
+export async function trialAccountCheck(c: Ctx, user: { id: number; createdAt: number | undefined; publicRepos: number | undefined }, accessToken: string): Promise<{ level: Level; levelReason: string; batchFlagged: boolean; networkLimited: boolean; accountAgeDays: number | null; signals?: GithubSignals }> {
   // The GitHub account's age, for the Free plan's minimum (free-plan.ts); null when GitHub didn't say.
   const accountAgeDays = user.createdAt === undefined ? null : Math.max(0, Math.floor((c.now() - user.createdAt) / DAY_MS));
   try {
@@ -3853,7 +3854,7 @@ export async function trialAccountCheck(c: Ctx, user: { id: number; createdAt: n
     const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
     const signupLimit = { capacity: config.networkSignupsPerDay, perHour: config.networkSignupsPerDay / 24 };
     const left = (await c.env.RATE_LIMITER.getByName(signupKey).check(signupKey, signupLimit, 1, c.now())).allowed;
-    return { level: signIn.level, levelReason: signIn.levelReason, batchFlagged: signIn.batchFlagged === true, networkLimited: !left && signIn.level !== "full", accountAgeDays };
+    return { level: signIn.level, levelReason: signIn.levelReason, batchFlagged: signIn.batchFlagged === true, networkLimited: !left && signIn.level !== "full", accountAgeDays, ...(signIn.signals ? { signals: signIn.signals } : {}) };
   } catch (error) {
     console.warn("trial account check failed open:", error instanceof Error ? error.message : "error");
     return { level: "full", levelReason: "qualifies", batchFlagged: false, networkLimited: false, accountAgeDays };
