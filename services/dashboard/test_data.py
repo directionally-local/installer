@@ -266,3 +266,112 @@ class PaidReconcileTests(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertIsNone(out["match"])
         self.assertIn("ValueError", out["error"])
+
+
+class FunnelStepsTests(unittest.TestCase):
+    """The funnel tiles: one unit per step, percentages from the backend conversion map."""
+
+    REPORT = {
+        "events": {
+            "key_created": {"count": 6, "accounts": 4},
+            "first_request": {"count": 4, "accounts": 4},
+            "checkout_started": {"count": 11, "accounts": 2},
+            "paid": {"count": 2, "accounts": 2},
+        },
+        "conversion": {
+            "key_created": 0.5,
+            "first_request": 0.75,
+            "checkout_started": 0.5,
+            "paid": 0.25,
+        },
+    }
+    WEB = {"visits": 1000, "installsDistinct": 200, "signins": 100}
+
+    def steps(self, report=None, stripe_paid=None, log_limited=False):
+        return data.funnel_steps(
+            self.WEB,
+            53,
+            self.REPORT if report is None else report,
+            stripe_paid=stripe_paid,
+            log_limited=log_limited,
+        )
+
+    def test_tile_names_in_order(self):
+        self.assertEqual(
+            [step["name"] for step in self.steps()],
+            [
+                "Visits",
+                "Installs",
+                "Sign-ins",
+                "New accounts",
+                "Key made",
+                "First request",
+                "Checkout started",
+                "Paid",
+            ],
+        )
+
+    def test_key_made_counts_distinct_accounts_not_rows(self):
+        self.assertEqual(self.steps()[4]["value"], 4)
+
+    def test_checkout_started_counts_accounts_and_notes_sessions(self):
+        step = self.steps()[6]
+        self.assertEqual(step["value"], 2)
+        self.assertEqual(step["note"], "11 sessions from 2 accounts")
+
+    def test_percentages_come_from_backend_conversion_map(self):
+        steps = self.steps()
+        self.assertEqual((steps[4]["pct"], steps[4]["of"]), (50.0, "accounts created"))
+        self.assertEqual((steps[5]["pct"], steps[5]["of"]), (75.0, "key made"))
+        self.assertEqual((steps[6]["pct"], steps[6]["of"]), (50.0, "first request"))
+        self.assertEqual((steps[7]["pct"], steps[7]["of"]), (25.0, "checkout started"))
+
+    def test_paid_stays_funnel_paid_when_log_covers_window(self):
+        self.assertEqual(self.steps(stripe_paid=9, log_limited=False)[7]["value"], 2)
+
+    def test_paid_falls_back_to_stripe_first_payments_before_log(self):
+        step = self.steps(stripe_paid=3, log_limited=True)[7]
+        self.assertEqual(step["value"], 3)
+        self.assertIsNone(step["pct"])
+        self.assertEqual(step["sub"], "Stripe first payments")
+        self.assertIn("Stripe", step["title"])
+
+    def test_paid_fallback_without_stripe_count_is_none(self):
+        self.assertIsNone(self.steps(stripe_paid=None, log_limited=True)[7]["value"])
+
+    def test_top_four_keep_their_chain(self):
+        steps = self.steps()
+        self.assertEqual((steps[1]["pct"], steps[1]["of"]), (20.0, "visits"))
+        self.assertEqual((steps[2]["pct"], steps[2]["of"]), (50.0, "installs"))
+        self.assertEqual((steps[3]["pct"], steps[3]["of"]), (53.0, "sign-ins"))
+
+    def test_empty_or_missing_report_does_not_crash(self):
+        for report in ({}, {"events": {}}, {"events": None, "conversion": None}):
+            steps = self.steps(report=report)
+            for step in steps[4:]:
+                self.assertIsNone(step["value"])
+                self.assertIsNone(step["pct"])
+
+
+class FunnelReportTests(unittest.TestCase):
+    """data.funnel passes the backend's account-based conversion map through."""
+
+    def call_with(self, payload):
+        import types
+
+        fake = types.ModuleType("adm")
+        fake.tok = lambda: "token"
+        fake.call = lambda method, path, body, token: payload
+        with mock.patch.dict(sys.modules, {"adm": fake}):
+            return data.funnel(0, 1000)
+
+    def test_returns_backend_conversion_map(self):
+        conversion = {"key_created": 0.5, "first_request": 0.75}
+        out = self.call_with({"events": {"key_created": {"count": 6, "accounts": 4}}, "conversion": conversion})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["conversion"], conversion)
+
+    def test_missing_conversion_is_empty_dict(self):
+        out = self.call_with({"events": {"key_created": {"count": 6, "accounts": 4}}})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["conversion"], {})
