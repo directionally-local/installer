@@ -13,6 +13,10 @@
 //       * HEAD is an ancestor of tip: if newer commits touch deploy paths, skip (their own deploy
 //         run covers it); otherwise deploy the tip, counting the event head's own deploy changes.
 //       * HEAD is not an ancestor of tip (or ancestry unknown): skip.
+//   - A failure to fetch origin/main or determine ancestry is FATAL (exit non-zero): the changes
+//     job must not go green while silently dropping the deploy. The "superseded" skip (newer
+//     commits touch deploy paths; their own run deploys them) stays green, as does a current-tip
+//     commit that touches no deploy paths.
 //   - migrations: true when the wrangler config's migrations changed, when the base/config is
 //     unknown, or when the full-deploy escape hatch is requested (dispatch input or commit trailer).
 //
@@ -57,6 +61,7 @@ export function chooseTarget({
       base: headParent || null,
       run: true,
       skip: false,
+      fatal: false,
       reason: "workflow_dispatch",
       log: [`workflow_dispatch: deploying HEAD ${head}`],
     };
@@ -68,8 +73,9 @@ export function chooseTarget({
       base: headParent || null,
       run: false,
       skip: true,
+      fatal: true,
       reason: "no-tip",
-      log: ["could not resolve origin/main; skipping deploy"],
+      log: ["could not resolve origin/main; skipping deploy (fatal: the deploy is not silently dropped)"],
     };
   }
 
@@ -81,6 +87,7 @@ export function chooseTarget({
       base,
       run,
       skip: false,
+      fatal: false,
       reason: "current",
       log: [`main tip is ${tip}; deploying HEAD ${head}`],
     };
@@ -93,6 +100,7 @@ export function chooseTarget({
         base: headParent || null,
         run: false,
         skip: true,
+        fatal: false,
         reason: "superseded",
         log: [`superseded by ${tip}: newer commits touch deploy paths; their own deploy run covers it`],
       };
@@ -104,6 +112,7 @@ export function chooseTarget({
       base,
       run,
       skip: false,
+      fatal: false,
       reason: "moved-non-deploy",
       log: [`main moved from ${head} to ${tip} without touching deploy paths; deploying ${tip}`],
     };
@@ -114,8 +123,9 @@ export function chooseTarget({
     base: headParent || null,
     run: false,
     skip: true,
+    fatal: true,
     reason: "not-ancestor",
-    log: [`${head} is not an ancestor of ${tip} (or ancestry unknown); skipping deploy`],
+    log: [`${head} is not an ancestor of ${tip} (or ancestry unknown); skipping deploy (fatal: the deploy is not silently dropped)`],
   };
 }
 
@@ -145,6 +155,7 @@ export function decideDeploy({
       migrations: false,
       base: choice.base,
       skip: true,
+      fatal: choice.fatal === true,
       reason: choice.reason,
       log,
     };
@@ -173,6 +184,7 @@ export function decideDeploy({
     migrations,
     base: choice.base,
     skip: false,
+    fatal: false,
     reason: choice.reason,
     log,
   };
@@ -295,7 +307,12 @@ export function runDeployTarget({ cwd = process.cwd(), env = process.env } = {})
 
 function main() {
   try {
-    runDeployTarget({ cwd: process.cwd(), env: process.env });
+    const decision = runDeployTarget({ cwd: process.cwd(), env: process.env });
+    if (decision.fatal) {
+      const detail = decision.reason === "no-tip" ? "could not resolve origin/main (fetch failed)" : "could not confirm HEAD is an ancestor of origin/main";
+      console.error(`deploy-target: FATAL: ${detail}; failing the changes job so the skipped deploy is visible`);
+      process.exit(1);
+    }
   } catch (error) {
     console.error(`deploy-target: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);

@@ -15,6 +15,7 @@ export interface TargetChoice {
   base: string | null;
   run: boolean;
   skip: boolean;
+  fatal: boolean;
   reason: string;
   log: string[];
 }
@@ -30,6 +31,7 @@ export interface DeployDecision {
   migrations: boolean;
   base: string | null;
   skip: boolean;
+  fatal: boolean;
   reason: string;
   log: string[];
 }

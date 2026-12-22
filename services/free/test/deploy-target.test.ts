@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -64,8 +64,24 @@ describe("deploy target decisions", () => {
     assert.equal(decision.migrations, false);
     assert.equal(decision.target, head);
     assert.equal(decision.skip, true);
+    assert.equal(decision.fatal, false);
     assert.match(decision.log.join("\n"), new RegExp(`superseded by ${tip}`));
     assert.match(decision.log.join("\n"), /newer commits touch deploy paths/);
+  });
+
+  it("marks a missing origin/main tip (fetch failure) as fatal so the run cannot be green", () => {
+    const decision = decideDeploy({
+      eventName: "workflow_run",
+      head,
+      tip: null,
+      headParent: parent,
+      changed: ["services/free/src/app.ts"],
+      migrationsChanged: false,
+    });
+    assert.equal(decision.run, false);
+    assert.equal(decision.skip, true);
+    assert.equal(decision.fatal, true);
+    assert.equal(decision.reason, "no-tip");
   });
 
   it("deploys the tip when main moved only through non-deploy paths, counting the event head's deploy changes", () => {
@@ -100,6 +116,7 @@ describe("deploy target decisions", () => {
     assert.equal(decision.migrations, false);
     assert.equal(decision.target, head);
     assert.equal(decision.skip, true);
+    assert.equal(decision.fatal, true);
     assert.match(decision.log.join("\n"), /not an ancestor/);
   });
 
@@ -224,6 +241,15 @@ function runScript(cwd: string, outFile: string, eventName = "workflow_run", ful
   return { stdout, outputs: parseOutputs(outFile) };
 }
 
+function runScriptRaw(cwd: string, outFile: string, eventName = "workflow_run", fullDeploy = ""): { status: number | null; stdout: string; stderr: string; outputs: Record<string, string> } {
+  const result = spawnSync(process.execPath, [SCRIPT], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_EVENT_NAME: eventName, FULL_DEPLOY_INPUT: fullDeploy, GITHUB_OUTPUT: outFile },
+  });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", outputs: parseOutputs(outFile) };
+}
+
 describe("deploy-target CLI integration", () => {
   it("skips a superseded event head when main advanced with another deploy change (incident case)", () => {
     const { root, work } = setupRepo();
@@ -282,6 +308,59 @@ describe("deploy-target CLI integration", () => {
       const docsRun = runScript(work, join(root, "docs-output.txt"));
       assert.equal(docsRun.outputs.run, "false");
       assert.equal(docsRun.outputs.target, docsHead);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("exits non-zero when origin/main cannot be fetched (deploy not silently dropped)", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitFile(work, "services/free/a.txt", "a\n", "feat: deploy change");
+      git(work, ["push", "-u", "origin", "main"]);
+      git(work, ["remote", "set-url", "origin", join(root, "missing-origin.git")]);
+      const outFile = join(root, "fetch-fail-output.txt");
+      const run = runScriptRaw(work, outFile);
+      assert.notEqual(run.status, 0);
+      assert.match(run.stderr, /FATAL: could not resolve origin\/main/);
+      assert.equal(run.outputs.run, "false");
+      assert.equal(run.outputs.migrations, "false");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("exits non-zero when HEAD is not an ancestor of origin/main (ancestry cannot be confirmed)", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitFile(work, "services/free/base.txt", "base\n", "chore: base");
+      git(work, ["push", "-u", "origin", "main"]);
+      git(work, ["checkout", "-q", "-b", "side"]);
+      const sideHead = commitFile(work, "services/free/side.txt", "side\n", "feat: side commit not on main");
+      const outFile = join(root, "not-ancestor-output.txt");
+      const run = runScriptRaw(work, outFile);
+      assert.notEqual(run.status, 0);
+      assert.match(run.stderr, /FATAL: could not confirm HEAD is an ancestor of origin\/main/);
+      assert.equal(run.outputs.run, "false");
+      assert.equal(run.outputs.target, sideHead);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the superseded skip exit 0 (green)", () => {
+    const { root, work } = setupRepo();
+    try {
+      const oldHead = commitFile(work, "services/free/a.txt", "a\n", "feat: first deploy change");
+      git(work, ["push", "-u", "origin", "main"]);
+      const tip = commitFile(work, "services/free/b.txt", "b\n", "feat: newer deploy change");
+      git(work, ["push", "origin", "main"]);
+      git(work, ["checkout", oldHead]);
+      const outFile = join(root, "superseded-output.txt");
+      const run = runScriptRaw(work, outFile);
+      assert.equal(run.status, 0);
+      assert.equal(run.outputs.run, "false");
+      assert.match(run.stdout, new RegExp(`superseded by ${tip}`));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
