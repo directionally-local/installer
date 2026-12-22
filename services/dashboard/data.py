@@ -254,6 +254,8 @@ def joined_table(joined):
         for key, label in JOINED_COLUMNS:
             row[label] = _joined_number(item.get(key))
         rows.append(row)
+    if not rows:
+        return rows
     totals = joined.get("totals")
     if isinstance(totals, dict):
         row = {"Source": "Total", "Campaign": ""}

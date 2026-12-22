@@ -452,6 +452,7 @@ class JoinedTableTests(unittest.TestCase):
         self.assertEqual(data.joined_table({}), [])
         self.assertEqual(data.joined_table({"bySource": []}), [])
         self.assertEqual(data.joined_table({"bySource": "nope"}), [])
+        self.assertEqual(data.joined_table({"bySource": ["not a row"], "totals": {"visits": 2}}), [])
 
     def test_bool_values_become_zero(self):
         joined = {"bySource": [{"source": "s", "visits": True, "paid": False}]}
