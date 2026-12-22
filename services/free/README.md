@@ -2603,6 +2603,10 @@ value outside the lists, `413` over 1 KB, `429` when rate-limited.
   `~/.config/directionallylocal/install-id` (random, not derived from the machine: no hostname, IP, login or email) and also sends with `dl`'s sign-in start (`cli-login`).
   It goes in the `install_finished` funnel row's `install` column (never in props, never with an
   account until a sign-in links one); a malformed one is dropped and the count still lands.
+- **How sign-ups found us.** `GET /admin/found-us?from=&to=` (last 7 days by default) and the
+  "How they found us" tile on `/live` split the sign-ups with no campaign tag by the two clues dl
+  keeps: the referring site or source, and the "How did you hear about dl?" answer. The two are
+  shown side by side, never merged. Counts only: free-text answers stay on `/admin/people`.
 - **Terminal funnel join (ENG-889).** `GET /admin/funnel` returns a `terminal` block:
   `{installs, loginsStarted, linked, accounts: {new, returning}, steps: {installed, cliStarted,
   accountCreated, keyCreated, firstRequest, firstOk}, conversion: {cliStarted, accountCreated,

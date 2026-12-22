@@ -3,6 +3,7 @@ import { weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
 import { adminCampaigns } from "./campaign-readout.js";
+import { adminFoundUs } from "./found-us.js";
 import { adminAccountEmailHashes } from "./account-email-hashes.js";
 import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
@@ -9814,6 +9815,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/campaigns or /admin/campaigns/<slug>.");
     return adminCampaigns(c, rest === "campaigns" ? undefined : rest.slice("campaigns/".length));
   }
+  // How sign-ups without a campaign tag found dl: the referring site and their own answer.
+  if (rest === "found-us") return method === "GET" ? adminFoundUs(c) : apiError(405, "method_not_allowed", "GET /admin/found-us.");
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);

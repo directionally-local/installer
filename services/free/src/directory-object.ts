@@ -17,6 +17,7 @@ import { newInviteCode, normalizeInviteCode } from "./codes.js";
 import { endEventCode, EVENT_CODE_SCHEMA, insertEventCode, listEventCodes, lookupEventCode, newEventCode, signedUpWithEventCode, useEventCode, type EventCodeInput, type EventCodeRow } from "./event-codes.js";
 import type { DownloadCount, InstallCount } from "./telemetry.js";
 import { CAMPAIGN_KEYS_PER_DAY, CAMPAIGN_OTHER, type Campaign, type CampaignRow, type CampaignStep, type Touch, type WebFunnelRow, type WebStep } from "./web-signup.js";
+import { foundUsReport, type FoundUsReport } from "./found-us.js";
 import { campaignReadout as readCampaigns, type CampaignReadout, type ReadoutInput } from "./campaign-readout.js";
 import { liveActivityStats, liveBurnStats, liveCacheStats, liveCohortStats, liveFunnelStats, liveRangeStats, liveReferralStats, type LiveActivityStats, type LiveBucket, type LiveBurnStats, type LiveCacheStats, type LiveCohortStats, type LiveExclusions, type LiveFunnelStats, type LiveRangeStats, type LiveReferrals } from "./live-stats.js";
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
@@ -8936,6 +8937,11 @@ export class DirectoryObject extends DurableObject {
    */
   async campaignReadout(input: ReadoutInput): Promise<CampaignReadout> {
     return readCampaigns(this.ctx.storage.sql, input);
+  }
+
+  /** How the sign-ups in [from, to) found dl, beyond campaign tags (found-us.ts). Read-only, counts only. */
+  async foundUs(input: ReadoutInput): Promise<FoundUsReport> {
+    return foundUsReport(this.ctx.storage.sql, input);
   }
 
   /** Campaign step counts for UTC days `fromDay` to `toDay` (inclusive), oldest first. */

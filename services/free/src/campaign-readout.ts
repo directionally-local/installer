@@ -63,14 +63,14 @@ type Sql = ReadoutSql;
 const round = (value: number, places = 2): number => Math.round(value * 10 ** places) / 10 ** places;
 
 /** The campaign a tag counts under: aliases resolved, empty means unknown. */
-function campaignOf(raw: unknown): string {
+export function campaignOf(raw: unknown): string {
   const value = typeof raw === "string" ? raw.trim() : "";
   if (value === "") return UNKNOWN_CAMPAIGN;
   return CAMPAIGN_ALIASES[value.toLowerCase()] ?? value;
 }
 
 /** The campaign inside a stored touch, an object or its JSON string; undefined when there is none. */
-function touchCampaign(raw: unknown): string | undefined {
+export function touchCampaign(raw: unknown): string | undefined {
   let value = raw;
   if (typeof value === "string") {
     try {
@@ -117,9 +117,8 @@ export interface ReadoutInput {
   excludeLogins?: readonly string[];
 }
 
-/** Aggregate the window for every campaign. Pure over the database: no writes. */
-export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout {
-  const { from, to } = input;
+/** Whether a person is left out of a readout: blocked, admin, internal or explicitly excluded. */
+export function readoutExclusion(sql: Sql, input: ReadoutInput): (person: { github_id: number; login?: string | null; status: string }) => boolean {
   const adminIds = new Set(input.adminIds);
   const excludeAccounts = new Set(input.excludeAccounts ?? []);
   const excludeLogins = new Set((input.excludeLogins ?? []).map((login) => login.toLowerCase()));
@@ -127,7 +126,7 @@ export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout 
   const internal = skipInternal
     ? new Set(sql.exec<{ account: number }>("SELECT account FROM internal_accounts").toArray().map((row) => row.account))
     : new Set<number>();
-  const excluded = (person: { github_id: number; login?: string | null; status: string }) => {
+  return (person) => {
     const login = typeof person.login === "string" ? person.login.toLowerCase() : "";
     return (
       person.status === "blocked" ||
@@ -137,6 +136,12 @@ export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout 
       (login !== "" && excludeLogins.has(login))
     );
   };
+}
+
+/** Aggregate the window for every campaign. Pure over the database: no writes. */
+export function campaignReadout(sql: Sql, input: ReadoutInput): CampaignReadout {
+  const { from, to } = input;
+  const excluded = readoutExclusion(sql, input);
 
   const byCampaign = new Map<string, CampaignRow>();
   const rowOf = (campaign: string): CampaignRow => {
@@ -265,20 +270,28 @@ function rowView(row: CampaignRow, withLatest: boolean): Record<string, unknown>
   };
 }
 
-/** GET /admin/campaigns?from=&to= and GET /admin/campaigns/<slug>. The caller is an admin already. */
-export async function adminCampaigns(c: Ctx, slug: string | undefined): Promise<Response> {
-  const now = c.now();
+/** The `from`/`to` query as a window (the last `days` days by default), or the 400 to answer. */
+export function readoutWindow(c: Ctx, days: number): { from: number; to: number } | Response {
   const parse = (name: string) => {
     const raw = c.url.searchParams.get(name);
     if (!raw) return undefined;
     const parsed = Date.parse(raw);
     return Number.isFinite(parsed) ? parsed : Number.NaN;
   };
-  const single = slug !== undefined;
-  const to = parse("to") ?? now;
-  const from = parse("from") ?? to - (single ? 7 : 28) * DAY_MS;
+  const to = parse("to") ?? c.now();
+  const from = parse("from") ?? to - days * DAY_MS;
   if (Number.isNaN(to) || Number.isNaN(from) || from > to) return apiError(400, "invalid_request", "from and to must be ISO dates with from <= to.");
   if (to - from > 366 * DAY_MS) return apiError(400, "invalid_request", "The range can't be longer than 366 days.");
+  return { from, to };
+}
+
+/** GET /admin/campaigns?from=&to= and GET /admin/campaigns/<slug>. The caller is an admin already. */
+export async function adminCampaigns(c: Ctx, slug: string | undefined): Promise<Response> {
+  const now = c.now();
+  const single = slug !== undefined;
+  const window = readoutWindow(c, single ? 7 : 28);
+  if (window instanceof Response) return window;
+  const { from, to } = window;
 
   const readout = await c.env.DIRECTORY.getByName("directory").campaignReadout({ from, to, adminIds: [...c.config.adminGithubIds] });
   if (!single) {

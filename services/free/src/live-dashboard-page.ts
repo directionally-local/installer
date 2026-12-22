@@ -7,6 +7,7 @@ import { escapeHtml } from "../../shared/src/html.js";
 import { BRAND_ORIGIN, BRAND_TOKENS, PRODUCT_NAME } from "./pages.js";
 import { shell } from "./dashboard-page.js";
 import type { CampaignReadout } from "./campaign-readout.js";
+import type { FoundUsReport } from "./found-us.js";
 import type { LiveActivityPoint, LiveActivityStats, LiveBucket, LiveBurnBucket, LiveBurnStats, LiveCachePoint, LiveCacheStats, LiveCohortStats, LiveRange, LiveRangeBucket, LiveRangeStats, LiveReferrals, LiveTab } from "./live-stats.js";
 import { modelById } from "./models.js";
 import { DAY_MS } from "./week.js";
@@ -94,7 +95,7 @@ button:hover { border-color: var(--ink); }
 form { display: inline; margin: 0; }
 .tiles { display: flex; flex-direction: column; }
 .tiles > section { margin-top: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
-#tile-mrr { order: 1; } #tile-growth { order: 2; } #tile-paid { order: 3; } #tile-funnel { order: 4; } #tile-referrals { order: 5; } #tile-attribution { order: 6; } #tile-siteFunnel { order: 7; } #tile-aiReferrals { order: 8; } #tile-activity { order: 1; } #tile-cohorts { order: 2; } #tile-burn { order: 1; } #tile-cache { order: 1; }
+#tile-mrr { order: 1; } #tile-growth { order: 2; } #tile-paid { order: 3; } #tile-funnel { order: 4; } #tile-referrals { order: 5; } #tile-attribution { order: 6; } #tile-foundUs { order: 7; } #tile-siteFunnel { order: 8; } #tile-aiReferrals { order: 9; } #tile-activity { order: 1; } #tile-cohorts { order: 2; } #tile-burn { order: 1; } #tile-cache { order: 1; }
 .badge { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); color: var(--muted); }
 .badge.warn { border-color: var(--accent); color: var(--accent); }
 .figure { margin: 0 0 8px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
@@ -408,6 +409,58 @@ export function renderAttributionTile(result: Tile<CampaignReadout>, input: { ra
   }
   body += `<p class="note">First-touch source/campaign from the account's first touch (or the sign-up link's tags); paid subscriptions started in the window at list price. Blocked, internal and admin accounts excluded.</p>`;
   return renderTileOpen("attribution", "Attribution by source", body, result.fetchedAt, badge);
+}
+
+/** The sign-up question's answers as its page words them (dl.new/welcome), for the tile. */
+const CHANNEL_LABELS: Readonly<Record<string, string>> = {
+  x: "X / Twitter",
+  reddit: "Reddit",
+  hackernews: "Hacker News",
+  producthunt: "Product Hunt",
+  youtube: "YouTube",
+  friend: "Friend or invite",
+  community: "Discord or Slack",
+  search: "Search",
+  ai: "AI assistant",
+  github: "GitHub",
+  other: "Other",
+};
+
+export function renderFoundUsTile(result: Tile<FoundUsReport>, input: { range: LiveRange }): string {
+  const { range } = input;
+  const title = "How they found us";
+  const badge = `<span class="badge">sign-ups with no tag · ${escapeHtml(range.fromDay)} to ${escapeHtml(range.toDay)} SGT</span>`;
+  if (!result.ok) return renderTileOpen("foundUs", title, tileErrorHtml(result), result.fetchedAt, badge);
+  const d = result.data;
+  const { untagged, question } = d;
+  const n = (value: number) => escapeHtml(num(value));
+  const share = (value: number) => `${((100 * value) / untagged.signUps).toFixed(0)}%`;
+  if (untagged.signUps === 0) {
+    return renderTileOpen("foundUs", title, `<p class="muted">No sign-ups without a campaign tag in the selected range.</p>`, result.fetchedAt, badge);
+  }
+  const known = untagged.signUps - untagged.noClue;
+  const step = (label: string, value: number, cls = "") => `<tr${cls}><td class="l">${label}</td><td>${n(value)}</td><td>${share(value)}</td></tr>`;
+  let body =
+    `<p class="figure"><b class="big">${share(known)}</b> <span class="muted">left a clue: ${n(known)} of ${n(untagged.signUps)} sign-ups with no tag (${n(d.signUps)} sign-ups in all)</span></p>` +
+    `<div class="scroll"><table><thead><tr><th class="l">What we know</th><th>Sign-ups</th><th>Share</th></tr></thead><tbody>` +
+    step("Only the site they came from", untagged.siteOnly) +
+    step("Only their own answer", untagged.answerOnly) +
+    step("Both", untagged.both) +
+    step("Nothing", untagged.noClue, ` class="unknown"`) +
+    `</tbody></table></div>`;
+  if (d.channels.length > 0) {
+    body +=
+      `<div class="scroll"><table><thead><tr><th class="l">Channel</th><th>Came from</th><th>Said</th></tr></thead><tbody>` +
+      d.channels.map((row) => `<tr><td class="l">${escapeHtml(CHANNEL_LABELS[row.channel] ?? row.channel)}</td><td>${n(row.cameFrom)}</td><td>${n(row.said)}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }
+  const sites = d.sites.slice(0, 10);
+  if (sites.length > 0) {
+    body += `<p class="meta">Top sites: ${sites.map((row) => `${escapeHtml(row.site)} ${n(row.signUps)}`).join(" · ")}${d.sites.length > sites.length ? ` · + ${n(d.sites.length - sites.length)} more` : ""}</p>`;
+  }
+  body += `<p class="meta">"How did you hear about dl?": ${n(question.answered)} answered · ${n(question.skipped)} skipped · ${n(question.noAnswer)} no answer${untagged.both > 0 ? ` · the two clues agree for ${n(d.agree)} of ${n(untagged.both)}` : ""}</p>`;
+  body += `<p class="note">Came from = the referring site or source kept at sign-up, else with a try key they claimed. Said = their own answer. One person can be in both columns, so don't add them up. "No answer" includes people who were never asked. Blocked, internal and admin accounts excluded.</p>`;
+  return renderTileOpen("foundUs", title, body, result.fetchedAt, badge);
 }
 
 export function renderSiteFunnelTile(result: Tile<SiteFunnelData>): string {
