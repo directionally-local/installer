@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, approveTerminal, authorize, completion, createService, FakeState, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
-import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelJoins, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
+import { countCopyMethods, freeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelJoins, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA } from "../src/internal-accounts.js";
 import { adminCookie } from "./admin-web.js";
@@ -1225,5 +1225,27 @@ describe("funnel-events: per-account event joins (ENG-997)", () => {
     assert.deepEqual(report.events.limit_hit, { count: 1, accounts: 1 });
     assert.deepEqual(report.events.account_created, { count: 1, accounts: 1 });
     assert.deepEqual(report.newAccounts.map((entry) => entry.account), [80]);
+  });
+});
+
+describe("funnel-events: free_capacity_full refusals by day (ENG-980)", () => {
+  it("counts limit_hit rows with limit free_capacity_full per UTC day, zeros included, internal accounts left out", () => {
+    const state = funnelState();
+    // 26 Nov 2026: two accounts refused at the cap (the funnel keeps one row per account, limit
+    // and UTC day); another limit that day is not counted here.
+    recordFunnelEvent(state.storage.sql, { id: "limit:100:free_capacity_full:20807", at: NOW, event: "limit_hit", account: 100, props: { limit: "free_capacity_full" } });
+    recordFunnelEvent(state.storage.sql, { id: "limit:101:free_capacity_full:20807", at: NOW + 60_000, event: "limit_hit", account: 101, props: { limit: "free_capacity_full" } });
+    recordFunnelEvent(state.storage.sql, { id: "limit:102:free_plan_limit:20807", at: NOW + 120_000, event: "limit_hit", account: 102, props: { limit: "free_plan_limit" } });
+    // The next day, one more.
+    recordFunnelEvent(state.storage.sql, { id: "limit:103:free_capacity_full:20808", at: NOW + DAY, event: "limit_hit", account: 103, props: { limit: "free_capacity_full" } });
+    // An internal account's refusal is not a person: left out like every funnel number.
+    recordFunnelEvent(state.storage.sql, { id: "limit:104:free_capacity_full:20807", at: NOW + 180_000, event: "limit_hit", account: 104, props: { limit: "free_capacity_full" } });
+    state.storage.sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", 104, "team", NOW, ADMIN_ID);
+    const byDay = freeCapacityFullByDay(state.storage.sql, { days: 4, now: NOW + DAY });
+    assert.deepEqual(byDay.map((row) => row.day), ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"]);
+    assert.deepEqual(byDay[0], { day: "2026-11-24", refusals: 0, accounts: 0 }, "a day with none is still reported");
+    assert.deepEqual(byDay[1], { day: "2026-11-25", refusals: 0, accounts: 0 });
+    assert.deepEqual(byDay[2], { day: "2026-11-26", refusals: 2, accounts: 2 });
+    assert.deepEqual(byDay[3], { day: "2026-11-27", refusals: 1, accounts: 1 });
   });
 });

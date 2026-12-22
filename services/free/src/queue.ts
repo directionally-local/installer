@@ -60,6 +60,13 @@ export interface Policy extends Partial<RegistrySettingsConfig> {
   runwayAlerts?: boolean;
   runwayAlertDays?: number;
   runwayTotalCapShare?: number;
+  /**
+   * ENG-980: the Free plan's weekly global pool cap (freePlanWeeklyUsdCap), for the 80%/full
+   * owner alerts in recordRequest. Optional for older callers: no Free-pool alerts.
+   */
+  freePlanWeeklyUsdCap?: number;
+  /** ENG-980: the Free plan switch (`freePlan`), so the pool view shows whether it is on. Optional: off. */
+  freePlan?: "off" | "on";
 }
 
 /** Whether a prepaid-credit provider serves requests, so the queue and alerts watch its credit. */
@@ -110,6 +117,8 @@ export function policyOf(config: FreeConfig): Policy {
     runwayAlerts: config.runwayAlerts,
     runwayAlertDays: config.runwayAlertDays,
     runwayTotalCapShare: config.runwayTotalCapShare,
+    freePlanWeeklyUsdCap: config.freePlanWeeklyUsdCap,
+    freePlan: config.freePlan,
     // The registry providers' settings (providers.ts), for their credit alerts and the digest.
     ...Object.fromEntries(Object.keys(REGISTRY_DEFAULTS).map((key) => [key, config[key as keyof RegistrySettingsConfig]])),
   };

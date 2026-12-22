@@ -5,7 +5,9 @@ import type { AutoPauseDecision, UserErrorDecision } from "./routing-safety.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
- * per threshold per week) and of the all-time cap (once per threshold, ever), the kill switch,
+ * per threshold per week) and of the all-time cap (once per threshold, ever), the Free plan's
+ * weekly global pool crossing 80% and 100% (freePlanPoolAlert, once per threshold per week;
+ * ENG-980), the kill switch,
  * the queue starting, an OpenRouter host failing more than 20% of its requests over the
  * last hour, credit used crossing 50%, 70%, 80% and 100% of each provider credit pool (Luminal,
  * OpenAI and every registry provider; once each per balance, so a raised balance re-arms them),
@@ -102,6 +104,20 @@ export function weeklySpendAlert(spentUsd: number, capUsd: number, threshold: nu
   return {
     subject: `dl free tier: ${percentOf(threshold)} of the ${dollars(capUsd)} weekly cap used`,
     text: `dl free tier: ${dollars(spentUsd)} of the ${dollars(capUsd)} weekly cap used (${percentOf(threshold)}). Resets Mon 00:00 UTC.`,
+  };
+}
+
+/**
+ * ENG-980: the Free plan's weekly global pool (free-plan.ts, `free_plan_spend` of the
+ * Directory) crossing 80% and 100% of `freePlanWeeklyUsdCap` (once per threshold per week). A
+ * separate pool from the global weekly cap above: past it, new Free requests get 402
+ * free_capacity_full until the Monday 00:00 UTC reset, so the owner knows when it happens.
+ */
+export function freePlanPoolAlert(spentUsd: number, capUsd: number, threshold: number): Alert {
+  const end = threshold >= 1 ? " Free requests are refused with 402 free_capacity_full until the reset." : " It fills at the cap: Free requests then get 402 free_capacity_full until the reset.";
+  return {
+    subject: `dl free tier: ${percentOf(threshold)} of the ${dollars(capUsd)} Free plan weekly pool used`,
+    text: `dl free tier: the Free plan's weekly pool is at ${dollars(spentUsd)} of the ${dollars(capUsd)} cap (${percentOf(threshold)}).${end} Resets Mon 00:00 UTC.`,
   };
 }
 

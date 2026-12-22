@@ -656,6 +656,12 @@ export const FREE_PLAN_SCHEMA = [
      counted    INTEGER NOT NULL DEFAULT 0,
      requests   INTEGER NOT NULL DEFAULT 0
    )`,
+  // ENG-980: the same spend by UTC hour, the last 48 hours only, for the pool's 24-hour burn
+  // rate and projected fill time (GET /admin/spend freePlanPool). Pruned on every write.
+  `CREATE TABLE IF NOT EXISTS free_plan_spend_hourly (
+     hour  INTEGER PRIMARY KEY,
+     usd   REAL NOT NULL DEFAULT 0
+   )`,
   // Referral free months (ENG-695): one row per referred person whose FIRST paid plan invoice was
   // credited, so a retried or replayed webhook credits once (UNIQUE referred_id). The inviter's cap
   // counts these rows (referral_months_referrer).
@@ -676,15 +682,32 @@ export function insertFreePlan(sql: FreePlanSql, input: { account: number; githu
   sql.exec("INSERT OR IGNORE INTO free_plans (account, github_id, email_norm, started_at) VALUES (?, ?, ?, ?)", input.account, input.githubId, input.emailNorm, input.now);
 }
 
+/** ENG-980: hourly buckets used by freePlanBurn24h. */
+const HOUR_MS = 3_600_000;
+/** ENG-980: hours of Free spend the burn window sums: the current UTC hour and the 23 before it. */
+const FREE_PLAN_BURN_HOURS = 24;
+/** ENG-980: hourly buckets kept (two days), so a late record never lands in a pruned hour. */
+const FREE_PLAN_BUCKET_KEEP_HOURS = 48;
+
 /** One Free request's cost, for the global weekly cap. */
 export function noteFreePlanSpend(sql: FreePlanSql, input: { at: number; usd: number; counted: number }): void {
+  const usd = Math.max(0, input.usd);
   sql.exec(
     `INSERT INTO free_plan_spend (week_start, usd, counted, requests) VALUES (?, ?, ?, 1)
      ON CONFLICT (week_start) DO UPDATE SET usd = usd + excluded.usd, counted = counted + excluded.counted, requests = requests + 1`,
     weekStart(input.at),
-    Math.max(0, input.usd),
+    usd,
     Math.max(0, Math.round(input.counted)),
   );
+  // ENG-980: the hourly bucket for the 24h burn rate, pruning buckets older than two days.
+  const hour = Math.floor(input.at / HOUR_MS);
+  sql.exec(
+    `INSERT INTO free_plan_spend_hourly (hour, usd) VALUES (?, ?)
+     ON CONFLICT (hour) DO UPDATE SET usd = usd + excluded.usd`,
+    hour,
+    usd,
+  );
+  sql.exec("DELETE FROM free_plan_spend_hourly WHERE hour < ?", hour - FREE_PLAN_BUCKET_KEEP_HOURS);
 }
 
 export function freePlanWeek(sql: FreePlanSql, now: number): { usd: number; counted: number; requests: number; accounts: number } {
@@ -696,4 +719,104 @@ export function freePlanWeek(sql: FreePlanSql, now: number): { usd: number; coun
 /** Whether the week's global cap is reached. */
 export function capacityFull(spentUsd: number, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap">): boolean {
   return spentUsd >= config.freePlanWeeklyUsdCap;
+}
+
+// ─── The pool as the owner sees it (ENG-980) ───────────────────────────────
+
+/** ENG-980: the thresholds the owner alert fires at, in order: the 80% notice, then full (100%). */
+export const FREE_PLAN_POOL_ALERT_THRESHOLDS = [0.8, 1] as const;
+
+/**
+ * ENG-980: the alert-key prefix of the Free plan's weekly pool for the week containing `now`:
+ * `free-pool:<weekStart>:`, the same shape as the `spend:week:<weekStart>:` thresholds.
+ */
+export function freePlanPoolAlertPrefix(now: number): string {
+  return `free-pool:${weekStart(now)}:`;
+}
+
+/** ENG-980: the burn window the projected fill time uses: Free spend over the last 24 hours. */
+export const FREE_PLAN_BURN_WINDOW_MS = 24 * 60 * 60_000;
+
+/** ENG-980: dollars to 6 places, the same rounding SpendSummary uses. */
+function roundUsd(value: number): number {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+export interface FreePlanPool {
+  /** The Free plan switch (freePlan) is on; when off the pool is not offered or spent. */
+  enabled: boolean;
+  /** This week's Monday 00:00 UTC (ISO) and the next one (the reset). */
+  weekStart: string;
+  resetsAt: string;
+  /** What every Free account together has cost this week, USD (free_plan_spend). */
+  spentUsd: number;
+  /** The weekly cap as the runtime setting has it (freePlanWeeklyUsdCap), USD. */
+  capUsd: number;
+  /** What is left of the cap, USD (never below 0). */
+  remainingUsd: number;
+  /** spentUsd / capUsd, unclamped (0..1 inside the cap; above 1 when the last request overshot it); 1 with cap 0. */
+  shareUsed: number;
+  /** At or past the cap (capacityFull): new Free requests get 402 free_capacity_full. */
+  full: boolean;
+  /** This week's counted tokens spent on Free. */
+  countedTokens: number;
+  /** This week's Free requests. */
+  requests: number;
+  /** Spend in the last 24 hours, USD: the burn rate, USD per day (FREE_PLAN_BURN_WINDOW_MS). */
+  burn24hUsd: number;
+  /** When the rest of the cap fills at that burn rate (ISO), or null when it cannot (full, burn 0, or after the Monday reset). */
+  projectedFullAt: string | null;
+}
+
+/**
+ * ENG-980: the Free plan's global weekly pool as GET /admin/spend and the owner alerts read it:
+ * this week's spend, the cap (the runtime setting `freePlanWeeklyUsdCap`), the share used, the
+ * counted tokens and requests, and the projected fill time at the last 24 hours' burn rate.
+ * `projectedFullAt` is an ISO time when the remaining cap would be spent at that rate before the
+ * Monday 00:00 UTC reset; null when it cannot be exhausted: already full (100%), no burn in the
+ * last 24 hours, or the projection landing at or after the reset (the week resets first). A cap
+ * of 0 is already full (capacityFull). Pure; the Directory supplies the SQL reads.
+ */
+export function freePlanPoolView(input: {
+  now: number;
+  weekStart: number;
+  resetsAt: number;
+  usd: number;
+  capUsd: number;
+  /** `freePlan` is on: the switch is off by default, so an off pool is shown with enabled false. */
+  enabled: boolean;
+  counted: number;
+  requests: number;
+  /** Free spend in the last 24 hours, USD (freePlanBurn24h). */
+  burn24hUsd: number;
+}): FreePlanPool {
+  const rawSpent = Math.max(0, input.usd);
+  const spent = roundUsd(rawSpent);
+  const cap = Math.max(0, input.capUsd);
+  const remaining = Math.max(0, cap - rawSpent);
+  const full = capacityFull(rawSpent, { freePlanWeeklyUsdCap: cap });
+  const burn = roundUsd(Math.max(0, input.burn24hUsd));
+  const ratePerMs = burn / FREE_PLAN_BURN_WINDOW_MS;
+  const projected = !full && ratePerMs > 0 ? input.now + remaining / ratePerMs : null;
+  return {
+    enabled: input.enabled,
+    weekStart: new Date(input.weekStart).toISOString(),
+    resetsAt: new Date(input.resetsAt).toISOString(),
+    spentUsd: spent,
+    capUsd: cap,
+    remainingUsd: roundUsd(remaining),
+    shareUsed: cap > 0 ? Math.round((rawSpent / cap) * 1e6) / 1e6 : 1,
+    full,
+    countedTokens: Math.max(0, Math.round(input.counted)),
+    requests: Math.max(0, Math.round(input.requests)),
+    burn24hUsd: burn,
+    projectedFullAt: projected !== null && projected < input.resetsAt ? new Date(projected).toISOString() : null,
+  };
+}
+
+/** ENG-980: Free-plan spend in the 24 hours before `now`, USD, from the hourly buckets. */
+export function freePlanBurn24h(sql: FreePlanSql, now: number): number {
+  const hour = Math.floor(now / HOUR_MS);
+  const row = sql.exec<{ usd: number | null }>("SELECT SUM(usd) AS usd FROM free_plan_spend_hourly WHERE hour >= ? AND hour <= ?", hour - FREE_PLAN_BURN_HOURS + 1, hour).toArray()[0];
+  return row?.usd ?? 0;
 }

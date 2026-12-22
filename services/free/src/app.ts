@@ -10443,6 +10443,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
   if (method === "GET" && rest === "funnel/checkout") return adminFunnelCheckout(c);
   if (method === "GET" && rest === "funnel/refused") return adminFunnelRefused(c);
+  if (method === "GET" && rest === "funnel/free-capacity-full") return adminFunnelFreeCapacityFull(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
     const raw = c.url.searchParams.get("days");
@@ -10711,6 +10712,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const spend = await directory(c).spend(now);
     return json({
       ...spend,
+      // ENG-980: the Free plan's weekly global pool (freePlanWeeklyUsdCap, free_plan_spend): the
+      // per-account caps above are a different thing; this is what fills and refuses Free requests.
+      freePlanPool: await directory(c).freePlanPool(now, policyOf(config)),
       weekStart: new Date(spend.weekStart).toISOString(),
       resetsAt: new Date(spend.resetsAt).toISOString(),
       paid: { usd: spend.paidUsd, tokens: spend.paidTokens, requests: spend.paidRequests },
@@ -11950,6 +11954,19 @@ async function adminFunnelCopies(c: Ctx): Promise<Response> {
   const until = untilRaw === null ? now : Number(untilRaw);
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json({ since, until, ...(await directory(c).copyMethods(since, until)) });
+}
+
+/**
+ * ENG-980: GET /admin/funnel/free-capacity-full?days=<n> (1 to 90, default 14): the 402
+ * free_capacity_full refusals by UTC day, oldest first, from the funnel's limit_hit rows
+ * (props.limit = "free_capacity_full"), so D0 / funnel effects can be split from product ones.
+ */
+async function adminFunnelFreeCapacityFull(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const raw = c.url.searchParams.get("days");
+  const days = raw === null ? 14 : Number(raw);
+  if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
+  return json({ days, byDay: await directory(c).freeCapacityFullByDay(days, now) });
 }
 
 /** GET /admin/funnel/checkout?since=<ms>&until=<ms>: the page's checkout_clicked/checkout_redirected rows in the window (ENG-658). */

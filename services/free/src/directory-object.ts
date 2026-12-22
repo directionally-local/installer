@@ -1,7 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
-import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
+import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, freeCapacityFullByDay as readFreeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
 import { customerSupplierCost as readCustomerSupplierCost } from "./customer-supplier-cost.js";
@@ -27,7 +27,7 @@ import { capHitHistory, dailyCohorts, dashboardData, installBreakdown, median, n
 import type { CleanEvent, GpuCount } from "./events.js";
 import { healthData, type HealthData, type HealthWindow } from "./health-data.js";
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
-import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
+import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, freePlanPoolAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
 import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, CONVERSATION_KEEP_MS, SELECTOR_SHADOW_KEEP_MS, selectorMetricsApproximate, selectorMetricsPerAttempt, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
@@ -109,7 +109,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_SCHEMA, freePlanWeek, insertFreePlan, noteFreePlanSpend } from "./free-plan.js";
+import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -5008,6 +5008,27 @@ export class DirectoryObject extends DurableObject {
     return freePlanWeek(this.ctx.storage.sql, now);
   }
 
+  /**
+   * ENG-980: the Free plan's global weekly pool as GET /admin/spend shows it: this week's
+   * free_plan_spend, the effective cap (`freePlanWeeklyUsdCap`, runtime overrides applied), and
+   * the projected fill time at the last 24 hours' burn rate. Read-only.
+   */
+  async freePlanPool(now: number, envPolicy: Policy): Promise<FreePlanPool> {
+    const policy = this.#policy(envPolicy);
+    const week = freePlanWeek(this.ctx.storage.sql, now);
+    return freePlanPoolView({
+      now,
+      weekStart: weekStart(now),
+      resetsAt: weekEnd(now),
+      usd: week.usd,
+      capUsd: policy.freePlanWeeklyUsdCap ?? 0,
+      enabled: policy.freePlan === "on",
+      counted: week.counted,
+      requests: week.requests,
+      burn24hUsd: freePlanBurn24h(this.ctx.storage.sql, now),
+    });
+  }
+
   /** Ends a trial in the Directory's record (the budgets stop projecting it). */
   async endTrial(input: { account?: number; subscriptionId?: string; kind: TrialKind; reason: TrialEndReason; at: number }): Promise<void> {
     endTrialRow(this.ctx.storage.sql, input);
@@ -7355,6 +7376,11 @@ export class DirectoryObject extends DurableObject {
     return countCopyMethods(rows);
   }
 
+  /** ENG-980: GET /admin/funnel/free-capacity-full: the free_capacity_full refusals by UTC day, oldest first. */
+  async freeCapacityFullByDay(days: number, now: number): Promise<ReturnType<typeof readFreeCapacityFullByDay>> {
+    return readFreeCapacityFullByDay(this.ctx.storage.sql, { days, now });
+  }
+
   /**
    * Logs one request. With the effective settings (`policy`), also returns the alerts it
    * triggered: free spend crossing a threshold of either cap, the host's failure rate over
@@ -7508,6 +7534,8 @@ export class DirectoryObject extends DurableObject {
       // A Free plan request (free-plan.ts): what it cost us, for the Free plan's global weekly cap.
       if (record.freePlan && !admin) {
         noteFreePlanSpend(this.ctx.storage.sql, { at: record.at, usd: upstream === "openrouter" ? record.costUsd : (record.creditUsd ?? 0), counted: record.chargedTokens });
+        // ENG-980: the pool crossing 80% or full after this Free request (at most once each per week).
+        if (policy) alerts.push(...this.#freePoolAlerts(record.at, policy));
       }
       if (!admin) {
         // cost_usd here is what the allowance was charged (OpenRouter prices), for cost per person.
@@ -7942,6 +7970,23 @@ export class DirectoryObject extends DurableObject {
     check(`spend:week:${spend.weekStart}:`, spend.capWeekUsd, policy.globalWeeklyUsdCap, weeklySpendAlert);
     check("spend:total:", spend.capTotalUsd, policy.globalTotalUsdCap, totalSpendAlert);
     return out;
+  }
+
+  /**
+   * ENG-980: the Free plan's weekly global pool crossing 80% and full (100%) of
+   * `freePlanWeeklyUsdCap`, keyed `free-pool:<weekStart>:<threshold>` so each fires once a week
+   * when it happens, like the spend thresholds above but over free_plan_spend instead of the
+   * global cap. A jump past both sends one alert for the highest, marking both (crossed).
+   */
+  #freePoolAlerts(now: number, policy: Policy): Alert[] {
+    const cap = policy.freePlanWeeklyUsdCap;
+    if (cap === undefined || cap <= 0) return [];
+    const spent = freePlanWeek(this.ctx.storage.sql, now).usd;
+    const prefix = freePlanPoolAlertPrefix(now);
+    const hit = crossed(spent / cap, this.#sentThresholds(prefix), FREE_PLAN_POOL_ALERT_THRESHOLDS);
+    if (!hit) return [];
+    for (const threshold of hit.mark) this.#markAlert(`${prefix}${threshold}`, now);
+    return [freePlanPoolAlert(spent, cap, hit.threshold)];
   }
 
   /**

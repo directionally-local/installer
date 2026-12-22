@@ -6,7 +6,9 @@ import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { weekStart } from "../src/week.js";
-import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, FREE_SPEED_LINE, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
+import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, FREE_SPEED_LINE, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanPoolView, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
+import { freePlanPoolAlert, type Alert } from "../src/alerts.js";
+import { policyOf } from "../src/queue.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -1136,5 +1138,201 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
     assert.equal(refused.status, 402);
     assert.equal(((await refused.json()) as any).error.code, "plan_required");
     assert.equal(await service.account(9001).freePlan(), false);
+  });
+});
+
+
+describe("the Free plan: the weekly pool exposed for ENG-980", () => {
+  const DAY_MS = 86_400_000;
+  const HOUR_MS = 3_600_000;
+  const POOL_NOW = Date.UTC(2026, 11, 20, 15, 0); // Sunday 20 Dec 2026 15:00 UTC
+  const POOL_WEEK_START = weekStart(POOL_NOW);
+  const POOL_RESETS = POOL_WEEK_START + WEEK;
+  const poolBase = { now: POOL_NOW, weekStart: POOL_WEEK_START, resetsAt: POOL_RESETS, usd: 0, capUsd: 150, counted: 0, requests: 0, burn24hUsd: 0, enabled: true };
+
+  it("shows spent, cap, share used, counted tokens, requests, the 24h burn and the projected fill time", () => {
+    // Sunday 20 Dec 15:00 UTC, $30 left at the last 24 hours' $30/day: 24h later (Mon 15:00) is
+    // after the Monday 00:00 reset, so the week ends first and nothing is projected.
+    assert.equal(freePlanPoolView({ ...poolBase, usd: 120, burn24hUsd: 30 }).projectedFullAt, null);
+    // A $120/day burn at $120 spent and $30 left fills in 6 hours: Sun 20 Dec 21:00 UTC, before the
+    // Monday 00:00 reset.
+    const pool = freePlanPoolView({ ...poolBase, usd: 120, counted: 3000, requests: 7, burn24hUsd: 120 });
+    assert.deepEqual(pool, {
+      enabled: true,
+      weekStart: "2026-12-14T00:00:00.000Z",
+      resetsAt: "2026-12-21T00:00:00.000Z",
+      spentUsd: 120,
+      capUsd: 150,
+      remainingUsd: 30,
+      shareUsed: 0.8,
+      full: false,
+      countedTokens: 3000,
+      requests: 7,
+      burn24hUsd: 120,
+      projectedFullAt: new Date(POOL_NOW + (30 / 120) * DAY_MS).toISOString(),
+    });
+  });
+
+  it("projects full only when the burn can exhaust the rest before the Monday reset", () => {
+    // A zero burn cannot exhaust it: no projection.
+    assert.equal(freePlanPoolView({ ...poolBase, usd: 100, burn24hUsd: 0 }).projectedFullAt, null);
+    // Already full: no projection, full true, remaining 0.
+    const full = freePlanPoolView({ ...poolBase, usd: 150, burn24hUsd: 50 });
+    assert.equal(full.full, true);
+    assert.equal(full.shareUsed, 1);
+    assert.equal(full.remainingUsd, 0);
+    assert.equal(full.projectedFullAt, null);
+    // Overshot by the last request: share above 1, remaining 0, still full.
+    const over = freePlanPoolView({ ...poolBase, usd: 160, burn24hUsd: 0 });
+    assert.equal(over.shareUsed, Math.round((160 / 150) * 1e6) / 1e6);
+    assert.equal(over.full, true);
+    assert.equal(over.remainingUsd, 0);
+    // $140 of $150 left on Sunday evening at $1 a day: the week resets first, so null.
+    assert.equal(freePlanPoolView({ ...poolBase, now: POOL_WEEK_START + 6 * DAY_MS, usd: 10, burn24hUsd: 1 }).projectedFullAt, null);
+    // A cap of 0 is already full; it never divides by zero.
+    const zero = freePlanPoolView({ ...poolBase, capUsd: 0, usd: 0, burn24hUsd: 5 });
+    assert.equal(zero.full, true);
+    assert.equal(zero.shareUsed, 1);
+    assert.equal(zero.projectedFullAt, null);
+    // With the switch off the numbers are unchanged; only enabled says so.
+    assert.equal(freePlanPoolView({ ...poolBase, enabled: false, usd: 10 }).enabled, false);
+  });
+
+  it("formats the 80% and full owner alerts", () => {
+    const at80 = freePlanPoolAlert(120, 150, 0.8);
+    assert.equal(at80.subject, "dl free tier: 80% of the $150 Free plan weekly pool used");
+    assert.equal(at80.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). It fills at the cap: Free requests then get 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    const atFull = freePlanPoolAlert(151, 150, 1);
+    assert.equal(atFull.subject, "dl free tier: 100% of the $150 Free plan weekly pool used");
+    assert.equal(atFull.text, "dl free tier: the Free plan's weekly pool is at $151 of the $150 cap (100%). Free requests are refused with 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+  });
+
+  /** One Free-plan request's spend as recordRequest writes it (a direct Directory call, no chat). */
+  async function recordPoolSpend(service: Service, usd: number, at = service.clock.now, chargedTokens = 1000): Promise<Alert[]> {
+    const policy = policyOf(readFreeConfig(service.env as unknown as Record<string, unknown>));
+    return service.directory().recordRequest(
+      { githubId: 9000, isAdmin: false, at, model: MODEL, promptTokens: 10, completionTokens: 10, cachedTokens: 0, chargedTokens, costUsd: usd, status: "ok", latencyMs: 1, freePlan: true },
+      policy,
+    );
+  }
+  const poolAlerts = (alerts: readonly Alert[]) => alerts.filter((alert) => alert.text.includes("Free plan's weekly pool"));
+
+  it("shows freePlanPool on GET /admin/spend: this week's spend, cap, share, counted tokens, requests and 24h burn", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "150" });
+    await setConfig(service, { freePlan: "on" });
+    await recordPoolSpend(service, 60, service.clock.now, 1000);
+    // 25 hours earlier: counts in the week, not in the last 24 hours' burn.
+    await recordPoolSpend(service, 10, service.clock.now - 25 * HOUR_MS, 500);
+    const body = (await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: Record<string, unknown> };
+    const now = service.clock.now;
+    assert.deepEqual(body.freePlanPool, {
+      enabled: true,
+      weekStart: new Date(weekStart(now)).toISOString(),
+      resetsAt: new Date(weekStart(now) + WEEK).toISOString(),
+      spentUsd: 70,
+      capUsd: 150,
+      remainingUsd: 80,
+      shareUsed: Math.round((70 / 150) * 1e6) / 1e6,
+      full: false,
+      countedTokens: 1500,
+      requests: 2,
+      burn24hUsd: 60,
+      // $80 left at $60/day: from Thu 09:00 UTC to Fri 20:00 UTC on 27 Nov, before Monday's reset.
+      projectedFullAt: new Date(now + (80 / 60) * DAY_MS).toISOString(),
+    });
+  });
+
+  it("alerts the owner once per threshold per week at 80% and at full (100%) of the Free pool", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "150" });
+    await setConfig(service, { freePlan: "on" });
+    // $74 of $150 (49.3%): nothing yet.
+    assert.deepEqual(poolAlerts(await recordPoolSpend(service, 74)), []);
+    // $46 more is $120 = 80%: one alert, once.
+    const at80 = poolAlerts(await recordPoolSpend(service, 46));
+    assert.equal(at80.length, 1);
+    assert.equal(at80[0]!.subject, "dl free tier: 80% of the $150 Free plan weekly pool used");
+    assert.equal(at80[0]!.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). It fills at the cap: Free requests then get 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    // Past 80% but not full: no repeat.
+    assert.deepEqual(poolAlerts(await recordPoolSpend(service, 5)), []);
+    // $25 more is $150 = 100%: the full alert, once.
+    const full = poolAlerts(await recordPoolSpend(service, 25));
+    assert.equal(full.length, 1);
+    assert.equal(full[0]!.subject, "dl free tier: 100% of the $150 Free plan weekly pool used");
+    assert.equal(full[0]!.text, "dl free tier: the Free plan's weekly pool is at $150 of the $150 cap (100%). Free requests are refused with 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    // Over the cap: no repeat.
+    assert.deepEqual(poolAlerts(await recordPoolSpend(service, 10)), []);
+    // Keys are the week's start and the threshold, like the other spend alerts.
+    const db = (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>> } } } }).state.db;
+    const week = weekStart(service.clock.now);
+    assert.deepEqual(db.prepare("SELECT key FROM alerts_sent WHERE key LIKE 'free-pool:%' ORDER BY key").all().map((row) => row.key), [`free-pool:${week}:0.8`, `free-pool:${week}:1`]);
+    // A new week re-arms both thresholds; a jump straight to full sends one message (crossed marks both).
+    service.clock.now += WEEK;
+    assert.deepEqual(poolAlerts(await recordPoolSpend(service, 20)), []);
+    const jump = poolAlerts(await recordPoolSpend(service, 140));
+    assert.equal(jump.length, 1);
+    assert.equal(jump[0]!.subject, "dl free tier: 100% of the $150 Free plan weekly pool used");
+    const nextWeek = weekStart(service.clock.now);
+    assert.deepEqual(db.prepare("SELECT key FROM alerts_sent WHERE key LIKE 'free-pool:%' ORDER BY key").all().map((row) => row.key), [
+      `free-pool:${week}:0.8`,
+      `free-pool:${week}:1`,
+      `free-pool:${nextWeek}:0.8`,
+      `free-pool:${nextWeek}:1`,
+    ]);
+  });
+
+  it("sends the 80% and full owner alerts through the alert channel on real Free chat requests", async () => {
+    // $0.00005 cap: each Free request costs ~$0.000045, so the pool is at ~90% after the first
+    // and ~180% after the second; a third is refused. The pool alerts come through recordRequest's
+    // return on settle, delivered by the chat path like the spend alerts. (The dollar figures
+    // in the alert text round to cents, so with a sub-cent cap they read "$0"; the test checks
+    // the threshold and the free_capacity_full wording instead.)
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.00005", ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8091, login: "poolhook", email: "poolhook@example.com" });
+    const poolAlerts = (text: string) => text.includes("Free plan's weekly pool");
+    const sent = () => service.calls.webhooks.map((hook) => String(hook.body.text)).filter(poolAlerts);
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    let emails = sent();
+    assert.equal(emails.length, 1, emails.join("\n"));
+    assert.match(emails[0]!, /^dl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(80%\)\. It fills at the cap: Free requests then get 402 free_capacity_full until the reset\. Resets Mon 00:00 UTC\.$/);
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    emails = sent();
+    assert.equal(emails.length, 2, emails.join("\n"));
+    assert.match(emails[1]!, /^dl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(100%\)\. Free requests are refused with 402 free_capacity_full until the reset\. Resets Mon 00:00 UTC\.$/);
+    // Full: the next Free request is refused 402 free_capacity_full and the pool sends nothing more.
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402);
+    assert.equal(((await refused.json()) as any).error.code, "free_capacity_full");
+    assert.equal(sent().length, 2, sent().join("\n"));
+  });
+
+  it("counts free_capacity_full refusals by day on GET /admin/funnel/free-capacity-full", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8090, login: "capday", email: "capday@example.com" });
+    // The first request fills the $0.0000001 pool; the next two are refused and count once that day.
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    assert.equal((await chat(service, key)).status, 402);
+    assert.equal((await chat(service, key)).status, 402);
+    const today = new Date(service.clock.now).toISOString().slice(0, 10);
+    const read = async () => (await (await service.request("GET", "/admin/funnel/free-capacity-full?days=3", { headers: { cookie: await adminCookie(service) } })).json()) as { days: number; byDay: Array<{ day: string; refusals: number; accounts: number }> };
+    let body = await read();
+    assert.equal(body.days, 3);
+    assert.equal(body.byDay.length, 3);
+    assert.deepEqual(body.byDay[2], { day: today, refusals: 1, accounts: 1 });
+    assert.deepEqual(body.byDay[0], { day: new Date(service.clock.now - 2 * DAY_MS).toISOString().slice(0, 10), refusals: 0, accounts: 0 });
+    // The next UTC day: refused again, a new day's row.
+    service.clock.now += DAY_MS;
+    assert.equal((await chat(service, key)).status, 402);
+    body = await read();
+    const tomorrow = new Date(service.clock.now).toISOString().slice(0, 10);
+    assert.deepEqual(body.byDay[2], { day: tomorrow, refusals: 1, accounts: 1 });
+    assert.deepEqual(body.byDay[1], { day: today, refusals: 1, accounts: 1 });
+    // days is validated 1 to 90.
+    assert.equal((await service.request("GET", "/admin/funnel/free-capacity-full?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
+    assert.equal((await service.request("GET", "/admin/funnel/free-capacity-full", { headers: { cookie: await adminCookie(service) } })).status, 200);
   });
 });
