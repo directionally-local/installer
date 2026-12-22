@@ -1523,8 +1523,9 @@ export async function alert(c: Ctx, alerts: readonly Alert[]): Promise<void> {
  * ENG-883: posts each key-safety alert to #product-eng (PRODUCT_ENG_WEBHOOK_URL, else
  * SLACK_ALERT_WEBHOOK_URL which posts to the same channel) with Ash's mention: one post per
  * alert (the settle emits at most one a key a UTC day), in the background when the request has
- * one, never delaying the response and never failing it. Alerts without the key-safety subject
- * (Directory moderation etc.) are left alone.
+ * one, never delaying the response and never failing it. Key-safety alerts are not sent through
+ * deliver() (no owner alert email). Alerts without the key-safety subject (Directory moderation
+ * etc.) are left alone.
  */
 export function queueKeySafetySlack(c: Ctx, alerts: readonly Alert[]): void {
   const url = c.env.PRODUCT_ENG_WEBHOOK_URL ?? c.env.SLACK_ALERT_WEBHOOK_URL;
@@ -7966,8 +7967,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       credit: { ...(provider === "openrouter" && registryOpenRouterModel(model, gate.config) ? { cash: true } : {}), ...(options.creditUsd !== undefined ? { reportedUsd: options.creditUsd } : {}), ...(options.upstreamError ? { upstreamError: true } : {}), chargeNothing, prices: attemptListPrices(model, provider) },
     })) as Awaited<ReturnType<AccountObject["settle"]>> & { ledger?: { actualUsd: number; shadowUsd: number; incrementalUsd: number; estimated: number; uncapped: number } };
     if (settled.alerts !== undefined && settled.alerts.length > 0) {
-      await alert(c, settled.alerts);
-      // ENG-883: key-safety alerts also go to #product-eng (Ash), best-effort and never on the response path.
+      const isKeySafety = (item: Alert) => item.subject.startsWith(KEY_SAFETY_SUBJECT);
+      const otherAlerts = settled.alerts.filter((item) => !isKeySafety(item));
+      if (otherAlerts.length > 0) await alert(c, otherAlerts);
+      // ENG-883: key-safety alerts go to #product-eng (Ash) only — never the owner alert email
+      // (same as ENG-1014 for burn alerts), best-effort and never on the response path.
       queueKeySafetySlack(c, settled.alerts);
     }
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
