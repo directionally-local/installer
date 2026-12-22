@@ -2502,6 +2502,8 @@ async function usage(c: Ctx): Promise<Response> {
     trial: trialView(accountNow ? accountNow.state.trial : (await planAccountFor(c, caller.account)).state.trial, config, now),
     // The Free plan's week (free-plan.ts): used of the weekly cap, the upgrade line; null when not on Free.
     freePlan: await freePlanUsage(c, caller.account, thisWeek),
+    // ENG-882: shared weekly budget for this week only; null on a past week.
+    budget: thisWeek ? view.budget : null,
     gpt6Bonus: thisWeek && view.bonus.enabled && view.bonus.granted ? { usdPerWeek: view.bonus.weeklyUsd, usedUsd: view.bonus.spentUsd, leftUsd: view.bonus.leftUsd, label: view.bonus.label, line: view.bonus.line } : null,
     // ENG-514: the current week's effective DeepSeek cap state while the test has this account
     // uncapped, else null. A past week never reports it (its usage was held to the caps of its day).
