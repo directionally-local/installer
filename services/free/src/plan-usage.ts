@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planCostCeiling, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
 import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
@@ -323,6 +323,50 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
       state: noCap ? ("ok" as const) : countedUsed >= limit.countedTokens ? ("used_up" as const) : countedUsed >= limit.countedTokens * 0.8 ? ("warning" as const) : ("ok" as const),
     };
   });
+}
+
+/**
+ * ENG-444: the shared weekly budget as `/web/account`'s `budget` sends it, so /usage displays the
+ * service's number instead of re-deriving it from `limits` (Σ countedUsed × rate). Computed by the
+ * same two functions the request path enforces with: planBudgetUsed for this week's use (the
+ * drawn budget_usage units when the week has any, else the counted tokens per budget model at
+ * their rates) and capacityBudgetMeter for the cap (planBudgetMeter across the account's
+ * Standard grants: seats, extra copies and the pro-rata upgrade extra included; the same number
+ * as planBudgetMeter for a single plan).
+ *
+ * `usedUnits` and `limitUnits` are whole budget units (counted-equivalent: the refusal's
+ * budgetUsedUnits / budgetLimitUnits); `usedShare` is usedUnits / limitUnits capped at 1 (the
+ * page floors it to a percentage); `spent` is those used units as real tokens at the plan mix
+ * (round(usedUnits / countedFactor), the usedReal budgetRefusal prints).
+ *
+ * Null when there is no shared budget to show: no paid plan, a trial or a trialing plan (their
+ * own meter is on the page), an uncapped DeepSeek week (ENG-514), the shared budget turned off
+ * (planBudgetOn false, or the per-account stacked caps, ENG-331), or a Fast-only account (its
+ * single DeepSeek allowance is its own meter, not a shared budget).
+ */
+export function planBudgetView(input: {
+  state: PlanState;
+  config: Config;
+  /** A trial's meter is on the page instead of the plan's budget (a trial, or a plan still trialing). */
+  trial?: boolean;
+  /** ENG-514: this week's DeepSeek cap is lifted; /usage shows the uncapped state, not a budget. */
+  uncapped?: boolean;
+  /** The shared budget is off for this account (planBudgetOn false, or planStackedUntil, ENG-331). */
+  budgetOn?: boolean;
+}): { usedUnits: number; limitUnits: number; usedShare: number | null; spent: number } | null {
+  const { state, config } = input;
+  if (input.budgetOn === false || input.trial === true || input.uncapped === true) return null;
+  const plan = standardPlanOf(state);
+  if (plan === undefined) return null;
+  const meter = capacityBudgetMeter(state, config, state.extra);
+  if (meter === undefined || meter.units <= 0) return null;
+  const usedUnits = Math.round(planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits));
+  return {
+    usedUnits,
+    limitUnits: meter.units,
+    usedShare: Math.min(1, usedUnits / meter.units),
+    spent: Math.round(usedUnits / countedFactor(config.cachedTokenWeight)),
+  };
 }
 
 /** `/web/account` `gpt6Bonus` (CONTRACT.md): the account's bonus this week, or null without it. */

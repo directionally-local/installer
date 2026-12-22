@@ -79,7 +79,7 @@ import { sendGrowthRefundNotice } from "./growth-payments.js";
 
 const HOUR_MS = 3_600_000;
 import { METER_KEEP_DAYS } from "./plan-meter.js";
-import { planExtraView } from "./plan-usage.js";
+import { planBudgetView, planExtraView } from "./plan-usage.js";
 import { deepseekCapStateView, deepseekTestEffective } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { policyOf } from "./queue.js";
@@ -1632,6 +1632,21 @@ export async function accountView(c: Ctx, accountNumber: number) {
   const uncapped = deepseekTest?.uncapped === true;
   const current = planView(billing, gate.config);
   const tier = current && current.status !== "canceled" ? billing.tier : null;
+  // ENG-444: the shared weekly budget as the plan meter enforces it (planBudgetUsed /
+  // capacityBudgetMeter), so /usage displays the service's number instead of re-deriving it from
+  // `limits`. Null when there is no budget bar to show: no active paid plan, a trial or trialing
+  // plan, an uncapped DeepSeek week (ENG-514), the shared budget turned off for this account
+  // (planBudgetOn false, or the per-account stacked caps, ENG-331) or a Fast-only plan.
+  const stackedUntil = gate.config.planStackedUntil[String(accountNumber)];
+  const budget = tier !== null
+    ? planBudgetView({
+        state: bars.state,
+        config: gate.config,
+        trial: trial !== null || current?.trialing === true,
+        uncapped,
+        budgetOn: gate.config.planBudgetOn !== false && !(stackedUntil !== undefined && c.now() < stackedUntil),
+      })
+    : null;
   // Extra tokens (ENG-428): what admin grants and DeepSeek top-up packs still hold, in REAL tokens.
   // The rows are counted room (grant room is stored counted), ordered expires_at, id, so the first
   // qualifying row carries the earliest expiry. Legacy bare-id and dollar rows are not extra tokens.
@@ -1686,6 +1701,10 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // Part B: one bar per plan model and the GPT-6 launch bonus (plan-usage.ts), null without them.
     // ENG-514: DeepSeek's bar drops out while the test has this account uncapped (no cap to draw).
     limits: uncapped && bars.limits ? bars.limits.filter((bar) => bar.model !== DEEPSEEK_MODEL) : bars.limits,
+    // ENG-444: the shared weekly budget in one place (planBudgetView): usedUnits and limitUnits
+    // are whole budget units, usedShare is 0..1 capped at 1, spent is the used units as real
+    // tokens at the plan mix; null when there is no budget to show.
+    budget,
     // ENG-514: the effective DeepSeek cap state while the test applies, else null. A state and
     // its guard, never a sentinel allowance; capped unless the coordinator says uncapped.
     deepseekCapState: deepseekCapStateView(deepseekTest, c.now()),
