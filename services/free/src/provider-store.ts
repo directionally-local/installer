@@ -612,12 +612,24 @@ export interface SpeedMeasure {
   recentFailures?: number;
   /** ENG-939: the recent window shows the provider failing (failures with no successes, or a failure rate over RECENT_FAILURE_RATE with at least RECENT_FAILURE_MIN_ATTEMPTS attempts). */
   failing?: boolean;
+  /** ENG-966: where ttftMs came from ("traffic" or "probes"), or null when no TTFT was measured. */
+  ttftSource?: "traffic" | "probes" | null;
+  /** ENG-966: successful traffic TTFT samples in the recent window. */
+  trafficTtftSamples?: number;
+  /** ENG-966: median TTFT (ms) of successful traffic in the 24h before the recent window, when at least TTFT_BASELINE_MIN_SAMPLES exist. */
+  baselineTtftMs?: number | null;
+  /** ENG-966: successful traffic TTFT samples in the 24h baseline window. */
+  baselineTtftSamples?: number;
 }
 
 /** ENG-904: completed real-traffic requests (completion ≥ 20 tokens) needed in the recent window before traffic measures speed. */
 export const RECENT_TRAFFIC_MIN_REQUESTS = 10;
 /** ENG-904: ok probes needed in the window before probes measure speed. */
 export const RECENT_MIN_PROBES = 3;
+/** ENG-966: successful traffic TTFT samples needed in the recent window before traffic TTFT replaces probe TTFT. */
+export const RECENT_TRAFFIC_MIN_TTFT_SAMPLES = 3;
+/** ENG-966: successful traffic TTFT samples needed in the 24h baseline before the relative TTFT ratio applies. */
+export const TTFT_BASELINE_MIN_SAMPLES = 20;
 /** ENG-939: attempts needed in the recent window before a failure rate flags the provider as failing. */
 export const RECENT_FAILURE_MIN_ATTEMPTS = 10;
 /** ENG-939: failure rate over this share of recent attempts flags the provider as failing. */
@@ -673,13 +685,32 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   const successes = attempts - failures;
   const failing = attempts > 0 && ((failures > 0 && successes === 0) || (attempts >= RECENT_FAILURE_MIN_ATTEMPTS && failures / attempts > RECENT_FAILURE_RATE));
   const health = { recentAttempts: attempts, recentFailures: failures, failing };
+  // ENG-966: TTFT comes from every successful traffic row, not only completed speed rows.
+  const trafficTtfts = traffic.filter((row) => row.upstream_error === 0 && row.ttft_ms !== null).map((row) => row.ttft_ms!);
+  const baselineRows = sql
+    .exec<{ ttft_ms: number }>(
+      `SELECT ttft_ms FROM requests
+       WHERE model = ? AND at >= ? AND at < ? AND upstream = ? AND status != 'abandoned' AND upstream_error = 0 AND ttft_ms IS NOT NULL
+       ORDER BY at DESC LIMIT 2000`,
+      modelId,
+      now - DAY_MS,
+      since,
+      provider,
+    )
+    .toArray();
+  const baselineTtfts = baselineRows.map((row) => row.ttft_ms);
+  const baselineTtftSamples = baselineTtfts.length;
+  const baselineTtftMs = baselineTtftSamples >= TTFT_BASELINE_MIN_SAMPLES ? roundTo(median(baselineTtfts), 0) : null;
   const completed = traffic.filter((row) => row.upstream_error === 0 && row.ttft_ms !== null && row.latency_ms !== null && row.latency_ms > row.ttft_ms && row.completion_tokens >= SPEED_MIN_TOKENS);
   if (completed.length >= RECENT_TRAFFIC_MIN_REQUESTS) {
     const speeds = completed.map((row) => (row.completion_tokens * 1000) / (row.latency_ms! - row.ttft_ms!));
-    const ttfts = completed.map((row) => row.ttft_ms!);
     return {
       tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
-      ttftMs: roundTo(median(ttfts), 0),
+      ttftMs: roundTo(median(trafficTtfts), 0),
+      ttftSource: "traffic",
+      trafficTtftSamples: trafficTtfts.length,
+      baselineTtftMs,
+      baselineTtftSamples,
       sampleCount: completed.length,
       source: "traffic",
       measuredAt: completed[0]!.at,
@@ -689,10 +720,16 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   }
   if (goodProbes.length >= RECENT_MIN_PROBES) {
     const speeds = goodProbes.map((row) => row.tokens_per_second!);
-    const ttfts = goodProbes.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
+    const probeTtfts = goodProbes.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
+    const useTrafficTtft = trafficTtfts.length >= RECENT_TRAFFIC_MIN_TTFT_SAMPLES;
+    const ttftMs = useTrafficTtft ? roundTo(median(trafficTtfts), 0) : roundTo(median(probeTtfts), 0);
     return {
       tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
-      ttftMs: roundTo(median(ttfts), 0),
+      ttftMs,
+      ttftSource: useTrafficTtft ? "traffic" : ttftMs !== null ? "probes" : null,
+      trafficTtftSamples: trafficTtfts.length,
+      baselineTtftMs,
+      baselineTtftSamples,
       sampleCount: goodProbes.length,
       source: "probes",
       measuredAt: goodProbes[0]!.at,
@@ -713,9 +750,14 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   if (goodStale.length < RECENT_MIN_PROBES) return undefined;
   const staleSpeeds = goodStale.map((row) => row.tokens_per_second!);
   const staleTtfts = goodStale.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
+  const staleTtftMs = roundTo(median(staleTtfts), 0);
   return {
     tokensPerSecond: roundTo(median(staleSpeeds), 1) ?? 0,
-    ttftMs: roundTo(median(staleTtfts), 0),
+    ttftMs: staleTtftMs,
+    ttftSource: staleTtftMs !== null ? "probes" : null,
+    trafficTtftSamples: 0,
+    baselineTtftMs: null,
+    baselineTtftSamples: 0,
     sampleCount: goodStale.length,
     source: "probes",
     measuredAt: goodStale[0]!.at,

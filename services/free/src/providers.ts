@@ -248,6 +248,12 @@ export type RegistrySettingsConfig = {
   tierSwitchSpeedMarginPercent: number;
   /** ENG-904: the recent-traffic window (ms) for the tier speed measure (30 to 60 minutes; default 45). */
   tierMeasureWindowMs: number;
+  /** ENG-966: absolute TTFT cap (ms) per tier; 0 = off. */
+  "tierMaxTtftMs.internal": number;
+  "tierMaxTtftMs.paid": number;
+  "tierMaxTtftMs.free": number;
+  /** ENG-966: percent of the 24h baseline TTFT a traffic-measured TTFT may reach before the provider is below floor; 0 = off. */
+  tierTtftBaselineRatioPercent: number;
   /** ENG-904: Ultra Fast measured median target (tok/s); monitoring only in this slice. */
   ultraTargetTps: number;
   /** ENG-904: Ultra Fast measured median floor (tok/s); below it is flagged in admin, routing unchanged. */
@@ -434,6 +440,11 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   // ENG-815 cache-aware routing: the tier first choice only moves when the challenger is 25% faster.
   tierSwitchSpeedMarginPercent: 25,
   tierMeasureWindowMs: 45 * 60_000,
+  // ENG-966: TTFT gates off by default (0 = off); set live via runtime config.
+  "tierMaxTtftMs.internal": 0,
+  "tierMaxTtftMs.paid": 0,
+  "tierMaxTtftMs.free": 0,
+  tierTtftBaselineRatioPercent: 0,
   ultraTargetTps: 1200,
   ultraFloorTps: 800,
   // ENG-815: adaptive selector shadow off: it computes and logs only, never routes.
