@@ -19,7 +19,7 @@ const origin = (openai: string) => openai.replace(/\/v1\/?$/, "");
  * Bare `dl` on a laptop: a router for the person's own coding agent. dl signs in once (dl.new,
  * in the browser: dl-key.ts), finds the coding agents on this computer (agent-catalog.ts), and
  * asks which one to use; picking one sets it up on the dl key and, for a CLI dl knows, starts it.
- * dl remembers the choice: the next `dl` puts "Resume <the last one> (last session)" on top,
+ * dl remembers the choice: the next `dl` puts "Back to <the last one>" on top (a new session),
  * already selected, so Enter opens it again. `dl claude` (and dl opencode, pi, codex, grok, t3, autopilot)
  * opens one directly and becomes the last used.
  *
@@ -122,8 +122,10 @@ export const AUTOPILOT_ROW = "Autopilot";
 export const AUTOPILOT_PITCH = "— recommended · included in your plan";
 export const AUTOPILOT_DOWNLOADS = "(downloads when picked)";
 export const THANKS = "Never heard of it — telling Sina.";
-/** The first row when an agent was used before: "Resume Claude Code (last session)". */
-export const backTo = (name: string) => `Resume ${name} (last session)`;
+/** The first row when an agent was used before: "Back to Claude Code". It opens a new session, as every `dl` does. */
+export const backTo = (name: string) => `Back to ${name}`;
+/** Its note, for the agents `dl -c` can continue. */
+export const NEW_SESSION = "new session · dl -c continues the last one";
 
 /** Autopilot's row: dl's recommendation, first under "Use our coding agent". */
 function autopilotRow(autopilotInstalled: boolean, heading?: string): SelectOption {
@@ -131,7 +133,7 @@ function autopilotRow(autopilotInstalled: boolean, heading?: string): SelectOpti
 }
 
 /**
- * The picker's rows. With an agent used before and still here, "Resume <Agent> (last session)"
+ * The picker's rows. With an agent used before and still here, "Back to <Agent>"
  * first (already selected, so Enter opens it again); then Autopilot under "Use our coding agent"
  * (first, and so selected, when nothing was used before); then the other agents found, under
  * "I also found these on your computer", most recently used first.
@@ -140,8 +142,8 @@ export function pickerOptions(found: readonly DetectedAgent[], history: AgentHis
   const ordered = orderAgents(found, history);
   const last = history.lastUsed === AUTOPILOT_ID ? undefined : ordered.find((agent) => agent.id === history.lastUsed);
   const back: SelectOption[] = history.lastUsed === AUTOPILOT_ID
-    ? [{ value: AUTOPILOT_ID, label: backTo("Autopilot"), ...(autopilotInstalled ? {} : { detail: AUTOPILOT_DOWNLOADS.slice(1, -1) }) }]
-    : last ? [{ value: last.id, label: backTo(last.name), detail: describe(last) }] : [];
+    ? [{ value: AUTOPILOT_ID, label: backTo("Autopilot"), detail: autopilotInstalled ? NEW_SESSION : AUTOPILOT_DOWNLOADS.slice(1, -1) }]
+    : last ? [{ value: last.id, label: backTo(last.name), detail: last.dl && CONTINUE_ARGS[last.dl].length > 0 ? `${describe(last)} · ${NEW_SESSION}` : describe(last) }] : [];
   const autopilot = history.lastUsed === AUTOPILOT_ID ? [] : [autopilotRow(autopilotInstalled, OUR_AGENT)];
   const others: SelectOption[] = ordered.filter((agent) => agent !== last).map((agent, index) => ({
     value: agent.id,
@@ -150,7 +152,7 @@ export function pickerOptions(found: readonly DetectedAgent[], history: AgentHis
     ...(index === 0 ? { heading: ALSO_FOUND } : {}),
   }));
   const rows = [...back, ...autopilot, ...others];
-  // Row 0 is what Enter picks: say so. The resume row is already the last session, so it's just
+  // Row 0 is what Enter picks: say so. The "Back to" row was picked before, so it's just
   // the default; a first-run Autopilot row keeps its pitch and adds that it's the default.
   if (rows[0]?.value === AUTOPILOT_ID) {
     rows[0] = { ...rows[0], accent: history.lastUsed === AUTOPILOT_ID ? "— default" : `${AUTOPILOT_PITCH} · default` };

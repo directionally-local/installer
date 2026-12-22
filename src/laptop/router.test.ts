@@ -11,6 +11,7 @@ import { DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.
 import {
   AGAIN_QUESTION, ALSO_FOUND, AUTOPILOT_PITCH, AUTOPILOT_ROW, autopilotKeyEnv, FIRST_QUESTION, markFirstTokensShown, OUR_AGENT, ANOTHER_AGENT, keyCard, setupText, NOTHING_FOUND, orderAgents, pickerOptions, readAgentHistory, recordAgentUse, routerHome, setupSteps, THANKS,
   type RouterDeps,
+  NEW_SESSION,
 } from "./router.js";
 import { FREE_SPEED_LINE, freeSpeedLine } from "./free-speed.js";
 
@@ -94,15 +95,24 @@ describe("bare dl: the router", () => {
     assert.deepEqual(w.launched, []);
   });
 
-  it("remembers: \"Resume <Agent> (last session)\" stays first and selected, then Autopilot, then the rest; Enter opens it", async () => {
+  it("remembers: \"Back to <Agent>\" stays first and selected, then Autopilot, then the rest; Enter opens it", async () => {
     const w = await world([CLAUDE, OPENCODE, CURSOR], { [FIRST_QUESTION]: "OpenCode", [AGAIN_QUESTION]: "" });
     await routerHome(w.deps);
     await routerHome(w.deps);
     const again = w.prompter.shown[1]!;
     assert.match(again.question, /Which coding agent\?/);
-    assert.deepEqual(again.options.map((o) => [o.heading ?? "", o.label]), [["", "Resume OpenCode (last session)"], [OUR_AGENT, AUTOPILOT_ROW], [ALSO_FOUND, "Claude Code"], ["", "Cursor"]]);
+    assert.deepEqual(again.options.map((o) => [o.heading ?? "", o.label]), [["", "Back to OpenCode"], [OUR_AGENT, AUTOPILOT_ROW], [ALSO_FOUND, "Claude Code"], ["", "Cursor"]]);
     assert.equal(again.initial, 0);
     assert.deepEqual(w.launched, [["opencode", []], ["opencode", []]]);
+  });
+
+  it("the Back to row says it's a new session, and names dl -c only for agents it can continue", () => {
+    const top = (agent: DetectedAgent) => pickerOptions([agent], { lastUsed: agent.id, used: {} }, true)[0]!;
+    assert.equal(top(CLAUDE).label, "Back to Claude Code");
+    assert.equal(top(CLAUDE).detail, `claude · ${NEW_SESSION}`);
+    assert.match(NEW_SESSION, /new session.*dl -c/);
+    assert.equal(top(CURSOR).detail, "app · set up by hand");
+    assert.equal(top({ id: "grok", name: "Grok Build", how: ["grok"], dl: "grok" }).detail, "grok");
   });
 
   it("the last one used isn't here any more: Autopilot is first and selected again", () => {
@@ -110,13 +120,13 @@ describe("bare dl: the router", () => {
     assert.deepEqual(options.map((o) => o.label), [AUTOPILOT_ROW, "Claude Code"]);
   });
 
-  it("orders by most recent use, then catalog order; \"Resume Autopilot (last session)\" when it was last used, not listed twice", async () => {
+  it("orders by most recent use, then catalog order; \"Back to Autopilot\" when it was last used, not listed twice", async () => {
     const history = { lastUsed: "autopilot", used: { cursor: "2026-11-20T00:00:00Z", autopilot: "2026-11-25T00:00:00Z" } };
     assert.deepEqual(orderAgents([CLAUDE, OPENCODE, CURSOR], history).map((a) => a.id), ["cursor", "claude-code", "opencode"]);
     const options = pickerOptions([CLAUDE, CURSOR], history, true);
-    assert.deepEqual(options.map((o) => [o.value, o.label, o.heading ?? ""]), [["autopilot", "Resume Autopilot (last session)", ""], ["cursor", "Cursor", ALSO_FOUND], ["claude-code", "Claude Code", ""]]);
-    assert.equal(options[0]!.detail, undefined, "installed: nothing to download");
-    assert.equal(options[0]!.accent, "— default", "the resume row is what Enter picks");
+    assert.deepEqual(options.map((o) => [o.value, o.label, o.heading ?? ""]), [["autopilot", "Back to Autopilot", ""], ["cursor", "Cursor", ALSO_FOUND], ["claude-code", "Claude Code", ""]]);
+    assert.equal(options[0]!.detail, NEW_SESSION, "installed: nothing to download");
+    assert.equal(options[0]!.accent, "— default", "the Back to row is what Enter picks");
     assert.equal(pickerOptions([CLAUDE], history, false)[0]!.detail, "downloads when picked");
   });
 
@@ -127,9 +137,9 @@ describe("bare dl: the router", () => {
     assert.deepEqual(firstRun.slice(1).map((o) => o.accent), [undefined, undefined], "only the first row");
 
     const resume = pickerOptions([CLAUDE, OPENCODE], { lastUsed: "opencode", used: { opencode: "2026-11-25T00:00:00Z" } }, false);
-    assert.equal(resume[0]!.label, "Resume OpenCode (last session)");
+    assert.equal(resume[0]!.label, "Back to OpenCode");
     const autopilot = resume.find((o) => o.value === "autopilot")!;
-    assert.equal(autopilot.accent, AUTOPILOT_PITCH, "not the default: the resume row is");
+    assert.equal(autopilot.accent, AUTOPILOT_PITCH, "not the default: the Back to row is");
     assert.doesNotMatch(autopilot.accent!, /default/);
   });
 
@@ -319,7 +329,7 @@ describe("bare dl with no agent found", () => {
 });
 
 describe("router tracking: each pick is sent", () => {
-  it("the first run's pick, with the agents found; then \"Resume X (last session)\" as a later pick; never dl -c", async () => {
+  it("the first run's pick, with the agents found; then \"Back to X\" as a later pick; never dl -c", async () => {
     const w = await world([CLAUDE, OPENCODE, CURSOR], { [FIRST_QUESTION]: "Claude Code", [AGAIN_QUESTION]: "" });
     await routerHome(w.deps);
     await routerHome(w.deps);
