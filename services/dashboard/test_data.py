@@ -375,3 +375,131 @@ class FunnelReportTests(unittest.TestCase):
         out = self.call_with({"events": {"key_created": {"count": 6, "accounts": 4}}})
         self.assertTrue(out["ok"])
         self.assertEqual(out["conversion"], {})
+
+    def test_joined_dict_passes_through_as_is(self):
+        joined = {"coverage": {"signUps": 2}, "bySource": [], "totals": {}}
+        out = self.call_with({"events": {}, "joined": joined})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["joined"], joined)
+
+    def test_missing_joined_is_none(self):
+        out = self.call_with({"events": {}})
+        self.assertTrue(out["ok"])
+        self.assertIsNone(out["joined"])
+
+    def test_non_dict_joined_is_none(self):
+        for joined in (None, [], "x", 3):
+            out = self.call_with({"events": {}, "joined": joined})
+            self.assertTrue(out["ok"])
+            self.assertIsNone(out["joined"])
+
+
+class JoinedTableTests(unittest.TestCase):
+    """data.joined_table builds dataframe rows from the joined funnel block."""
+
+    def test_rows_in_order_with_source_campaign_and_labels(self):
+        joined = {
+            "bySource": [
+                {"source": "github", "campaign": "launch", "visits": 10, "installCopied": 4, "installs": 3,
+                 "signUps": 2, "keyCreated": 2, "firstRequest": 1, "firstOk": 1, "checkoutStarted": 1,
+                 "paid": 1, "mrrListUsd": 20.0},
+                {"source": "x", "campaign": "", "visits": 5},
+            ],
+        }
+        rows = data.joined_table(joined)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["Source"], "github")
+        self.assertEqual(rows[0]["Campaign"], "launch")
+        self.assertEqual(rows[0]["Visits"], 10)
+        self.assertEqual(rows[0]["Copied"], 4)
+        self.assertEqual(rows[0]["Installs"], 3)
+        self.assertEqual(rows[0]["Sign-ups"], 2)
+        self.assertEqual(rows[0]["Key made"], 2)
+        self.assertEqual(rows[0]["First request"], 1)
+        self.assertEqual(rows[0]["First ok"], 1)
+        self.assertEqual(rows[0]["Checkout started"], 1)
+        self.assertEqual(rows[0]["Paid"], 1)
+        self.assertEqual(rows[0]["MRR (list)"], 20.0)
+        self.assertEqual(rows[1]["Source"], "x")
+        self.assertEqual(rows[1]["Campaign"], "")
+        self.assertEqual(rows[1]["Visits"], 5)
+        self.assertEqual(rows[1]["Paid"], 0)
+
+    def test_missing_and_non_numeric_cells_become_zero(self):
+        joined = {"bySource": [{"source": "s", "visits": "many", "paid": None, "installs": True}]}
+        row = data.joined_table(joined)[0]
+        self.assertEqual(row["Visits"], 0)
+        self.assertEqual(row["Paid"], 0)
+        self.assertEqual(row["Installs"], 0)
+        self.assertEqual(row["Sign-ups"], 0)
+
+    def test_total_row_appended_from_totals(self):
+        joined = {
+            "bySource": [{"source": "a", "visits": 1}],
+            "totals": {"visits": 1, "paid": 2, "mrrListUsd": 5.5},
+        }
+        rows = data.joined_table(joined)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["Source"], "Total")
+        self.assertEqual(rows[-1]["Campaign"], "")
+        self.assertEqual(rows[-1]["Visits"], 1)
+        self.assertEqual(rows[-1]["Paid"], 2)
+        self.assertEqual(rows[-1]["MRR (list)"], 5.5)
+        self.assertEqual(rows[-1]["Sign-ups"], 0)
+
+    def test_empty_inputs_return_empty_list(self):
+        self.assertEqual(data.joined_table(None), [])
+        self.assertEqual(data.joined_table({}), [])
+        self.assertEqual(data.joined_table({"bySource": []}), [])
+        self.assertEqual(data.joined_table({"bySource": "nope"}), [])
+
+    def test_bool_values_become_zero(self):
+        joined = {"bySource": [{"source": "s", "visits": True, "paid": False}]}
+        row = data.joined_table(joined)[0]
+        self.assertEqual(row["Visits"], 0)
+        self.assertEqual(row["Paid"], 0)
+
+
+class JoinedCoverageTests(unittest.TestCase):
+    """data.joined_coverage turns the joined block coverage into counts and percentages."""
+
+    def test_shares_become_percent_rounded_to_one_decimal(self):
+        joined = {"coverage": {"signUps": 200, "withVisitor": 193, "withInstall": 50, "withSource": 180,
+                               "unknownSource": 20, "visitorShare": 0.965, "installShare": 0.25,
+                               "unknownSourceShare": 0.1}}
+        out = data.joined_coverage(joined)
+        self.assertEqual(out["signUps"], 200)
+        self.assertEqual(out["withVisitor"], 193)
+        self.assertEqual(out["withInstall"], 50)
+        self.assertEqual(out["withSource"], 180)
+        self.assertEqual(out["unknownSource"], 20)
+        self.assertEqual(out["visitorShare"], 96.5)
+        self.assertEqual(out["installShare"], 25.0)
+        self.assertEqual(out["unknownSourceShare"], 10.0)
+
+    def test_missing_shares_derived_from_counts(self):
+        joined = {"coverage": {"signUps": 4, "withVisitor": 3, "withInstall": 1, "unknownSource": 2}}
+        out = data.joined_coverage(joined)
+        self.assertEqual(out["visitorShare"], 75.0)
+        self.assertEqual(out["installShare"], 25.0)
+        self.assertEqual(out["unknownSourceShare"], 50.0)
+
+    def test_zero_sign_ups_gives_none_shares(self):
+        joined = {"coverage": {"signUps": 0, "withVisitor": 0, "withInstall": 0, "unknownSource": 0}}
+        out = data.joined_coverage(joined)
+        self.assertEqual(out["signUps"], 0)
+        self.assertIsNone(out["visitorShare"])
+        self.assertIsNone(out["installShare"])
+        self.assertIsNone(out["unknownSourceShare"])
+
+    def test_none_when_joined_or_coverage_missing(self):
+        self.assertIsNone(data.joined_coverage(None))
+        self.assertIsNone(data.joined_coverage({}))
+        self.assertIsNone(data.joined_coverage({"coverage": None}))
+        self.assertIsNone(data.joined_coverage({"coverage": []}))
+
+    def test_bool_counts_and_shares_are_non_numeric(self):
+        joined = {"coverage": {"signUps": 2, "withVisitor": True, "visitorShare": True}}
+        out = data.joined_coverage(joined)
+        self.assertEqual(out["withVisitor"], 0)
+        self.assertEqual(out["visitorShare"], 0.0)

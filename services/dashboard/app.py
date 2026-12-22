@@ -228,6 +228,38 @@ def dashboard(window, custom):
     if not fr.get("ok"):
         st.caption(f"Funnel events unavailable: {fr.get('error')}")
 
+    st.markdown("#### Joined funnel by source/campaign")
+    joined = fr.get("joined") if fr.get("ok") else None
+    coverage = data.joined_coverage(joined)
+    joined_rows = data.joined_table(joined)
+    if not fr.get("ok"):
+        st.caption("Joined funnel unavailable: funnel events did not load.")
+    elif coverage is None:
+        st.caption("Joined funnel unavailable: the backend returned no joined block yet (needs ENG-988 deployed).")
+    else:
+        if coverage["signUps"] > 0:
+            st.caption(
+                f"Coverage: {coverage['withVisitor']:,} of {coverage['signUps']:,} sign-ups carry a visitor id "
+                f"({coverage['visitorShare']:.1f}%), {coverage['withInstall']:,} an install id "
+                f"({coverage['installShare']:.1f}%), and {coverage['unknownSource']:,} have no source "
+                f"({coverage['unknownSourceShare']:.1f}%)."
+            )
+        else:
+            st.caption("Coverage: no sign-ups in this window.")
+        if joined_rows:
+            joined_config = {
+                label: st.column_config.NumberColumn(format="$%.2f" if label == "MRR (list)" else "%d")
+                for _, label in data.JOINED_COLUMNS
+            }
+            st.dataframe(joined_rows, hide_index=True, width="stretch", column_config=joined_config)
+            st.caption(
+                "Accounts created in the window placed by first touch (stored touch, then signup source/campaign, "
+                "then the visitor first visit tags, then unknown). Visits and copied count distinct visitors; "
+                "install ids are per machine and can exceed one per account."
+            )
+        else:
+            st.caption("No joined funnel rows in this window.")
+
     # --- new accounts -------------------------------------------------------
     st.markdown("#### New accounts")
     funnel_accounts = {a.get("account"): a for a in fr.get("newAccounts") or []}

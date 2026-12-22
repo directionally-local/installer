@@ -18,6 +18,9 @@ __all__ = [
     "conversion",
     "funnel_steps",
     "funnel",
+    "JOINED_COLUMNS",
+    "joined_table",
+    "joined_coverage",
     "web",
     "ga",
     "people",
@@ -32,6 +35,19 @@ __all__ = [
 UTC = _dt.timezone.utc
 SGT = _dt.timezone(_dt.timedelta(hours=8), "Asia/Singapore")
 LAUNCH = _dt.datetime(2026, 12, 1, 17, 0, tzinfo=UTC)
+
+JOINED_COLUMNS = (
+    ("visits", "Visits"),
+    ("installCopied", "Copied"),
+    ("installs", "Installs"),
+    ("signUps", "Sign-ups"),
+    ("keyCreated", "Key made"),
+    ("firstRequest", "First request"),
+    ("firstOk", "First ok"),
+    ("checkoutStarted", "Checkout started"),
+    ("paid", "Paid"),
+    ("mrrListUsd", "MRR (list)"),
+)
 
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=UTC)
 _ADMIN_TOOLS = "/root/work/tools"
@@ -196,7 +212,7 @@ def funnel_steps(web, new_accounts, report, stripe_paid=None, log_limited=False)
 
 def funnel(since_ms, until_ms):
     """GET /admin/funnel: counts per event, the backend's account-based conversion map and the accounts created in the window."""
-    empty = {"events": {}, "conversion": {}, "newAccounts": []}
+    empty = {"events": {}, "conversion": {}, "newAccounts": [], "joined": None}
     try:
         import adm
 
@@ -210,9 +226,80 @@ def funnel(since_ms, until_ms):
             "events": payload["events"],
             "conversion": payload.get("conversion") if isinstance(payload.get("conversion"), dict) else {},
             "newAccounts": payload.get("newAccounts") or [],
+            "joined": payload.get("joined") if isinstance(payload.get("joined"), dict) else None,
         }
     except Exception as exc:  # noqa: BLE001 - one source must not take the page down
         return {"ok": False, "error": _error(exc), **empty}
+
+
+def _joined_number(value):
+    """A numeric joined-funnel value, or 0 for None, bools and non-numbers."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return 0
+
+
+def joined_table(joined):
+    """Rows for st.dataframe from the joined funnel block, in backend order plus a Total row."""
+    if not isinstance(joined, dict):
+        return []
+    by_source = joined.get("bySource")
+    if not isinstance(by_source, list) or not by_source:
+        return []
+    rows = []
+    for item in by_source:
+        if not isinstance(item, dict):
+            continue
+        row = {"Source": str(item.get("source") or "unknown"), "Campaign": str(item.get("campaign") or "")}
+        for key, label in JOINED_COLUMNS:
+            row[label] = _joined_number(item.get(key))
+        rows.append(row)
+    totals = joined.get("totals")
+    if isinstance(totals, dict):
+        row = {"Source": "Total", "Campaign": ""}
+        for key, label in JOINED_COLUMNS:
+            row[label] = _joined_number(totals.get(key))
+        rows.append(row)
+    return rows
+
+
+def joined_coverage(joined):
+    """Coverage counts and percentages (0-100, one decimal) from the joined funnel block."""
+    if not isinstance(joined, dict):
+        return None
+    coverage = joined.get("coverage")
+    if not isinstance(coverage, dict):
+        return None
+
+    def count(key):
+        value = coverage.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        return 0
+
+    sign_ups = count("signUps")
+    with_visitor = count("withVisitor")
+    with_install = count("withInstall")
+    unknown_source = count("unknownSource")
+
+    def share(field, numerator):
+        value = coverage.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return round(value * 100.0, 1)
+        if sign_ups == 0:
+            return None
+        return round(numerator / sign_ups * 100.0, 1)
+
+    return {
+        "signUps": sign_ups,
+        "withVisitor": with_visitor,
+        "withInstall": with_install,
+        "withSource": count("withSource"),
+        "unknownSource": unknown_source,
+        "visitorShare": share("visitorShare", with_visitor),
+        "installShare": share("installShare", with_install),
+        "unknownSourceShare": share("unknownSourceShare", unknown_source),
+    }
 
 
 def web(since, until):
