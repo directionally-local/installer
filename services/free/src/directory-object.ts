@@ -4947,14 +4947,19 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * ENG-815 cache-aware routing: record the provider that served a conversation. A new
-   * conversation takes the serving provider; the same provider keeps the row fresh; a different
-   * provider replaces it only when `allowMove` is true (an error or below-floor move), never on
-   * a failover (so the next request returns home). Each move is logged with its reason.
+   * conversation takes the serving provider only on a normal serve (`allowMove` true), never on
+   * a failover or cooldown substitution (so the next request routes to the tier first choice
+   * again); the same provider keeps the row fresh; a different provider replaces it only when
+   * `allowMove` is true (an error or below-floor move), never on a failover (so the next request
+   * returns home). Each move is logged with its reason.
    */
   #recordConversationServe(conv: ConversationServe, at: number): void {
     const sql = this.ctx.storage.sql;
     const previous = sql.exec<{ provider: string }>("SELECT provider FROM conversation_provider WHERE conversation_key = ?", conv.key).toArray()[0];
     if (!previous) {
+      // ENG-965: a new conversation served by a failover or cooldown substitution has no home
+      // yet; do not pin the substitute, so the next request routes to the tier first choice.
+      if (!conv.allowMove) return;
       sql.exec(
         `INSERT INTO conversation_provider (conversation_key, model, tier, provider, updated_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (conversation_key) DO UPDATE SET model = excluded.model, tier = excluded.tier, provider = excluded.provider, updated_at = excluded.updated_at`,
