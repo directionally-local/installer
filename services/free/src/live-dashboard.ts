@@ -9,6 +9,8 @@
  *   - The funnel log (Directory): installs, sign-ups, first requests, paid.
  *   - The referral tables (Directory): sign-ups and paid by referral code.
  *   - Attribution (Directory, campaign-readout.ts): sign-ups and paid subscriptions by first touch.
+ *   - How they found us (Directory, found-us.ts): the referring site and the "How did you hear about
+ *     dl?" answer of the sign-ups that carried no campaign tag.
  *   - directionallylocal.com's /api/funnel and /api/ai-referrals: site page views by source and
  *     AI-assistant referrals.
  *
@@ -39,6 +41,7 @@ import {
   renderBurnTile,
   renderCacheTile,
   renderCohortsTile,
+  renderFoundUsTile,
   renderFunnelTile,
   renderGrowthTile,
   renderLiveDenied,
@@ -625,6 +628,9 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
     const attribution = runTile(clock, () =>
       dir(c).campaignReadout({ from: range.fromMs, to: range.toExclusiveMs, adminIds: [...c.config.adminGithubIds], ...exclusions }),
     );
+    const foundUs = runTile(clock, () =>
+      dir(c).foundUs({ from: range.fromMs, to: range.toExclusiveMs, adminIds: [...c.config.adminGithubIds], ...exclusions }),
+    );
     const site = runTile(clock, (signal) => siteFunnel({ base: siteBase, token: c.env.SITE_STATS_TOKEN, days: liveSiteDays(range), fetch: c.fetch, signal }));
     const ai = runTile(clock, (signal) => aiReferrals({ base: siteBase, token: c.env.SITE_STATS_TOKEN, days: liveSiteDays(range), fetch: c.fetch, signal }));
     tiles = [
@@ -632,6 +638,7 @@ export async function liveDashboard(c: Ctx, dir: (c: Ctx) => DirectoryObject): P
       { key: "funnel", html: Promise.all([visits, stats]).then(([v, s]) => renderFunnelTile(v, s, { range })) },
       { key: "referrals", html: referrals.then((result) => renderReferralsTile(result, { range })) },
       { key: "attribution", html: attribution.then((result) => renderAttributionTile(result, { range })) },
+      { key: "foundUs", html: foundUs.then((result) => renderFoundUsTile(result, { range })) },
       { key: "siteFunnel", html: site.then((result) => renderSiteFunnelTile(result)) },
       { key: "aiReferrals", html: ai.then((result) => renderAiReferralsTile(result)) },
     ];

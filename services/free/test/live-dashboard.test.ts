@@ -671,6 +671,10 @@ describe("live dashboard: GET /live through the Worker", () => {
     // 602 and 604 carry no campaign tag: two unknown sign-ups; the excluded login (777) is left out.
     assert.match(body, /\(no campaign tag\)<\/span><\/td><td>–<\/td><td>2<\/td><td>0<\/td>/);
 
+    // How they found us tile: the same two untagged sign-ups, neither with a clue.
+    assert.match(body, /id="tile-foundUs"/);
+    assert.match(body, /0 of 2 sign-ups with no tag/);
+
     // Site funnel and AI referrals tiles.
     assert.match(body, /<b class="big">15<\/b>/);
     assert.match(body, /<td class="l">google\.com<\/td><td>6<\/td>/);
