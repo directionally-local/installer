@@ -80,8 +80,9 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number } = {}) {
   const calls: Recorded[] = [];
+  const transientSeen = new Set<string>();
   const issuedKey = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const webSessionToken = "web-session-token-789";
   const isAdmin = (h: Record<string, string>) => h.authorization === "Bearer admin-jwt-123" || h.authorization === "Bearer direct-admin-456";
@@ -107,7 +108,14 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     if (url.pathname === "/v1/chat/completions") {
       const model = body?.model;
       if (model === overrides.failModel) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
-      if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
+      if (model === overrides.transientPlanModel && body?.max_tokens === 1) {
+        const key = `openai:${model}`;
+        if (!transientSeen.has(key)) {
+          transientSeen.add(key);
+          return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
+        }
+      }
+      if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ error: { code: "upstream_unavailable", message: "model down" } }, overrides.failPlanStatus ?? 503);
       if (model === overrides.fallbackPlanModel && body?.max_tokens === 1) return json({ choices: [{ message: { content: "" } }] }, 200, { "x-dl-fallback": DEEPSEEK });
       return json({ choices: [{ message: { content: "ok" } }] }, 200, model === overrides.fallbackModel ? { "x-dl-fallback": DEEPSEEK } : {});
     }
@@ -120,7 +128,14 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
       }
       const model = body?.model;
       if (model === overrides.failModel) return json({ type: "error", error: { type: "api_error", message: "model down" } }, 503);
-      if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ type: "error", error: { type: "api_error", message: "model down" } }, 503);
+      if (model === overrides.transientPlanModel && body?.max_tokens === 1) {
+        const key = `anthropic:${model}`;
+        if (!transientSeen.has(key)) {
+          transientSeen.add(key);
+          return json({ type: "error", error: { type: "upstream_unavailable", message: "model down" } }, 503);
+        }
+      }
+      if (model === overrides.failPlanModel && body?.max_tokens === 1) return json({ type: "error", error: { type: "api_error", message: "model down" } }, overrides.failPlanStatus ?? 503);
       if (model === overrides.fallbackPlanModel && body?.max_tokens === 1) {
         return json({ type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }, 200, { "x-dl-fallback": DEEPSEEK });
       }
@@ -912,6 +927,64 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
     const serialized = JSON.stringify(result);
     for (const secret of [WEB_TOKEN, "123456", ISSUED_KEY, LOGIN_ID, "SMOK-1234", ISSUED_KEY_ID]) {
       assert.equal(serialized.includes(secret), false, secret);
+    }
+  });
+});
+
+describe("runSmoke: plan-model probe retries (ENG-878)", () => {
+  const planCalls = (calls: Recorded[], route: "openai" | "anthropic", model: string) =>
+    calls.filter((c) => c.url === (route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages") && c.body?.model === model && c.body?.max_tokens === 1);
+
+  for (const route of ["openai", "anthropic"] as const) {
+    it(`retries a transient 503 once on the ${route} route and reports retried 1x`, async () => {
+      const site = fakeSite({ transientPlanModel: DEEPSEEK });
+      const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${DEEPSEEK}`)!;
+      assert.equal(check.ok, true, check.detail);
+      assert.equal(check.status, 200);
+      assert.equal(check.retried, 1);
+      assert.match(check.detail, /retried 1x$/);
+      assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 2);
+    });
+  }
+
+  it("fails after 3 attempts on a persistent 503 and reports retried 2x", async () => {
+    const site = fakeSite({ failPlanModel: DEEPSEEK });
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    for (const route of ["openai", "anthropic"] as const) {
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${DEEPSEEK}`)!;
+      assert.equal(check.ok, false);
+      assert.equal(check.status, 503);
+      assert.equal(check.retried, 2);
+      assert.match(check.detail, /503/);
+      assert.match(check.detail, /retried 2x$/);
+      assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 3);
+    }
+  });
+
+  it("does not retry a 4xx response", async () => {
+    const site = fakeSite({ failPlanModel: DEEPSEEK, failPlanStatus: 400 });
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    for (const route of ["openai", "anthropic"] as const) {
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${DEEPSEEK}`)!;
+      assert.equal(check.ok, false);
+      assert.equal(check.status, 400);
+      assert.equal(check.retried, undefined);
+      assert.equal(check.detail.includes("retried"), false);
+      assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 1);
+    }
+  });
+
+  it("does not retry a 200 with x-dl-fallback", async () => {
+    const site = fakeSite({ fallbackPlanModel: DEEPSEEK });
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    for (const route of ["openai", "anthropic"] as const) {
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${DEEPSEEK}`)!;
+      assert.equal(check.ok, false);
+      assert.equal(check.status, 200);
+      assert.equal(check.retried, undefined);
+      assert.match(check.detail, /x-dl-fallback/);
+      assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 1);
     }
   });
 });

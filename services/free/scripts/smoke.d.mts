@@ -46,6 +46,6 @@ export function runSmoke(
   options?: { fetchImpl?: typeof fetch; now?: number; clock?: () => number; sleep?: (ms: number) => Promise<void> },
 ): Promise<{
   ok: boolean;
-  checks: Array<{ name: string; ok: boolean; detail: string; model?: string; route?: string; status?: number; latency_ms?: number }>;
+  checks: Array<{ name: string; ok: boolean; detail: string; model?: string; route?: string; status?: number; latency_ms?: number; retried?: number }>;
   skipped: Array<{ name: string; detail: string }>;
 }>;
