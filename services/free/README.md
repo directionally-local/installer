@@ -1247,7 +1247,10 @@ the request and never awaited by it:
   `moderation` "enforce", for someone not an admin and not in `moderationAllowlist`, blocks the
   person and revokes their sign-ins and server keys (the admin block and revoke-tokens code path;
   the config log shows `moderation` as who did it). A blocked person gets the usual `blocked`
-  refusal, which says how to get in touch. "shadow" decides and emails but never blocks.
+  refusal, which says how to get in touch. A person with an active paid plan is never auto-blocked:
+  the action stored is `paid_review`, no block and no token revocation, and the owner alert says
+  paid account, review and contact the customer manually (Sina 22 Dec, after a paying account was
+  auto-blocked). "shadow" decides and emails but never blocks.
 - **The email:** an auto-block is always emailed (`auto-blocked @login (0.92)`), with how to
   unblock (Tools, Block or unblock, or `POST /admin/people/<id>/unblock`). Any other block or
   watch verdict is emailed at most once per person per UTC day (`review @login: watch (0.60)`),
@@ -1266,7 +1269,7 @@ the request and never awaited by it:
 - **Admin:** `GET /admin/moderation?days=7&verdict=block` lists decisions newest first
   (`login`, `githubId`, `verdict`, `confidence`, `reason`, `action`, `category`,
   `sessionId`, `labelId`, `model`, `error`, `at`); `verdict` is optional, `limit` 1–1000 (default 200).
-  `action` is `blocked`, `shadow`, `allowlisted`, `admin`, `already_blocked` or `none`.
+  `action` is `blocked`, `shadow`, `allowlisted`, `admin`, `already_blocked`, `paid_review` or `none`.
 
 **Security work kept off GPT-6** (`src/security-route.ts`). OpenAI counts security requests on
 GPT-6 against our organisation, so security work, defensive or offensive, is served by DeepSeek

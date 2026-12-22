@@ -8634,6 +8634,7 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
       isAdmin: c.config.adminGithubIds.has(input.githubId),
       allowlisted: allowlisted(config.moderationAllowlist, input.githubId, facts.login),
       alreadyBlocked: facts.status === "blocked",
+      paid: (await account(c, input.githubId).paidPlan(now)) !== null,
     });
     if (action === "blocked") {
       // The admin block's own path; the config log shows "moderation" as who did it.

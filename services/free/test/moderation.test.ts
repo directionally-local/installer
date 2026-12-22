@@ -11,6 +11,7 @@ import { adminCookie } from "./admin-web.js";
 import { readFreeConfig } from "../src/config.js";
 import { DEEPSEEK_MODEL, modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { isRegistryProvider, upstreamBlock } from "../src/providers.js";
+import { PAID_VARS } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -106,6 +107,47 @@ describe("moderation decides and acts", () => {
     assert.notEqual((await chat(service, token, "hello", "s-3")).status, 200);
   });
 
+  it("never auto-blocks a paying account: stores paid_review, keeps tokens, and emails the owner to review by hand", async () => {
+    const { service, token } = await setup({ ...PAID_VARS, PAID_PLANS: "true" }, () => answer(VERDICT("block", 0.92)));
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier: "plus" });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    const response = await chat(service, token, KEYLOGGER, "s-1");
+    assert.equal(response.status, 200, "the person's own request still succeeds");
+    await service.settle();
+    assert.equal(await status(service, 100), "active", "a paying account is never auto-blocked");
+    const [row] = decisions(service);
+    assert.equal(row!.action, "paid_review");
+    assert.equal(row!.verdict, "block");
+    assert.equal(row!.confidence, 0.92);
+    // No block and no token revocation: the existing token still works.
+    assert.equal((await chat(service, token, "hello", "s-2")).status, 200);
+    const log = db(service).prepare("SELECT key FROM config_log WHERE key LIKE 'person_status:%'").all();
+    assert.deepEqual(log, [], "no person_status config_log row for a paid account");
+    const subject = subjects(service).find((line) => line.includes("@alice") && line.includes("block"))!;
+    assert.match(subject, /paying|paid/i);
+    assert.match(subject, /NOT blocked|not blocked/i);
+    assert.match(subject, /contact|manually|by hand/i);
+    const mail = service.calls.emails.find((email) => email.raw.includes(subject))!;
+    const text = emailText(mail.raw);
+    assert.match(text, /paying account/i);
+    assert.match(text, /Not blocked/i);
+    assert.match(text, /contact the customer manually/i);
+    assert.match(text, /Verdict: block \(confidence 0\.92/);
+    assert.match(text, /Reason: /);
+    const listed = (await (await service.request("GET", "/v1/admin/moderation", { headers: { cookie: await adminCookie(service) } })).json()) as { decisions: Array<{ action: string }> };
+    assert.equal(listed.decisions[0]!.action, "paid_review");
+  });
+
+  it("stores paid_review for a paying account even in shadow mode", async () => {
+    const { service, token } = await setup({ ...PAID_VARS, PAID_PLANS: "true", MODERATION: "shadow" }, () => answer(VERDICT("block", 0.99)));
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier: "plus" });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(await status(service, 100), "active");
+    assert.equal(decisions(service)[0]!.action, "paid_review");
+  });
+
   it("doesn't block below moderationBlockConfidence", async () => {
     const { service, token } = await setup({}, () => answer(VERDICT("block", 0.7)));
     await chat(service, token, KEYLOGGER, "s-1");
@@ -149,6 +191,10 @@ describe("moderation decides and acts", () => {
     const block = { verdict: "block" as const, confidence: 0.99, reason: "x" };
     assert.equal(moderationAction({ answer: block, mode: "enforce", threshold: 0.85, isAdmin: true, allowlisted: false, alreadyBlocked: false }), "admin");
     assert.equal(moderationAction({ answer: block, mode: "enforce", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: false }), "blocked");
+    assert.equal(moderationAction({ answer: block, mode: "enforce", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: false, paid: false }), "blocked");
+    assert.equal(moderationAction({ answer: block, mode: "enforce", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: false, paid: true }), "paid_review");
+    assert.equal(moderationAction({ answer: block, mode: "shadow", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: false, paid: true }), "paid_review");
+    assert.equal(moderationAction({ answer: { ...block, verdict: "watch" }, mode: "enforce", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: false, paid: true }), "none");
     assert.equal(moderationAction({ answer: block, mode: "enforce", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: true }), "already_blocked");
     assert.equal(moderationAction({ answer: { ...block, verdict: "watch" }, mode: "enforce", threshold: 0.85, isAdmin: false, allowlisted: false, alreadyBlocked: false }), "none");
     assert.ok(allowlisted(["octocat", "42"], 42, "x"));
@@ -634,6 +680,29 @@ describe("moderation settings and parsing", () => {
     assert.match(moderation.text, /account id acct_/);
     assert.doesNotMatch(moderation.text, /GitHub id/);
     assert.match(flaggedUseAlert({ login: "alice", githubId: 100, use: "x", category: "malware", blockUrl: "u" }).text, /GitHub id 100/);
+  });
+
+  it("alerts the owner that a paying account was not blocked and needs a manual review", () => {
+    const alert = moderationAlert({
+      login: "alice",
+      githubId: 100,
+      verdict: "block",
+      confidence: 0.92,
+      reason: "Repeated requests to build credential-stealing malware",
+      action: "paid_review",
+      mode: "enforce",
+      label: { use: "x", category: "malware", model: "keyword" },
+      blockUrl: "u",
+    });
+    assert.ok(alert);
+    assert.match(alert.subject, /paying account/i);
+    assert.match(alert.subject, /NOT blocked/i);
+    assert.match(alert.subject, /contact/i);
+    assert.match(alert.text, /paying account/i);
+    assert.match(alert.text, /Not blocked/i);
+    assert.match(alert.text, /contact the customer manually/i);
+    assert.match(alert.text, /Verdict: block \(confidence 0\.92/);
+    assert.match(alert.text, /Reason: Repeated requests/);
   });
 
   it("sends nothing for an already_blocked action", () => {

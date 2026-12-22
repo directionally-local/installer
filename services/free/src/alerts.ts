@@ -226,6 +226,7 @@ export function moderationAlert(input: {
     shadow: "Not blocked: moderation is in shadow mode (decides, never blocks).",
     allowlisted: "Not blocked: this person is on the moderation allowlist.",
     admin: "Not blocked: this person is an admin.",
+    paid_review: "Not blocked: this is a paying account. Review it and contact the customer manually instead of blocking.",
     none:
       input.verdict === "block"
         ? `Not blocked. The reviewer recommends blocking, but its confidence (${confidence}) is below the auto-block line (moderationBlockConfidence). Your call.`
@@ -236,9 +237,11 @@ export function moderationAlert(input: {
   const needsCall = !blocked && input.verdict === "block" && input.action === "none";
   const subject = blocked
     ? `dl free tier: BLOCKED @${input.login} automatically (${confidence})`
-    : needsCall
-      ? `dl free tier: your call on @${input.login}: reviewer says block (${confidence}), not blocked`
-      : `dl free tier: @${input.login} not blocked, reviewer says ${input.verdict} (${confidence})`;
+    : input.action === "paid_review"
+      ? `dl free tier: @${input.login} is a paying account, NOT blocked, reviewer says block (${confidence}) - review and contact by hand`
+      : needsCall
+        ? `dl free tier: your call on @${input.login}: reviewer says block (${confidence}), not blocked`
+        : `dl free tier: @${input.login} not blocked, reviewer says ${input.verdict} (${confidence})`;
   const lines = [
     blocked
       ? `Blocked. @${input.login} (${accountOrGithubId(input.githubId)}) was blocked by automated moderation; their sign-ins and server keys are revoked.`
