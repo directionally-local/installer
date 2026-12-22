@@ -55,6 +55,7 @@ import { cleanReason, dayIso, MODERATION_HISTORY_DAYS, MODERATION_REASON_CHARS, 
 import type { BroadcastClaim, UserEmailClaim } from "./user-email-send.js";
 import { FREE_TIER_KINDS, WELCOME_KINDS, type UserEmailKind } from "./user-emails.js";
 import { runwayAlert, runwayFindings } from "./runway.js";
+import { BURN_BASELINE_DAYS, BURN_HOUR_MS, type BurnReading, type BurnWindow } from "./burn-alert.js";
 import type { BroadcastAudience } from "./broadcast.js";
 import {
   TRY_KEY_SCHEMA,
@@ -447,6 +448,8 @@ export interface RequestRecord {
   failover?: boolean;
   /** Sent with a server key (dlk_, dl's server mode) rather than a sign-in's access token. */
   viaKey?: boolean;
+  /** ENG-986: the id of the API key that made the request (never the secret); unset for sign-in tokens. */
+  keyId?: string | null;
   /**
    * The coding agent other than Autopilot that sent it, through dl (`dl claude`: "claude-code");
    * unset for Autopilot. Counts only: the admin view's breakdown and the allowance share.
@@ -1813,6 +1816,9 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "attempt_end_ms", "INTEGER"],
   // ENG-914 caller speed tier at request time ("internal" | "paid" | "free"); NULL for older rows.
   ["requests", "speed_tier", "TEXT"],
+  // ENG-986: the API key that made the request (server_keys.id, never the secret), for the
+  // burn-rate alert to name the key. NULL for sign-in tokens and rows from before.
+  ["requests", "key_id", "TEXT"],
   // Whether the request succeeded, for the upstream p99 over successes only (ENG-351). Rows from
   // before this column existed default to 0 and are left out of that p99.
   ["upstream_timings", "ok", "INTEGER NOT NULL DEFAULT 0"],
@@ -6556,6 +6562,114 @@ export class DirectoryObject extends DurableObject {
     return priceDriftRows(this.ctx.storage.sql, since, until);
   }
 
+  /**
+   * ENG-986: every non-admin account whose rolling last hour has at least `minHourTokens` real
+   * tokens, with its last two hours (tokens, provider cost, requests), its 7-day hourly real
+   * tokens before them (UTC-hour buckets with usage, oldest first) and the API key that did most
+   * of the hour. Counts only; `is_admin = 1` rows (admins and internal accounts) are left out.
+   * Real tokens are prompt_tokens + completion_tokens.
+   */
+  async burnAccounts(input: { now: number; minHourTokens: number }): Promise<BurnReading[]> {
+    const sql = this.ctx.storage.sql;
+    const now = input.now;
+    const hourAgo = now - BURN_HOUR_MS;
+    const twoHoursAgo = now - 2 * BURN_HOUR_MS;
+    const baselineStart = twoHoursAgo - BURN_BASELINE_DAYS * 86_400_000;
+    const cost = "SUM(CASE WHEN upstream = 'openrouter' THEN cost_usd ELSE credit_usd END)";
+    const hot = sql
+      .exec<{ github_id: number; real: number | null; counted: number | null; usd: number | null; requests: number }>(
+        `SELECT github_id, SUM(prompt_tokens + completion_tokens) AS real, SUM(charged_tokens) AS counted, ${cost} AS usd, COUNT(*) AS requests
+           FROM requests WHERE at >= ? AND at < ? AND is_admin = 0
+          GROUP BY github_id HAVING SUM(prompt_tokens + completion_tokens) >= ?`,
+        hourAgo,
+        now,
+        input.minHourTokens,
+      )
+      .toArray();
+    if (hot.length === 0) return [];
+    const out: BurnReading[] = [];
+    for (const row of hot) {
+      const window = (since: number, until: number) => {
+        const w = sql
+          .exec<{ real: number | null; counted: number | null; usd: number | null; requests: number }>(
+            `SELECT SUM(prompt_tokens + completion_tokens) AS real, SUM(charged_tokens) AS counted, ${cost} AS usd, COUNT(*) AS requests
+               FROM requests WHERE github_id = ? AND at >= ? AND at < ? AND is_admin = 0`,
+            row.github_id,
+            since,
+            until,
+          )
+          .toArray()[0];
+        return { realTokens: w?.real ?? 0, countedTokens: w?.counted ?? 0, costUsd: w?.usd ?? 0, requests: w?.requests ?? 0 } satisfies BurnWindow;
+      };
+      const person = sql.exec<{ login: string }>("SELECT login FROM people WHERE github_id = ?", row.github_id).toArray()[0];
+      const login = person?.login ?? `account ${row.github_id}`;
+      const baselineHours = sql
+        .exec<{ hour: number; real: number }>(
+          `SELECT (at / ${BURN_HOUR_MS}) * ${BURN_HOUR_MS} AS hour, SUM(prompt_tokens + completion_tokens) AS real
+             FROM requests WHERE github_id = ? AND at >= ? AND at < ? AND is_admin = 0
+            GROUP BY hour ORDER BY hour`,
+          row.github_id,
+          baselineStart,
+          twoHoursAgo,
+        )
+        .toArray()
+        .map((bucket) => bucket.real ?? 0);
+      const top = sql
+        .exec<{ key_id: string; real: number | null }>(
+          `SELECT key_id, SUM(prompt_tokens + completion_tokens) AS real FROM requests
+            WHERE github_id = ? AND at >= ? AND at < ? AND is_admin = 0 AND key_id IS NOT NULL
+            GROUP BY key_id ORDER BY SUM(prompt_tokens + completion_tokens) DESC LIMIT 1`,
+          row.github_id,
+          hourAgo,
+          now,
+        )
+        .toArray()[0];
+      out.push({
+        githubId: row.github_id,
+        login,
+        hour: window(hourAgo, now),
+        prior: window(twoHoursAgo, hourAgo),
+        baselineHours,
+        ...(top?.key_id ? { topKey: { id: top.key_id, tokens: top.real ?? 0 } } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * ENG-986: the accounts already alerted today (UTC), by GitHub id, from their alarms_sent mark
+   * `burn:<githubId>:<day>`; the burn-rate pass skips them.
+   */
+  async burnAlertedToday(now: number): Promise<number[]> {
+    const day = isoDay(now);
+    return this.ctx.storage.sql
+      .exec<{ key: string }>("SELECT key FROM alerts_sent WHERE key LIKE ?", `burn:%:${day}`)
+      .toArray()
+      .map((row) => Number(row.key.split(":")[1]))
+      .filter((id) => Number.isSafeInteger(id) && id > 0);
+  }
+
+  /**
+   * ENG-986: marks these accounts as burn-alerted for the UTC day of `now`, returning the ones
+   * this call claimed (already-marked accounts are not claimed again). Marks older than a week
+   * are dropped here, in the same transaction.
+   */
+  async claimBurnAlerts(now: number, githubIds: readonly number[]): Promise<number[]> {
+    if (githubIds.length === 0) return [];
+    const day = isoDay(now);
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      sql.exec("DELETE FROM alerts_sent WHERE key LIKE 'burn:%' AND at < ?", now - 7 * DAY_MS);
+      const claimed: number[] = [];
+      for (const githubId of githubIds) {
+        const inserted = sql.exec("INSERT INTO alerts_sent (key, at) VALUES (?, ?) ON CONFLICT(key) DO NOTHING RETURNING key", `burn:${githubId}:${day}`, now).toArray().length > 0;
+        if (inserted) claimed.push(githubId);
+      }
+      return claimed;
+    });
+  }
+
+
   async personProviderWeek(githubId: number, now: number): Promise<Partial<Record<string, number>>> {
     return personProviderWeek(this.ctx.storage.sql, githubId, now);
   }
@@ -7172,8 +7286,8 @@ export class DirectoryObject extends DurableObject {
       const requestId = this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
-                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
         record.githubId,
         record.isAdmin ? 1 : 0,
@@ -7211,6 +7325,7 @@ export class DirectoryObject extends DurableObject {
         record.attemptEndMs ?? null,
         record.speedTier ?? null,
         record.cacheSignal ?? null,
+        record.keyId ?? null,
       ).one().id;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
