@@ -175,4 +175,27 @@ describe("the automatic top-up: once per account, ever", () => {
     assert.equal(((await refused.json()) as any).error.code, "free_plan_limit");
     assert.equal((await personView(service, adminToken, account)).tokenGrants.length, 0);
   });
+
+  it("ENG-913: with the switch explicitly off (the live setting since 22 Dec), a Free account at its cap gets the plain weekly refusal: no grant, no top-up notice, no topup_granted funnel row", async () => {
+    const service = await world(SMALL);
+    const adminToken = await admin(service);
+    const { key, account } = await pastTheWeek(service, { id: 8805, login: "switchoff", email: "switchoff@example.com" });
+    await setConfig(service, { autoTopupOn: false });
+
+    const refused = await chat(service, key);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    const body = (await refused.json()) as any;
+    assert.equal(body.error.code, "free_plan_limit");
+    // The refusal names the reset, not a top-up, and describes Free as paused until the reset.
+    assert.match(body.error.message, /Your Free week is used up/);
+    assert.match(body.error.message, /Your week resets Mon 00:00 UTC/);
+    assert.doesNotMatch(body.error.message, /on us|tokens on us|\+50M/i);
+    assert.equal(typeof body.error.upgrade, "object");
+    // Nothing was granted and no auto top-up event was recorded.
+    const view = await personView(service, adminToken, account);
+    assert.equal(view.tokenGrants.length, 0);
+    assert.equal(view.allowance.topups.tokensLeft, 0);
+    const funnel = (await (await service.request("GET", "/admin/funnel?since=0", { headers: { cookie: await adminCookie(service) } })).json()) as any;
+    assert.deepEqual(funnel.events.topup_granted, { count: 0, accounts: 0 }, "no topup_granted row");
+  });
 });
