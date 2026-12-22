@@ -1,7 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
-import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
+import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
 import { customerSupplierCost as readCustomerSupplierCost } from "./customer-supplier-cost.js";
@@ -1928,6 +1928,11 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "first_ok_at", "INTEGER"],
   // ENG-889: the install script's random id on funnel rows (install_finished, cli_started).
   ["funnel_events", "install", "TEXT"],
+  // ENG-988: the first-party visitor id (dl_vid) on people and funnel rows, and on try keys, so
+  // visit → sign-up → install → key → first request → checkout → paid join by one id.
+  ["people", "visitor_id", "TEXT"],
+  ["funnel_events", "visitor", "TEXT"],
+  ["try_keys", "visitor_id", "TEXT"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -2077,6 +2082,9 @@ export class DirectoryObject extends DurableObject {
       }
       // ENG-889: the column was just added to older databases above, so its index is made here.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_install ON funnel_events (install)");
+      // ENG-988: the visitor id's indexes on old and new databases alike.
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
       this.#migrateModelId();
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
@@ -2593,6 +2601,8 @@ export class DirectoryObject extends DurableObject {
     signupCampaign?: Campaign | undefined;
     /** ENG-607: the sign-in's touch, kept on a new account (first and last touch). */
     touch?: Touch | undefined;
+    /** ENG-988: the first-party visitor id (dl_vid) a web sign-in came with, kept on the account. */
+    visitorId?: string | undefined;
     /** A keyed hash of the network the sign-in came from (referral anti-abuse). */
     networkHash?: string | undefined;
     /** The effective settings; without them nobody is queued. */
@@ -2634,8 +2644,10 @@ export class DirectoryObject extends DurableObject {
       const reason = input.levelReason ?? "qualifies";
       const sig = input.signals;
       const levelValues = [level, reason, sig?.accountAgeDays ?? null, sig?.publicRepos ?? null, sig?.followers ?? null, sig?.contributions ?? null, sig?.restrictedContributions ?? null, sig ? input.now : null] as const;
+      const visitorId = cleanVisitorId(input.visitorId) ?? null;
       const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean, createdLevel: Level = level): AdmitResult => {
-        if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, props: { via, level: createdLevel } });
+        if (created && visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, input.githubId);
+        if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via, level: createdLevel } });
         // ENG-88: where a new account came from, kept once and never overwritten by a later sign-in.
         if (created && input.signupCampaign) {
           sql.exec(
@@ -4836,16 +4848,20 @@ export class DirectoryObject extends DurableObject {
    * transaction, only if the GitHub id and the verified email never had one and the budget has
    * room. An identity that has an account already gets `existing` (no trial).
    */
-  async startNoCardTrial(input: { githubId: number; login: string; email: string; emailNorm: string; config: TrialSettingsConfig & { cachedTokenWeight: number }; now: number }): Promise<{ ok: true; account: number; limit: number } | { ok: false; reason: NoCardRefusal } | { ok: false; reason: "existing"; account: number }> {
+  async startNoCardTrial(input: { githubId: number; login: string; email: string; emailNorm: string; config: TrialSettingsConfig & { cachedTokenWeight: number }; visitorId?: string; now: number }): Promise<{ ok: true; account: number; limit: number } | { ok: false; reason: NoCardRefusal } | { ok: false; reason: "existing"; account: number }> {
     const sql = this.ctx.storage.sql;
+    const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
-      if (existing !== undefined) return { ok: false as const, reason: "existing" as const, account: existing };
+      if (existing !== undefined) {
+        return { ok: false as const, reason: "existing" as const, account: existing };
+      }
       const taken = takeNoCardTrial(sql, { githubId: input.githubId, emailNorm: input.emailNorm, config: input.config, now: input.now });
       if (!taken.ok) return taken;
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       insertNoCardTrial(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, limit: taken.limit, now: input.now });
-      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "trial" } });
+      if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, account);
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: "trial" } });
       return { ok: true as const, account, limit: taken.limit };
     });
   }
@@ -4854,11 +4870,14 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
+    const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
-      if (existing !== undefined) return { account: existing, created: false };
+      if (existing !== undefined) {
+        return { account: existing, created: false };
+      }
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       if (input.signals) {
         sql.exec(
@@ -4890,7 +4909,8 @@ export class DirectoryObject extends DurableObject {
           account,
         );
       }
-      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "free_plan" } });
+      if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, account);
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: "free_plan" } });
       return { account, created: true };
     });
   }
@@ -4899,18 +4919,22 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for an allowlisted pilot sign-in of any identity
    * kind, in one step with its record; the existing account when the identity already has one.
    */
-  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
+  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
+    const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
-      if (existing !== undefined) return { account: existing, created: false };
+      if (existing !== undefined) {
+        return { account: existing, created: false };
+      }
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
       // ENG-607: the sign-in's touch, on the new account.
       writeTouch(sql, account, input.touch);
-      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: "pilot" } });
+      if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, account);
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: "pilot" } });
       return { account, created: true };
     });
   }
@@ -6792,11 +6816,14 @@ export class DirectoryObject extends DurableObject {
    * The identity's account, made now if there is none: a dl.new account (paid-store.ts
    * createPaidAccount). `created` is false when the identity already had one (a race).
    */
-  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
+  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
+    const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, input.kind, input.subject, input.now);
-      if (existing !== undefined) return { account: existing, created: false };
+      if (existing !== undefined) {
+        return { account: existing, created: false };
+      }
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
@@ -6804,7 +6831,8 @@ export class DirectoryObject extends DurableObject {
       if (input.kind === "github" && input.referralCode) this.#recordReferral(account, input.label ?? "", input.referralCode, input.now);
       // ENG-607: the sign-in's touch, on the new account.
       writeTouch(sql, account, input.touch);
-      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, props: { via: input.via } });
+      if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, account);
+      recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: input.via } });
       return { account, created: true };
     });
   }
@@ -6971,9 +6999,19 @@ export class DirectoryObject extends DurableObject {
 
   // ─── Records ─────────────────────────────────────────────────────────────
 
-  /** One funnel row (funnel-events.ts), written in the same step as the action; idempotent by id. */
+  /**
+   * One funnel row (funnel-events.ts), written in the same step as the action; idempotent by id.
+   * ENG-988: a row for an account takes the account's stored visitor id (people.visitor_id) when
+   * the caller didn't pass one, so key_created, first_request and later steps carry the same id
+   * their sign-up did.
+   */
   async funnelEvent(input: FunnelEventInput): Promise<boolean> {
-    return recordFunnelEvent(this.ctx.storage.sql, input);
+    let filled = input;
+    if (input.visitor === undefined && input.account !== undefined) {
+      const visitor = this.ctx.storage.sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM people WHERE github_id = ?", input.account).toArray()[0]?.visitor_id;
+      if (visitor) filled = { ...input, visitor };
+    }
+    return recordFunnelEvent(this.ctx.storage.sql, filled);
   }
 
   /** Whether an invite line was shown to this account on `surface` at or after `since` (Unix ms); the CLI's weekly throttle (ENG-479). */
@@ -7010,9 +7048,14 @@ export class DirectoryObject extends DurableObject {
     this.ctx.storage.sql.exec("UPDATE funnel_events SET account = ? WHERE install = ? AND account IS NULL", account, install);
   }
 
-  /** GET /admin/funnel: per-event counts and the accounts created in the window. */
-  async funnelReport(since: number, until: number): Promise<ReturnType<typeof readFunnelReport>> {
-    return readFunnelReport(this.ctx.storage.sql, { since, until });
+  /** GET /admin/funnel: per-event counts, the accounts created in the window, the terminal funnel and the joined report (ENG-988). */
+  async funnelReport(since: number, until: number, excludeAccounts?: readonly number[], excludeLogins?: readonly string[]): Promise<ReturnType<typeof readFunnelReport>> {
+    return readFunnelReport(this.ctx.storage.sql, { since, until, ...(excludeAccounts ? { excludeAccounts } : {}), ...(excludeLogins ? { excludeLogins } : {}) });
+  }
+
+  /** GET /admin/funnel/trace: every funnel row of one visitor id (or account), oldest first (ENG-988). */
+  async funnelTrace(input: { visitor?: string; account?: number; limit?: number }): Promise<FunnelTrace> {
+    return readTraceRows(this.ctx.storage.sql, input);
   }
 
   /** ENG-771: per-arm outcome counts for experiments A1 and R1 (assigned-account cohorts; counts only). */
@@ -7295,6 +7338,8 @@ export class DirectoryObject extends DurableObject {
         .toArray()[0];
       // The account's first served request (the row this insert created), for the funnel.
       if (totals?.requests === 1) {
+        // ENG-988: the first funnel row carries the account's visitor id (people.visitor_id).
+        const firstVisitor = this.ctx.storage.sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM people WHERE github_id = ?", record.githubId).toArray()[0]?.visitor_id ?? undefined;
         // ENG-88: the same event, once, on the person. The UPDATE is inside the existing write
         // path (no extra round trip, nothing new that could slow the request).
         this.ctx.storage.sql.exec("UPDATE people SET first_request_at = ? WHERE github_id = ? AND first_request_at IS NULL", record.at, record.githubId);
@@ -7303,6 +7348,7 @@ export class DirectoryObject extends DurableObject {
           at: record.at,
           event: "first_request",
           account: record.githubId,
+          ...(firstVisitor ? { visitor: firstVisitor } : {}),
           props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
         });
       }
@@ -7318,7 +7364,12 @@ export class DirectoryObject extends DurableObject {
           account: record.githubId,
           props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
         });
-        if (firstOk) this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
+        if (firstOk) {
+          // ENG-988: the first_ok row takes the account's visitor id (people.visitor_id) once, off the
+          // hot path: only the first ok request runs this.
+          this.ctx.storage.sql.exec("UPDATE funnel_events SET visitor = (SELECT visitor_id FROM people WHERE github_id = ?) WHERE id = ? AND visitor IS NULL AND (SELECT visitor_id FROM people WHERE github_id = ?) IS NOT NULL", record.githubId, `first_ok:${record.githubId}`, record.githubId);
+          this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
+        }
       }
       this.ctx.storage.sql.exec(
         `INSERT INTO upstream_daily (day, upstream, requests, errors, prompt_tokens, cached_tokens, completion_tokens, cash_usd, credit_usd) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
@@ -10326,7 +10377,13 @@ export class DirectoryObject extends DurableObject {
   /** Marks a try key claimed by an account (once) and returns the usage to carry into its week. */
   async claimTry(input: { keyHash: string; account: number; eligible: boolean; settings: TryKeySettingsConfig; cachedTokenWeight: number; now: number }): Promise<TryClaimResult> {
     const sql = this.ctx.storage.sql;
-    return this.ctx.storage.transactionSync(() => claimTryKeyRow(sql, input));
+    return this.ctx.storage.transactionSync(() => {
+      const result = claimTryKeyRow(sql, input);
+      // ENG-988: the visitor id the claimed try key was issued with becomes the account's, when
+      // the account has none yet (an install from a tagged dl.new page that tried before sign-up).
+      if (result.claimed) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, (SELECT visitor_id FROM try_keys WHERE key_hash = ?)) WHERE github_id = ?", input.keyHash, input.account);
+      return result;
+    });
   }
 
   /** ENG-706 follow-up: keys claimed by `account` whose usage is not in its meter yet. */

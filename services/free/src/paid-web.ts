@@ -67,7 +67,7 @@ import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialChe
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
-import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
+import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign, parseTouch, touchFromCampaign, touchFromFlat, type Touch } from "./web-signup.js";
@@ -336,10 +336,14 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   // Stripe's 500-character limit). Only explicit touches: a campaign alone keeps the old metadata.
   const firstTouch = parseTouch(body.firstTouch, c.now());
   const lastTouch = parseTouch(body.lastTouch, c.now());
+  // ENG-988: the page's first-party visitor id (dl_vid): carried on the Checkout's metadata so
+  // the claim and the webhooks can join the payment to the visit and the account.
+  const visitorId = cleanVisitorId(body.visitorId) ?? null;
   const attribution = {
     ...(campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : {}),
     ...(firstTouch ? { first_touch: JSON.stringify(firstTouch) } : {}),
     ...(lastTouch ? { last_touch: JSON.stringify(lastTouch) } : {}),
+    ...(visitorId ? { visitor_id: visitorId } : {}),
   };
   const hasAttribution = Object.keys(attribution).length > 0;
   const plan = body.plan;
@@ -402,6 +406,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       ...(withCoupon ? { coupon: withCoupon } : {}),
       ...(trial ? { trial } : {}),
       ...(signedInCustomer ? { customer: signedInCustomer } : {}),
+      ...(visitorId ? { clientReferenceId: visitorId } : {}),
       idempotencyKey: crypto.randomUUID(),
     });
   const start = async (termsConsent: string | undefined) => {
@@ -445,6 +450,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       at: c.now(),
       event: "checkout_started",
       ...(signedIn !== undefined ? { account: signedIn } : {}),
+      ...(visitorId ? { visitor: visitorId } : {}),
       props: { plan, ...(quantity > 1 ? { seats: quantity } : {}), ...(coupon ? { promo: coupon } : {}) },
     });
     return json({ url: session.url, sessionId: session.id, trial: trial !== undefined, seats: quantity });
@@ -551,6 +557,8 @@ interface VerifiedCheckout {
   /** ENG-607: the Checkout's first and last touch (metadata), or null when it carried none. */
   firstTouch: Touch | null;
   lastTouch: Touch | null;
+  /** ENG-988: the first-party visitor id (dl_vid) the Checkout carried in its metadata, or null. */
+  visitorId: string | null;
 }
 
 /** ENG-607: a Touch stored as JSON in Checkout metadata, or undefined when it isn't one. */
@@ -593,6 +601,7 @@ async function verifyCheckout(c: Ctx, sessionId: unknown): Promise<VerifiedCheck
   // ENG-607: the touches the page put on the Checkout, or a first touch from its campaign.
   const firstTouch = touchFromMetadata(session.metadata?.first_touch, c.now()) ?? touchFromCampaign(campaignFromMetadata(session.metadata), c.now());
   const lastTouch = touchFromMetadata(session.metadata?.last_touch, c.now());
+  const visitorId = cleanVisitorId(session.metadata?.visitor_id) ?? null;
   return {
     sessionId,
     plan,
@@ -610,6 +619,7 @@ async function verifyCheckout(c: Ctx, sessionId: unknown): Promise<VerifiedCheck
     trial: trialCheckout ? { promoEligible: promoEligible(session) } : null,
     firstTouch: firstTouch ?? null,
     lastTouch: lastTouch ?? null,
+    visitorId,
   };
 }
 
@@ -718,7 +728,8 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   // ENG-607: the Checkout's touches, backfilling a first touch and moving the last one forward.
   // After the claim, never before: a Checkout claimed by another account on a race must not leave
   // its touch (or a first-touch backfill) on the account that didn't get it. A touch write never
-  // fails the claim.
+  // fails the claim. ENG-988: the claim never stamps a visitor id; a new account already got it at
+  // sign-up.
   try {
     await dir.noteTouches({ account: accountNumber, firstTouch: checkout.firstTouch ?? undefined, lastTouch: checkout.lastTouch ?? undefined, now: c.now() });
   } catch (error) {
@@ -732,6 +743,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
     at: checkout.paidAt,
     event: "checkout_started",
     account: accountNumber,
+    ...(checkout.visitorId ? { visitor: checkout.visitorId } : {}),
     props: { plan: checkout.plan, ...(checkout.promo ? { promo: checkout.promo.coupon } : {}) },
   });
   if (!checkout.trial && checkout.amountCents > 0 && checkout.subscriptionId) {
@@ -740,6 +752,7 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       at: checkout.paidAt,
       event: "paid",
       account: accountNumber,
+      ...(checkout.visitorId ? { visitor: checkout.visitorId } : {}),
       props: { plan: checkout.plan, amountCents: checkout.amountCents, ...(checkout.promo ? { promo: checkout.promo.coupon } : {}) },
     });
   }
@@ -989,8 +1002,9 @@ export function touchesFromBody(body: Record<string, unknown>, now: number): { f
  * Signs an identity in: its account, or (with a paid, unclaimed Checkout) a new account, and the
  * Checkout claimed onto it. Answers the session response.
  */
-async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touches?: { firstTouch?: Touch; lastTouch?: Touch }, referralCode?: string): Promise<Response> {
+async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touches?: { firstTouch?: Touch; lastTouch?: Touch }, referralCode?: string, visitorId?: string | null): Promise<Response> {
   const dir = directory(c);
+  const visitor = cleanVisitorId(visitorId) ?? null;
   let accountNumber = await dir.resolveIdentity(identity.kind, identity.subject, c.now());
   let checkout: VerifiedCheckout | undefined;
   if (sessionId !== undefined && sessionId !== null && sessionId !== "") {
@@ -1046,7 +1060,7 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
         }
         created = false;
       } else {
-        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, now: c.now() });
+        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(visitor ? { visitorId: visitor } : {}), now: c.now() });
         accountNumber = started.account;
         created = started.created;
         if (created) {
@@ -1062,7 +1076,8 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
     } else {
       // A card trial's Checkout took no money: its account is an unpaid web sign-up ("web"), and
       // only a paid Checkout admits as "paid".
-      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, now: c.now(), via: checkout.trial ? "web" : "paid", ...(referralCode ? { referralCode } : {}) });
+      const signupVisitor = visitor ?? checkout.visitorId ?? undefined;
+      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(signupVisitor ? { visitorId: signupVisitor } : {}), now: c.now(), via: checkout.trial ? "web" : "paid", ...(referralCode ? { referralCode } : {}) });
       accountNumber = made.account;
       created = made.created;
       if (created) {
@@ -1353,6 +1368,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   const source = typeof body.source === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(body.source) ? body.source : undefined;
   // ENG-607: the page's first and last touch, sent with the handoff.
   const touches = touchesFromBody(body, c.now());
+  const visitor = cleanVisitorId(body.visitorId) ?? null;
   // ENG-675: a GitHub sign-in whose verified email has an unclaimed paid Checkout claims it
   // through signIn below, never a fresh Free account.
   const bought = !body.sessionId && handoff.email ? await directory(c).unclaimedCheckoutsForEmail(handoff.email, c.now(), CLAIM_DAYS) : [];
@@ -1362,11 +1378,11 @@ async function githubSession(c: Ctx): Promise<Response> {
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
   if (!body.sessionId && !hasBought && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
-    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches };
+    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches, ...(visitor ? { visitorId: visitor } : {}) };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;
-      return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches);
+      return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches, undefined, visitor);
     }
     // ENG-607: a returning account keeps its first touch; this sign-in's touch moves the last on.
     try {
@@ -1395,7 +1411,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   }
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
   if (body.trial === true && !body.sessionId && !hasBought) {
-    const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details) });
+    const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), ...(visitor ? { visitorId: visitor } : {}) });
     if (started instanceof Response) return started;
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
@@ -1407,7 +1423,7 @@ async function githubSession(c: Ctx): Promise<Response> {
     return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created });
   }
   // ENG-695 (and ENG-99): a paid Checkout claimed by a new GitHub account carries the invite code it arrived on.
-  return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches, handoff.referralCode ?? undefined);
+  return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches, handoff.referralCode ?? undefined, visitor);
 }
 
 // ─── Continue with Google (google.ts) ────────────────────────────────────────
@@ -1473,7 +1489,7 @@ async function googleSession(c: Ctx): Promise<Response> {
   await directory(c).resolveGoogleIdentity({ subject: handoff.subject, email: handoff.email, now: c.now() });
   // ENG-607: the page's first and last touch, sent with the handoff.
   const touches = touchesFromBody(body, c.now());
-  return signIn(c, { kind: "google", subject: handoff.subject, label: handoff.email, email: handoff.email }, body.sessionId, touches);
+  return signIn(c, { kind: "google", subject: handoff.subject, label: handoff.email, email: handoff.email }, body.sessionId, touches, undefined, cleanVisitorId(body.visitorId) ?? null);
 }
 
 /** POST /web/signout: this web session stops working at once. */
@@ -2236,11 +2252,13 @@ async function cliStart(c: Ctx): Promise<Response> {
   // ENG-889: the install script's random id (install.sh → dl), so the funnel can join this sign-in
   // to the install and the account. A malformed one is ignored: the sign-in still works.
   const installId = cleanInstallId(body.installId) ?? null;
-  const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now(), tryKeyHash, installId });
+  // ENG-988: the first-party visitor id the install command carried (dl's DL_VISITOR_ID), for joining this sign-in to the visit.
+  const visitorId = cleanVisitorId(body.visitorId) ?? null;
+  const started = await auth(c).startCliLogin({ tool, deviceName, now: c.now(), tryKeyHash, installId, visitorId });
   // The first step a new install takes: `dl` (or an agent command) asking to sign in. No account
   // yet: it is known only when the browser approves, so this row has none; the install id joins it
   // to the install's install_finished row.
-  await recordFunnel(c, { id: `cli:${started.userCode}`, at: c.now(), event: "cli_started", ...(installId ? { install: installId } : {}), props: { tool } });
+  await recordFunnel(c, { id: `cli:${started.userCode}`, at: c.now(), event: "cli_started", ...(installId ? { install: installId } : {}), ...(visitorId ? { visitor: visitorId } : {}), props: { tool } });
   return json({
     loginId: started.loginId,
     userCode: started.userCode,
@@ -2348,7 +2366,8 @@ async function cliDecide(c: Ctx, raw: string, approve: boolean): Promise<Respons
  */
 async function linkCliLoginInstall(c: Ctx, accountNumber: number, userCode: string): Promise<void> {
   try {
-    await recordFunnel(c, { id: `cli:${userCode}`, at: c.now(), event: "cli_started", account: accountNumber });
+    const visitorId = cleanVisitorId(await auth(c).cliLoginVisitor(userCode)) ?? null;
+    await recordFunnel(c, { id: `cli:${userCode}`, at: c.now(), event: "cli_started", account: accountNumber, ...(visitorId ? { visitor: visitorId } : {}) });
     const installId = await auth(c).cliLoginInstall(userCode);
     if (installId !== null) await directory(c).linkInstall(installId, accountNumber);
   } catch (error) {
@@ -3480,6 +3499,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       const plan: PlanId | undefined = isPlanId(object.metadata?.plan) ? object.metadata.plan : undefined;
       if (!plan || typeof object.id !== "string") return "ignored";
       const campaign = campaignFromMetadata(object.metadata);
+      // ENG-988: the visitor id the plan page put on the Checkout, carried onto the paid row.
+      const visitorId = cleanVisitorId(object.metadata?.visitor_id) ?? null;
       const row = await dir.recordPaidCheckout({
         sessionId: object.id,
         plan,
@@ -3517,6 +3538,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           at: event.created * 1000,
           event: "paid",
           ...(row.claimed_by !== null ? { account: row.claimed_by } : {}),
+          ...(visitorId ? { visitor: visitorId } : {}),
           props: { plan, amountCents: paidCents, ...(promo ? { promo: promo.coupon } : {}) },
         });
       }
@@ -3568,11 +3590,14 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // real charge lands here). A renewal keeps the id already written, so it adds nothing.
       if (amount > 0) {
         const checkout = await dir.paidCheckoutBySubscription(subscriptionId);
+        // ENG-988: a subscription's metadata carries the Checkout's visitor_id; fill it on the paid row.
+        const visitorId = cleanVisitorId(invoiceMetadata?.visitor_id) ?? cleanVisitorId(invoiceSubscription(object).metadata?.visitor_id) ?? null;
         await recordFunnel(c, {
           id: `paid:${subscriptionId}`,
           at: event.created * 1000,
           event: "paid",
           account: owner,
+          ...(visitorId ? { visitor: visitorId } : {}),
           props: { ...(tier ? { plan: tier } : {}), amountCents: Math.round(amount), ...(checkout?.promo_coupon ? { promo: checkout.promo_coupon } : {}) },
         });
       }

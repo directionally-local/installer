@@ -467,8 +467,8 @@ export async function webhook(service: Service, type: string, object: Record<str
 }
 
 /** Starts Checkout for a plan from dl.new and pays it. */
-export async function buy(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "payer@example.com", quantity?: number): Promise<FakeSession> {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL });
+export async function buy(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "payer@example.com", quantity?: number, extra: Record<string, unknown> = {}): Promise<FakeSession> {
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}), ...extra }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };
   return stripe.pay(sessionId, email);

@@ -15,7 +15,7 @@
  */
 
 import { isPlanId, PLAN_IDS, type PlanId } from "./plan-prices.js";
-import { cleanInstallId } from "./funnel-events.js";
+import { cleanInstallId, cleanVisitorId, VISITOR_ID_RE } from "./funnel-events.js";
 
 /**
  * Where a script was served. `run` is directionallylocal.run itself: a laptop and a server get
@@ -65,6 +65,8 @@ export interface InstallCount {
   via: (typeof INSTALL_VIA)[number];
   /** ENG-889: the install script's random id (32 hex) when it sent a valid one; dropped when malformed. */
   installId?: string;
+  /** ENG-988: the first-party visitor id (dl_vid) the install command carried, when valid; dropped when malformed. */
+  visitorId?: string;
 }
 
 function oneOf<T extends string>(list: readonly T[], value: unknown): T | undefined {
@@ -114,7 +116,8 @@ export function cleanInstall(input: unknown): InstallCount | string {
     failedStep = reason ? `${step}:${reason}` : step;
   }
   const installId = cleanInstallId(raw.installId);
-  return { os, arch, mode, dlVersion, result, failedStep, via, ...(installId ? { installId } : {}) };
+  const visitorId = cleanVisitorId(raw.visitorId);
+  return { os, arch, mode, dlVersion, result, failedStep, via, ...(installId ? { installId } : {}), ...(visitorId ? { visitorId } : {}) };
 }
 
 /**
@@ -129,10 +132,12 @@ export function cleanInstall(input: unknown): InstallCount | string {
 export const VISIT_VARIANTS = ["a", "b", "c", "d"] as const;
 /** The install command the copy button copied: the curl one-liner or the npm one. */
 export const INSTALL_METHODS = ["curl", "npm"] as const;
-/** A page the beacon runs on: the public marketing pages (never /account, /signin or /claim/<token>). */
-const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
-/** A random first-party cookie value: 8 to 64 letters, digits, "-" or "_" (a UUID fits). */
-const VISITOR_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
+/**
+ * A page the beacon runs on: the beacon runs on every public marketing/landing page (never
+ * /account, /signin, /welcome or /claim/<token>); this is the allowlist of those paths. Query
+ * strings are never sent: the site sends location.pathname.
+ */
+const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|teams|free|caching|install|start|bill|support|blog|claude|t3|cursor|zed|grok|codex|opencode|cline|pi|vs\/[a-z0-9][a-z0-9-]{0,80}|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
 /** A utm tag, the same shape the site's campaign counter keeps: lowercase and plain. */
 const CAMPAIGN_TAG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const REFERRER_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?$/;
@@ -158,7 +163,7 @@ export interface WebEventInput {
 export function cleanWebEvent(input: unknown): WebEventInput | string {
   const raw = object(input);
   if (!raw) return "Send {visitorId, path?, utm_source?, utm_campaign?, referrer?, variant?}.";
-  if (typeof raw.visitorId !== "string" || !VISITOR_ID.test(raw.visitorId)) return "visitorId is a random id of 8 to 64 letters, digits, - or _.";
+  if (typeof raw.visitorId !== "string" || !VISITOR_ID_RE.test(raw.visitorId)) return "visitorId is a random id of 8 to 64 letters, digits, - or _.";
   const event: WebEventInput = { visitorId: raw.visitorId };
   const value = (name: string) => (typeof raw[name] === "string" ? (raw[name] as string).trim() : "");
   const path = value("path");
@@ -190,6 +195,8 @@ export interface CheckoutEventInput {
   plan: PlanId;
   /** The page had a dl.new session; never the session or the person. */
   signedIn: boolean;
+  /** ENG-988: the page's first-party visitor id (dl_vid), when valid. */
+  visitorId?: string;
   /** The referring site's hostname (news.ycombinator.com); the page's own host is left out. */
   referrer?: string;
   /** The browser's own user-agent string, control characters stripped and at most 180 characters. */
@@ -210,7 +217,8 @@ export function cleanCheckoutEvent(input: unknown): CheckoutEventInput | string 
   const phase = oneOf(CHECKOUT_PHASES, raw.phase);
   if (!phase) return `phase is one of ${CHECKOUT_PHASES.join(", ")}.`;
   if (!isPlanId(raw.plan)) return `plan is one of ${PLAN_IDS.join(", ")}.`;
-  const event: CheckoutEventInput = { phase, plan: raw.plan, signedIn: raw.signedIn === true };
+  const visitorId = cleanVisitorId(raw.visitorId);
+  const event: CheckoutEventInput = { phase, plan: raw.plan, signedIn: raw.signedIn === true, ...(visitorId ? { visitorId } : {}) };
   const value = (name: string) => (typeof raw[name] === "string" ? (raw[name] as string).trim() : "");
   let host = "";
   try { host = new URL(value("referrer")).hostname.toLowerCase(); } catch { /* no referrer, or not a URL */ }

@@ -23,7 +23,7 @@ const HANDOFF_TTL_MS = 5 * 60_000;
 export const CLI_LOGIN_TTL_MS = 10 * 60_000;
 /** How often the CLI may poll (seconds). */
 export const CLI_LOGIN_INTERVAL_S = 2;
-const CLI_LOGIN_COLUMNS = "login_hash, user_code, tool, device_name, status, account, created_at, expires_at, last_poll_at, try_key_hash, try_claim";
+const CLI_LOGIN_COLUMNS = "login_hash, user_code, tool, device_name, status, account, created_at, expires_at, last_poll_at, try_key_hash, try_claim, visitor_id";
 
 export const PAID_AUTH_SCHEMA = [
   // `purpose`: "signin" (sign-up and sign-in) or "change:<account>" (a contact-email change, bound to that account).
@@ -84,7 +84,8 @@ export const PAID_AUTH_SCHEMA = [
      last_poll_at INTEGER,
      try_key_hash TEXT,
      try_claim    TEXT,
-     install_id   TEXT${table === "cli_login_issuance" ? ", claim_id TEXT NOT NULL" : ""}
+     install_id   TEXT,
+     visitor_id   TEXT${table === "cli_login_issuance" ? ", claim_id TEXT NOT NULL" : ""}
    )`),
   // Staging-only capture of sign-in code emails (SIGNIN_EMAIL_CAPTURE): never written in prod.
   `CREATE TABLE IF NOT EXISTS signin_email_capture (
@@ -106,6 +107,7 @@ export function migrateCliLoginTryKey(sql: Sql): void {
   if (!columns.includes("try_key_hash")) sql.exec("ALTER TABLE cli_logins ADD COLUMN try_key_hash TEXT");
   if (!columns.includes("try_claim")) sql.exec("ALTER TABLE cli_logins ADD COLUMN try_claim TEXT");
   if (!columns.includes("install_id")) sql.exec("ALTER TABLE cli_logins ADD COLUMN install_id TEXT");
+  if (!columns.includes("visitor_id")) sql.exec("ALTER TABLE cli_logins ADD COLUMN visitor_id TEXT");
 }
 
 /** Every expired row goes (the AuthObject's hourly alarm). */
@@ -352,9 +354,10 @@ interface CliLoginRow {
   try_key_hash: string | null;
   try_claim: string | null;
   install_id: string | null;
+  visitor_id: string | null;
 }
 
-export async function startCliLogin(sql: Sql, input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null; installId?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
+export async function startCliLogin(sql: Sql, input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null; installId?: string | null; visitorId?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
   const loginId = randomToken();
   const expiresAt = input.now + CLI_LOGIN_TTL_MS;
   for (let attempt = 0; ; attempt++) {
@@ -364,7 +367,7 @@ export async function startCliLogin(sql: Sql, input: { tool: string; deviceName:
       continue;
     }
     sql.exec(
-      "INSERT INTO cli_logins (login_hash, user_code, tool, device_name, status, created_at, expires_at, try_key_hash, install_id) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+      "INSERT INTO cli_logins (login_hash, user_code, tool, device_name, status, created_at, expires_at, try_key_hash, install_id, visitor_id) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
       await sha256Hex(loginId),
       userCode,
       input.tool,
@@ -373,6 +376,7 @@ export async function startCliLogin(sql: Sql, input: { tool: string; deviceName:
       expiresAt,
       input.tryKeyHash ?? null,
       input.installId ?? null,
+      input.visitorId ?? null,
     );
     return { loginId, userCode, expiresAt };
   }
@@ -439,6 +443,12 @@ function pollCliLoginHash(sql: Sql, input: { loginHash: string; now: number; cla
 export function cliLoginInstallId(sql: Sql, userCode: string): string | null {
   const row = sql.exec<{ install_id: string | null }>("SELECT install_id FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
   return row?.install_id ?? null;
+}
+
+/** ENG-988: the first-party visitor id a cli-login carried (POST /v1/cli-login/start), or null when none. */
+export function cliLoginVisitorId(sql: Sql, userCode: string): string | null {
+  const row = sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM cli_logins WHERE user_code = ?", userCode).toArray()[0];
+  return row?.visitor_id ?? null;
 }
 
 // ─── staging-only sign-in email capture ─────────────────────────────────────

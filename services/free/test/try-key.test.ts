@@ -53,6 +53,9 @@ async function tryRow(service: Service, keyId: string): Promise<any> {
   return service.directory().tryKey(keyId);
 }
 
+/** The Directory's SQL, for asserting funnel row columns directly. */
+const directoryDb = (service: Service): { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined } } => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { db: any } }).state.db;
+
 /** The key's /v1/me view. */
 async function me(service: Service, key: string): Promise<any> {
   return (await (await service.request("GET", "/v1/me", { token: key })).json()) as any;
@@ -685,6 +688,32 @@ describe("try keys: the funnel", () => {
     });
   });
 
+  it("stores the first-party visitor id from source.visitorId on the row and the try_issued row, and claims it onto the account (ENG-988)", async () => {
+    const service = await world();
+    const VID = "3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e11";
+    const key = await issued(service, { deviceId: "device-vis-aaaa", source: { visitorId: VID, utmSource: "blog" } });
+    assert.equal((await tryRow(service, key.keyId)).visitor_id, VID);
+    const issuedRow = (await directoryDb(service).prepare("SELECT visitor, props FROM funnel_events WHERE event = 'try_issued'").get()) as any;
+    assert.equal(issuedRow.visitor, VID);
+    // A bad visitor id is dropped, the rest of the source kept.
+    const other = await issued(service, { deviceId: "device-vis-bbbb", source: { visitorId: "bad id!", utmSource: "blog" } });
+    assert.equal((await tryRow(service, other.keyId)).visitor_id, null);
+    // Claiming the key puts the visitor id on the try_claimed row and on the account.
+    const first = await service.request("POST", "/v1/chat/completions", { token: key.key, body: { model: MODEL, messages: [{ role: "user", content: "hi" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(first.status, 200, await first.clone().text());
+    const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", tryKey: key.key } })).json()) as any;
+    const fragment = await githubRoundTrip(service, { id: 8200, login: "visclaim", email: "visclaim@example.com", createdAt: new Date(NOW - 400 * DAY).toISOString() }, "https://dl.new/signin");
+    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    assert.equal(session.status, 200, await session.clone().text());
+    const token = ((await session.json()) as any).token;
+    const approved = await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token, headers: DL });
+    assert.equal(approved.status, 200, await approved.clone().text());
+    const claimed = (await directoryDb(service).prepare("SELECT visitor, account FROM funnel_events WHERE event = 'try_claimed'").get()) as any;
+    assert.equal(claimed.visitor, VID);
+    assert.ok(claimed.account !== null, "the claimed row names the account");
+    assert.equal((await directoryDb(service).prepare("SELECT visitor_id FROM people WHERE github_id = ?").get(claimed.account) as any).visitor_id, VID);
+  });
+
   it("drops invalid source fields instead of storing them (ENG-935)", async () => {
     const service = await world();
     const key = await issued(
@@ -767,7 +796,7 @@ describe("try keys: the funnel", () => {
   });
 
   it("cleanTrySource validates and normalizes untrusted source fields (ENG-935)", () => {
-    const empty = { utmSource: null, utmMedium: null, utmCampaign: null, utmContent: null, referrer: null, dlVersion: null, os: null, country: null };
+    const empty = { utmSource: null, utmMedium: null, utmCampaign: null, utmContent: null, referrer: null, dlVersion: null, os: null, country: null, visitorId: null };
     assert.deepEqual(cleanTrySource(undefined, undefined), empty);
     assert.deepEqual(cleanTrySource("not-an-object", undefined), empty);
     assert.deepEqual(
@@ -775,7 +804,7 @@ describe("try keys: the funnel", () => {
         { utmSource: "HN", utmMedium: "Email", utmCampaign: "Launch_2026", utmContent: "hero-1", referrer: "WWW.Example.COM", dlVersion: "1.2.3", os: "linux" },
         { country: "us" },
       ),
-      { utmSource: "hn", utmMedium: "email", utmCampaign: "launch_2026", utmContent: "hero-1", referrer: "example.com", dlVersion: "1.2.3", os: "linux", country: "US" },
+      { utmSource: "hn", utmMedium: "email", utmCampaign: "launch_2026", utmContent: "hero-1", referrer: "example.com", dlVersion: "1.2.3", os: "linux", country: "US", visitorId: null },
     );
     assert.deepEqual(
       cleanTrySource(

@@ -7,6 +7,7 @@ import { imageProtocol, introBlock, mascotPng, rockFrame, WAITING_TEXT, welcomeH
 import { isHeadless, openBrowser } from "./open-browser.js";
 import { oneLine } from "./printable.js";
 import { installIdPath, readInstallId } from "./install-id.js";
+import { resolveTrySource } from "./try-source.js";
 import { telemetryOff } from "./telemetry.js";
 import { CLAIM_KEY_FIELD, requestTryKey, tryKeyOver } from "./try-key.js";
 
@@ -205,6 +206,8 @@ export interface SignInDeps {
   terminal?: boolean;
   /** The install script's id to send on the sign-in start (ENG-889); read from the config dir unless set. */
   installId?: string;
+  /** ENG-988: the first-party visitor id (dl_vid) from the install command; read from the env / pending-source unless set. */
+  visitorId?: string;
 }
 
 /** The mascot to draw beside the intro, when this terminal draws inline images. */
@@ -255,9 +258,12 @@ export async function browserSignIn(io: SignInIO, deps: SignInDeps = {}): Promis
     const saved = await readDlKey(env, deps.path ?? dlKeyPath(env));
     if (saved?.unclaimed === true) claimKey = saved.key;
   }
+  // ENG-988: the first-party visitor id the install command carried (DL_VISITOR_ID / pending-source),
+  // sent on the start so the account joins the visit. Off with telemetry off, like the install id.
+  const visitorId = telemetryOff(env) ? undefined : (deps.visitorId ?? (await resolveTrySource({ env })).visitorId);
   let started: { status: number; body: Record<string, any> | undefined };
   try {
-    started = await post(call, `${service}/v1/cli-login/start`, { tool: "dl", deviceName: deps.deviceName ?? deviceName(), ...(installId ? { installId } : {}), ...(claimKey ? { [CLAIM_KEY_FIELD]: claimKey } : {}) });
+    started = await post(call, `${service}/v1/cli-login/start`, { tool: "dl", deviceName: deps.deviceName ?? deviceName(), ...(installId ? { installId } : {}), ...(visitorId ? { visitorId } : {}), ...(claimKey ? { [CLAIM_KEY_FIELD]: claimKey } : {}) });
   } catch (error) {
     io.err(`\n  ${c.red("✗")} Couldn't reach dl.new to sign in (${error instanceof Error ? error.message : String(error)}). Check your connection and run dl again.\n`);
     return undefined;

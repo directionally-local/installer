@@ -2,6 +2,7 @@ import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { buildExportChunk, exportTables, tableNames, type ExportChunk, type ExportChunkCursor, type ExportPageLimits, type TableDump } from "../../shared/src/do-export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { newUserCode } from "./codes.js";
+import { cleanVisitorId } from "./funnel-events.js";
 import { parseCampaign, type Campaign } from "./web-signup.js";
 import {
   beginAccountOAuth,
@@ -25,6 +26,7 @@ import {
   migrateAccountHandoffs,
   migrateAccountOAuth,
   migrateCliLoginTryKey,
+  cliLoginVisitorId,
   PAID_AUTH_SCHEMA,
   pendingPaidAuth,
   pollCliLogin,
@@ -247,7 +249,7 @@ export class AuthObject extends DurableObject {
    * `web`: a dl.new web sign-up (web-signup.ts) instead of the CLI's: the same code, GitHub round
    * trip, details and invite steps and admission, then `finishWebSignIn` hands it back to `web.returnUrl`.
    */
-  async issueDeviceCode(input: { clientDeviceId: string | null; referralCode?: string | null; installId?: string | null; now: number; web?: { returnUrl: string; state: string; campaign?: Campaign } }): Promise<{ deviceCode: string; userCode: string; expiresAt: number; interval: number }> {
+  async issueDeviceCode(input: { clientDeviceId: string | null; referralCode?: string | null; installId?: string | null; visitorId?: string | null; now: number; web?: { returnUrl: string; state: string; campaign?: Campaign; visitorId?: string } }): Promise<{ deviceCode: string; userCode: string; expiresAt: number; interval: number }> {
     const deviceCode = randomToken();
     const deviceHash = await sha256Hex(deviceCode);
     const expiresAt = input.now + DEVICE_CODE_TTL_MS;
@@ -260,8 +262,8 @@ export class AuthObject extends DurableObject {
         continue;
       }
       this.ctx.storage.sql.exec(
-        `INSERT INTO device_codes (device_hash, user_code, status, created_at, expires_at, interval_s, client_device_id, referral_code, web_return, web_state_hash, web_campaign, install_id)
-         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO device_codes (device_hash, user_code, status, created_at, expires_at, interval_s, client_device_id, referral_code, web_return, web_state_hash, web_campaign, web_visitor, install_id)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         deviceHash,
         userCode,
         input.now,
@@ -272,6 +274,7 @@ export class AuthObject extends DurableObject {
         input.web?.returnUrl ?? null,
         input.web ? await sha256Hex(input.web.state) : null,
         input.web?.campaign ? JSON.stringify(input.web.campaign) : null,
+        input.web?.visitorId ?? input.visitorId ?? null,
         input.installId ?? null,
       );
       await this.#scheduleCleanup(input.now);
@@ -669,6 +672,12 @@ export class AuthObject extends DurableObject {
     return row?.web_campaign ? parseCampaign(JSON.parse(row.web_campaign)) : undefined;
   }
 
+  /** ENG-988: the first-party visitor id (dl_vid) a web sign-in came with (/web/signin?...&vid=), or null. */
+  async webVisitor(deviceRef: string): Promise<string | null> {
+    const row = this.ctx.storage.sql.exec<{ web_visitor: string | null }>("SELECT web_visitor FROM device_codes WHERE device_hash = ?", deviceRef).toArray()[0];
+    return cleanVisitorId(row?.web_visitor) ?? null;
+  }
+
   /** ENG-889: the install script's id a device code carried (POST /v1/device/code), for linking the account at sign-in; null when none. */
   async deviceInstall(deviceRef: string): Promise<string | null> {
     const row = this.ctx.storage.sql.exec<{ install_id: string | null }>("SELECT install_id FROM device_codes WHERE device_hash = ?", deviceRef).toArray()[0];
@@ -834,7 +843,7 @@ export class AuthObject extends DurableObject {
     return claimGoogleHandoff(this.ctx.storage.sql, input);
   }
 
-  async startCliLogin(input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null; installId?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
+  async startCliLogin(input: { tool: string; deviceName: string | null; now: number; tryKeyHash?: string | null; installId?: string | null; visitorId?: string | null }): Promise<{ loginId: string; userCode: string; expiresAt: number }> {
     const started = await startCliLogin(this.ctx.storage.sql, input);
     await this.#scheduleCleanup(input.now);
     return started;
@@ -865,6 +874,11 @@ export class AuthObject extends DurableObject {
   /** ENG-889: the install script's id this cli-login carried, for the account link at approval; null when it carried none. */
   async cliLoginInstall(userCode: string): Promise<string | null> {
     return cliLoginInstallId(this.ctx.storage.sql, userCode);
+  }
+
+  /** ENG-988: the first-party visitor id this cli-login carried (from the install command), or null when none. */
+  async cliLoginVisitor(userCode: string): Promise<string | null> {
+    return cliLoginVisitorId(this.ctx.storage.sql, userCode);
   }
 
   async cliLogin(userCode: string, now: number): Promise<CliLoginView | undefined> {
@@ -957,6 +971,7 @@ export class AuthObject extends DurableObject {
     if (!columns.some((column) => column.name === "web_return")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_return TEXT");
     if (!columns.some((column) => column.name === "web_state_hash")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_state_hash TEXT");
     if (!columns.some((column) => column.name === "web_campaign")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_campaign TEXT");
+    if (!columns.some((column) => column.name === "web_visitor")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_visitor TEXT");
   }
 
   /** Adds `oauth_states.target_origin` to databases created before it existed (ENG-736). */
