@@ -228,6 +228,46 @@ def dashboard(window, custom):
     if not fr.get("ok"):
         st.caption(f"Funnel events unavailable: {fr.get('error')}")
 
+    st.markdown("#### Joined funnel by source/campaign")
+    joined = fr.get("joined") if fr.get("ok") else None
+    coverage = data.joined_coverage(joined)
+    joined_rows = data.joined_table(joined)
+    if not fr.get("ok"):
+        st.caption("Joined funnel unavailable: funnel events did not load.")
+    elif coverage is None:
+        st.caption("Joined funnel unavailable: the backend returned no joined block yet (needs ENG-988 deployed).")
+    else:
+        if coverage["signUps"] > 0:
+            st.caption(
+                f"Coverage: {coverage['withVisitor']:,} of {coverage['signUps']:,} sign-ups carry a visitor id "
+                f"({coverage['visitorShare']:.1f}%), {coverage['withInstall']:,} an install id "
+                f"({coverage['installShare']:.1f}%), and {coverage['unknownSource']:,} have no source "
+                f"({coverage['unknownSourceShare']:.1f}%)."
+            )
+        else:
+            st.caption("Coverage: no sign-ups in this window.")
+        joined_config = {
+            label: st.column_config.NumberColumn(format="$%.2f" if label == "MRR (list)" else "%d")
+            for _, label in data.JOINED_COLUMNS
+        }
+        if joined_rows:
+            st.dataframe(joined_rows, hide_index=True, width="stretch", column_config=joined_config)
+            st.caption(
+                "Path is the row's most common first-visit landing path. Accounts created in the window placed by "
+                "first touch (stored touch, then signup source/campaign, then the visitor first visit tags, then "
+                "unknown). Visits and copied count distinct visitors; install ids are per machine and can exceed "
+                "one per account."
+            )
+        else:
+            st.caption("No joined funnel rows in this window.")
+        st.markdown("**By landing path**")
+        path_rows = data.joined_path_table(joined)
+        if path_rows:
+            st.dataframe(path_rows, hide_index=True, width="stretch", column_config=joined_config)
+            st.caption("Same counts grouped by the visitor's first landing path in the window; — means no path recorded.")
+        else:
+            st.caption("No landing-path rows in this window.")
+
     # --- new accounts -------------------------------------------------------
     st.markdown("#### New accounts")
     funnel_accounts = {a.get("account"): a for a in fr.get("newAccounts") or []}
