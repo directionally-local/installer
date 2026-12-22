@@ -271,6 +271,54 @@ describe("planCatalogErrors: /v1/plans against the decisions log", () => {
     oldLabel.mix.label = "(95.5% caching applied)";
     assert.match(planCatalogErrors(oldLabel).join("\n"), /mix\.label/);
   });
+
+  it("accepts an active holidayBoost with scaled paid-plan budgets and model limits (ENG-1019)", () => {
+    const boosted = validCatalog() as any;
+    boosted.holidayBoost = { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" };
+    for (const plan of boosted.plans) {
+      plan.budget.realUnits *= 2;
+      for (const m of plan.models) m.realTokensPerWeek *= 2;
+    }
+    for (const plan of boosted.fastPlans) {
+      plan.budget.realUnits *= 2;
+      for (const m of plan.models) m.realTokensPerWeek *= 2;
+    }
+    assert.deepEqual(planCatalogErrors(boosted, NOW), []);
+  });
+
+  it("fails when an active holidayBoost is declared but the numbers are still 1x", () => {
+    const boosted = validCatalog() as any;
+    boosted.holidayBoost = { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" };
+    const errors = planCatalogErrors(boosted, NOW).join("\n");
+    assert.match(errors, /plan starter: budget\.realUnits is 66666667, expected 133333334/);
+    assert.match(errors, /plan plus: tencent\/hy4-flash is 450000000 real tokens\/week, expected 900000000/);
+    assert.match(errors, /fast plan fast60: budget\.realUnits is 120000000, expected 240000000/);
+  });
+
+  it("rejects a malformed holidayBoost shape without scaling", () => {
+    const withBoost = (holidayBoost: unknown) => {
+      const c = validCatalog() as any;
+      c.holidayBoost = holidayBoost;
+      return planCatalogErrors(c, NOW).join("\n");
+    };
+    assert.match(withBoost({ multiplier: 1, endsAt: "2027-01-01T16:00:00.000Z" }), /holidayBoost\.multiplier is 1, expected a finite number > 1/);
+    assert.match(withBoost({ multiplier: "2", endsAt: "2027-01-01T16:00:00.000Z" }), /holidayBoost\.multiplier is "2", expected a finite number > 1/);
+    assert.match(withBoost({ multiplier: Number.NaN, endsAt: "2027-01-01T16:00:00.000Z" }), /holidayBoost\.multiplier is null, expected a finite number > 1/);
+    assert.match(withBoost({ multiplier: Number.POSITIVE_INFINITY, endsAt: "2027-01-01T16:00:00.000Z" }), /holidayBoost\.multiplier is null, expected a finite number > 1/);
+    assert.match(withBoost({ multiplier: 2 }), /holidayBoost\.endsAt is undefined, expected a future ISO time/);
+    assert.match(withBoost({ multiplier: 2, endsAt: "next week" }), /holidayBoost\.endsAt is "next week", expected a future ISO time/);
+    assert.match(withBoost({ multiplier: 2, endsAt: "2026-12-17T12:00:00.000Z" }), /holidayBoost\.endsAt is "2026-12-17T12:00:00\.000Z", expected a future ISO time/);
+    assert.match(withBoost("2x"), /holidayBoost is "2x", expected an object/);
+    assert.match(withBoost(null), /holidayBoost is null, expected an object/);
+    assert.match(withBoost([2]), /holidayBoost is \[2\], expected an object/);
+  });
+
+  it("keeps 1x expectations when holidayBoost is absent", () => {
+    assert.deepEqual(planCatalogErrors(validCatalog(), NOW), []);
+    const wrongTokens = validCatalog();
+    wrongTokens.plans[2]!.models.find((m) => m.model === "tencent/hy4-flash")!.realTokensPerWeek = 400_000_000;
+    assert.match(planCatalogErrors(wrongTokens, NOW).join("\n"), /plan plus: tencent\/hy4-flash is 400000000 real tokens\/week, expected 450000000/);
+  });
 });
 
 describe("probeFreshnessErrors: uptime probes fresh for every target", () => {

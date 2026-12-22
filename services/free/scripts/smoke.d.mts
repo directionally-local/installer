@@ -18,7 +18,7 @@ export function hostOf(value: string): string;
 export function isProdHost(value: string): boolean;
 export function stagingGuardErrors(config: { staging: boolean; apiBase: string; siteUrl: string }): string[];
 
-export function planCatalogErrors(body: unknown): string[];
+export function planCatalogErrors(body: unknown, now?: number): string[];
 export function probeFreshnessErrors(body: unknown, now: number, maxAgeHours?: number): string[];
 export function stagingTargetErrors(body: unknown): string[];
 export function planModelIds(catalog: unknown): Array<{ model: string; fast: boolean }>;

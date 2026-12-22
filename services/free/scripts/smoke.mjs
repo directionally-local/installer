@@ -15,7 +15,9 @@
 //     which otherwise only shows up as stale probes after the wait).
 //   - GET /v1/plans matches the decisions log (checked 18 Dec 2026): Lite $3/25M, Starter $7,
 //     Plus $20, Max $60, the shared-budget rates (1 / 0.667 / 3.33) and the Fast line
-//     ($60/120M, $129/260M, $500/1B, listing Ultra Fast per ENG-751).
+//     ($60/120M, $129/260M, $500/1B, listing Ultra Fast per ENG-751). An active holidayBoost
+//     (body.holidayBoost = { multiplier, endsAt }) scales the expected paid-plan budgets and
+//     model realTokensPerWeek by its multiplier (ENG-1012/ENG-1019).
 //   - the sign-in page loads (200, the sign-in title and the GitHub/Google buttons).
 //   - every plan model answers through api.*: DeepSeek, Kimi, Hy4, GLM with SMOKE_API_KEY and
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
@@ -126,12 +128,38 @@ export const REQUIRED_PROBE_TARGETS = ["deepseek", "fast-deepseek", "kimi", "glm
 const HOUR_MS = 3_600_000;
 
 /** Compare the public /v1/plans answer with the decisions log. Returns a list of problems (empty = ok). */
-export function planCatalogErrors(body) {
+export function planCatalogErrors(body, now = Date.now()) {
   const errors = [];
   if (!body || typeof body !== "object") return ["response is not a JSON object"];
   if (!Array.isArray(body.plans)) errors.push("plans is not an array");
   if (!Array.isArray(body.fastPlans)) errors.push("fastPlans is not an array");
   if (errors.length) return errors;
+
+  // ENG-1012/ENG-1019: an active holidayBoost doubles (or scales) every paid plan's weekly caps.
+  // Validate its shape before scaling anything; absent means multiplier 1.
+  let multiplier = 1;
+  if (body.holidayBoost !== undefined) {
+    const boost = body.holidayBoost;
+    const boostErrors = [];
+    if (!boost || typeof boost !== "object" || Array.isArray(boost)) {
+      boostErrors.push(`holidayBoost is ${JSON.stringify(boost)}, expected an object with multiplier and endsAt`);
+    } else {
+      const m = boost.multiplier;
+      if (typeof m !== "number" || !Number.isFinite(m) || !(m > 1)) {
+        boostErrors.push(`holidayBoost.multiplier is ${JSON.stringify(m)}, expected a finite number > 1`);
+      }
+      const endsAt = boost.endsAt;
+      const endsAtMs = typeof endsAt === "string" ? Date.parse(endsAt) : NaN;
+      const isIso = typeof endsAt === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(endsAt);
+      if (!isIso || !Number.isFinite(endsAtMs) || !(endsAtMs > now)) {
+        boostErrors.push(`holidayBoost.endsAt is ${JSON.stringify(endsAt)}, expected a future ISO time`);
+      }
+    }
+    if (boostErrors.length) return boostErrors;
+    multiplier = boost.multiplier;
+  }
+  const boostNote = multiplier !== 1 ? ` (${multiplier}x holidayBoost)` : "";
+
   const mix = body.mix || {};
   if (mix.label !== "95.5% caching applied") errors.push(`mix.label is ${JSON.stringify(mix.label)}, expected "95.5% caching applied"`);
   if (mix.cachedTokenWeight !== 0.02) errors.push(`mix.cachedTokenWeight is ${JSON.stringify(mix.cachedTokenWeight)}, expected 0.02`);
@@ -140,8 +168,9 @@ export function planCatalogErrors(body) {
   const checkModels = (label, actual, expected) => {
     const got = new Map((Array.isArray(actual) ? actual : []).map((m) => [m && m.model, m && m.realTokensPerWeek]));
     for (const [model, tokens] of Object.entries(expected)) {
+      const expectedTokens = tokens * multiplier;
       if (!got.has(model)) errors.push(`${label}: missing model ${model}`);
-      else if (got.get(model) !== tokens) errors.push(`${label}: ${model} is ${got.get(model)} real tokens/week, expected ${tokens}`);
+      else if (got.get(model) !== expectedTokens) errors.push(`${label}: ${model} is ${got.get(model)} real tokens/week, expected ${expectedTokens}${boostNote}`);
     }
     for (const model of got.keys()) {
       if (!(model in expected)) errors.push(`${label}: unexpected model ${model}`);
@@ -168,7 +197,8 @@ export function planCatalogErrors(body) {
     if (plan.name !== expected.name) errors.push(`${label}: name is ${JSON.stringify(plan.name)}, expected ${JSON.stringify(expected.name)}`);
     if (plan.priceUsd !== expected.priceUsd) errors.push(`${label}: priceUsd is ${JSON.stringify(plan.priceUsd)}, expected ${expected.priceUsd}`);
     const budget = plan.budget || {};
-    if (budget.realUnits !== expected.budgetRealUnits) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${expected.budgetRealUnits}`);
+    const expectedBudget = expected.budgetRealUnits * multiplier;
+    if (budget.realUnits !== expectedBudget) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${expectedBudget}${boostNote}`);
     checkRates(label, budget.rates, expected.rates);
     checkModels(label, plan.models, expected.models);
   }
@@ -183,7 +213,8 @@ export function planCatalogErrors(body) {
     const label = `fast plan ${expected.id}`;
     if (plan.name !== expected.name) errors.push(`${label}: name is ${JSON.stringify(plan.name)}, expected ${JSON.stringify(expected.name)}`);
     const budget = plan.budget || {};
-    if (budget.realUnits !== expected.budgetRealUnits) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${expected.budgetRealUnits}`);
+    const expectedBudget = expected.budgetRealUnits * multiplier;
+    if (budget.realUnits !== expectedBudget) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${expectedBudget}${boostNote}`);
     checkModels(label, plan.models, expected.models);
   }
   return errors;
@@ -505,7 +536,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     const { response, body, text } = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/plans"), {}, config.timeoutMs);
     if (response.status !== 200) return { ok: false, detail: `GET /v1/plans ${statusLine(response.status)} ${firstLine(text, 100)}` };
     if (body && typeof body === "object") catalog = body;
-    const problems = planCatalogErrors(body);
+    const problems = planCatalogErrors(body, now);
     if (problems.length) return { ok: false, detail: problems.join("; ") };
     const standard = body.plans.map((p) => `${p.id} $${p.priceUsd}`).join(", ");
     const fast = body.fastPlans.map((p) => `${p.name} ${p.models[0]?.realTokensPerWeek}`).join(", ");
