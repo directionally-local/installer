@@ -9489,10 +9489,20 @@ async function openaiChat(
     if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // 402 is OpenAI's "out of credit": the fallback is the whole point of it.
     if (response.status === 402) return transient(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
+    // ENG-978: a request refusal from OpenAI (400, 422, ...) may be this provider's validator
+    // refusing what the fallback model accepts: it goes on to the next step when one is left.
+    const refusal = upstreamRefusal(text);
+    const refusalRecord = { status: response.status, ...(refusal.reason ? { reason: refusal.reason } : {}) };
     // 401/403: the service's key or account.
     const ours = response.status === 401 || response.status === 403;
-    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, ...(ours ? { upstreamError: true, visibleError: true } : {}) });
-    return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : upstreamRefusal(text).message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
+    if (!ours && input.retry) {
+      const canRetry = retryAvailable(input.retry);
+      const retryElapsedMs = c.now() - started;
+      await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, visibleError: !canRetry, refusal: refusalRecord });
+      return input.retry(canRetry, retryElapsedMs);
+    }
+    const allowance = await settle(undefined, "upstream_error", { chargeNothing: true, ttfbMs, upstreamId, upstreamStatus: httpStatus, ...(ours ? { upstreamError: true, visibleError: true } : {}), refusal: refusalRecord });
+    return apiError(ours ? 502 : 400, "upstream_error", ours ? "The model provider refused the service's key. Try again later." : refusal.message, ours ? { upstreamStatus: response.status } : upstreamDetails(response.status, text), quotaHeaders(allowance));
   }
 
   const contentType = response.headers.get("content-type") ?? "";

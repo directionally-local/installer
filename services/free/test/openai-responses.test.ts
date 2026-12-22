@@ -16,6 +16,7 @@ import {
   type Service,
 } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
+import { GENERIC } from "../src/upstream-errors.js";
 
 /**
  * GPT-6 goes through OpenAI's Responses API (its chat completions API refuses function tools
@@ -268,6 +269,35 @@ describe("GPT-6 through OpenAI's Responses API", () => {
     assert.equal(response.status, 400);
     assert.equal(await errorCode(response), "upstream_error");
     assert.equal((await pools(service, token)).astra!.usedThisWeek, 0);
+  });
+
+  it("a request error (400) from OpenAI falls back to DeepSeek", async () => {
+    const { service, token } = await member(BOTH);
+    service.setOpenAI(() => Response.json({ error: { message: "Invalid value for 'reasoning.effort'", type: "invalid_request_error" } }, { status: 400 }));
+    service.setLuminal(() => completion(luminalUsage(100, 10)));
+    const response = await chat(service, token, { reasoning_effort: "bogus" });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-dl-fallback"), "deepseek/deepseek-v4.1-flash-1214");
+    await response.text();
+    assert.equal(service.calls.openai.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
+    const sent = service.calls.luminal[0]!.body;
+    assert.deepEqual(sent.messages, [{ role: "user", content: "hello" }]);
+    assert.equal(sent.input, undefined);
+  });
+
+  it("when OpenAI and the fallback both refuse, the same refusal message goes back", async () => {
+    const { service, token } = await member(BOTH);
+    service.setOpenAI(() => Response.json({ error: { message: "Invalid value for 'reasoning.effort'", type: "invalid_request_error" } }, { status: 400 }));
+    service.setLuminal(() => Response.json({ error: { message: "bad schema", type: "invalid_request_error", code: "invalid_request_error" } }, { status: 400 }));
+    const response = await chat(service, token, { reasoning_effort: "bogus" });
+    assert.equal(response.status, 400);
+    const copy = response.clone();
+    assert.equal(await errorCode(response), "upstream_error");
+    const body = (await copy.json()) as { error: { message: string } };
+    assert.equal(body.error.message, GENERIC);
+    assert.equal(service.calls.openai.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
   });
 
   it("falls back to DeepSeek on a provider error, with the client's chat request", async () => {
