@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.97.0](https://github.com/directionally-local/installer/compare/v0.96.0...v0.97.0) (2026-12-22)
+
+
+### Features
+
+* **free:** first-choice dwell for the shadow selector (ENG-815) ([#1023](https://github.com/directionally-local/installer/issues/1023)) ([da9081f](https://github.com/directionally-local/installer/commit/da9081f6b476bcf79c0a5b2466c51800e2d74438))
+* **free:** fold TTFT into the tiered speed floor and prefer traffic TTFT (ENG-966) ([#1028](https://github.com/directionally-local/installer/issues/1028)) ([5892e0d](https://github.com/directionally-local/installer/commit/5892e0d11c73996cb647400d667e11c55dbbd4c4))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.41.0 ([#1026](https://github.com/directionally-local/installer/issues/1026)) ([78175e6](https://github.com/directionally-local/installer/commit/78175e656913c3753399ac68b00dd314a03c9ca7))
+* **free:** cooldown serves the backup for one request only; split switch reasons by cause (ENG-815) ([#1024](https://github.com/directionally-local/installer/issues/1024)) ([310b5eb](https://github.com/directionally-local/installer/commit/310b5eb52ce0072d72837fe5fa76e58614c12078))
+* **free:** do not alert provenance on canary rollback deployments (ENG-957) ([#1015](https://github.com/directionally-local/installer/issues/1015)) ([76b2ee2](https://github.com/directionally-local/installer/commit/76b2ee25942bdc2dd1a85bd9ba53c1b3f50a9003))
+* **free:** new conversation keeps no home after a failover (ENG-965) ([#1027](https://github.com/directionally-local/installer/issues/1027)) ([500d0a4](https://github.com/directionally-local/installer/commit/500d0a4fb6e64a0464bfd284206a29736f777dd2))
+* **free:** non-stream 2xx error/unreadable bodies in openaiChat and legacy openRouterChat retry or fail, never bill or pass as 200 (ENG-948) ([#1019](https://github.com/directionally-local/installer/issues/1019)) ([47a9e6a](https://github.com/directionally-local/installer/commit/47a9e6af1612c1661cb2574a6589e48d50ccfaa1))
+* **free:** retry transient 5xx on 1-token plan-model smoke probes (ENG-878) ([#1031](https://github.com/directionally-local/installer/issues/1031)) ([643b8bf](https://github.com/directionally-local/installer/commit/643b8bf33138bdbd67085f8dd393cefe41a8cc6a))
+
 ## [0.96.0](https://github.com/directionally-local/installer/compare/v0.95.1...v0.96.0) (2026-12-21)
 
 
