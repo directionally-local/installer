@@ -88,6 +88,13 @@ export interface TopupRow {
 export const RESERVATION_TTL_MS = 30 * 60_000;
 /** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. A subscription set to end at its period end gets none of it (#plan, ENG-470). */
 export const PRO_GRACE_MS = 3 * 86_400_000;
+/**
+ * ENG-872 (Sina, 22 Dec 15:05): a failed renewal keeps the paid plan for 3 days (PRO_GRACE_MS),
+ * then the account is put on the Free plan while Stripe keeps retrying (Smart Retries, 8 attempts
+ * over 2 weeks). This is the full Stripe retry window: past it the plan ends even if Stripe has
+ * not yet marked the subscription unpaid/canceled.
+ */
+export const RETRY_WINDOW_MS = 14 * 86_400_000;
 /** Server keys per account. */
 export const MAX_SERVER_KEYS = 5;
 /** Management keys per account (ENG-970): they manage API keys over /mcp, never serve inference. */
@@ -1169,7 +1176,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // ENG-751: a plan kept from a mid-period Standard↔Fast switch (none while not paying, or past
     // its end); a team seat holds its own single tier, so no kept plan then.
     const kept = team === undefined ? built.kept : undefined;
-    return { tier, seats, plans: built.grants, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
+    return { tier, seats, plans: built.grants, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now) || this.#lapsedToFree(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
   }
 
   /** ENG-753: every subscription row, oldest first (rowid breaks a same-second tie). */
@@ -1177,14 +1184,46 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return this.ctx.storage.sql.exec<SubscriptionRow>("SELECT rowid AS rid, * FROM subscriptions ORDER BY created_at ASC, rid ASC").toArray();
   }
 
+  /**
+   * ENG-872: whether a past_due subscription that is still inside its retry window is in the
+   * 3-day grace (plan on), or past it (account on Free while Stripe retries). A subscription
+   * ending at its period end gets no grace, and one past RETRY_WINDOW_MS is over, so neither is
+   * a dunning lapse.
+   */
+  #pastDuePhase(row: SubscriptionRow, now: number, firstPaidAt: number | null, trialKind: string | undefined): "grace" | "retrying" | "over" {
+    const eligible = row.tier !== null && row.state === "past_due" && (firstPaidAt !== null || trialKind !== "card");
+    if (!eligible) return "over";
+    // A subscription set to end at its period end renews nothing (ENG-470): 0 grace, no retries.
+    if (row.cancel_at_period_end === 1) return "over";
+    if (row.period_end === null) return "grace";
+    if (now < row.period_end + PRO_GRACE_MS) return "grace";
+    if (now < row.period_end + RETRY_WINDOW_MS) return "retrying";
+    return "over";
+  }
+
   /** Whether one subscription row is paying now (same rules as the old single-row #plan). */
   #rowOn(row: SubscriptionRow, now: number, firstPaidAt: number | null, trialKind: string | undefined): boolean {
-    // Past due keeps a plan on while Stripe retries, but only once something was paid: a card
-    // trial whose first real charge failed never gets the plan (trials.ts).
-    const pastDueOn = row.tier !== null && row.state === "past_due" && (firstPaidAt !== null || trialKind !== "card");
-    const on = row.state === "active" || pastDueOn;
-    const grace = row.state === "active" && row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
-    return on && (row.period_end === null || now < row.period_end + grace);
+    if (row.state === "active") {
+      const grace = row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
+      return row.period_end === null || now < row.period_end + grace;
+    }
+    // ENG-872: past_due keeps the plan for the first 3 days only; after that the account is on
+    // Free (see #pastDuePhase) while Stripe keeps retrying.
+    return this.#pastDuePhase(row, now, firstPaidAt, trialKind) === "grace";
+  }
+
+  /** ENG-872: the account has lapsed to the Free plan while Stripe retries a failed renewal. */
+  #lapsedToFree(now: number): boolean {
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const firstPaidAt = this.#billing().firstPaidAt;
+      const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+      return rows.some((row) => this.#pastDuePhase(row, now, firstPaidAt, trialKind) === "retrying");
+    }
+    const billing = this.#billing();
+    const pastDueEligible = billing.tier !== null && billing.proState === "past_due" && (billing.firstPaidAt !== null || readAccountTrial(this.ctx.storage.sql, now)?.kind !== "card");
+    if (!pastDueEligible || billing.cancelAtPeriodEnd || billing.periodEnd === null) return false;
+    return now >= billing.periodEnd + PRO_GRACE_MS && now < billing.periodEnd + RETRY_WINDOW_MS;
   }
 
   /**
@@ -1384,6 +1423,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** Whether the account may use its keys now without a plan: an open no-card trial (trials.ts) or the Free plan (free-plan.ts). */
   async trialAccess(now: number): Promise<boolean> {
     return this.#noCardTrialOpen(now) || this.#onFreePlan();
+  }
+
+  /** ENG-872: whether the account is on the Free plan because a failed renewal is being retried (past the 3-day grace). */
+  async lapsedFree(now: number): Promise<boolean> {
+    return this.#lapsedToFree(now);
   }
 
   /** Puts the account on dl.new's Free plan (free-plan.ts); true when this call did. */
@@ -2077,14 +2121,15 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       return rows.some((row) => this.#rowOn(row, now, firstPaidAt, trialKind)) ? "pro" : "free";
     }
     const billing = this.#billing();
-    // Past due keeps a plan on while Stripe retries, but only once something was paid: a card
-    // trial whose first real charge failed never gets the plan (trials.ts).
+    // Past due keeps a plan on during its 3-day grace (ENG-872), but only once something was
+    // paid: a card trial whose first real charge failed never gets the plan (trials.ts).
     const pastDueOn = billing.tier !== null && billing.proState === "past_due" && (billing.firstPaidAt !== null || readAccountTrial(this.ctx.storage.sql, now)?.kind !== "card");
     const on = billing.proState === "active" || pastDueOn;
     // The grace is for a renewal whose webhook runs late. A subscription set to end at its period
     // end (a Customer Portal cancellation: cancel_at_period_end or cancel_at) renews nothing, so
     // it stops at the period end the customer paid for (ENG-470): no free days at the plan's
-    // allowance after it, whatever webhook lands or doesn't.
+    // allowance after it, whatever webhook lands or doesn't. ENG-872: past the grace, a past_due
+    // subscription stays off the plan too (the account is on Free while Stripe retries).
     const grace = billing.proState === "active" && billing.cancelAtPeriodEnd ? 0 : PRO_GRACE_MS;
     return on && (billing.periodEnd === null || now < billing.periodEnd + grace) ? "pro" : "free";
   }
