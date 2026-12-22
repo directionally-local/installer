@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { DL_API_URL, DL_DEFAULT_MODEL, dlSignInOrigin, type DlKey } from "./dl-key.js";
 import { formatTokens } from "./free-tier.js";
 import { dlVersion } from "../versions.js";
+import { resolveTrySource } from "./try-source.js";
 
 /**
  * The unclaimed "try" key: on a first run with no saved dl key, dl asks the service for a
@@ -127,15 +128,7 @@ export async function requestTryKey(deps: RequestTryKeyDeps = {}): Promise<DlKey
   try {
     const deviceId = deps.deviceId ?? (await readOrCreateDeviceId(env));
     const deviceNameValue = deps.deviceName ?? deviceName();
-    const source: Record<string, string> = { dlVersion: dlVersion(), os: process.platform };
-    const utmSource = env.DL_UTM_SOURCE?.trim();
-    if (utmSource) source.utmSource = utmSource;
-    const utmMedium = env.DL_UTM_MEDIUM?.trim();
-    if (utmMedium) source.utmMedium = utmMedium;
-    const utmCampaign = env.DL_UTM_CAMPAIGN?.trim();
-    if (utmCampaign) source.utmCampaign = utmCampaign;
-    const referrer = env.DL_REFERRER?.trim();
-    if (referrer) source.referrer = referrer;
+    const source: Record<string, string> = { dlVersion: dlVersion(), os: process.platform, ...(await resolveTrySource({ env })) };
     const response = await call(`${dlSignInOrigin(env)}${TRY_KEY_PATH}`, {
       method: "POST",
       headers: { accept: "application/json", "content-type": "application/json" },
