@@ -41,6 +41,7 @@ import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
 import { postSlackText, queueSlackFeedback } from "./slack-feedback.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
+import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -639,6 +640,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await runPriceDrift(env, fetcher, now);
         } catch (error) {
           console.error("price drift: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-986: the per-account hourly burn-rate alert, one per account per UTC day.
+        try {
+          await runBurnAlert(env, fetcher, now);
+        } catch (error) {
+          console.error("burn alert: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-873: hourly Stripe-to-dl subscription reconciliation (alerts the owner on drift only).
         try {
@@ -4420,6 +4427,47 @@ export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number)
     }
   }
   return checks;
+}
+
+/**
+ * ENG-986: the per-account hourly burn-rate alert (burn-alert.ts), on the 10-minute cron. Reads
+ * the Directory's request log (accounts whose rolling hour has at least the threshold's real
+ * tokens), asks each one's AccountObject for its plan and weekly budget, flags the accounts
+ * burning abnormally, claims their UTC-day marks, and sends one internal alert listing them
+ * together (the configured alert email/webhook, as every other alert). Returns what it flagged
+ * (the admin check endpoint uses it too). Never blocks or pauses an account.
+ */
+export async function runBurnAlert(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<BurnFlag[]> {
+  const at = now();
+  if (!env.DIRECTORY) return [];
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  const base = readFreeConfig(env as unknown as Record<string, unknown>);
+  const config = applyOverrides(base, await directoryStub.overrides());
+  if (!force && config.burnAlert !== true) return [];
+  const thresholds: BurnThresholds = {
+    minHourWeekShare: config.burnAlertMinHourWeekShare,
+    baselineMultiple: config.burnAlertBaselineMultiple,
+    minHourTokens: config.burnAlertMinHourTokens,
+  };
+  const readings = await directoryStub.burnAccounts({ now: at, minHourTokens: thresholds.minHourTokens });
+  if (readings.length === 0) return [];
+  const alerted = new Set(await directoryStub.burnAlertedToday(at));
+  const accounts: BurnAccount[] = [];
+  for (const reading of readings) {
+    const plan = await env.ACCOUNT.getByName(accountObjectName(reading.githubId)).burnInfo(at, config);
+    const hint = reading.topKey ? await env.ACCOUNT.getByName(accountObjectName(reading.githubId)).keyHint(reading.topKey.id) : null;
+    accounts.push({ ...reading, plan: { ...plan, ...(hint !== null ? { topKeyHint: hint } : {}) } });
+  }
+  const flagged = burnFlags(at, accounts, thresholds, (githubId) => alerted.has(githubId));
+  if (flagged.length === 0) return [];
+  const claimed = new Set(await directoryStub.claimBurnAlerts(at, flagged.map((flag) => flag.githubId)));
+  const deliverable = flagged.filter((flag) => claimed.has(flag.githubId));
+  if (deliverable.length === 0) return [];
+  const alert = burnAlert(deliverable);
+  await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [alert]);
+  // The internal channel too (#product-eng), like the other internal alarms.
+  if (env.PRODUCT_ENG_WEBHOOK_URL) await postSlackText(env.PRODUCT_ENG_WEBHOOK_URL, `${PRODUCT_ENG_OWNER_MENTION} ${alert.subject}\n${alert.text}`, fetcher, 5000, "burn alert");
+  return deliverable;
 }
 
 /** How often the Stripe-to-dl subscription reconciliation runs on the 10-minute tick (hourly). */
@@ -10131,6 +10179,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-604: run the provider low-balance check now, bypassing the hourly window. Set a high
   // `providerLowBalance.fireworks` first to prove the post, then put the real threshold back.
   if (method === "POST" && rest === "provider-low-balance/check") return json({ checks: await runProviderLowBalance(c.env, c.fetch, c.now, true) });
+  // ENG-986: run the burn-rate check now (the 10-minute cron runs it too), even with burnAlert off.
+  if (method === "POST" && rest === "burn-alert/check") return json({ flagged: await runBurnAlert(c.env, c.fetch, () => now, true) });
   if (method === "GET" && rest === "emails/weekly-reset") return adminWeeklyResetPreview(c, config, identity.githubId);
   // Experiment C1: a dry run of the low-cache warning (sends nothing, records nothing).
   if (method === "GET" && rest === "emails/low-cache") return adminLowCachePreview(c, config);

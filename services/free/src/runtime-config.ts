@@ -456,6 +456,14 @@ export const RUNTIME_SETTINGS = {
   runwayAlertDays: { kind: "count", env: "RUNWAY_ALERT_DAYS" },
   /** The global total cap is reported when this share of it, or less, is left (0 to 1); 0 turns that check off. */
   runwayTotalCapShare: { kind: "weight", env: "RUNWAY_TOTAL_CAP_SHARE" },
+  /** ENG-986: per-account hourly burn-rate alert (burn-alert.ts); false turns it off. */
+  burnAlert: { kind: "flag", env: "BURN_ALERT" },
+  /** One hour at this share of an account's weekly budget flags it (0 to 1); 0 turns the budget rule off. */
+  burnAlertMinHourWeekShare: { kind: "weight", env: "BURN_ALERT_MIN_HOUR_WEEK_SHARE" },
+  /** Two hours running at this multiple of an account's own 7-day hourly median flag it; 0 turns the baseline rule off. */
+  burnAlertBaselineMultiple: { kind: "count", env: "BURN_ALERT_BASELINE_MULTIPLE" },
+  /** Real tokens the last hour must reach for the baseline rule; the floor for both rules. */
+  burnAlertMinHourTokens: { kind: "count", env: "BURN_ALERT_MIN_HOUR_TOKENS" },
   /** A short automated description and safety label per session (use-description.ts); false turns it off. */
   useDescriptions: { kind: "flag", env: "USE_DESCRIPTIONS" },
   /** Description calls a UTC day across everyone; 0 stops them. */

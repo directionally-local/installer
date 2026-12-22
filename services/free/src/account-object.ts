@@ -4,7 +4,7 @@ import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.j
 import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
-import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, attemptListPrices, canonicalModelId, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
+import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, ULTRAFAST_MODEL, attemptListPrices, canonicalModelId, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
 import type { ProviderAttempt } from "./provider-ledger.js";
 import type { StopLossObject } from "./stop-loss-object.js";
 import type { CostGuardMode, FreeConfig, Upstream } from "./config.js";
@@ -47,7 +47,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { BUDGET_UNITS, budgetRate, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, STANDARD_PLANS, usdPerMillionReal, withSeats, type PaidPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
+import { BUDGET_UNITS, budgetRate, capacityBudget, capacityLimits, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, planName, PLAN_CACHED_SHARE, STANDARD_PLANS, usdPerMillionReal, withSeats, type PaidPlan, type Plan as BillingPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
@@ -1747,8 +1747,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         weekStart: weekStart(record.at),
       };
     }
+    // ENG-986: the request row names the API key that made it (from its reservation), for the burn alert.
     const recordForWrite = input.record
-      ? { ...input.record, ...(providerAttempt ? { providerAttempt } : {}), ...(settledCacheSignal ? { cacheSignal: settledCacheSignal } : {}) }
+      ? { ...input.record, ...(reservation.key_id !== null ? { keyId: reservation.key_id } : {}), ...(providerAttempt ? { providerAttempt } : {}), ...(settledCacheSignal ? { cacheSignal: settledCacheSignal } : {}) }
       : undefined;
     const alerts = await this.#writeRecord(
       recordForWrite ? { ...input, record: recordForWrite } : input,
@@ -2819,6 +2820,32 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return { allowance: this.#allowance(this.#current(now), now, limits), serverKeys: await this.keyCount("server"), toolKeys: await this.keyCount("tool") };
   }
 
+  /** ENG-986: the last four characters a dl_sk_ key's masked name shows (dl_sk_…a1b2), or null. */
+  async keyHint(id: string): Promise<string | null> {
+    const row = this.ctx.storage.sql.exec<{ hint: string | null }>("SELECT hint FROM server_keys WHERE id = ?", id).toArray()[0];
+    return row?.hint ?? null;
+  }
+
+  /**
+   * ENG-986: what the Directory's burn-rate pass needs of this account: its plan label, this
+   * week's real tokens on the plan meter (prompt + output) and the weekly budget in real tokens
+   * it is held to (0 when it has none: no plan). Read-only; counts only.
+   */
+  async burnInfo(now: number, config: FreeConfig): Promise<{ plan: string; label: string; weekRealTokens: number; weeklyBudgetTokens: number }> {
+    const state = await this.planState(now, [], config);
+    const week = this.ctx.storage.sql.exec<{ real: number | null }>("SELECT SUM(prompt + output) AS real FROM model_usage WHERE week_start = ?", weekStart(now)).toArray()[0]?.real ?? 0;
+    if (state.tier !== "none") {
+      const grants = state.plans.filter((grant) => grant.tier !== "none");
+      const label = grants.length > 0 ? grants.map((grant) => `${planName(grant.tier as BillingPlan)}${grant.seats > 1 ? ` ×${grant.seats}` : ""}`).join(" + ") : planName(state.tier);
+      const standard = capacityBudget(state, config, state.extra)?.realUnits ?? 0;
+      const fast = capacityLimits(state, config, state.extra).find((limit) => limit.model === ULTRAFAST_MODEL)?.realTokens ?? 0;
+      return { plan: state.tier, label, weekRealTokens: week, weeklyBudgetTokens: standard + fast };
+    }
+    if (state.freePlan) return { plan: "free", label: "Free", weekRealTokens: week, weeklyBudgetTokens: config.freePlanWeeklyRealTokens };
+    return { plan: "none", label: "no plan", weekRealTokens: week, weeklyBudgetTokens: 0 };
+  }
+
+
   /**
    * ENG-477: one person's plan and this week's use, for the stats feed: the plan id ("free" for
    * dl.new's Free plan, else the paid/team tier, "none" when there is none), the real tokens
@@ -3058,8 +3085,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   async sweep(now: number): Promise<number> {
     const row = this.#current(now);
     const stale = this.ctx.storage.sql
-      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null }>(
-        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted FROM reservations WHERE expires_at <= ?",
+      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null; key_id: string | null }>(
+        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted, key_id FROM reservations WHERE expires_at <= ?",
         now,
       )
       .toArray();
@@ -3135,6 +3162,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           latencyMs: null,
           upstream: provider,
           creditUsd,
+          ...(reservation.key_id !== null ? { keyId: reservation.key_id } : {}),
           ...(reservation.paid === 1 ? { paid: true } : {}),
           family: familyOfPool(reservation.pool),
           providerAttempt,

@@ -588,6 +588,19 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   /** The share of the global total cap left at which it is reported (RUNWAY_TOTAL_CAP_SHARE, 0 to 1, default 0.1); 0 turns it off. */
   runwayTotalCapShare: number;
   /**
+   * ENG-986: the per-account hourly burn-rate alert (burn-alert.ts, BURN_ALERT, default on): one
+   * internal alert when an account's rolling hour passes `burnAlertMinHourWeekShare` of its weekly
+   * budget or runs at `burnAlertBaselineMultiple` times its 7-day hourly median for two hours.
+   * Also runtime settings.
+   */
+  burnAlert: boolean;
+  /** One hour at this share of an account's weekly budget flags it (BURN_ALERT_MIN_HOUR_WEEK_SHARE, 0 to 1, default 0.5); 0 turns that rule off. */
+  burnAlertMinHourWeekShare: number;
+  /** Two hours running at this multiple of an account's 7-day hourly median flag it (BURN_ALERT_BASELINE_MULTIPLE, default 3); 0 turns that rule off. */
+  burnAlertBaselineMultiple: number;
+  /** Real tokens the last hour must reach for the burn alert's baseline rule (BURN_ALERT_MIN_HOUR_TOKENS, default 10000000); also the floor for the budget rule. */
+  burnAlertMinHourTokens: number;
+  /**
    * The anti-abuse rules (detection-rules.ts): the DETECTION_RULES secret's over the public
    * defaults. Its thresholds are already folded into the settings above.
    */
@@ -724,6 +737,10 @@ export const DEFAULTS = {
   runwayAlerts: true,
   runwayAlertDays: 7,
   runwayTotalCapShare: 0.1,
+  burnAlert: true,
+  burnAlertMinHourWeekShare: 0.5,
+  burnAlertBaselineMultiple: 3,
+  burnAlertMinHourTokens: 10_000_000,
   useDescriptions: true,
   useDescriptionDailyCap: 2000,
   rawLogKeepDays: 35,
@@ -1080,6 +1097,10 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     runwayAlerts: flag(env.RUNWAY_ALERTS, DEFAULTS.runwayAlerts, "RUNWAY_ALERTS"),
     runwayAlertDays: whole(env.RUNWAY_ALERT_DAYS, DEFAULTS.runwayAlertDays, "RUNWAY_ALERT_DAYS"),
     runwayTotalCapShare: share(env.RUNWAY_TOTAL_CAP_SHARE, DEFAULTS.runwayTotalCapShare, "RUNWAY_TOTAL_CAP_SHARE"),
+    burnAlert: flag(env.BURN_ALERT, DEFAULTS.burnAlert, "BURN_ALERT"),
+    burnAlertMinHourWeekShare: share(env.BURN_ALERT_MIN_HOUR_WEEK_SHARE, DEFAULTS.burnAlertMinHourWeekShare, "BURN_ALERT_MIN_HOUR_WEEK_SHARE"),
+    burnAlertBaselineMultiple: whole(env.BURN_ALERT_BASELINE_MULTIPLE, DEFAULTS.burnAlertBaselineMultiple, "BURN_ALERT_BASELINE_MULTIPLE"),
+    burnAlertMinHourTokens: whole(env.BURN_ALERT_MIN_HOUR_TOKENS, DEFAULTS.burnAlertMinHourTokens, "BURN_ALERT_MIN_HOUR_TOKENS"),
     useDescriptions: flag(env.USE_DESCRIPTIONS, DEFAULTS.useDescriptions, "USE_DESCRIPTIONS"),
     useDescriptionDailyCap: whole(env.USE_DESCRIPTION_DAILY_CAP, DEFAULTS.useDescriptionDailyCap, "USE_DESCRIPTION_DAILY_CAP"),
     rawLogKeepDays: keepDays(env.RAW_LOG_KEEP_DAYS),
