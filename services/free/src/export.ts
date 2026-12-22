@@ -128,6 +128,7 @@ interface ExportObjectRef {
 interface ExportPageCursor {
   object: ExportObjectRef;
   chunk: ExportChunkCursor | null;
+  accounts?: number;
 }
 
 interface ExportPageResult {
@@ -168,7 +169,12 @@ function parsePageRequest(body: string): { cursor: ExportPageCursor | null; maxB
     if (!isRecord(object) || typeof object.kind !== "string" || typeof object.name !== "string") return null;
     const chunk = rawCursor.chunk;
     if (chunk !== null && !isExportChunkCursor(chunk)) return null;
+    const accounts = rawCursor.accounts;
+    if (accounts !== undefined) {
+      if (typeof accounts !== "number" || !Number.isSafeInteger(accounts) || accounts < 0) return null;
+    }
     cursor = { object: { kind: object.kind, name: object.name }, chunk: chunk as ExportChunkCursor | null };
+    if (accounts !== undefined) cursor.accounts = accounts;
   }
   const defaultBytes = 8 * 1024 * 1024;
   const maxAllowedBytes = 16 * 1024 * 1024;
@@ -225,7 +231,11 @@ async function buildExportPage(
   cursor: ExportPageCursor | null,
   maxBytes: number,
 ): Promise<ExportPageResult> {
-  const ids = await directory.backupAccountIds();
+  const liveIds = await directory.backupAccountIds();
+  // ENG-975: freeze the account list to the header count (carried in the cursor) so a signup
+  // during the multi-page walk cannot add an object the header does not count.
+  const accounts = cursor?.accounts ?? exportHeader.counts.accounts;
+  const ids = liveIds.slice(0, accounts);
   const refs: ExportObjectRef[] = [
     { kind: "directory", name: "directory" },
     ...ids.map((id) => ({ kind: "account", name: accountObjectName(id) })),
@@ -302,7 +312,7 @@ async function buildExportPage(
 
       if (result.next !== null) {
         if (chars >= maxBytes) {
-          return { fragments, next: { object: ref, chunk: result.next } };
+          return { fragments, next: { object: ref, chunk: result.next, accounts } };
         }
         resumeCursor = result.next;
         continue;
@@ -312,7 +322,7 @@ async function buildExportPage(
       emit("}}\n");
       index++;
       if (index >= refs.length) return { fragments, next: null };
-      if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null } };
+      if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null, accounts } };
       break;
     }
   }

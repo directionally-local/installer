@@ -455,6 +455,19 @@ describe("POST /admin/export/durable-objects", () => {
     const notJson = await export_(target, { body: "not json" });
     assert.equal(notJson.status, 400);
     assert.deepEqual(await notJson.json(), { error: "bad_cursor" });
+
+    // ENG-975: the frozen account count in the cursor must be a non-negative safe integer.
+    const negativeAccounts = await export_(target, {
+      body: { cursor: { object: { kind: "directory", name: "directory" }, chunk: null, accounts: -1 } },
+    });
+    assert.equal(negativeAccounts.status, 400);
+    assert.deepEqual(await negativeAccounts.json(), { error: "bad_cursor" });
+
+    const stringAccounts = await export_(target, {
+      body: { cursor: { object: { kind: "directory", name: "directory" }, chunk: null, accounts: "2" } },
+    });
+    assert.equal(stringAccounts.status, 400);
+    assert.deepEqual(await stringAccounts.json(), { error: "bad_cursor" });
   });
 
   it("paged first page carries the same header fields (ENG-937)", async () => {
@@ -473,5 +486,52 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal(excluded[0]!.class, "RateLimiterObject");
     assert.ok(excluded.some((entry) => entry.class === "table:provider_attempts" && entry.reason === "raw telemetry, pruned at 35 days"));
     assert.ok(excluded.some((entry) => entry.class === "table:dashboard_csv_cache" && entry.reason === "derived cache, rebuilt by the 10-minute tick"));
+  });
+
+  it("paged export freezes the account count across pages when a signup lands mid-walk (ENG-975)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+
+    const firstResponse = await export_(target, { body: { cursor: null, maxBytes: 32 } });
+    assert.equal(firstResponse.status, 200);
+    const page = (await firstResponse.json()) as { fragments: string[]; next: { accounts?: number } | null };
+    const header = JSON.parse(page.fragments[0]!.trimEnd()) as { counts: { people: number; accounts: number; objects: number } };
+    assert.deepEqual(header.counts, { people: 2, accounts: 2, objects: 5 });
+    assert.notEqual(page.next, null, "the first page is not the whole export");
+    assert.equal(page.next!.accounts, 2, "the cursor freezes the account count");
+
+    // A signup lands mid-walk: the Directory now lists three accounts.
+    await target.signIn({ id: 503, login: "person503", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+
+    const fragments: string[] = [...page.fragments];
+    let cursor: unknown = page.next;
+    let pages = 1;
+    for (;;) {
+      const response = await export_(target, { body: { cursor, maxBytes: 32 } });
+      assert.equal(response.status, 200);
+      const next = (await response.json()) as { fragments: string[]; next: { accounts?: number } | null };
+      fragments.push(...next.fragments);
+      pages++;
+      assert.ok(pages < 10_000, "paged walk terminates");
+      if (next.next === null) break;
+      assert.equal(next.next.accounts, 2, "every later cursor keeps the frozen account count");
+      cursor = next.next;
+    }
+
+    const parsed = fragments
+      .join("")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const exportedHeader = parsed[0]!;
+    assert.equal(exportedHeader.type, "header");
+    assert.equal((exportedHeader.counts as { objects: number }).objects, 5);
+    const objects = parsed.slice(1);
+    assert.equal(objects.length, 5, "1 directory + 2 accounts + auth + status");
+    assert.ok(objects.every((line) => line.type === "object"));
+    assert.ok(!fragments.join("").includes('"name":"gh:503"'), "the account created mid-walk is not exported");
+    const accountNames = objects.filter((line) => line.kind === "account").map((line) => line.name as string).sort();
+    assert.deepEqual(accountNames, ["gh:501", "gh:502"]);
   });
 });
