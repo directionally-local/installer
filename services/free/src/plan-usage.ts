@@ -10,7 +10,7 @@ import { BONUS_FULLY_CLAIMED, BONUS_LABEL, BONUS_LINE, type BonusView, type Gpt6
 import type { MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { deepseekCapStateView, type DeepseekTestEffective } from "./deepseek-test.js";
-import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planLimits, planName, rateDisplay, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
+import { FAST_PLANS_ON_SALE, STANDARD_PLANS, PLAN_MIX, PLAN_MIX_LABEL, PLAN_MODEL_KEYS, PLAN_MODEL_RATES, BUDGET_MODELS, allowanceTokens, approxTokens, capacityBudgetMeter, capacityGrants, capacityLimits, countedFactor, isBudgetModel, isFastPlan, isLitePlan, planBudget, planBudgetUsed, planCostCeiling, planLimits, planName, rateDisplay, rateText, standardPlanOf, withSeats, type PaidPlan, type PlanExtra, type PlanModelKey, type PlanSettingsConfig, type PlanTier, type StandardPlan } from "./plans.js";
 import type { CostGuardMode } from "./config.js";
 import { isoDay, weekEnd } from "./week.js";
 
@@ -97,6 +97,26 @@ function pct(part: number, whole: number): number | null {
 }
 
 /**
+ * ENG-985: the shared-budget rates of the account's Standard grants, keyed by model id, as the
+ * catalogue's `budget.rates` write them ("1x", "0.667x", "3.33x"): only the budget models a
+ * Standard grant actually includes (DeepSeek on every Standard plan; Hy4/GLM, and DeepSeek 1214 on
+ * new plans, where included). `{}` when the account has no Standard grant (Fast-only, Lite, Free):
+ * there is no shared budget to label. Same derivation as planCatalog's `budget.rates`, per grant.
+ */
+export function planBudgetRates(state: Pick<PlanState, "tier" | "seats" | "kept" | "plans">, config: Config): Record<string, string> {
+  const rates: Record<string, string> = {};
+  for (const grant of capacityGrants(state)) {
+    if (isFastPlan(grant.tier)) continue;
+    const included = new Set(planLimits(grant.tier, withSeats(config, grant.seats)).map((limit) => limit.model));
+    for (const key of BUDGET_MODELS) {
+      const model = PLAN_MODEL_KEYS[key];
+      if (included.has(model)) rates[model] = rateText(PLAN_MODEL_RATES[key]);
+    }
+  }
+  return rates;
+}
+
+/**
  * One account's usage this week. Each plan model gets its bar: counted used against the counted
  * limit, and the same as real tokens at the plan mix (`usedAtPlanMix` of `realLimit`), plus the
  * person's own caching rate. Models used outside the plan (free usage before it, GLM) are listed
@@ -118,7 +138,9 @@ export function planUsageView(input: {
   const config = input.config;
   const plan: PlanTier = state.tier;
   // ENG-751/ENG-753: every plan's models across the account's grants (one bar per model, summed).
-  const limits = plan === "none" ? [] : capacityLimits(state, config, state.extra);
+  // ENG-985: an account whose plan is only kept (the active one is Fast or none) still gets its
+  // kept Standard grant's bars: capacityLimits reads grants, so `tier: none` was dropping them.
+  const limits = capacityLimits(state, config, state.extra);
   const rowOf = (model: string) => meters.models.find((row) => row.model === model);
   // ENG-751 transition week: a Fast-only account's earlier usage was counted under the Standard
   // DeepSeek id; it is shown on the Ultra Fast bar too (and its own row is left out).
@@ -209,6 +231,8 @@ export function planUsageView(input: {
     weekStart: new Date(meters.weekStart).toISOString(),
     resetsAt: new Date(weekEnd(now)).toISOString(),
     mix: mixView(config.cachedTokenWeight),
+    /** ENG-985: what each budget model counts at in the shared budget ("1x", "0.667x", "3.33x"), keyed by model id; {} without a Standard plan. */
+    budgetRates: planBudgetRates(state, config),
     models,
     totals: {
       realTokens: real,

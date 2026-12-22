@@ -55,6 +55,32 @@ describe("Lite plan: the numbers (ENG-454)", () => {
     assert.deepEqual(entry!.models.map((model) => model.model), [MODEL]);
     assert.match(entry!.models[0]!.text, /~25M\/week \(95\.5% caching applied\)$/);
   });
+
+  it("ENG-985: /v1/usage budgetRates names the rates of the budget models the account's Standard grants include", () => {
+    const usage = (state: Record<string, unknown>) =>
+      planUsageView({ state: state as any, meters: { models: [], weekStart: NOW, days: [], tools: [], bonusUsd: 0 } as any, config, bonus: { granted: false, fullyClaimed: false }, now: NOW });
+    // Plus: DeepSeek, Hy4 and GLM count in the shared budget; Kimi never does
+    assert.deepEqual(usage({ tier: "plus", seats: 1 }).budgetRates, { [MODEL]: "1x", [HY4]: "0.667x", [GLM]: "3.33x" });
+    // Lite: DeepSeek only (no Hy4 / GLM rates advertised)
+    assert.deepEqual(usage({ tier: "lite", seats: 1 }).budgetRates, { [MODEL]: "1x" });
+    // Fast-only: no shared budget at all
+    assert.deepEqual(usage({ tier: "fast20", seats: 1 }).budgetRates, {});
+    // Free: none
+    assert.deepEqual(usage({ tier: "none", seats: 1 }).budgetRates, {});
+  });
+
+  it("ENG-985: a kept Standard plan still gets its bars when the active plan is Fast (mid-week switch)", () => {
+    const kept = planUsageView({
+      state: { tier: "fast20", seats: 1, kept: { tier: "plus", until: NOW + 86_400_000 }, plans: [{ tier: "fast20", seats: 1 }, { tier: "plus", seats: 1, kept: true, until: NOW + 86_400_000 }], counted: {} } as any,
+      meters: { models: [], weekStart: NOW, days: [], tools: [], bonusUsd: 0 } as any,
+      config,
+      bonus: { granted: false, fullyClaimed: false },
+      now: NOW,
+    });
+    // the kept Standard grant's models, then the Fast grant's ultrafast entry
+    assert.deepEqual(kept.models.map((model: any) => model.model), [MODEL, KIMI, HY4, GLM, "deepseek/deepseek-v4.1-flash-ultrafast"]);
+    assert.deepEqual(Object.keys(kept.budgetRates).sort(), [MODEL, HY4, GLM].sort());
+  });
 });
 
 describe("Lite plan: model admission refuses without a silent fallback (ENG-454)", () => {

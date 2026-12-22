@@ -362,7 +362,7 @@ Ends this web session at once (the token stops working).
 - `limits`: one entry per model of the plan, the bar data (part B's `planLimitsView`), or null
   without a plan: `[{"model", "name", "tokensPerWeek", "countedTokensPerWeek", "countedUsed",
   "realUsed", "usedAtPlanMix", "cachingShare", "percent", "resetsAt", "state": "ok" | "warning" |
-  "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M").
+  "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M"). The limits come from `capacityLimits(state, config, state.extra)` across every grant (ENG-985), so an account whose active plan is none or Fast but still holds a kept Standard grant (mid-week switch) gets that grant's bars too.
 - `budget`: the shared weekly budget (ENG-444, `planBudgetView`), or null when there is none to show (no active paid plan, a trial or trialing plan, an uncapped DeepSeek week, the shared budget off, or a Fast-only plan): `{"usedUnits", "limitUnits", "usedShare", "spent"}`. `usedUnits` is this week's use in whole budget units (`planBudgetUsed`: the drawn budget_usage units at the requested model's rate, else the counted tokens per budget model at their rates), `limitUnits` the plan's counted budget (`planBudgetMeter`, across seats and extra copies), `usedShare` is `usedUnits / limitUnits` capped at 1, and `spent` is those used units as real tokens at the plan mix (`round(usedUnits / countedFactor)`). /usage displays these instead of recomputing the budget from `limits`.
 - `gpt6Bonus`: `{"usdPerWeek": 2, "usedUsd": 0.8, "leftUsd": 1.2, "resetsAt",
   "until": "2027-01-31", "label": "launch bonus, through 31 Jan 2027", "line"}` (part B's
@@ -551,6 +551,12 @@ Device-code style; the CLI never sees a password or pastes a key.
   week. `models[].limit`: the same object as `/web/account` `limits[]` (this week only), or null.
 - `gpt6Bonus`: this week's bonus `{usdPerWeek, usedUsd, leftUsd, label, line}` while the account
   holds it, else null.
+- `budgetRates` (ENG-985, on `GET /v1/usage`, whose payload is `planUsageView`): what each
+  shared-budget model counts at in the weekly budget, keyed by model id, as the catalogue's
+  `budget.rates` write them (`{"deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash":
+  "0.667x", "z-ai/glm-5.3-flash": "3.33x"}`); only the budget models the account's Standard
+  grants include: `{}` for a Fast-only account, Free, or anything without Standard capacity.
+  Kimi never counts in the budget (ENG-310).
 - `tools[].tool`: `"autopilot"`, `"claude-code"`, `"opencode"`, `"pi"`, or the tool key's tool
   (`"cursor"`, `"cline"`…), `"other"` when unknown.
 - Read from the account's per-model meters (part B's `planUsageFor`, `plan-meter.ts`), which keep

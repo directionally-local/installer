@@ -323,6 +323,8 @@ describe("paid plans: through the API", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
     let view = await usageOf(service, token);
     assert.equal(view.plan, "starter");
+    // ENG-985: /v1/usage names what each budget model counts at in the shared budget (Kimi never).
+    assert.deepEqual(view.budgetRates, { [MODEL]: "1x", [HY4]: "0.667x", [GLM]: "3.33x" });
     const deepseek = view.models.find((model: Record<string, unknown>) => model.model === MODEL);
     assert.equal(deepseek.countedUsed, 276_010);
     assert.equal(deepseek.countedLimit, 3_974_200);
@@ -350,6 +352,14 @@ describe("paid plans: through the API", () => {
     assert.equal((await chat(service, again, MODEL)).status, 200);
     view = await usageOf(service, again);
     assert.equal(view.models[0].countedUsed, 4_000_010);
+  });
+
+  it("ENG-985: a Fast-only account has no shared budget, so /v1/usage budgetRates is empty", async () => {
+    const { service, token } = await world();
+    await service.account(100).applySubscription({ subscriptionId: "sub_fast", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1 });
+    assert.equal(await service.account(100).setPlanTier("fast60"), true);
+    const view = await usageOf(service, token);
+    assert.deepEqual(view.budgetRates, {});
   });
 
   it("keeps Kimi out of Starter, with the provider_limit shape pointing at DeepSeek", async () => {
