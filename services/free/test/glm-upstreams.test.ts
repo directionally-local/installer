@@ -161,12 +161,18 @@ describe("GLM 5.3 Flash upstreams: routing", () => {
     ]);
   });
 
-  it("a request error (400) from DeepInfra goes back as it is: no other upstream", async () => {
+  it("a request error (400) from DeepInfra goes on to Open Relay, which serves", async () => {
     const { service, token } = await member(ON);
     service.setDeepInfra(() => Response.json({ error: { message: "unsupported_parameter: logit_bias", code: "unsupported_parameter" } }, { status: 400 }));
     const response = await chat(service, token, GLM_FLASH);
-    assert.equal(response.status, 400);
-    assert.equal(service.calls.openrelay.length, 0);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-dl-fallback"), null);
+    await response.text();
+    assert.equal(service.calls.openrelay.length, 1);
+    const attempts = rows(service);
+    assert.deepEqual(attempts.map((row) => [row.upstream, row.status]), [["deepinfra", "upstream_error"], ["openrelay", "ok"]]);
+    assert.equal(attempts[0]!.credit_usd, 0);
+    assert.equal(attempts[0]!.cost_usd, 0);
   });
 
   it("a stream that started on DeepInfra stays there", async () => {

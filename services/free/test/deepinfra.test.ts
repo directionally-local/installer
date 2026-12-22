@@ -6,6 +6,7 @@ import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
 import { firstChoiceFor, firstChoiceUpstreams, providerSettings } from "../src/providers.js";
 import { adminCookie } from "./admin-web.js";
+import { GENERIC } from "../src/upstream-errors.js";
 
 /**
  * DeepInfra (providers.ts, kind "registry"): the second first-choice upstream of DeepSeek V4.1
@@ -168,5 +169,49 @@ describe("DeepInfra: routing", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal(service.calls.deepinfra.length, 1);
     assert.deepEqual(rows(service).map((row) => row.upstream), ["luminal", "deepinfra"]);
+  });
+});
+
+describe("DeepInfra: 4xx refusals fail over (ENG-978)", () => {
+  it("a 400 or 422 from DeepInfra goes on to Luminal, which serves", async () => {
+    const { service, token, admin } = await member(FIRST);
+    await forceShares(service, admin, { "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": 100 });
+    for (const status of [400, 422]) {
+      service.setDeepInfra(() => Response.json({ error: { message: "invalid request", type: "invalid_request_error", code: "invalid_request_error" } }, { status }));
+      const response = await chat(service, token, MODEL);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-dl-fallback"), null);
+      await response.text();
+    }
+    assert.equal(service.calls.deepinfra.length, 2);
+    assert.equal(service.calls.luminal.length, 2);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [
+      ["deepinfra", "upstream_error"],
+      ["luminal", "ok"],
+      ["deepinfra", "upstream_error"],
+      ["luminal", "ok"],
+    ]);
+  });
+
+  it("all upstreams refuse: the refusal goes back as today, nothing charged, a refusal row per attempt", async () => {
+    const { service, token, admin } = await member(FIRST);
+    await forceShares(service, admin, { "firstChoicePercent.deepinfra.deepseek-v4.1-flash-1214": 100 });
+    service.setDeepInfra(() => Response.json({ error: { message: "invalid request", type: "invalid_request_error", code: "invalid_request_error" } }, { status: 400 }));
+    service.setLuminal(() => Response.json({ error: { message: "bad schema", type: "invalid_request_error", code: "invalid_request_error" } }, { status: 400 }));
+    const response = await chat(service, token, MODEL);
+    assert.equal(response.status, 400);
+    const error = ((await response.json()) as { error: Record<string, any> }).error;
+    assert.equal(error.code, "upstream_error");
+    assert.equal(error.message, GENERIC);
+    assert.equal(error.upstreamStatus, 400);
+    assert.deepEqual(rows(service).map((row) => [row.upstream, row.status, row.credit_usd, row.cost_usd]), [
+      ["deepinfra", "upstream_error", 0, 0],
+      ["luminal", "upstream_error", 0, 0],
+    ]);
+    const refusals = db(service).prepare("SELECT upstream, model, status, reason, n FROM provider_refusals_daily ORDER BY upstream").all() as Array<Record<string, any>>;
+    assert.deepEqual(refusals.map((row) => [row.upstream, row.model, row.status, row.reason, row.n]), [
+      ["deepinfra", MODEL, 400, "invalid_request_error", 1],
+      ["luminal", MODEL, 400, "invalid_request_error", 1],
+    ]);
   });
 });
