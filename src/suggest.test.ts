@@ -5,7 +5,7 @@ import { suggestCommand, unknownCommandText } from "./suggest.js";
 
 describe("a mistyped command", () => {
   it("names the command it's closest to", () => {
-    for (const [typed, command] of [["clade", "claude"], ["cluade", "claude"], ["Claude", "claude"], ["opncode", "opencode"], ["usgae", "usage"], ["satus", "status"]] as const) {
+    for (const [typed, command] of [["clade", "claude"], ["cluade", "claude"], ["Claude", "claude"], ["opncode", "opencode"], ["usgae", "usage"], ["satus", "status"], ["curser", "cursor"], ["clines", "cline hook"], ["cline", "cline hook"]] as const) {
       assert.equal(suggestCommand(typed), command, typed);
     }
   });
@@ -13,6 +13,11 @@ describe("a mistyped command", () => {
   it("guesses nothing when no command is close", () => {
     for (const typed of ["launch", "deploy", "xy", "x".repeat(5000)]) assert.equal(suggestCommand(typed), undefined, typed.slice(0, 20));
     assert.equal(unknownCommandText("launch"), 'Unknown command "launch".\nRun dl --help for all commands.\n');
+  });
+
+  it("never suggests a command that starts with another letter", () => {
+    assert.equal(suggestCommand("install"), undefined, "not uninstall, its opposite");
+    assert.notEqual(suggestCommand("api"), "pi");
   });
 
   it("dl prints two lines, not the whole help, and exits 2", async () => {

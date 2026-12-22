@@ -1,6 +1,6 @@
 /** The commands a mistyped one is compared with: the ones people type (`dl --help` has them all). */
 export const COMMANDS = [
-  "acp", "agent", "agents", "api-key", "autopilot", "cancel", "claude", "claude-code", "codex", "conductor", "connect",
+  "acp", "agent", "agents", "api-key", "autopilot", "cancel", "claude", "claude-code", "cline", "codex", "conductor", "connect", "cursor",
   "doctor", "evals", "grok", "help", "invite", "keys", "laptops", "local", "login", "logout", "logs", "model", "models",
   "new", "opencode", "pair", "pi", "preview", "previews", "provider", "proxy", "pull", "run", "runs", "servers", "setup",
   "status", "t3", "ui", "uninstall", "up", "update", "usage", "use", "watch", "zed",
@@ -20,12 +20,17 @@ function distance(a: string, b: string): number {
   return rows[a.length]![b.length]!;
 }
 
-/** The closest command to a mistyped one: one edit away, or two for words of six letters or more. */
+/**
+ * The closest command to a mistyped one: one edit away, or two for words of six letters or more.
+ * Only commands with the same first letter count, so `install` never suggests `uninstall`.
+ */
 export function suggestCommand(typed: string): string | undefined {
   const word = typed.toLowerCase();
   if (word.length < 3 || word.length > 20) return undefined;
-  const [closest] = COMMANDS.map((command) => ({ command, edits: distance(word, command) })).sort((a, b) => a.edits - b.edits);
-  return closest && closest.edits <= (word.length >= 6 ? 2 : 1) ? closest.command : undefined;
+  const [closest] = COMMANDS.filter((command) => command[0] === word[0]).map((command) => ({ command, edits: distance(word, command) })).sort((a, b) => a.edits - b.edits);
+  if (!closest || closest.edits > (word.length >= 6 ? 2 : 1)) return undefined;
+  // `dl cline` alone is no command; its hook is.
+  return closest.command === "cline" ? "cline hook" : closest.command;
 }
 
 /** What an unknown command prints: the likely one, and where the rest are. */

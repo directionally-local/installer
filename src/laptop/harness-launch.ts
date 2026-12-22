@@ -409,7 +409,7 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   // Before the agent's first request, so the dl-only check counts them as dl's.
   await sendEvents("session.start");
 
-  if (prepared.removed.length > 0) io.err(`  ${command}: not passing ${prepared.removed.join(", ")} to ${product} for this session (it runs on ${dlKey ? "your dl plan" : "dl's free tier"}).\n`);
+  if (prepared.removed.length > 0) io.err(`  ${command}: not passing ${prepared.removed.join(", ")} to ${product} for this session (it runs on ${dlKey ? (dlKey.unclaimed === true ? "dl free" : "your dl plan") : "dl's free tier"}).\n`);
   for (const note of prepared.notes ?? []) io.err(`  ${command}: ${note}\n`);
   const nudge = primary ? allowanceNote(primary.otherHarnessShare) : undefined;
   const atTerminal = deps.terminal ?? process.stderr.isTTY === true;
