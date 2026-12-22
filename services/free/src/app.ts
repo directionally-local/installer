@@ -6769,7 +6769,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
       const sec = stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
       return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     }
-    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance, failingHosts });
+    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance, failingHosts, ...(retryNext ? { retry: retryNext } : {}) });
   };
   const first = await reserveTry(serving.model, serving.provider);
   if (first instanceof Response) return first;
@@ -8008,7 +8008,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       const sec = stream ? gate.config.deepinfraFirstByteTimeoutSeconds : gate.config.deepinfraNonStreamTimeoutSeconds;
       return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
-    return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts });
+    return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts, ...(retry ? { retry } : {}) });
   };
 
   // What this session is about, beside the request and never awaited by it (use-description.ts).
@@ -8625,6 +8625,8 @@ async function openRouterChat(
     settle: Settle;
     reservedAllowance: Allowance;
     failingHosts: readonly string[];
+    /** Retries on the model's fallback; undefined when it has none. */
+    retry?: Retry;
     attempt?: AttemptTiming;
   },
 ): Promise<Response> {
@@ -8729,19 +8731,76 @@ async function openRouterChat(
 
   const text = await response.text();
   if (input.attempt) input.attempt.endMs = c.now();
-  const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  const parsed = parseJson(text) as { usage?: unknown; error?: unknown; choices?: unknown } | undefined;
+  // ENG-948: compute the provider's usage before any failure path so a chargeNothing settle can
+  // still record the provider side of the attempt (see settle).
   const usage = parseUsage(parsed?.usage);
   const host = hostOf(parsed);
   const failure: HostFailure | undefined = parsed?.error ? { kind: "error_body", upstreamStatus: null } : undefined;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    // ENG-948: a 2xx we cannot read is a provider error, not a free request: retry the next
+    // upstream when there is one, and charge nothing for the failed attempt.
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(undefined, "upstream_unreadable", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      outputTokens: streamedOutputTokens(text.length, 0),
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openrouter" }, quotaHeaders(allowance));
+  }
+  const choices = parsed.choices;
+  const hasChoices = Array.isArray(choices) && choices.length > 0;
+  // ENG-948: a top-level error is an error only when there is no non-empty choices array; a
+  // valid answer with a stray error (or error: null) is still the answer.
+  if (parsed.error && !hasChoices) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_error", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      ...(host ? { host } : {}),
+      ...(failure ? { failure } : {}),
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openrouter" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
+  const firstChoice = hasChoices ? choices[0] : undefined;
+  if (!hasChoices || !firstChoice || typeof firstChoice !== "object" || Array.isArray(firstChoice)) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_empty", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      ...(host ? { host } : {}),
+      ...(failure ? { failure } : {}),
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openrouter" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
   const allowance = await settle(usage, usage ? "ok" : "no_usage", {
     ttfbMs,
     upstreamId,
     upstreamStatus: httpStatus,
     ttftMs: c.now() - started,
     outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0),
-    ...(failure ? { upstreamError: true } : {}),
     ...(host ? { host } : {}),
-    ...(failure ? { failure } : {}),
   });
   return new Response(text, {
     status: 200,
@@ -9450,22 +9509,64 @@ async function openaiChat(
   // A finished response becomes a chat completion; anything else (an error body) passes as it is.
   const translated = isResponse(upstream) && !upstream.error;
   const text = translated ? JSON.stringify(toChatCompletion(upstream)) : upstreamText;
-  const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  const parsed = parseJson(text) as { usage?: unknown; error?: unknown; choices?: unknown } | undefined;
+  // ENG-948: compute the provider's usage before any failure path so a chargeNothing settle can
+  // still record the provider side of the attempt (see settle).
+  const usage = parseUsage(parsed?.usage);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    // A 2xx we cannot read is a provider error, not a free request: bill what came back.
+    // ENG-948: a 2xx we cannot read is a provider error, not a free request: retry the next
+    // upstream when there is one, and charge nothing for the failed attempt.
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
     const allowance = await settle(undefined, "upstream_unreadable", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
       ttfbMs,
       upstreamId,
       upstreamStatus: httpStatus,
-      upstreamError: true,
-      outcome: "error",
-      visibleError: true,
       outputTokens: streamedOutputTokens(text.length, 0),
     });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
     return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openai" }, quotaHeaders(allowance));
   }
-  const usage = parseUsage(parsed?.usage);
-  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}) });
+  const choices = parsed.choices;
+  const hasChoices = Array.isArray(choices) && choices.length > 0;
+  // ENG-948: a top-level error is an error only when there is no non-empty choices array; a
+  // valid answer with a stray error (or error: null) is still the answer.
+  if (parsed.error && !hasChoices) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_error", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openai" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
+  const firstChoice = hasChoices ? choices[0] : undefined;
+  if (!hasChoices || !firstChoice || typeof firstChoice !== "object" || Array.isArray(firstChoice)) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_empty", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openai" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
+  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0) });
   return new Response(text, {
     status: 200,
     headers: { "content-type": translated ? "application/json" : contentType || "application/json", "cache-control": "no-store", ...quotaHeaders(allowance) },

@@ -211,13 +211,14 @@ describe("no upstream cost reaches a client", () => {
     assert.doesNotMatch(text, /Upstream failed|SomeHost|metadata|cost|org-abc|secret prompt/);
   });
 
-  it("a 200 JSON error body from an upstream gets dl's own message (ENG-887)", async () => {
+  it("a 200 JSON error body from an upstream is a 503 with dl's own message (ENG-887, ENG-948)", async () => {
     const { service, token } = await member();
     service.setOpenRouter(() => Response.json({ error: { message: "Provider said: org-abc secret prompt", code: "invalid_request_error" } }));
     const response = await chat(service, token, MODEL);
-    assert.equal(response.status, 200);
-    const text = await response.text();
-    assert.match(text, /The model provider couldn't take this request\. Send your message again/);
-    assert.doesNotMatch(text, /org-abc|secret prompt/);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as { error: { code: string; message: string } };
+    assert.equal(body.error.code, "upstream_unavailable");
+    assert.equal(body.error.message, "Our model provider is having trouble right now. Try again in a moment.");
+    assert.doesNotMatch(JSON.stringify(body), /org-abc|secret prompt/);
   });
 });
