@@ -131,7 +131,12 @@ export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolea
 /** Props JSON longer than this is dropped; the event itself is still written. */
 export const FUNNEL_PROPS_MAX_BYTES = 1024;
 
-/** The table and its indexes, created with the Directory's own SCHEMA (directory-object.ts). */
+/**
+ * The table and its indexes, created with the Directory's own SCHEMA (directory-object.ts).
+ * Do not index a column that ADDED_COLUMNS adds to an existing table here: the constructor runs
+ * this before ADDED_COLUMNS, so an older database throws "no such column". The `install` and
+ * `visitor` indexes are created in the constructor after ADDED_COLUMNS.
+ */
 export const FUNNEL_EVENT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS funnel_events (
      id      TEXT PRIMARY KEY,
@@ -144,7 +149,6 @@ export const FUNNEL_EVENT_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS funnel_events_at ON funnel_events (at)`,
   `CREATE INDEX IF NOT EXISTS funnel_events_event_at ON funnel_events (event, at)`,
-  `CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)`,
 ];
 
 /** The part of Durable Object SQL storage used here. */

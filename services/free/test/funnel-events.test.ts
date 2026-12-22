@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, approveTerminal, authorize, completion, createService, FakeState, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
@@ -989,5 +990,34 @@ describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
     assert.equal(started.status, 200, await started.clone().text());
     const { userCode } = (await started.json()) as any;
     assert.equal(rowOf(service, "id = ?", `cli:${userCode}`)!.visitor, null);
+  });
+});
+
+describe("funnel-events: a Directory database from before ENG-988", () => {
+  it("starts on an older database, adds the visitor columns and indexes, and keeps serving", async () => {
+    const { DirectoryObject } = await import("../src/directory-object.js");
+    const service = await world();
+    service.directory();
+    const entry = service.namespaces.DIRECTORY!.instances.get("directory") as { state: FakeState; object: unknown };
+    const db = (entry.state as unknown as { db: DatabaseSync }).db;
+    // The previous code's database: the ENG-988 columns and indexes are not there yet, and
+    // funnel_events already has rows.
+    db.exec("INSERT INTO funnel_events (id, at, event, account, install, props) VALUES ('old-row', 1, 'web_visit', NULL, NULL, NULL)");
+    db.exec("DROP INDEX IF EXISTS funnel_events_visitor; DROP INDEX IF EXISTS people_visitor_id");
+    db.exec("ALTER TABLE funnel_events DROP COLUMN visitor; ALTER TABLE people DROP COLUMN visitor_id; ALTER TABLE try_keys DROP COLUMN visitor_id");
+    // Before the fix the constructor ran FUNNEL_EVENT_SCHEMA (with the visitor index) before
+    // ADDED_COLUMNS and threw "no such column: visitor".
+    const directory = new DirectoryObject(entry.state as never, service.env as never);
+    const columns = (table: string) => db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map((row) => (row as { name: string }).name);
+    assert.ok(columns("funnel_events").includes("visitor"));
+    assert.ok(columns("people").includes("visitor_id"));
+    assert.ok(columns("try_keys").includes("visitor_id"));
+    const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('funnel_events_visitor', 'people_visitor_id') ORDER BY name").all().map((row) => (row as { name: string }).name);
+    assert.deepEqual(indexes, ["funnel_events_visitor", "people_visitor_id"]);
+    // The older row survives with a NULL visitor and the migrated Directory serves a read.
+    assert.equal((db.prepare("SELECT visitor FROM funnel_events WHERE id = 'old-row'").get() as { visitor: string | null }).visitor, null);
+    const report = await directory.funnelReport(0, NOW);
+    assert.equal(report.events.web_visit.count, 1);
+    assert.ok(report.joined.coverage);
   });
 });
