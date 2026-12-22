@@ -201,6 +201,10 @@ export interface JoinedFunnelRow {
   keyCreated: number;
   firstRequest: number;
   firstOk: number;
+  /** ENG-995: accounts in the cohort with a non-error request on the UTC day after sign-up. */
+  d1Request: number;
+  /** ENG-995: accounts in the cohort with any non-error request in days 0..7 after sign-up. */
+  week1Active: number;
   checkoutStarted: number;
   paid: number;
   /** List price of the plans the cohort paid for (Stripe list prices, not cash). */
@@ -217,6 +221,8 @@ export interface JoinedPathRow {
   keyCreated: number;
   firstRequest: number;
   firstOk: number;
+  d1Request: number;
+  week1Active: number;
   checkoutStarted: number;
   paid: number;
   mrrListUsd: number;
@@ -243,6 +249,8 @@ export interface JoinedFunnelReport {
 
 const UNKNOWN_SOURCE = "unknown";
 const DIRECT_SOURCE = "direct";
+/** ENG-995: one UTC day in milliseconds (person_daily.day is a UTC day number). */
+const DAY_MS = 86_400_000;
 /** "visit:<visitorId>:<utc-day>", written before the visitor column existed (ENG-151). */
 const VISIT_ROW = /^visit:([A-Za-z0-9][A-Za-z0-9_-]{7,63}):\d+$/;
 const COPY_ROW = /^copy:([A-Za-z0-9][A-Za-z0-9_-]{7,63}):\d+$/;
@@ -278,11 +286,11 @@ function tableColumns(sql: Sql, table: string): Set<string> {
 }
 
 function emptyJoinedRow(source: string, campaign: string): JoinedFunnelRow {
-  return { source, campaign, path: "", visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
+  return { source, campaign, path: "", visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, d1Request: 0, week1Active: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
 }
 
 function emptyPathRow(path: string): JoinedPathRow {
-  return { path, visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
+  return { path, visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, d1Request: 0, week1Active: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 };
 }
 
 /** The source/campaign of a visit row's tags: utm_source, else the referring host, else "direct"; its utm_campaign or "". */
@@ -432,6 +440,46 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
     }
   }
 
+  // ENG-995: stickiness from person_daily (the Directory's per-day request counts). d1Request is
+  // a non-error request on the UTC day after sign-up; week1Active is any non-error request in
+  // days 0..7 after sign-up. Only the non-excluded cohort accounts with a sign-up time count.
+  const stickiness = new Map<number, { d1: boolean; week1: boolean }>();
+  if (hasTable(sql, "person_daily")) {
+    const signupDayOf = new Map<number, number>();
+    const cohortAccounts: number[] = [];
+    let minDay = Infinity;
+    let maxDay = -Infinity;
+    for (const person of people) {
+      if (excluded.has(person.account)) continue;
+      const start = accountStart.get(person.account);
+      if (start === undefined) continue;
+      const signupDay = Math.floor(start / DAY_MS);
+      signupDayOf.set(person.account, signupDay);
+      cohortAccounts.push(person.account);
+      if (signupDay < minDay) minDay = signupDay;
+      if (signupDay + 7 > maxDay) maxDay = signupDay + 7;
+    }
+    if (cohortAccounts.length > 0) {
+      for (const row of sql
+        .exec<{ github_id: number; day: number }>(
+          "SELECT DISTINCT github_id, day FROM person_daily WHERE day >= ? AND day <= ? AND is_admin = 0 AND requests > errors AND github_id IN (SELECT value FROM json_each(?))",
+          minDay,
+          maxDay,
+          JSON.stringify(cohortAccounts),
+        )
+        .toArray()) {
+        const signupDay = signupDayOf.get(row.github_id);
+        if (signupDay === undefined) continue;
+        const offset = row.day - signupDay;
+        if (offset < 0 || offset > 7) continue;
+        let stick = stickiness.get(row.github_id);
+        if (!stick) stickiness.set(row.github_id, (stick = { d1: false, week1: false }));
+        if (offset === 1) stick.d1 = true;
+        stick.week1 = true;
+      }
+    }
+  }
+
   let withVisitor = 0;
   let withInstall = 0;
   let withSource = 0;
@@ -463,6 +511,17 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
     if (steps?.has("first_ok_request")) {
       row.firstOk += 1;
       pathRow.firstOk += 1;
+    }
+    const stick = accountStart.has(person.account) ? stickiness.get(person.account) : undefined;
+    if (stick) {
+      if (stick.d1) {
+        row.d1Request += 1;
+        pathRow.d1Request += 1;
+      }
+      if (stick.week1) {
+        row.week1Active += 1;
+        pathRow.week1Active += 1;
+      }
     }
     if (steps?.has("checkout_started")) {
       row.checkoutStarted += 1;
@@ -536,11 +595,13 @@ export function joinedFunnel(sql: Sql, window: { since: number; until: number; e
       keyCreated: sum.keyCreated + row.keyCreated,
       firstRequest: sum.firstRequest + row.firstRequest,
       firstOk: sum.firstOk + row.firstOk,
+      d1Request: sum.d1Request + row.d1Request,
+      week1Active: sum.week1Active + row.week1Active,
       checkoutStarted: sum.checkoutStarted + row.checkoutStarted,
       paid: sum.paid + row.paid,
       mrrListUsd: Math.round((sum.mrrListUsd + row.mrrListUsd) * 100) / 100,
     }),
-    { visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 },
+    { visits: 0, installCopied: 0, installs: 0, signUps: 0, keyCreated: 0, firstRequest: 0, firstOk: 0, d1Request: 0, week1Active: 0, checkoutStarted: 0, paid: 0, mrrListUsd: 0 },
   );
   const signUps = cohort;
   const unknownSource = signUps - withSource;
