@@ -1009,6 +1009,22 @@ export interface RequestLogRow {
   attemptEndMs: number | null;
 }
 
+/**
+ * ENG-340: one account's newest requests for the admin account view. Counts and metadata only,
+ * never content or prompts; newest first.
+ */
+export interface AccountRequestRow {
+  at: string;
+  harness: string | null;
+  model: string;
+  upstream: string;
+  status: string;
+  upstreamOutcome: string | null;
+  upstreamStatus: number | null;
+  failover: boolean;
+  countedTokens: number;
+}
+
 export interface ProviderReport {
   weeks: string[];
   providers: {
@@ -5963,6 +5979,35 @@ export class DirectoryObject extends DurableObject {
       })),
       nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
     };
+  }
+
+  /**
+   * ENG-340: one account's newest requests for the admin account view. Counts and metadata only,
+   * never content or prompts; newest first.
+   */
+  async accountRequests(githubId: number, limit: number): Promise<AccountRequestRow[]> {
+    const rows = this.ctx.storage.sql
+      .exec<{ at: number; harness: string | null; model: string; upstream: string; status: string; upstream_outcome: string | null; upstream_status: number | null; failover: number; charged_tokens: number }>(
+        `SELECT at, harness, model, upstream, status, upstream_outcome, upstream_status, failover, charged_tokens
+           FROM requests
+          WHERE github_id = ?
+          ORDER BY at DESC, id DESC
+          LIMIT ?`,
+        githubId,
+        limit,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      at: new Date(row.at).toISOString(),
+      harness: row.harness,
+      model: row.model,
+      upstream: row.upstream,
+      status: row.status,
+      upstreamOutcome: row.upstream_outcome,
+      upstreamStatus: row.upstream_status,
+      failover: row.failover === 1,
+      countedTokens: row.charged_tokens,
+    }));
   }
 
   /**

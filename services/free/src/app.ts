@@ -2010,6 +2010,8 @@ async function resetWeek(c: Ctx, now: number, dryRun: boolean): Promise<{ dryRun
 export const ADMIN_PEOPLE_CONCURRENCY = 16;
 /** The most people one page of the admin people list holds (`?limit=`). */
 export const ADMIN_PEOPLE_MAX_LIMIT = 500;
+/** ENG-340: how many of an account's newest requests GET /admin/account returns. */
+const ADMIN_ACCOUNT_REQUEST_LIMIT = 50;
 
 /** `fn` over `items`, at most `limit` at a time, results in the items' order. */
 export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -10392,6 +10394,26 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       total: people.length,
       capHits: capHits.map((week) => ({ weekStart: isoDay(week.weekStart), cappedFree: week.cappedFree, cappedPaid: week.cappedPaid })),
     });
+  }
+
+  // ENG-340: GET /admin/account?id=acct_... (read-only, admins only). Returns the planUsageView
+  // payload from planUsageFor (the same numbers dl.new/usage shows), plus the last 50 requests
+  // (time, harness, model, upstream provider, status, counted tokens). Metadata only, never
+  // content or prompts. Keyed by acct_ id so card-only accounts (no GitHub id) work too.
+  if (rest === "account") {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/account?id=acct_... only.");
+    const raw = c.url.searchParams.get("id");
+    const accountNumber = raw === null ? undefined : parseAccountId(raw.trim());
+    if (accountNumber === undefined) return apiError(400, "invalid_request", "Send ?id=acct_... (an account id like acct_d3nvsorv85).");
+    // Recompute runtime() with this account as the caller so per-account overrides apply the same
+    // way the account's own request does (admin() already called runtime(c) for the admin caller).
+    c.callerId = accountNumber;
+    c.runtimeState = undefined;
+    const [usage, requests] = await Promise.all([
+      planUsageFor(c, accountNumber, now),
+      directory(c).accountRequests(accountNumber, ADMIN_ACCOUNT_REQUEST_LIMIT),
+    ]);
+    return json({ accountId: accountIdOf(accountNumber), usage, requests });
   }
 
   // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its
