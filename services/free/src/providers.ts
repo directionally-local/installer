@@ -440,11 +440,11 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   // ENG-815 cache-aware routing: the tier first choice only moves when the challenger is 25% faster.
   tierSwitchSpeedMarginPercent: 25,
   tierMeasureWindowMs: 45 * 60_000,
-  // ENG-966: TTFT gates off by default (0 = off); set live via runtime config.
-  "tierMaxTtftMs.internal": 0,
-  "tierMaxTtftMs.paid": 0,
-  "tierMaxTtftMs.free": 0,
-  tierTtftBaselineRatioPercent: 0,
+  // ENG-966: TTFT gates on by default with the agreed thresholds (0 = off via runtime config).
+  "tierMaxTtftMs.internal": 4000,
+  "tierMaxTtftMs.paid": 6000,
+  "tierMaxTtftMs.free": 10000,
+  tierTtftBaselineRatioPercent: 200,
   ultraTargetTps: 1200,
   ultraFloorTps: 800,
   // ENG-815: adaptive selector shadow off: it computes and logs only, never routes.

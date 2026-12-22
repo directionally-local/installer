@@ -43,7 +43,7 @@ export const ULTRA_FLOOR_TPS = 800;
 /**
  * The tiered rules resolved from runtime settings, with defaults. ENG-966: the floor gate also
  * checks TTFT against an optional absolute cap per tier and an optional ratio of the 24h
- * baseline TTFT (both 0 = off by default).
+ * baseline TTFT (default thresholds 4000/6000/10000 ms and 200% baseline ratio; 0 turns them off).
  */
 export interface TieredSpeedRules {
   minTokensPerSecond: Record<SpeedTier, number>;
