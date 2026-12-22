@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { createService, MODEL, type Service } from "./harness.js";
+import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
 import { measureKey, type SpeedMeasure } from "../src/provider-store.js";
@@ -369,6 +369,55 @@ describe("Cache-aware routing: conversation affinity and margin (integration)", 
     assert.equal(counters.moved, 0);
     assert.equal(counters.homeKept, 1);
     assert.equal(counters.byReason.cooldown, 1);
+  });
+
+  it("a new conversation served by a failover or cooldown substitution stores no home", async () => {
+    const service = await createService(PAID_ENV);
+    const directory = service.directory();
+    const key = "b".repeat(64);
+    const record = (provider: string, allowMove: boolean, reason: "cooldown" | "not_ready") => ({
+      githubId: 100,
+      isAdmin: false,
+      at: service.clock.now,
+      model: MODEL,
+      promptTokens: 100,
+      completionTokens: 10,
+      cachedTokens: 0,
+      chargedTokens: 110,
+      costUsd: 0.001,
+      status: "ok",
+      latencyMs: 100,
+      upstream: provider as never,
+      speedTier: "paid" as const,
+      conversation: { key, model: MODEL, tier: "paid", provider, allowMove, reason },
+    });
+    // A new conversation served by a failover (allowMove false, not_ready) stores no home.
+    await directory.recordRequest(record("relace", false, "not_ready"));
+    assert.equal(await directory.conversationProvider(key), undefined);
+    // A new conversation served by a cooldown substitution stores no home and logs no switch.
+    await directory.recordRequest(record("relace", false, "cooldown"));
+    assert.equal(await directory.conversationProvider(key), undefined);
+    assert.equal((dbOf(service).prepare("SELECT COUNT(*) AS n FROM conversation_switches").get() as { n: number }).n, 0);
+    // A later normal serve (allowMove true) sets the home.
+    await directory.recordRequest(record("inferact", true, "not_ready"));
+    assert.deepEqual(await directory.conversationProvider(key), { provider: "inferact", tier: "paid" });
+  });
+
+  it("a new conversation served by a failover is not pinned; the next request routes to the tier first choice", async () => {
+    const { service } = await world({ TIER_PRIORITY_PAID: "none" });
+    setProbes(service, { inferact: 395, relace: 260 });
+    service.setInferact(() => Response.json({ error: { type: "api_error" } }, { status: 503 }));
+    const first = await chat(service, 100, "alice", "conversation failover");
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal((dbOf(service).prepare("SELECT COUNT(*) AS n FROM conversation_provider").get() as { n: number }).n, 0);
+    // Inferact recovers: the same conversation routes to the tier first choice again and sets home.
+    service.setInferact(() => completion(luminalUsage(100, 10)));
+    const second = await chat(service, 100, "alice", "conversation failover");
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(lastUpstream(service), "inferact");
+    const rows = dbOf(service).prepare("SELECT provider FROM conversation_provider").all() as Array<{ provider: string }>;
+    assert.deepEqual(rows.map((row) => row.provider), ["inferact"]);
   });
 
   it("routeServing prefers the conversation's provider while it qualifies", () => {
