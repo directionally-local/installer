@@ -11,7 +11,7 @@ import { autopilotConfigFile, FREE_TIER_PROVIDER, serviceOrigin } from "./free-t
  * with no speeds.
  */
 
-export type ModelAccess = "free" | "trusted" | "opt-in" | "pro";
+export type ModelAccess = "free" | "trusted" | "opt-in" | "pro" | "plan";
 export type ModelStatus = "on" | "paused" | "out_of_credit";
 
 export interface FreeModel {
@@ -94,7 +94,7 @@ const record = (value: unknown): Rec => (value && typeof value === "object" && !
 // Every string the list carries ends up printed, so control characters never get through.
 const text = (value: unknown, max = 200) => (typeof value === "string" && oneLine(value) && value.length <= max ? oneLine(value) : undefined);
 const measure = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
-const ACCESS: readonly string[] = ["free", "trusted", "opt-in", "pro"];
+const ACCESS: readonly string[] = ["free", "trusted", "opt-in", "pro", "plan"];
 const STATUS: readonly string[] = ["on", "paused", "out_of_credit"];
 
 /** The response body, checked field by field; undefined when it has no usable provider. */
@@ -175,8 +175,8 @@ const formatContext = (tokens?: number) => (!tokens ? "" : tokens >= 1_000_000 ?
 
 const STATUS_TEXT: Record<ModelStatus, string> = { on: "on", paused: "paused", out_of_credit: "out of credit" };
 
-/** The Access column: "Plus/Max" for a model only the Plus and Max plans include (Kimi K3.1 Pro), which free and Starter accounts can't use. */
-const ACCESS_TEXT: Record<ModelAccess, string> = { free: "free", trusted: "trusted", "opt-in": "opt-in", pro: "Plus/Max" };
+/** The Access column: "Plus/Max" for a model only the Plus and Max plans include (Kimi K3.1 Pro), which free and Starter accounts can't use; "plan" for a paid plan's model (GLM 5.3 Flash, Hy4 Flash). */
+const ACCESS_TEXT: Record<ModelAccess, string> = { free: "free", trusted: "trusted", "opt-in": "opt-in", pro: "Plus/Max", plan: "plan" };
 
 /** Where the paid plans are bought (dl.new's upgrade page). */
 export const PRO_UPGRADE_URL = "https://dl.new/upgrade";
@@ -194,6 +194,7 @@ export function freeModelLine(id: string | undefined, list: FreeProviders): stri
   const speed = formatSpeed(found.model);
   if (speed) parts.push(speed);
   if (found.model.access === "pro") parts.push("Plus/Max");
+  if (found.model.access === "plan") parts.push("plan");
   if (found.model.status !== "on") parts.push(STATUS_TEXT[found.model.status]);
   return parts.join(" · ");
 }
@@ -224,9 +225,14 @@ export function formatProvidersTable(list: FreeProviders, options: { color?: boo
   else if (list.updatedAt) out += `  ${c.dim(`Updated ${list.updatedAt}`)}\n`;
   const links = list.providers.filter((provider) => provider.url || provider.website);
   for (const provider of links) out += `  ${c.dim(`${provider.name}: ${provider.url ?? provider.website}`)}\n`;
-  // Plus/Max-only models are listed so people know they exist, but free and Starter accounts can't use them.
-  if (rows.length > 0 && list.providers.some((provider) => provider.models.some((model) => model.access === "pro"))) {
+  // Plus/Max-only and paid-plan models are listed so people know they exist, but Free and Starter accounts can't use them.
+  const hasPro = list.providers.some((provider) => provider.models.some((model) => model.access === "pro"));
+  const hasPlan = list.providers.some((provider) => provider.models.some((model) => model.access === "plan"));
+  if (rows.length > 0 && hasPro) {
     out += `  ${c.dim(`Plus/Max: on Plus and Max plans, a weekly allowance, then DeepSeek. Upgrade: ${PRO_UPGRADE_URL}`)}\n`;
+  }
+  if (rows.length > 0 && hasPlan) {
+    out += `  ${c.dim(`plan: on Starter, Plus and Max plans, a weekly allowance, then DeepSeek. Upgrade: ${PRO_UPGRADE_URL}`)}\n`;
   }
   out += `  ${c.dim("Choose one in Autopilot with /model.")}\n\n`;
   return out;

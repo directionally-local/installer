@@ -156,13 +156,15 @@ describe("Fireworks pilot: routing", () => {
 });
 
 describe("Fireworks pilot: invisible", () => {
-  it("is never in the public provider list, nor named as a DeepSeek backup", async () => {
+  it("is never in the public provider list, nor named among DeepSeek's providers", async () => {
     const { service } = await member(ALLOWED);
-    const view = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; backups?: Array<{ provider: string }> }> }> };
+    const view = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; providers: Array<{ provider: string; name: string; website: string }> }> }> };
     assert.equal(view.providers.some((provider) => provider.id === "fireworks"), false);
     const deepseek = view.providers.flatMap((provider) => provider.models).find((model) => model.id === MODEL);
     assert.ok(deepseek);
-    assert.equal((deepseek!.backups ?? []).some((backup) => backup.provider === "fireworks"), false);
+    assert.ok(deepseek!.providers.length > 0, "providers is always present");
+    assert.equal(deepseek!.providers.some((entry) => entry.provider === "fireworks" || /fireworks/i.test(entry.name) || /fireworks/i.test(entry.website)), false);
+    assert.ok(!JSON.stringify(view).includes("fireworks"));
   });
 
   it("adds no model id to /v1/models", async () => {

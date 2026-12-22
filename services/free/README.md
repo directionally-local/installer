@@ -195,8 +195,8 @@ GLM 5.3 Flash (`z-ai/glm-5.3-flash`) has two upstreams, tried in order (`src/mod
   next one is tried with a fresh reservation, then DeepSeek (its `fallback`, with
   `x-dl-fallback`). A 400 about the request itself goes back as a 400 `upstream_error` in dl's
   own words (see "Upstreams: Luminal and OpenRouter"). A stream that has started stays where it is.
-- **Free for everyone.** `plans: "all"` on the model: provider plans and opt-in don't apply to
-  it (`access: "free"`).
+- **On the paid plans.** `plans: "all"` on the model: provider plans and opt-in don't apply to
+  it (`access: "plan"`; Free is DeepSeek only).
 - **Caps.** One person: `modelPersonWeeklyUsd.glm-5.3-flash` ($0.50 a week, about 15M tokens at
   the ration mix and Open Relay's list price; `GLM_5_3_FLASH_PERSON_WEEKLY_USD`), across both
   upstreams together; Kimi K3.1 Pro has its own cap too, `modelPersonWeeklyUsd.kimi-k3.1-pro`
@@ -206,8 +206,9 @@ GLM 5.3 Flash (`z-ai/glm-5.3-flash`) has two upstreams, tried in order (`src/mod
   both upstreams' budgets, DeepSeek (Autopilot: 402 `provider_limit`; other agents: served
   DeepSeek with `x-dl-notice`).
 - **What it shows.** `/v1/providers` lists it once, under the first upstream it's configured on
-  (DeepInfra), with `backups: [{provider, name, website, status, tokensPerSecond, ttftMs,
-  successRate24h, measuredAt}]` (Open Relay); each upstream is probed and measured on its own.
+  (DeepInfra), with its flat `providers` list (`[{provider, name, website, status,
+  tokensPerSecond, ttftMs, successRate24h, measuredAt}]`, sorted by provider id: DeepInfra, then
+  Open Relay); each upstream is probed and measured on its own.
   `/v1/models` `owned_by` and `/v1/me` `cappedModels[].provider` name that first upstream. `GET
   /v1/admin/providers` lists, per registry provider, `models` with `role` (`primary` or
   `backup`), whether it's on there, this week's spend and `weeklyShareUsd`.
@@ -736,14 +737,27 @@ website's: `logo` is only the path.
   {"id": "openrelay", "name": "Open Relay", "website": "https://openrelay.inc/",
    "url": "https://openrelay.inc/?utm_source=dl.new&utm_medium=referral&utm_campaign=providers",
    "logo": "/logos/openrelay.svg",
-   "models": [{"id": "moonshotai/kimi-k3.1-pro", "name": "Kimi K3.1 Pro", "family": "kimi", "contextWindow": 1048576,
-               "access": "pro", "status": "on", "tokensPerSecond": 142.5, "ttftMs": 950,
-               "successRate24h": 1, "measuredAt": "2026-11-23T09:50:01.000Z"}]}]}
+   "models": [{"id": "moonshotai/kimi-k3.1-pro", "name": "Kimi K3.1", "family": "kimi", "contextWindow": 1048576,
+               "access": "pro", "clients": ["autopilot", "opencode", "pi", "codex", "grok"],
+               "status": "on", "tokensPerSecond": 142.5, "ttftMs": 950,
+               "successRate24h": 1, "measuredAt": "2026-11-23T09:50:01.000Z",
+               "providers": [
+                 {"provider": "deepinfra", "name": "DeepInfra", "website": "https://deepinfra.com/",
+                  "status": "on", "tokensPerSecond": 98.4, "ttftMs": 625,
+                  "successRate24h": 0.9167, "measuredAt": "2026-11-23T09:50:31.000Z"},
+                 {"provider": "openrelay", "name": "Open Relay", "website": "https://openrelay.inc/",
+                  "status": "on", "tokensPerSecond": 142.5, "ttftMs": 950,
+                  "successRate24h": 1, "measuredAt": "2026-11-23T09:50:01.000Z"}]}]}]}
 ```
 
-- A provider is listed once it has its key; only its models that are on.
+- A provider is listed once it has its key; only its models that are on. A model is listed once,
+  under its first configured public upstream, whose status and speed are the model's own fields;
+  its `providers` array is the flat list of every public upstream that serves it, sorted by
+  provider id (no order promise), each with its own status and speed. There is no `backups`.
 - `family`: what the model is (`gpt6`, `deepseek`, `kimi`, `glm`), not the budget.
-- `access`: `trusted` (GPT-6), `free`, `opt-in`; `pro` is kept for when Pro gets a provider first.
+- `access`: `trusted` (GPT-6), `free` (DeepSeek V4.1 Flash, the Free plan), `opt-in` (a
+  credit-limited provider), `pro` (dl Pro only), `plan` (a paid-plan model: GLM 5.3 Flash, Hy4
+  Flash; never on Free).
 - `clients`: the coding agents the model can be used in, of `autopilot`, `claude-code`, `opencode`
   and `pi`. GPT-6 is `["autopilot"]` while `gpt6Clients` is `autopilot`; DeepSeek is every agent;
   Claude Code through dl is always served by DeepSeek, so only DeepSeek lists it.

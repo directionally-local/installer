@@ -258,7 +258,7 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
     ]);
     const providers = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; access: string }> }> };
     const relay = providers.providers.find((provider) => provider.id === "openrelay")!;
-    assert.deepEqual(relay.models.map((model) => [model.id, model.access]), [[KIMI, "pro"], [GLM_FLASH, "free"]]);
+    assert.deepEqual(relay.models.map((model) => [model.id, model.access]), [[KIMI, "pro"], [GLM_FLASH, "plan"]]);
     // DeepSeek is untouched.
     assert.equal((await chat(service, token, MODEL)).status, 200);
   });
@@ -560,6 +560,8 @@ describe("speed probes", () => {
 });
 
 describe("GET /v1/providers", () => {
+  const listedFields = ["provider", "name", "website", "status", "tokensPerSecond", "ttftMs", "successRate24h", "measuredAt"];
+
   it("returns exactly the contract: no auth, CORS for anyone, cached a minute", async () => {
     const { service } = await member({ ...DEEPINFRA_ON, OPENRELAY_STATUS: "paused" });
     const response = await service.request("GET", "/v1/providers", { ip: ip() });
@@ -593,39 +595,47 @@ describe("GET /v1/providers", () => {
           ttftMs: null,
           successRate24h: null,
           measuredAt: null,
+          providers: [{ provider: "deepinfra", name: "DeepInfra", website: "https://deepinfra.com/", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null }],
         },
         {
-          // Free for everyone on DeepInfra, whose other model is Pro-only; no backup without Open Relay's key.
+          // On the paid plans (access "plan"), never on Free; listed once under DeepInfra, flat
+          // providers with DeepInfra alone while Open Relay has no key.
           id: GLM_FLASH,
           name: "GLM 5.3 Flash",
           family: "glm",
           contextWindow: 1_048_576,
-          access: "free",
+          access: "plan",
           clients: ["autopilot", "opencode", "pi", "codex", "grok"],
           status: "on",
           tokensPerSecond: null,
           ttftMs: null,
           successRate24h: null,
           measuredAt: null,
+          providers: [{ provider: "deepinfra", name: "DeepInfra", website: "https://deepinfra.com/", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null }],
         },
         {
           id: HY4,
           name: "Hy4 Flash",
           family: "hy4",
           contextWindow: 1_048_576,
-          access: "free",
+          access: "plan",
           clients: ["autopilot", "opencode", "pi", "codex", "grok"],
           status: "on",
           tokensPerSecond: null,
           ttftMs: null,
           successRate24h: null,
           measuredAt: null,
+          providers: [{ provider: "deepinfra", name: "DeepInfra", website: "https://deepinfra.com/", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null }],
         },
       ],
     });
     const deepseek = body.providers[1].models[0];
     assert.deepEqual([deepseek.id, deepseek.family, deepseek.access, deepseek.clients, deepseek.status], [MODEL, "deepseek", "free", ["autopilot", "claude-code", "opencode", "pi", "codex", "grok"], "on"]);
-    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => [backup.provider, backup.status]), [["deepinfra", "on"]]);
+    // Flat per-model providers list, sorted by provider id; no backups key anywhere.
+    assert.deepEqual(deepseek.providers, [
+      { provider: "deepinfra", name: "DeepInfra", website: "https://deepinfra.com/", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null },
+      { provider: "luminal", name: "Luminal", website: "https://luminal.com/", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null },
+    ]);
     // GPT-6 stays listed as trusted, in Autopilot only (gpt6Clients "autopilot").
     assert.deepEqual(
       body.providers[0].models.map((model: Record<string, unknown>) => [model.id, model.family, model.access, model.clients]),
@@ -638,8 +648,10 @@ describe("GET /v1/providers", () => {
     for (const provider of body.providers) {
       assert.deepEqual(Object.keys(provider), ["id", "name", "website", "url", "logo", "models"]);
       for (const model of provider.models) {
-        const base = ["id", "name", "family", "contextWindow", "access", "clients", "status", "tokensPerSecond", "ttftMs", "successRate24h", "measuredAt"];
-        assert.deepEqual(Object.keys(model), model.backups === undefined ? base : [...base, "backups"]);
+        assert.deepEqual(Object.keys(model), ["id", "name", "family", "contextWindow", "access", "clients", "status", "tokensPerSecond", "ttftMs", "successRate24h", "measuredAt", "providers"]);
+        assert.ok(Array.isArray(model.providers) && model.providers.length > 0, "providers is always present");
+        for (const entry of model.providers) assert.deepEqual(Object.keys(entry), listedFields);
+        assert.deepEqual(model.providers.map((entry: Record<string, any>) => entry.provider), model.providers.map((entry: Record<string, any>) => entry.provider).sort(), "sorted by provider id, no order promise");
       }
     }
     const preflight = await service.request("OPTIONS", "/v1/providers", { ip: ip() });

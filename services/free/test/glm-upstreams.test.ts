@@ -79,12 +79,12 @@ describe("GLM 5.3 Flash upstreams: settings", () => {
     assert.deepEqual([relay.id, relay.provider, relay.upstreamModel, relay.family], [GLM_FLASH, "openrelay", "openrelay/glm-5.3-flash", "deepseek"]);
   });
 
-  it("the Pro-only rule is per model: Kimi is Pro-only, GLM 5.3 Flash is free for everyone", () => {
+  it("the Pro-only rule is per model: Kimi is Pro-only, GLM 5.3 Flash is on the paid plans for everyone", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...ON });
     const glm = modelById(GLM_FLASH)!;
     const kimi = modelById(KIMI)!;
     assert.deepEqual([modelPlans(config, kimi), proOnly(config, kimi), accessOf(config, kimi)], ["pro", true, "pro"]);
-    assert.deepEqual([modelPlans(config, glm), proOnly(config, glm), accessOf(config, glm)], ["all", false, "free"]);
+    assert.deepEqual([modelPlans(config, glm), proOnly(config, glm), accessOf(config, glm)], ["all", false, "plan"]);
     const spend = { usedUsd: {}, weekUsd: {} };
     assert.equal(registryRoute(config, kimi, spend, 0, "free").block, "pro_only");
     assert.deepEqual(registryRoute(config, glm, spend, 0, "free"), { upstreams: ["deepinfra", "openrelay"] });
@@ -186,7 +186,7 @@ describe("GLM 5.3 Flash upstreams: routing", () => {
 });
 
 describe("GLM 5.3 Flash upstreams: access", () => {
-  it("is free for a free account while Kimi stays a dl Pro perk", async () => {
+  it("is on the paid plans (access plan) for a free account while Kimi stays a dl Pro perk", async () => {
     const { service, token } = await member(ON);
     const kimi = await chat(service, token, KIMI);
     assert.equal(kimi.status, 402);
@@ -201,7 +201,7 @@ describe("GLM 5.3 Flash upstreams: access", () => {
     const me = (await (await service.request("GET", "/v1/me", { token, ip: ip() })).json()) as Record<string, any>;
     assert.deepEqual(me.proModels.map((model: Record<string, any>) => model.id), [KIMI]);
     const capped = me.cappedModels.map((model: Record<string, any>) => [model.id, model.provider, model.access, model.usdPerWeek]);
-    assert.ok(capped.some((entry: unknown[]) => JSON.stringify(entry) === JSON.stringify([GLM_FLASH, "deepinfra", "free", 0.5])), JSON.stringify(capped));
+    assert.ok(capped.some((entry: unknown[]) => JSON.stringify(entry) === JSON.stringify([GLM_FLASH, "deepinfra", "plan", 0.5])), JSON.stringify(capped));
   });
 
   it("Kimi's spend isn't spent by GLM 5.3 Flash, and GLM's cap isn't spent by Kimi", async () => {
@@ -254,12 +254,14 @@ describe("GLM 5.3 Flash upstreams: caps", () => {
 });
 
 describe("GLM 5.3 Flash upstreams: /v1/providers", () => {
-  it("lists GLM 5.3 Flash once, under DeepInfra, with Open Relay as its backup", async () => {
+  it("lists GLM 5.3 Flash once, under DeepInfra, with DeepInfra and Open Relay flat in providers (access plan)", async () => {
     const { service } = await member(ON);
     const body = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     const deepinfra = body.providers.find((provider) => provider.id === "deepinfra")!;
     const glm = deepinfra.models.find((model: Record<string, any>) => model.id === GLM_FLASH);
-    assert.deepEqual({ id: glm?.id, name: glm?.name, family: glm?.family, access: glm?.access, status: glm?.status }, { id: GLM_FLASH, name: "GLM 5.3 Flash", family: "glm", access: "free", status: "on" });
+    assert.deepEqual({ id: glm?.id, name: glm?.name, family: glm?.family, access: glm?.access, status: glm?.status }, { id: GLM_FLASH, name: "GLM 5.3 Flash", family: "glm", access: "plan", status: "on" });
+    assert.equal(glm?.backups, undefined);
+    assert.deepEqual(glm?.providers.map((entry: Record<string, any>) => [entry.provider, entry.name, entry.status]), [["deepinfra", "DeepInfra", "on"], ["openrelay", "Open Relay", "on"]], "flat list, sorted by provider id");
     const listings = body.providers.flatMap((provider) => provider.models.filter((model: Record<string, any>) => model.id === GLM_FLASH).map(() => provider.id));
     assert.deepEqual(listings, ["deepinfra"], "one listing, under the provider it is served by");
   });

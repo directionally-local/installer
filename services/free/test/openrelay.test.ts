@@ -191,19 +191,19 @@ describe("Open Relay: routing", () => {
 });
 
 describe("Open Relay: what the endpoints say", () => {
-  it("/v1/models, /v1/me and /v1/providers list GLM 5.3 Flash for a free account, free, with its weekly cap", async () => {
+  it("/v1/models, /v1/me and /v1/providers list GLM 5.3 Flash for a free account, on the paid plans, with its weekly cap", async () => {
     const { service, token } = await member(ON);
     const glm = (await models(service, token)).find((model) => model.id === GLM_FLASH)!;
     assert.deepEqual(
       { name: glm.name, owner: glm.owned_by, context: glm.context_window, access: glm.access, perWeek: glm.ration.approxTokensPerWeek, left: glm.ration.remainingUsd },
-      { name: "GLM 5.3 Flash", owner: "openrelay", context: 1_048_576, access: "free", perWeek: 4_700_000, left: 0.5 },
+      { name: "GLM 5.3 Flash", owner: "openrelay", context: 1_048_576, access: "plan", perWeek: 4_700_000, left: 0.5 },
     );
     const body = await me(service, token);
     assert.ok(body.models.includes(GLM_FLASH));
     assert.deepEqual(body.proModels.map((model: Record<string, any>) => model.id), [KIMI]);
     assert.equal(body.cappedModels.length, 1);
     const capped = body.cappedModels[0];
-    assert.deepEqual({ id: capped.id, provider: capped.provider, access: capped.access, usd: capped.usdPerWeek, fallback: capped.fallback }, { id: GLM_FLASH, provider: "openrelay", access: "free", usd: 0.5, fallback: MODEL });
+    assert.deepEqual({ id: capped.id, provider: capped.provider, access: capped.access, usd: capped.usdPerWeek, fallback: capped.fallback }, { id: GLM_FLASH, provider: "openrelay", access: "plan", usd: 0.5, fallback: MODEL });
     assert.match(capped.text, /^GLM 5\.3 Flash: about 4\.7M of 4\.7M free tokens left this week \(resets Monday \d+ \w+, 00:00 UTC\), then DeepSeek V4\.1 Flash 1214\.$/);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     const openrelay = pub.providers.find((provider) => provider.id === "openrelay")!;
@@ -215,7 +215,7 @@ describe("Open Relay: what the endpoints say", () => {
         logo: "/logos/openrelay.svg",
         models: [
           [KIMI, "Kimi K3.1", "kimi", "pro", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
-          [GLM_FLASH, "GLM 5.3 Flash", "glm", "free", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
+          [GLM_FLASH, "GLM 5.3 Flash", "glm", "plan", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
         ],
       },
     );

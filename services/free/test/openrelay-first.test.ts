@@ -212,12 +212,13 @@ describe("Open Relay first: DeepSeek", () => {
     assert.equal((await chat(service, token, MODEL)).status, 200);
   });
 
-  it("is listed under Open Relay on /v1/providers, with Luminal as its backup", async () => {
+  it("is listed under Open Relay on /v1/providers, with Luminal flat in providers", async () => {
     const { service } = await member(FIRST);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     assert.ok(!(pub.providers.find((provider) => provider.id === "luminal")?.models ?? []).some((model: Record<string, any>) => model.id === MODEL));
     const deepseek = pub.providers.find((provider) => provider.id === "openrelay")!.models.find((model: Record<string, any>) => model.id === MODEL);
-    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => [backup.provider, backup.status]), [["luminal", "on"]]);
+    assert.equal(deepseek.backups, undefined);
+    assert.deepEqual(deepseek.providers.map((entry: Record<string, any>) => [entry.provider, entry.status]), [["luminal", "on"], ["openrelay", "on"]]);
   });
 });
 
