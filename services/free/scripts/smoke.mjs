@@ -9,6 +9,10 @@
 //     and the build matches SMOKE_EXPECT_BUILD when set.
 //   - status probes are fresh: GET /v1/health/uptime?days=2 has a probe for every model target in
 //     the last SMOKE_PROBE_MAX_AGE_HOURS (default 1) and a recent probe answered ok.
+//   - --staging only (ENG-918): before waiting for probes, GET /v1/admin/status/uptime?days=1 with
+//     the admin bearer checks every required target still has a serving provider on this Worker
+//     (a routing switch to a provider whose key/setting is missing from staging drops the target,
+//     which otherwise only shows up as stale probes after the wait).
 //   - GET /v1/plans matches the decisions log (checked 18 Dec 2026): Lite $3/25M, Starter $7,
 //     Plus $20, Max $60, the shared-budget rates (1 / 0.667 / 3.33) and the Fast line
 //     ($60/120M, $129/260M, $500/1B, listing Ultra Fast per ENG-751).
@@ -225,6 +229,27 @@ export function probeFreshnessErrors(body, now, maxAgeHours = 1) {
   return errors;
 }
 
+/**
+ * ENG-918: the other half of the status-probes check, from the staging admin read
+ * GET /v1/admin/status/uptime (admin bearer). The public uptime body never names a provider, so a
+ * required target that has no serving provider on this Worker (e.g. a routing switch to a provider
+ * whose key is missing from staging) looks exactly like a target that is merely between probes:
+ * it is absent from `targets`, gets no probes, and smoke only notices once the last probe crosses
+ * the max-age. This fails fast with the reason instead of waiting out wait-probes. Returns
+ * problems (empty = ok). `body.targets[].provider` is "" for a target with no serving provider
+ * (and for a target named only from history, not from today's config).
+ */
+export function stagingTargetErrors(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.targets)) return ["admin status/uptime response has no targets array"];
+  const errors = [];
+  for (const id of REQUIRED_PROBE_TARGETS) {
+    const row = body.targets.find((t) => t && t.id === id);
+    if (!row) errors.push(`target ${id}: not in the staging status targets (no serving provider for it on this Worker: a provider key or setting is missing)`);
+    else if (typeof row.provider !== "string" || row.provider === "") errors.push(`target ${id}: no serving provider on the staging Worker (a provider key or setting is missing)`);
+  }
+  return errors;
+}
+
 function statusLine(status) {
   return String(status);
 }
@@ -374,7 +399,6 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     const guardErrors = stagingGuardErrors(config);
     if (guardErrors.length) return { ok: false, checks: [{ name: "staging-guard", ok: false, detail: guardErrors.join("; ") }], skipped: [] };
   }
-  if (config.waitProbesSeconds > 0) await waitForFreshProbes(config, { fetchImpl, clock, ...(sleep ? { sleep } : {}) });
   const sleepFn = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const checks = [];
   const skipped = [];
@@ -391,7 +415,8 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       return record(name, false, message);
     }
   };
-  // Resolve the admin bearer once for reuse by admin-config and the staging-only checks.
+  // Resolve the admin bearer once for reuse by admin-config, the staging status-target check and
+  // the staging-only checks.
   let resolvedAdminToken = "";
   let adminTokenPromise;
   const adminTokenForChecks = () => {
@@ -414,6 +439,37 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     return adminTokenPromise;
   };
   let disposableSession = null;
+
+  // ENG-918: on staging, before waiting for fresh probes, check that every required status target
+  // has a serving provider on this Worker (GET /v1/admin/status/uptime names the provider). A
+  // routing switch to a provider whose key is missing from staging drops the target silently;
+  // failing here gives the reason at once instead of waiting out wait-probes to report it stale,
+  // and stops the run without sending the rest of the smoke traffic.
+  if (config.staging) {
+    let noAdminCredential = false;
+    const statusTargetsOk = await guard("status-targets", async () => {
+      const token = await adminTokenForChecks();
+      if (!token) {
+        noAdminCredential = true;
+        return { ok: true, detail: "no admin credential set" };
+      }
+      const { response, body, text } = await fetchJson(fetchImpl, joinUrl(config.apiBase, "/v1/admin/status/uptime?days=1"), { headers: { authorization: `Bearer ${token}`, "cache-control": "no-cache" } }, config.timeoutMs);
+      if (response.status !== 200) return { ok: false, detail: `GET /v1/admin/status/uptime ${statusLine(response.status)} ${firstLine(text, 100)}` };
+      const problems = stagingTargetErrors(body);
+      if (problems.length) return { ok: false, detail: problems.join("; ") };
+      return { ok: true, detail: `${REQUIRED_PROBE_TARGETS.length} required targets have a serving provider` };
+    });
+    if (noAdminCredential) {
+      // The guard recorded a placeholder PASS; move it to skipped like checkout-test-mode below.
+      // admin-config still fails the run without an admin credential.
+      const placeholder = checks.pop();
+      if (placeholder?.name !== "status-targets") throw new Error("status-targets placeholder missing");
+      skipped.push({ name: "status-targets", detail: "no admin credential set: the staging status-target check is skipped (admin-config fails without one)" });
+    } else if (!statusTargetsOk) {
+      return { ok: false, checks, skipped };
+    }
+  }
+  if (config.waitProbesSeconds > 0) await waitForFreshProbes(config, { fetchImpl, clock, ...(sleep ? { sleep } : {}) });
 
   // 1. Site /health: fresh (never cached), live mode, a real build id.
   await guard("site-health", async () => {
