@@ -516,8 +516,8 @@ export function notOnFreeNotice(name: string): string {
 export const FREE_PLAN_NOT_ELIGIBLE_MESSAGE = "Free needs a GitHub account older than 90 days. Pick a plan at dl.new to start.";
 export const FREE_PLAN_EMAIL_USED_MESSAGE = "This email already has a dl.new account. Sign in with it, or pick a plan at dl.new.";
 
-/** Why a Free plan sign-up was refused: below the bar or too young ("not_eligible"), the email taken ("used"). */
-export type FreePlanRefusal = "not_eligible" | "used";
+/** Why a Free plan sign-up was refused: below the bar or too young ("not_eligible"), the email taken ("used"), the week's global pool full ("capacity_full"; ENG-983). */
+export type FreePlanRefusal = "not_eligible" | "used" | "capacity_full";
 
 /** The account checks the Free plan adds to the free tier's: the GitHub account's age. */
 export function oldEnough(accountAgeDays: number | undefined, config: Pick<FreePlanSettingsConfig, "freePlanMinAccountAgeDays">): boolean {

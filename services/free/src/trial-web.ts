@@ -33,7 +33,7 @@ import {
 import type { TrialEmailValues } from "./user-emails.js";
 import type { Campaign, Touch } from "./web-signup.js";
 import { DAY_MS, isoDay } from "./week.js";
-import { FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
+import { capacityFull, freeCapacityFullMessage, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
 import { allowlisted } from "./moderation.js";
 import type { RefusalReason } from "./refusals.js";
 
@@ -458,6 +458,15 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (existing !== undefined) return { account: existing, created: false };
   const norm = normalizeEmail(input.email);
   const check = input.check;
+  // ENG-983: a full week's pool refuses a new Free account (no account, no key) with the same copy
+  // as the 402 free_capacity_full a Free key gets, before any other check: it is nobody's fault.
+  // No funnel free_refused row (that row counts per-GitHub-id gates); the refusal counts under its
+  // own refusal reason and is logged with gate=capacity_full.
+  if (capacityFull((await dir.freePlanWeek(c.now())).usd, config)) {
+    console.log(`free plan: refused gate=capacity_full level=${check?.level ?? "none"} ageDays=${check?.accountAgeDays ?? "unknown"} batch=${check?.batchFlagged === true} network=${check?.networkLimited === true}`);
+    await countRefusal(c, "free_capacity_signin", input.githubId, "web");
+    return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: FREE_PLAN_URL });
+  }
   // An allowlisted GitHub login or id (runtime setting freePlanAllowlist, ENG-132) skips only the
   // level and age part of the first check: a refused real person can be let in by hand. The
   // creation batch, the per-network and per-domain sign-up limits, and the email checks still apply.

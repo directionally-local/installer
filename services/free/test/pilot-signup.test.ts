@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createService, errorCode, type Service } from "./harness.js";
+import { completion, createService, errorCode, luminalUsage, type Service } from "./harness.js";
 import { DL, emailSignIn, PAID_VARS, PAGE_STATE, type SessionResponse } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
 
@@ -137,6 +137,30 @@ describe("pilot sign-up", () => {
     // The squatter's account was left alone: no Google identity was linked to it.
     assert.ok(!(await service.directory().identities(600)).some((row: any) => row.kind === "google"));
     assert.ok((await service.directory().identities(account)).some((row: any) => row.kind === "google"));
+  });
+
+  it("refuses a listed pilot sign-up while the Free pool is full: no account, the 402 copy (ENG-983)", async () => {
+    // A cap below one request's free cost: the pool fills after the first account's request.
+    const { service, google } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "ana@example.com, bo@example.com", FREE_PLAN: "on", FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+    const first = await emailSignIn(service, "ana@example.com");
+    assert.equal(first.created, true);
+    // A Free request fills the pool (Luminal is the world's provider).
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const made = await service.request("POST", "/web/api-keys", { token: first.token, body: { name: "cc" }, headers: DL });
+    assert.equal(made.status, 201, await made.clone().text());
+    const key = ((await made.json()) as { key: string }).key;
+    assert.equal((await service.request("POST", "/v1/chat/completions", { token: key, body: { model: "deepseek/deepseek-v4.1-flash-1214", messages: [{ role: "user", content: "hello" }] } })).status, 200);
+    await service.settle();
+    assert.equal((await service.directory().freePlanWeek(service.clock.now)).usd >= 0.0000001, true);
+    const before = (await service.directory().freePlanWeek(service.clock.now)).accounts;
+    // A second listed address (Google pilot) is refused, no account row, the same copy as the 402.
+    const response = await session(service, await googleRoundTrip(service, google, { sub: "500", email: "bo@example.com" }));
+    assert.equal(response.status, 403, await response.clone().text());
+    const error = ((await response.json()) as any).error;
+    assert.equal(error.code, "free_plan_unavailable");
+    assert.equal(error.reason, "capacity_full");
+    assert.match(error.message, /^Free capacity is full this week\. It opens again Mon 00:00 UTC\. Upgrade at https:\/\/dl\.new/);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, before, "no new Free account");
   });
 
   it("refuses a blocked address even when it is listed, creating no account", async () => {
