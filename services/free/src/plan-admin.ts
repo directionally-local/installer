@@ -89,6 +89,9 @@ export async function adminPersonPlan(c: Ctx, githubId: number, config: FreeConf
       wouldStops: mine?.wouldStop ?? 0,
       stops: mine?.stops ?? 0,
     },
+    // ENG-992: this week's provider-side cache health per serving provider (counts only): continuations
+    // that reported cached tokens 0 are provider cache-miss signals; a failover loses the cache by design.
+    cacheHealth: await accountObject.cacheHealth(now),
     budget: budget && {
       countedUsed: budgetUsed,
       countedLimit: budget.countedUnits,

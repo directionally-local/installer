@@ -50,17 +50,22 @@ async function subscribe(service: Service, tier: "lite" | "starter" | "plus" | "
   assert.equal(await service.account(githubId).setPlanTier(tier), true);
 }
 
-/** A Max model's reservation meter, with the plan's shared budget and its real-token guard. */
-function maxMeter(cfg: ReturnType<typeof config>, model = MODEL) {
-  const limit = planLimits("max", cfg).find((entry) => entry.model === model)!;
+/** A standard plan's reservation meter, with the plan's shared budget and its real-token guard. */
+function planMeter(plan: "starter" | "plus" | "max", cfg: ReturnType<typeof config>, model = MODEL) {
+  const limit = planLimits(plan, cfg).find((entry) => entry.model === model)!;
   return {
     kind: "tokens" as const,
     model,
     limit: limit.countedTokens,
     cachedTokenWeight: cfg.cachedTokenWeight,
-    budget: planBudgetMeter("max", cfg),
-    cost: planCostCeiling("max", cfg),
+    budget: planBudgetMeter(plan, cfg),
+    cost: planCostCeiling(plan, cfg),
   };
+}
+
+/** A Max model's reservation meter, with the plan's shared budget and its real-token guard. */
+function maxMeter(cfg: ReturnType<typeof config>, model = MODEL) {
+  return planMeter("max", cfg, model);
 }
 
 async function reserve(account: any, service: Service, meter: ReturnType<typeof maxMeter>, prices: { input: number; cached: number; output: number }, provider: "deepinfra" | "luminal", promptEstimate = 20_000_000, model = MODEL) {
@@ -268,6 +273,66 @@ describe("ENG-317: the guard through the Account object", () => {
     assert.equal(state.costTokensUsed, 20_000_000);
     const perMillion = usdPerMillionReal(DEEPINFRA);
     assert.ok(Math.abs(state.costUsdUsed - (20_000_000 / 1_000_000) * perMillion) < 1e-9, String(state.costUsdUsed));
+  });
+
+  it("enforces the real-token ceiling in enforce mode for starter, plus and max", async () => {
+    const vars = { PLAN_COST_GUARD: "enforce", PLAN_COST_STARTER: "40000000", PLAN_COST_PLUS: "40000000", PLAN_COST_MAX: "40000000" };
+    const cfg = config(vars);
+    for (const [plan, cap, githubId] of [["starter", 120_000_000, 100], ["plus", 343_000_000, 101], ["max", 1_030_000_000, 102]] as const) {
+      // The default cap is the plan's own; the test overrides all three to 40M so two 20M requests
+      // reach it and the third is refused.
+      assert.equal(planCostCeiling(plan, config())!.limitRealTokens, cap, plan);
+      assert.equal(planCostCeiling(plan, cfg)!.limitRealTokens, 40_000_000, plan);
+      const { service } = await world(vars);
+      if (githubId !== 100) await service.signIn({ id: githubId, login: `user${githubId}` });
+      await subscribe(service, plan, githubId);
+      const account = service.account(githubId);
+      const meter = planMeter(plan, cfg);
+      let admitted = 0;
+      let refused: any;
+      for (let i = 0; i < 10; i++) {
+        const reserved = await reserve(account, service, meter, DEEPINFRA, "deepinfra");
+        if (!reserved.ok) {
+          refused = reserved;
+          break;
+        }
+        await settle(account, service, reserved.reservationId);
+        admitted++;
+      }
+      assert.ok(refused, `${plan} was never refused`);
+      assert.equal(refused.ok, false, plan);
+      assert.equal(refused.code, "plan_limit", plan);
+      assert.equal(refused.cost, true, plan);
+      // 20M real tokens per request: two admitted (40M), the third crosses the 40M cap.
+      assert.equal(admitted, 2, plan);
+      const counts = await account.costGuard(service.clock.now);
+      const row = counts.find((entry: any) => entry.plan === plan);
+      assert.ok(row, `${plan} row missing: ${JSON.stringify(counts)}`);
+      assert.ok(row.stops >= 1, `${plan} stops: ${row.stops}`);
+    }
+  });
+
+  it("a zero-cached continuation still counts its reported real tokens against the guard (no cache-failure rule applied yet)", async () => {
+    const vars = { PLAN_COST_GUARD: "enforce", PLAN_COST_MAX: "1000000" };
+    const { service } = await world(vars);
+    await subscribe(service, "max");
+    const account = service.account(100);
+    const cfg = config(vars);
+    const meter = maxMeter(cfg);
+    const first = await reserve(account, service, meter, DEEPINFRA, "deepinfra");
+    assert.equal(first.ok, true);
+    // A continuation with zero cached tokens: 600k prompt + 10k completion = 610k real tokens,
+    // charged 600,000 - 0 + 10,000 + 0 = 610,000.
+    const usage = { promptTokens: 600_000, completionTokens: 10_000, cachedTokens: 0, costUsd: undefined };
+    await settle(account, service, first.reservationId, usage, 610_000, DEEPINFRA);
+    const state = await account.planState(service.clock.now, [MODEL]);
+    assert.equal(state.costTokensUsed, 600_000 + 10_000);
+    // 610k is under the 1M cap, so the next request is still admitted: the guard does not cut the
+    // week on the cache miss alone, and the reservation leaves the accounting unchanged.
+    const second = await reserve(account, service, meter, DEEPINFRA, "deepinfra");
+    assert.equal(second.ok, true);
+    const after = await account.planState(service.clock.now, [MODEL]);
+    assert.equal(after.costTokensUsed, 610_000);
   });
 });
 

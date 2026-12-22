@@ -131,6 +131,24 @@ export const METER_SCHEMA = [
      requests   INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (week_start, key_id)
    ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS conversation_cache (
+     conversation_key TEXT PRIMARY KEY,
+     week_start       INTEGER NOT NULL,
+     prompt_tokens    INTEGER NOT NULL,
+     cached_tokens    INTEGER NOT NULL,
+     provider         TEXT NOT NULL,
+     at               INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS cache_health (
+     week_start INTEGER NOT NULL,
+     provider   TEXT NOT NULL,
+     requests   INTEGER NOT NULL DEFAULT 0,
+     cold       INTEGER NOT NULL DEFAULT 0,
+     hit        INTEGER NOT NULL DEFAULT 0,
+     miss       INTEGER NOT NULL DEFAULT 0,
+     failover   INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (week_start, provider)
+   ) WITHOUT ROWID`,
 ];
 
 /** One settled request, as the meters record it. */
@@ -296,6 +314,8 @@ export function pruneMeters(sql: MeterSql, now: number): void {
   sql.exec("DELETE FROM key_usage WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM deepseek_test_spend WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM deepseek_test_usage WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM conversation_cache WHERE week_start < ?", weekCutoff);
+  sql.exec("DELETE FROM cache_health WHERE week_start < ?", weekCutoff);
   sql.exec("DELETE FROM plan_notices WHERE week_start < ?", weekStart(now));
 }
 
@@ -434,6 +454,83 @@ export function expectedCounted(promptEstimate: number, cachedShare: number, cac
   const prompt = realisticPromptTokens(promptEstimate);
   const share = Math.min(1, Math.max(0, cachedShare));
   return Math.ceil(prompt * (1 - share) + prompt * share * Math.min(1, Math.max(0, cachedTokenWeight)));
+}
+
+/** ENG-992: below this prompt size (tokens) a zero cached read is not a cache-failure signal. */
+export const CACHE_CONTINUATION_MIN_PROMPT = 1024;
+
+/** ENG-992: what one settled DeepSeek request showed about provider-side prompt caching. */
+export type CacheSignal = "cold" | "hit" | "miss" | "failover";
+
+export interface ConversationCacheState {
+  promptTokens: number;
+  cachedTokens: number;
+  provider: string;
+  at: number;
+}
+
+/**
+ * ENG-992: the cache signal of one settled request against the conversation's previous request.
+ * Pure. `prev` is undefined when the conversation was not seen this week.
+ * - no previous request this week, or either prompt below CACHE_CONTINUATION_MIN_PROMPT: "cold"
+ *   (the first request of a conversation; must count fully, never a cache failure);
+ * - failover (a backup provider or fallback model served the continuation): "failover";
+ * - a continuation whose upstream reported cachedTokens 0: "miss" (provider-side cache failure);
+ * - otherwise "hit".
+ */
+export function cacheSignal(prev: ConversationCacheState | undefined, current: { promptTokens: number; cachedTokens: number; failover: boolean }): CacheSignal {
+  if (prev === undefined) return "cold";
+  if (prev.promptTokens < CACHE_CONTINUATION_MIN_PROMPT || current.promptTokens < CACHE_CONTINUATION_MIN_PROMPT) return "cold";
+  if (current.failover) return "failover";
+  if (current.cachedTokens === 0) return "miss";
+  return "hit";
+}
+
+export function priorConversationCache(sql: MeterSql, key: string, now: number): ConversationCacheState | undefined {
+  const row = sql
+    .exec<{ prompt_tokens: number; cached_tokens: number; provider: string; at: number }>(
+      "SELECT prompt_tokens, cached_tokens, provider, at FROM conversation_cache WHERE conversation_key = ? AND week_start = ?",
+      key,
+      weekStart(now),
+    )
+    .toArray()[0];
+  return row ? { promptTokens: row.prompt_tokens, cachedTokens: row.cached_tokens, provider: row.provider, at: row.at } : undefined;
+}
+
+export function recordConversationCache(sql: MeterSql, now: number, key: string, provider: string, promptTokens: number, cachedTokens: number, at: number): void {
+  sql.exec(
+    `INSERT INTO conversation_cache (conversation_key, week_start, prompt_tokens, cached_tokens, provider, at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(conversation_key) DO UPDATE SET week_start=excluded.week_start, prompt_tokens=excluded.prompt_tokens, cached_tokens=excluded.cached_tokens, provider=excluded.provider, at=excluded.at`,
+    key,
+    weekStart(now),
+    promptTokens,
+    cachedTokens,
+    provider,
+    at,
+  );
+}
+
+export function recordCacheHealth(sql: MeterSql, now: number, provider: string, signal: CacheSignal): void {
+  sql.exec(
+    `INSERT INTO cache_health (week_start, provider, requests, cold, hit, miss, failover) VALUES (?, ?, 1, ?, ?, ?, ?)
+     ON CONFLICT(week_start, provider) DO UPDATE SET requests = requests + 1, cold = cold + excluded.cold, hit = hit + excluded.hit, miss = miss + excluded.miss, failover = failover + excluded.failover`,
+    weekStart(now),
+    provider,
+    signal === "cold" ? 1 : 0,
+    signal === "hit" ? 1 : 0,
+    signal === "miss" ? 1 : 0,
+    signal === "failover" ? 1 : 0,
+  );
+}
+
+export function cacheHealthThisWeek(sql: MeterSql, now: number): Array<{ provider: string; requests: number; cold: number; hit: number; miss: number; failover: number }> {
+  return sql
+    .exec<{ provider: string; requests: number; cold: number; hit: number; miss: number; failover: number }>(
+      "SELECT provider, requests, cold, hit, miss, failover FROM cache_health WHERE week_start = ? ORDER BY provider",
+      weekStart(now),
+    )
+    .toArray()
+    .map((row) => ({ provider: row.provider, requests: row.requests, cold: row.cold, hit: row.hit, miss: row.miss, failover: row.failover }));
 }
 
 /** ENG-719: claims a one-time in-tool grant notice: true only the first time ever for this grant id. */
