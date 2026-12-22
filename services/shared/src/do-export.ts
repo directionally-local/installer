@@ -19,11 +19,24 @@ function quote(identifier: string): string {
 }
 
 /** Tables that are raw telemetry, pruned by the raw-log retention: never in a user-data backup. */
-export const RAW_TELEMETRY_TABLES = ["requests", "upstream_timings", "events"] as const;
+export const RAW_TELEMETRY_TABLES = ["requests", "upstream_timings", "events", "provider_attempts"] as const;
 
-/** Whether a table is raw telemetry (the three above and every `host_*` counter). */
+/** Whether a table is raw telemetry (the four above and every `host_*` counter). */
 export function isRawTelemetryTable(name: string): boolean {
   return (RAW_TELEMETRY_TABLES as readonly string[]).includes(name) || name.startsWith("host_");
+}
+
+/** Derived caches rebuilt from the source tables: never in a user-data backup. */
+export const DERIVED_CACHE_TABLES = ["dashboard_csv_cache"] as const;
+
+/** Whether a table is a derived cache (rebuilt by the 10-minute tick). */
+export function isDerivedCacheTable(name: string): boolean {
+  return (DERIVED_CACHE_TABLES as readonly string[]).includes(name);
+}
+
+/** Whether a table stays out of the user-data export (raw telemetry or a derived cache). */
+export function isExcludedFromExport(name: string): boolean {
+  return isRawTelemetryTable(name) || isDerivedCacheTable(name);
 }
 
 /** The object's own table names, in `sqlite_master` order, minus `sqlite_*`, `_cf_*` and `exclude`. */

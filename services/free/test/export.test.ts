@@ -4,8 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
 import { createService, type Service } from "./harness.js";
 import { accountObjectName } from "../src/accounts.js";
-import { EXPORT_PATH, streamExportObject } from "../src/export.js";
-import { isRawTelemetryTable } from "../../shared/src/do-export.js";
+import { EXPORT_PATH, EXPORT_RATE_LIMIT, streamExportObject } from "../src/export.js";
+import { isExcludedFromExport } from "../../shared/src/do-export.js";
 
 /** ENG-574: the free service's export endpoint, its auth and its rate limit. */
 
@@ -21,8 +21,8 @@ const EXPORT_VARS = {
 
 type Line = Record<string, unknown>;
 
-function export_(target: Service, options: { token?: string; method?: string; ip?: string } = {}): Promise<Response> {
-  return target.request(options.method ?? "POST", EXPORT_PATH, { headers: { authorization: `Bearer ${options.token ?? TOKEN}` }, ip: options.ip });
+function export_(target: Service, options: { token?: string; method?: string; ip?: string; body?: unknown } = {}): Promise<Response> {
+  return target.request(options.method ?? "POST", EXPORT_PATH, { headers: { authorization: `Bearer ${options.token ?? TOKEN}` }, ip: options.ip, body: options.body });
 }
 
 /** Parses a gzipped NDJSON body into its JSON lines, reading the whole stream. */
@@ -45,7 +45,7 @@ function rawTables(db: DatabaseSync, options: { userDataOnly?: boolean } = {}): 
   const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 4) != '_cf_' ORDER BY name").all() as { name: string }[]).map((row) => row.name);
   const dump: Record<string, unknown[]> = {};
   for (const name of names) {
-    if (options.userDataOnly && isRawTelemetryTable(name)) continue;
+    if (options.userDataOnly && isExcludedFromExport(name)) continue;
     dump[name] = (db.prepare(`SELECT * FROM "${name.replace(/"/g, '""')}"`).all() as Record<string, unknown>[]).map((row) => ({ ...row }));
   }
   return dump;
@@ -140,11 +140,29 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal(header.service, "free");
     const excluded = header.excluded as Array<{ class: string; reason: string }>;
     assert.equal(excluded[0]!.class, "RateLimiterObject");
-    // ENG-603: raw telemetry is out of the Directory export and named in the header.
-    const telemetry = excluded.filter((entry) => entry.class.startsWith("table:")).map((entry) => entry.class.slice("table:".length));
+    // ENG-603/ENG-937: raw telemetry and derived caches are out of the Directory export and named in the header.
+    const tableEntries = excluded.filter((entry) => entry.class.startsWith("table:"));
+    const telemetry = tableEntries.map((entry) => entry.class.slice("table:".length));
     assert.ok(telemetry.includes("requests") && telemetry.includes("events") && telemetry.includes("upstream_timings"), telemetry.join(","));
-    assert.ok(telemetry.every((table) => table === "requests" || table === "events" || table === "upstream_timings" || table.startsWith("host_")), telemetry.join(","));
-    assert.ok(excluded.filter((entry) => entry.class.startsWith("table:")).every((entry) => entry.reason === "raw telemetry, pruned at 35 days"));
+    assert.ok(telemetry.includes("provider_attempts"), telemetry.join(","));
+    assert.ok(telemetry.includes("dashboard_csv_cache"), telemetry.join(","));
+    assert.ok(
+      telemetry.every(
+        (table) =>
+          table === "requests" ||
+          table === "events" ||
+          table === "upstream_timings" ||
+          table === "provider_attempts" ||
+          table === "dashboard_csv_cache" ||
+          table.startsWith("host_"),
+      ),
+      telemetry.join(","),
+    );
+    for (const entry of tableEntries) {
+      const table = entry.class.slice("table:".length);
+      if (table === "dashboard_csv_cache") assert.equal(entry.reason, "derived cache, rebuilt by the 10-minute tick");
+      else assert.equal(entry.reason, "raw telemetry, pruned at 35 days", table);
+    }
 
     const objects = parsed.slice(1);
     assert.ok(objects.every((line) => line.type === "object"), "every line after the header is an object");
@@ -161,13 +179,17 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal((header.counts as { accounts: number }).accounts, 2);
     assert.equal(objects.length, (header.counts as { objects: number }).objects, "every object counted is exported");
 
-    // ENG-603: the Directory object carries no raw telemetry, and keeps the ledger and funnel tables.
+    // ENG-603/ENG-937: the Directory object carries no raw telemetry or derived caches, and keeps the funnel tables.
     const directoryLine = objects.find((line) => line.kind === "directory")!;
     const tables = Object.keys(directoryLine.tables as Record<string, unknown>);
     for (const table of tables) {
-      assert.ok(!["requests", "events", "upstream_timings"].includes(table) && !table.startsWith("host_"), `raw telemetry table exported: ${table}`);
+      assert.ok(
+        !["requests", "events", "upstream_timings", "provider_attempts", "dashboard_csv_cache"].includes(table) && !table.startsWith("host_"),
+        `excluded table exported: ${table}`,
+      );
     }
-    assert.ok(tables.includes("provider_attempts"), "the ENG-514 ledger is kept");
+    assert.ok(!tables.includes("provider_attempts"), "provider_attempts is raw telemetry, not exported");
+    assert.ok(!tables.includes("dashboard_csv_cache"), "dashboard_csv_cache is a derived cache, not exported");
     assert.ok(tables.includes("funnel_events"), "funnel events are kept");
     assert.ok(tables.includes("people"));
   });
@@ -181,9 +203,9 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal(kept.table, "people");
   });
 
-  it("rate limits to 5 a minute per IP", async () => {
+  it("rate limits to 60 a minute per IP", async () => {
     const target = await createService(EXPORT_VARS);
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < EXPORT_RATE_LIMIT.capacity; attempt++) {
       const response = await export_(target, { ip: "203.0.113.7" });
       assert.equal(response.status, 200, `attempt ${attempt + 1}`);
       await response.arrayBuffer();
@@ -322,5 +344,134 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal(row.prompt_tokens, 1000);
     assert.equal(row.cached_tokens, 200);
     assert.equal(row.rate_provenance, "openrouter_cash");
+  });
+
+  it("paged export reconstructs the exact legacy NDJSON (ENG-937)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+    await directory.recordRequest({
+      githubId: 501,
+      isAdmin: false,
+      at: Date.UTC(2026, 10, 4, 12, 0, 0),
+      model: "test-model",
+      promptTokens: 1000,
+      completionTokens: 50,
+      cachedTokens: 200,
+      chargedTokens: 1050,
+      costUsd: 0.02,
+      status: "ok",
+      latencyMs: 100,
+    });
+
+    const legacyResponse = await export_(target);
+    assert.equal(legacyResponse.status, 200);
+    const legacyText = gunzipSync(Buffer.from(await legacyResponse.arrayBuffer())).toString("utf8");
+
+    const fragments: string[] = [];
+    let cursor: unknown = null;
+    let pages = 0;
+    for (;;) {
+      const response = await export_(target, { body: { cursor, maxBytes: 64 } });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const page = (await response.json()) as { type: string; version: number; fragments: string[]; next: unknown };
+      assert.equal(page.type, "export-page");
+      assert.equal(page.version, 1);
+      fragments.push(...page.fragments);
+      pages++;
+      assert.ok(pages < 10_000, "paged walk terminates");
+      if (page.next === null) break;
+      cursor = page.next;
+    }
+    assert.ok(pages > 3, `expected several pages, got ${pages}`);
+    const text = fragments.join("");
+    assert.equal(text, legacyText);
+    assert.equal(text.split("\n").filter((line) => line.includes('"type":"header"')).length, 1, "header appears only once");
+    const legacyLines = legacyText.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
+    const pagedLines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
+    assert.deepEqual(pagedLines, legacyLines);
+  });
+
+  it("paged export resumes mid-object and at object boundaries (ENG-937)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+    await directory.recordRequest({
+      githubId: 501,
+      isAdmin: false,
+      at: Date.UTC(2026, 10, 4, 12, 0, 0),
+      model: "test-model",
+      promptTokens: 1000,
+      completionTokens: 50,
+      cachedTokens: 200,
+      chargedTokens: 1050,
+      costUsd: 0.02,
+      status: "ok",
+      latencyMs: 100,
+    });
+
+    const legacyResponse = await export_(target);
+    const legacyText = gunzipSync(Buffer.from(await legacyResponse.arrayBuffer())).toString("utf8");
+
+    const fragments: string[] = [];
+    let cursor: unknown = null;
+    let pages = 0;
+    let midObject = 0;
+    let objectBoundary = 0;
+    for (;;) {
+      const response = await export_(target, { body: { cursor, maxBytes: 32 } });
+      assert.equal(response.status, 200);
+      const page = (await response.json()) as { fragments: string[]; next: { object: unknown; chunk: unknown } | null };
+      fragments.push(...page.fragments);
+      pages++;
+      assert.ok(pages < 10_000, "paged walk terminates");
+      if (page.next === null) break;
+      if (page.next.chunk !== null) midObject++;
+      else objectBoundary++;
+      cursor = page.next;
+    }
+    assert.ok(midObject > 0, "at least one page resumes mid-object");
+    assert.ok(objectBoundary > 0, "at least one page resumes at an object boundary");
+    assert.equal(fragments.join(""), legacyText);
+  });
+
+  it("refuses malformed paged cursors with 400 bad_cursor (ENG-937)", async () => {
+    const target = await createService(EXPORT_VARS);
+    const badKind = await export_(target, { body: { cursor: { object: { kind: "nope", name: "x" }, chunk: null } } });
+    assert.equal(badKind.status, 400);
+    assert.equal(badKind.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await badKind.json(), { error: "bad_cursor" });
+
+    const badTable = await export_(target, {
+      body: { cursor: { object: { kind: "directory", name: "directory" }, chunk: { table: "no_such_table", cursor: null } } },
+    });
+    assert.equal(badTable.status, 400);
+    assert.deepEqual(await badTable.json(), { error: "bad_cursor" });
+
+    const notJson = await export_(target, { body: "not json" });
+    assert.equal(notJson.status, 400);
+    assert.deepEqual(await notJson.json(), { error: "bad_cursor" });
+  });
+
+  it("paged first page carries the same header fields (ENG-937)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const response = await export_(target, { body: { cursor: null } });
+    assert.equal(response.status, 200);
+    const page = (await response.json()) as { fragments: string[] };
+    const header = JSON.parse(page.fragments[0]!.trimEnd()) as Record<string, unknown>;
+    assert.equal(header.type, "header");
+    assert.equal(header.version, 2);
+    assert.equal(header.service, "free");
+    assert.deepEqual(header.counts, { people: 2, accounts: 2, objects: 5 });
+    const excluded = header.excluded as Array<{ class: string; reason: string }>;
+    assert.equal(excluded[0]!.class, "RateLimiterObject");
+    assert.ok(excluded.some((entry) => entry.class === "table:provider_attempts" && entry.reason === "raw telemetry, pruned at 35 days"));
+    assert.ok(excluded.some((entry) => entry.class === "table:dashboard_csv_cache" && entry.reason === "derived cache, rebuilt by the 10-minute tick"));
   });
 });

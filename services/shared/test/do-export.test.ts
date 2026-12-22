@@ -7,6 +7,9 @@ import {
   exportResponse,
   exportTablePage,
   exportTables,
+  isDerivedCacheTable,
+  isExcludedFromExport,
+  isRawTelemetryTable,
   type ExportChunkCursor,
   type ExportCursor,
   type ExportHeader,
@@ -24,6 +27,19 @@ function fakeSql(db: DatabaseSync) {
     },
   };
 }
+
+describe("export exclusions", () => {
+  it("classifies raw telemetry and derived caches as excluded, user data as kept", () => {
+    assert.equal(isRawTelemetryTable("provider_attempts"), true);
+    assert.equal(isDerivedCacheTable("dashboard_csv_cache"), true);
+    for (const table of ["provider_attempts", "dashboard_csv_cache", "requests", "host_daily"]) {
+      assert.equal(isExcludedFromExport(table), true, table);
+    }
+    for (const table of ["funnel_events", "people"]) {
+      assert.equal(isExcludedFromExport(table), false, table);
+    }
+  });
+});
 
 describe("exportTables", () => {
   it("skips workerd's _cf_ tables and sqlite's own tables", () => {

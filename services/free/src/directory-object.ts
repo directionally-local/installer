@@ -1,6 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
-import { buildExportChunk, exportTablePage, isRawTelemetryTable, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
+import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
@@ -2081,30 +2081,38 @@ export class DirectoryObject extends DurableObject {
   }
 
 
-  /** The tables the export walks: every table minus the raw telemetry (pruned logs, not user data). */
+  /**
+   * The tables the export walks: every table minus raw telemetry (requests, upstream_timings,
+   * events, provider_attempts, host_*) and derived caches (dashboard_csv_cache).
+   */
   async exportTableNames(): Promise<string[]> {
-    return tableNames(this.ctx.storage.sql).filter((name) => !isRawTelemetryTable(name));
+    return tableNames(this.ctx.storage.sql).filter((name) => !isExcludedFromExport(name));
   }
 
-  /** The raw telemetry tables this Directory currently has, for the export header's `excluded`. */
+  /**
+   * The raw telemetry (requests, upstream_timings, events, provider_attempts, host_*) and derived
+   * cache (dashboard_csv_cache) tables this Directory currently has, for the export header's
+   * `excluded`.
+   */
   async exportExcludedTables(): Promise<string[]> {
-    return tableNames(this.ctx.storage.sql).filter((name) => isRawTelemetryTable(name));
+    return tableNames(this.ctx.storage.sql).filter(isExcludedFromExport);
   }
 
   /**
    * One page of a table's rows, for the export (ENG-574, paged by ENG-691). The name must be a
-   * table this object actually has and not a raw-telemetry one: the caller never chooses a table
-   * the export may not read.
+   * table this object actually has and not an excluded one (raw telemetry or derived cache): the
+   * caller never chooses a table the export may not read.
    */
   async exportTableData(table: string, cursor: ExportCursor | null = null, limits: ExportPageLimits = {}): Promise<{ table: string; rows: unknown[]; next: ExportCursor | null }> {
-    if (!tableNames(this.ctx.storage.sql).includes(table) || isRawTelemetryTable(table)) throw new Error("table_not_exportable");
+    if (!tableNames(this.ctx.storage.sql).includes(table) || isExcludedFromExport(table)) throw new Error("table_not_exportable");
     const page = exportTablePage(this.ctx.storage.sql, table, cursor, limits);
     return { table, rows: page.rows, next: page.next };
   }
 
   /**
    * One chunk of the Directory's export: rows paged so no single RPC return can grow past
-   * Cloudflare's 32 MiB limit (ENG-691). Raw telemetry stays out (exportTableNames filters it).
+   * Cloudflare's 32 MiB limit (ENG-691). Raw telemetry and derived caches stay out
+   * (exportTableNames filters them).
    */
   async exportChunk(cursor: ExportChunkCursor | null = null, limits: ExportPageLimits = {}): Promise<ExportChunk> {
     return buildExportChunk(this.ctx.storage.sql, await this.exportTableNames(), cursor, limits);
