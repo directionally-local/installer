@@ -101,13 +101,15 @@ export const PAID_AUTH_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS signin_email_capture_email ON signin_email_capture (email_norm, id)`,
 ];
 
-/** ENG-706 / ENG-889: cli_logins.try_key_hash, try_claim and install_id on a table created before them. */
+/** ENG-706 / ENG-889 / ENG-988: try_key_hash, try_claim, install_id and visitor_id on cli_logins and cli_login_issuance tables created before them. */
 export function migrateCliLoginTryKey(sql: Sql): void {
-  const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('cli_logins')").toArray().map((column) => column.name);
-  if (!columns.includes("try_key_hash")) sql.exec("ALTER TABLE cli_logins ADD COLUMN try_key_hash TEXT");
-  if (!columns.includes("try_claim")) sql.exec("ALTER TABLE cli_logins ADD COLUMN try_claim TEXT");
-  if (!columns.includes("install_id")) sql.exec("ALTER TABLE cli_logins ADD COLUMN install_id TEXT");
-  if (!columns.includes("visitor_id")) sql.exec("ALTER TABLE cli_logins ADD COLUMN visitor_id TEXT");
+  for (const table of ["cli_logins", "cli_login_issuance"]) {
+    const columns = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map((column) => column.name);
+    if (!columns.includes("try_key_hash")) sql.exec(`ALTER TABLE ${table} ADD COLUMN try_key_hash TEXT`);
+    if (!columns.includes("try_claim")) sql.exec(`ALTER TABLE ${table} ADD COLUMN try_claim TEXT`);
+    if (!columns.includes("install_id")) sql.exec(`ALTER TABLE ${table} ADD COLUMN install_id TEXT`);
+    if (!columns.includes("visitor_id")) sql.exec(`ALTER TABLE ${table} ADD COLUMN visitor_id TEXT`);
+  }
 }
 
 /** Every expired row goes (the AuthObject's hourly alarm). */
