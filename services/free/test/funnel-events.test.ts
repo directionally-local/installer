@@ -198,10 +198,10 @@ describe("funnel-events: the rows", () => {
       signin_finished: 1.5, // 3 / 2
       account_created: 0, // 0 / 3
       key_created: null, // the previous step had 0 accounts
-      checkout_started: 1, // 2 / 2
+      first_request: 1.5, // 3 / 2
+      checkout_started: 0.6667, // 2 / 3
       paid: 0.5, // 1 / 2
-      first_request: 3, // 3 / 1
-      limit_hit: 0, // 0 / 3
+      limit_hit: 0, // 0 / 1
       topup_granted: null, // the previous step had 0 accounts
       cancelled: null,
       refunded: null,

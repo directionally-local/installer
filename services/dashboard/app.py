@@ -169,28 +169,21 @@ def dashboard(window, custom):
     pay = paid_cached(since, until_minute)
     rec = paid_reconcile_cached()
 
-    def event(name):
-        entry = (fr.get("events") or {}).get(name)
-        return None if entry is None else entry.get("count")
-
     new_accounts = len(ppl["people"]) if ppl.get("ok") else None
-    paid_count = len(pay["paid"]) if pay.get("ok") else None
 
-    steps = [
-        ("Visits", "Page visits", w.get("visits")),
-        ("Installs", "Machines that ran the install command", w.get("installsDistinct")),
-        ("Sign-ins", "Finished GitHub sign-ins", w.get("signins")),
-        ("New accounts", "Accounts admitted", new_accounts),
-        ("Key made", "Keys created", event("key_created")),
-        ("First request", "First served request", event("first_request")),
-        ("Checkout started", "Checkouts opened", event("checkout_started")),
-        ("Paid", "Paid checkouts (Stripe)", paid_count),
-    ]
-    converted = data.conversion([(name, value) for name, _, value in steps])
+    steps = data.funnel_steps(
+        w,
+        new_accounts,
+        fr,
+        stripe_paid=len(pay["paid"]) if pay.get("ok") else None,
+        log_limited=since < FUNNEL_LOG_START,
+    )
 
     cols = st.columns(len(steps), gap="small")
-    for i, (name, full, value) in enumerate(steps):
-        pct = converted[i]["pct"]
+    for i, step in enumerate(steps):
+        name = step["name"]
+        value = step["value"]
+        pct = step["pct"]
         if value is None:
             missing = "not tracked yet"
             if name in ("Visits", "Installs", "Sign-ins"):
@@ -201,15 +194,17 @@ def dashboard(window, custom):
             shown = fmt(value)
             if i == 0:
                 body = '<div class="funnel-conv">window start</div>'
-            elif name == "Paid" and since < FUNNEL_LOG_START:
-                body = '<div class="funnel-conv">Stripe payments</div>'
+            elif step.get("sub"):
+                body = f'<div class="funnel-conv">{step["sub"]}</div>'
             elif pct is None:
                 body = '<div class="funnel-conv">—</div>'
             else:
-                body = f'<div class="funnel-conv">{pct:.0f}% of {steps[i - 1][0].lower()}</div>'
+                body = f'<div class="funnel-conv">{pct:.0f}% of {step["of"]}</div>'
+            if step.get("note"):
+                body += f'<div class="funnel-note">{step["note"]}</div>'
         with cols[i]:
             st.markdown(
-                f'<div class="funnel-card" title="{full}">'
+                f'<div class="funnel-card" title="{step["title"]}">'
                 f'<div class="funnel-label">{name}</div>'
                 f'<div class="funnel-value">{shown}</div>{body}</div>',
                 unsafe_allow_html=True,
@@ -217,12 +212,18 @@ def dashboard(window, custom):
 
     window_note = f"{since.astimezone(SGT):%-d %b %H:%M} → {until.astimezone(SGT):%-d %b %H:%M} SGT"
     st.caption(f"Updated {dt.datetime.now(SGT):%H:%M:%S} SGT · {window_note} · auto every 5s")
+    unit_note = (
+        "Visits, installs and sign-ins: Cloudflare. New accounts: admin people list. From Key made on: "
+        "distinct accounts in the funnel event log, with each % from the backend's account-based "
+        "conversion map (GET /admin/funnel); Checkout started shows the sessions behind its accounts."
+    )
     if since < FUNNEL_LOG_START:
-        st.caption(
-            "New accounts: admin people list. Key, first request and checkout: the funnel event log, "
-            "which starts 2 Dec 14:00 SGT, so those steps count only from then. Paid: Stripe checkout "
-            "records, so payments before then still count."
+        unit_note += (
+            " The funnel event log starts 2 Dec 14:00 SGT, so those steps count only from then; in a "
+            "window that starts before it, Paid shows Stripe first payments instead (every payment in "
+            "the window is in the Payments table)."
         )
+    st.caption(unit_note)
 
     if not fr.get("ok"):
         st.caption(f"Funnel events unavailable: {fr.get('error')}")
