@@ -271,6 +271,82 @@ describe("planCatalogErrors: /v1/plans against the decisions log", () => {
     oldLabel.mix.label = "(95.5% caching applied)";
     assert.match(planCatalogErrors(oldLabel).join("\n"), /mix\.label/);
   });
+
+  it("accepts a doubled catalogue while a holidayBoost is active (ENG-1020)", () => {
+    const boosted = validCatalog() as any;
+    for (const plan of [...boosted.plans, ...boosted.fastPlans]) {
+      plan.budget.realUnits *= 2;
+      for (const model of plan.models) model.realTokensPerWeek *= 2;
+    }
+    boosted.holidayBoost = { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" };
+    assert.deepEqual(planCatalogErrors(boosted), []);
+  });
+
+  it("reports a plan left at 1x while a holidayBoost is active, showing the scaled expected number", () => {
+    const boosted = validCatalog() as any;
+    for (const plan of [...boosted.plans, ...boosted.fastPlans]) {
+      plan.budget.realUnits *= 2;
+      for (const model of plan.models) model.realTokensPerWeek *= 2;
+    }
+    boosted.holidayBoost = { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" };
+    boosted.plans[0].budget.realUnits = 25_000_000;
+    const errors = planCatalogErrors(boosted).join("\n");
+    assert.match(errors, /plan lite: budget\.realUnits is 25000000, expected 50000000/);
+    assert.equal(planCatalogErrors(boosted).length, 1);
+  });
+
+  it("reports a model left at 1x while a holidayBoost is active, showing the scaled expected number", () => {
+    const boosted = validCatalog() as any;
+    for (const plan of [...boosted.plans, ...boosted.fastPlans]) {
+      plan.budget.realUnits *= 2;
+      for (const model of plan.models) model.realTokensPerWeek *= 2;
+    }
+    boosted.holidayBoost = { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" };
+    boosted.plans[2].models.find((m: any) => m.model === "tencent/hy4-flash").realTokensPerWeek = 400_000_000;
+    assert.match(planCatalogErrors(boosted).join("\n"), /plan plus: tencent\/hy4-flash is 400000000 real tokens\/week, expected 900000000/);
+  });
+
+  it("rejects a malformed holidayBoost and still reports the rest of the catalogue at 1x", () => {
+    const withBoost = (holidayBoost: unknown) => {
+      const body = validCatalog() as any;
+      body.holidayBoost = holidayBoost;
+      return body;
+    };
+    for (const bad of [
+      { multiplier: 1, endsAt: "2027-01-01T16:00:00.000Z" },
+      { multiplier: "2", endsAt: "2027-01-01T16:00:00.000Z" },
+      { multiplier: 2 },
+      { multiplier: 2, endsAt: "not-a-date" },
+    ]) {
+      const errors = planCatalogErrors(withBoost(bad));
+      assert.equal(errors.length, 1, `expected one error for ${JSON.stringify(bad)}, got ${JSON.stringify(errors)}`);
+      assert.match(errors[0]!, /holidayBoost/);
+    }
+
+    const notObject = planCatalogErrors(withBoost("2x"));
+    assert.equal(notObject.length, 1);
+    assert.match(notObject[0]!, /holidayBoost/);
+
+    for (const bad of [null, [], { multiplier: 10.1, endsAt: "2027-01-01T16:00:00.000Z" }, { multiplier: Number.NaN, endsAt: "2027-01-01T16:00:00.000Z" }, { multiplier: Number.POSITIVE_INFINITY, endsAt: "2027-01-01T16:00:00.000Z" }, { multiplier: 2, endsAt: 123 }]) {
+      const errors = planCatalogErrors(withBoost(bad));
+      assert.equal(errors.length, 1, `expected one error for ${JSON.stringify(bad)}, got ${JSON.stringify(errors)}`);
+      assert.match(errors[0]!, /holidayBoost/);
+    }
+
+    const atMax = validCatalog() as any;
+    for (const plan of [...atMax.plans, ...atMax.fastPlans]) {
+      plan.budget.realUnits *= 10;
+      for (const model of plan.models) model.realTokensPerWeek *= 10;
+    }
+    atMax.holidayBoost = { multiplier: 10, endsAt: "2027-01-01T16:00:00.000Z" };
+    assert.deepEqual(planCatalogErrors(atMax), []);
+
+    const badAndWrong = withBoost({ multiplier: 1, endsAt: "2027-01-01T16:00:00.000Z" }) as any;
+    badAndWrong.plans[0].budget.realUnits = 1;
+    const both = planCatalogErrors(badAndWrong).join("\n");
+    assert.match(both, /holidayBoost\.multiplier/);
+    assert.match(both, /plan lite: budget\.realUnits is 1, expected 25000000/);
+  });
 });
 
 describe("probeFreshnessErrors: uptime probes fresh for every target", () => {

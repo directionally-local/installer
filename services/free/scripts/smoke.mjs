@@ -125,7 +125,11 @@ export const REQUIRED_PROBE_TARGETS = ["deepseek", "fast-deepseek", "kimi", "glm
 
 const HOUR_MS = 3_600_000;
 
-/** Compare the public /v1/plans answer with the decisions log. Returns a list of problems (empty = ok). */
+/**
+ * Compare the public /v1/plans answer with the decisions log. Returns a list of problems (empty = ok).
+ * While a holidayBoost is active (ENG-1012), every plan's budget.realUnits and every model's
+ * realTokensPerWeek scale by holidayBoost.multiplier; priceUsd and budget.rates do not.
+ */
 export function planCatalogErrors(body) {
   const errors = [];
   if (!body || typeof body !== "object") return ["response is not a JSON object"];
@@ -137,11 +141,28 @@ export function planCatalogErrors(body) {
   if (mix.cachedTokenWeight !== 0.02) errors.push(`mix.cachedTokenWeight is ${JSON.stringify(mix.cachedTokenWeight)}, expected 0.02`);
   if (body.resets !== "Mon 00:00 UTC") errors.push(`resets is ${JSON.stringify(body.resets)}, expected "Mon 00:00 UTC"`);
 
+  // ENG-1020: a holiday boost scales paid plan caps. Absent -> 1 (the plain catalogue). Present but
+  // malformed -> report it and keep checking at 1x so the remaining errors are still reported.
+  let multiplier = 1;
+  if (body.holidayBoost !== undefined) {
+    const boost = body.holidayBoost;
+    if (!boost || typeof boost !== "object" || Array.isArray(boost)) {
+      errors.push(`holidayBoost is ${JSON.stringify(boost)}, expected an object with multiplier and endsAt`);
+    } else {
+      const multiplierOk = typeof boost.multiplier === "number" && Number.isFinite(boost.multiplier) && boost.multiplier > 1 && boost.multiplier <= 10;
+      if (!multiplierOk) errors.push(`holidayBoost.multiplier is ${JSON.stringify(boost.multiplier)}, expected a number between 1 and 10`);
+      const endsAtOk = typeof boost.endsAt === "string" && !Number.isNaN(Date.parse(boost.endsAt));
+      if (!endsAtOk) errors.push(`holidayBoost.endsAt is ${JSON.stringify(boost.endsAt)}, expected an ISO date`);
+      if (multiplierOk && endsAtOk) multiplier = boost.multiplier;
+    }
+  }
+
   const checkModels = (label, actual, expected) => {
     const got = new Map((Array.isArray(actual) ? actual : []).map((m) => [m && m.model, m && m.realTokensPerWeek]));
     for (const [model, tokens] of Object.entries(expected)) {
+      const want = tokens * multiplier;
       if (!got.has(model)) errors.push(`${label}: missing model ${model}`);
-      else if (got.get(model) !== tokens) errors.push(`${label}: ${model} is ${got.get(model)} real tokens/week, expected ${tokens}`);
+      else if (got.get(model) !== want) errors.push(`${label}: ${model} is ${got.get(model)} real tokens/week, expected ${want}`);
     }
     for (const model of got.keys()) {
       if (!(model in expected)) errors.push(`${label}: unexpected model ${model}`);
@@ -168,7 +189,8 @@ export function planCatalogErrors(body) {
     if (plan.name !== expected.name) errors.push(`${label}: name is ${JSON.stringify(plan.name)}, expected ${JSON.stringify(expected.name)}`);
     if (plan.priceUsd !== expected.priceUsd) errors.push(`${label}: priceUsd is ${JSON.stringify(plan.priceUsd)}, expected ${expected.priceUsd}`);
     const budget = plan.budget || {};
-    if (budget.realUnits !== expected.budgetRealUnits) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${expected.budgetRealUnits}`);
+    const wantBudget = expected.budgetRealUnits * multiplier;
+    if (budget.realUnits !== wantBudget) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${wantBudget}`);
     checkRates(label, budget.rates, expected.rates);
     checkModels(label, plan.models, expected.models);
   }
@@ -183,7 +205,8 @@ export function planCatalogErrors(body) {
     const label = `fast plan ${expected.id}`;
     if (plan.name !== expected.name) errors.push(`${label}: name is ${JSON.stringify(plan.name)}, expected ${JSON.stringify(expected.name)}`);
     const budget = plan.budget || {};
-    if (budget.realUnits !== expected.budgetRealUnits) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${expected.budgetRealUnits}`);
+    const wantBudget = expected.budgetRealUnits * multiplier;
+    if (budget.realUnits !== wantBudget) errors.push(`${label}: budget.realUnits is ${JSON.stringify(budget.realUnits)}, expected ${wantBudget}`);
     checkModels(label, plan.models, expected.models);
   }
   return errors;
