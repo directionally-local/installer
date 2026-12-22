@@ -248,6 +248,12 @@ export type RegistrySettingsConfig = {
   tierSwitchSpeedMarginPercent: number;
   /** ENG-904: the recent-traffic window (ms) for the tier speed measure (30 to 60 minutes; default 45). */
   tierMeasureWindowMs: number;
+  /** ENG-966: absolute TTFT cap (ms) per tier; 0 = off. */
+  "tierMaxTtftMs.internal": number;
+  "tierMaxTtftMs.paid": number;
+  "tierMaxTtftMs.free": number;
+  /** ENG-966: percent of the 24h baseline TTFT a traffic-measured TTFT may reach before the provider is below floor; 0 = off. */
+  tierTtftBaselineRatioPercent: number;
   /** ENG-904: Ultra Fast measured median target (tok/s); monitoring only in this slice. */
   ultraTargetTps: number;
   /** ENG-904: Ultra Fast measured median floor (tok/s); below it is flagged in admin, routing unchanged. */
@@ -272,6 +278,8 @@ export type RegistrySettingsConfig = {
   selectorMaxSampleAgeMs: number;
   /** ENG-815: how often (ms) the shadow selector evaluates and logs (default 60000). */
   selectorEvaluationIntervalMs: number;
+  /** ENG-815 dwell: consecutive evaluations a challenger must lead before first choice switches on paid/internal (default 5; 0/1 = no dwell; free is unchanged). */
+  selectorDwellEvaluations: number;
   /** GLM 5.3 Flash's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
   "modelPersonWeeklyUsd.glm-5.3-flash": number | undefined;
   /** Kimi K3.1 Pro's per-person weekly cap, USD, across its upstreams (models.ts `ownCaps`); undefined: none. */
@@ -432,6 +440,11 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   // ENG-815 cache-aware routing: the tier first choice only moves when the challenger is 25% faster.
   tierSwitchSpeedMarginPercent: 25,
   tierMeasureWindowMs: 45 * 60_000,
+  // ENG-966: TTFT gates on by default with the agreed thresholds (0 = off via runtime config).
+  "tierMaxTtftMs.internal": 4000,
+  "tierMaxTtftMs.paid": 6000,
+  "tierMaxTtftMs.free": 10000,
+  tierTtftBaselineRatioPercent: 200,
   ultraTargetTps: 1200,
   ultraFloorTps: 800,
   // ENG-815: adaptive selector shadow off: it computes and logs only, never routes.
@@ -446,6 +459,7 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   selectorMinReliabilityAttempts: 5,
   selectorMaxSampleAgeMs: 1_800_000,
   selectorEvaluationIntervalMs: 60_000,
+  selectorDwellEvaluations: 5,
   "modelPersonWeeklyUsd.glm-5.3-flash": 0.5,
   "modelPersonWeeklyUsd.kimi-k3.1-pro": 0.25,
   "providerStatus.openrelay": "paused",

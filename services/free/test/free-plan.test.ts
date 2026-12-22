@@ -59,7 +59,7 @@ async function metrics(service: Service, from: string, to: string): Promise<any>
   return response.json();
 }
 
-type GithubUser = { id: number; login: string; email?: string; createdAt?: string; publicRepos?: number };
+type GithubUser = { id: number; login: string; email?: string; createdAt?: string; publicRepos?: number; followers?: number; restrictedContributions?: number; contributions?: number; activeWeeks?: number; outsideCommits?: number; social?: number; repoCreatedAt?: string | null };
 
 async function github(service: Service, user: GithubUser, page = "/signin", extra: Record<string, unknown> = {}) {
   const fragment = await githubRoundTrip(service, user, `https://dl.new${page}`);
@@ -934,6 +934,31 @@ describe("the Free plan: switched on", () => {
     const detail = (await detailResponse.json()) as Record<string, any>;
     assert.equal(detail.signupSource, "blog");
     assert.equal(detail.signupCampaign, "claude-code-deepseek-setup");
+  });
+
+  it("stores the GitHub signals read at the Free web sign-in gate on the people row (ENG-955)", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    await freeAccount(service, { id: 8070, login: "signals", email: "signals@example.com", createdAt: "2024-01-01T00:00:00Z", publicRepos: 4, followers: 7, contributions: 30, restrictedContributions: 5, activeWeeks: 12, outsideCommits: 2, social: 9 });
+    const cookie = await adminCookie(service);
+    const listedResponse = await service.request("GET", "/admin/people", { headers: { cookie } });
+    assert.equal(listedResponse.status, 200, await listedResponse.clone().text());
+    const listed = (await listedResponse.json()) as { people: Array<Record<string, any>> };
+    const row = listed.people.find((p) => p.contact?.address === "signals@example.com");
+    assert.ok(row, JSON.stringify(listed.people));
+    const now = service.clock.now;
+    const dayMs = 86_400_000;
+    assert.equal(row.signals.accountAgeDays, Math.floor((now - Date.parse("2024-01-01T00:00:00Z")) / dayMs));
+    assert.equal(row.signals.publicRepos, 4);
+    assert.equal(row.signals.followers, 7);
+    assert.equal(row.signals.contributions, 30);
+    assert.equal(row.signals.restrictedContributions, 5);
+    assert.equal(row.signals.githubCreatedDay, "2024-01-01");
+    assert.equal(row.signals.activeWeeks, 12);
+    assert.equal(row.signals.outsideContributions, 2);
+    assert.equal(row.signals.social, 9);
+    assert.equal(row.signals.oldestRepoCreatedAt, new Date("2024-01-01T00:00:00Z").toISOString());
+    assert.equal(row.signals.checkedAt, new Date(now).toISOString());
   });
 });
 

@@ -1316,6 +1316,9 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
     const message = entry?.message ?? "";
     const parsed = parseCanaryUploadProvenance(message);
     sha = parsed?.sha ?? null;
+    const isCanaryRollback = /^canary (?:cleanup )?rollback\b/.test(provenance.message.trim());
+    const entryCreatedOn = typeof entry?.createdOn === "string" ? entry.createdOn.trim() : "";
+    const matchCreatedOn = isCanaryRollback && entryCreatedOn ? entryCreatedOn : provenance.createdOn;
     if (!entry) reason = `version ${currentVersionId} was not found in wrangler versions list`;
     else if (!sha) reason = `the current version's upload message is not a canary message: ${firstLine(message, 120) || "(empty)"}`;
     else if (parsed.runId) {
@@ -1342,12 +1345,16 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
           if (!jobsResult.ok) {
             reason = `could not query deploy-free.yml run ${runId} jobs: ${jobsResult.error}`;
           } else {
-            const job = jobsResult.jobs.find((candidate) => matchesDeployFreeJob(candidate, provenance.createdOn, runAttempt));
+            const job = jobsResult.jobs.find((candidate) => matchesDeployFreeJob(candidate, matchCreatedOn, runAttempt));
             if (job) {
-              log(`canary: current deployment matches deploy-free.yml run ${run.id ?? runId} job ${job.name ?? "(unknown)"}${job.html_url ? ` (${job.html_url})` : ""} for source sha ${sha}`);
+              if (isCanaryRollback) {
+                log(`canary: current deployment ${depId} is a canary rollback of version ${currentVersionId} uploaded by deploy-free.yml run ${run.id ?? runId} job ${job.name ?? "(unknown)"}${job.html_url ? ` (${job.html_url})` : ""} at ${matchCreatedOn}; no alert`);
+              } else {
+                log(`canary: current deployment matches deploy-free.yml run ${run.id ?? runId} job ${job.name ?? "(unknown)"}${job.html_url ? ` (${job.html_url})` : ""} for source sha ${sha}`);
+              }
               return;
             }
-            reason = `no job execution window covers deployment created_on ${provenance.createdOn || "(unknown)"} for deploy-free.yml run ${runId} (queue time is not counted)`;
+            reason = `no job execution window covers deployment created_on ${matchCreatedOn || "(unknown)"} for deploy-free.yml run ${runId} (queue time is not counted)`;
           }
         }
       }
@@ -1359,23 +1366,31 @@ async function checkDeploymentProvenance({ config, currentVersionId, raw, deps, 
         runUrls = gh.runs
           .filter((run) => present(run?.head_sha) && String(run.head_sha).toLowerCase() === sha.toLowerCase() && present(run?.html_url))
           .map((run) => run.html_url);
-        const match = gh.runs.find((run) => matchesDeployFreeRun(run, sha, provenance.createdOn));
+        const match = gh.runs.find((run) => matchesDeployFreeRun(run, sha, matchCreatedOn));
         if (match) {
-          log(`canary: current deployment matches deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} for sha ${sha}`);
+          if (isCanaryRollback) {
+            log(`canary: current deployment ${depId} is a canary rollback of version ${currentVersionId} uploaded by deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} at ${matchCreatedOn}; no alert`);
+          } else {
+            log(`canary: current deployment matches deploy-free.yml run ${match.id ?? "(unknown id)"}${match.html_url ? ` (${match.html_url})` : ""} for sha ${sha}`);
+          }
           return;
         }
         // Legacy fallback: only handles messages without a run id; can be removed once the live version carries a run id.
         const unfiltered = await fetchDeployFreeRuns(config, null, deps.fetchImpl);
         if (!unfiltered.ok) {
-          reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}; unfiltered run list failed: ${unfiltered.error}`;
+          reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${matchCreatedOn || "(unknown)"}; unfiltered run list failed: ${unfiltered.error}`;
         } else {
-          const windowMatches = unfiltered.runs.filter((run) => matchesDeployFreeRun(run, run?.head_sha, provenance.createdOn));
+          const windowMatches = unfiltered.runs.filter((run) => matchesDeployFreeRun(run, run?.head_sha, matchCreatedOn));
           if (windowMatches.length === 1) {
             const windowMatch = windowMatches[0];
-            log(`canary: current deployment matches deploy-free.yml run ${windowMatch.id ?? "(unknown id)"}${windowMatch.html_url ? ` (${windowMatch.html_url})` : ""} by execution window (head_sha ${windowMatch.head_sha} differs from source sha ${sha})`);
+            if (isCanaryRollback) {
+              log(`canary: current deployment ${depId} is a canary rollback of version ${currentVersionId} uploaded by deploy-free.yml run ${windowMatch.id ?? "(unknown id)"}${windowMatch.html_url ? ` (${windowMatch.html_url})` : ""} at ${matchCreatedOn} by execution window (head_sha ${windowMatch.head_sha} differs from source sha ${sha}); no alert`);
+            } else {
+              log(`canary: current deployment matches deploy-free.yml run ${windowMatch.id ?? "(unknown id)"}${windowMatch.html_url ? ` (${windowMatch.html_url})` : ""} by execution window (head_sha ${windowMatch.head_sha} differs from source sha ${sha})`);
+            }
             return;
           }
-          reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${provenance.createdOn || "(unknown)"}${windowMatches.length > 1 ? ` (${windowMatches.length} runs matched by execution window)` : ""}`;
+          reason = `no deploy-free.yml run for sha ${sha} covers deployment created_on ${matchCreatedOn || "(unknown)"}${windowMatches.length > 1 ? ` (${windowMatches.length} runs matched by execution window)` : ""}`;
         }
       }
     }

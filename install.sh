@@ -661,6 +661,60 @@ keep_referral() {
   (umask 077 && mkdir -p "$config/directionallylocal" && printf '%s\n' "$DL_REFERRAL" >"$file") 2>/dev/null || true
 }
 
+# ENG-963: a normalized campaign tag (lowercase, [a-z0-9][a-z0-9._-]{0,63}) or nothing.
+source_tag() {
+  tag=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case $tag in ""|*[!a-z0-9._-]*) return 1 ;; esac
+  case $tag in [a-z0-9]*) ;; *) return 1 ;; esac
+  [ "${#tag}" -le 64 ] || return 1
+  printf '%s' "$tag"
+}
+
+# A referring host as the service takes it (lowercase, no www., no scheme or path), or nothing.
+source_host() {
+  host=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case $host in www.*) host=${host#www.} ;; esac
+  case $host in ""|*[!a-z0-9.-]*|.*|*.|-*|*-) return 1 ;; esac
+  [ "${#host}" -le 100 ] || return 1
+  printf '%s' "$host"
+}
+
+# Where this install started, kept for dl's first try-key source (ENG-963): the dl.new install
+# command's first-touch campaign (DL_UTM_SOURCE/MEDIUM/CAMPAIGN/CONTENT, DL_REFERRER), the page
+# (DL_INSTALL_VIA: home, invite, continue) and an invite link's code (DL_REFERRAL). One key=value
+# line each in ~/.config/directionallylocal/pending-source, only valid values, and the first file
+# kept stays (first touch is first). dl reads it when it asks for a try key. Never fails the install.
+keep_source() {
+  config="${XDG_CONFIG_HOME:-$HOME/.config}"
+  file="$config/directionallylocal/pending-source"
+  if [ -e "$file" ]; then return 0; fi
+  body=""
+  value=$(source_tag "${DL_UTM_SOURCE:-}") || value=""
+  if [ -n "$value" ]; then body="${body}utm_source=$value
+"; fi
+  value=$(source_tag "${DL_UTM_MEDIUM:-}") || value=""
+  if [ -n "$value" ]; then body="${body}utm_medium=$value
+"; fi
+  value=$(source_tag "${DL_UTM_CAMPAIGN:-}") || value=""
+  if [ -n "$value" ]; then body="${body}utm_campaign=$value
+"; fi
+  value=$(source_tag "${DL_UTM_CONTENT:-}") || value=""
+  if [ -n "$value" ]; then body="${body}utm_content=$value
+"; fi
+  value=$(source_host "${DL_REFERRER:-}") || value=""
+  if [ -n "$value" ]; then body="${body}referrer=$value
+"; fi
+  via=$(printf '%s' "${DL_INSTALL_VIA:-}" | tr '[:upper:]' '[:lower:]')
+  case $via in home|invite|continue) body="${body}via=$via
+" ;; esac
+  value=$(normalize_referral "${DL_REFERRAL:-}") || value=""
+  if [ -n "$value" ]; then body="${body}referral=$value
+"; fi
+  if [ -z "$body" ]; then return 0; fi
+  (umask 077 && mkdir -p "$config/directionallylocal" && printf '%s' "$body" >"$file") 2>/dev/null || true
+  return 0
+}
+
 # DL_INSTALL_CODE as dl.new issues it: 22 to 64 base64url characters. Fails for anything else.
 valid_install_code() {
   case $1 in
@@ -893,6 +947,7 @@ laptop_main() {
     fi
   fi
 
+  keep_source
   if [ -n "${DL_REFERRAL:-}" ]; then keep_referral; fi
   if [ -n "${DL_INSTALL_CODE:-}" ]; then keep_install_code; fi
   # Installed: counted now, before dl starts (what dl does after is dl's, not the install's).

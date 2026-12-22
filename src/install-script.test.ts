@@ -427,6 +427,27 @@ describe("install.sh on a laptop", () => {
     assert.doesNotMatch(skipped.stdout, /Next time/);
   });
 
+  it("keeps where the install started for dl's first try-key source (ENG-963)", () => {
+    const result = run({ env: { DL_UTM_SOURCE: "Blog", DL_UTM_MEDIUM: "Post", DL_UTM_CAMPAIGN: "cheapest-llm-for-coding", DL_UTM_CONTENT: "Hero", DL_REFERRER: "WWW.Luma.com", DL_INSTALL_VIA: "home", DL_REFERRAL: "Octo-Cat" } });
+    assert.equal(result.status, 0, result.stderr);
+    const kept = join(result.home, ".config", "directionallylocal", "pending-source");
+    assert.equal(result.read(kept), "utm_source=blog\nutm_medium=post\nutm_campaign=cheapest-llm-for-coding\nutm_content=hero\nreferrer=luma.com\nvia=home\nreferral=octo-cat\n");
+    assert.equal(statSync(kept).mode & 0o777, 0o600);
+
+    // Invalid values are dropped; when nothing valid is left no file is written.
+    const bad = run({ env: { DL_UTM_SOURCE: "Bad Tag!", DL_UTM_CAMPAIGN: "a".repeat(65), DL_REFERRER: "https://evil.example/path", DL_INSTALL_VIA: "other", DL_REFERRAL: "-octo" } });
+    assert.equal(bad.status, 0, bad.stderr);
+    assert.ok(!existsSync(join(bad.home, ".config", "directionallylocal", "pending-source")));
+    const plain = run();
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.ok(!existsSync(join(plain.home, ".config", "directionallylocal", "pending-source")));
+
+    // What is kept first stays: an earlier first touch is not replaced by a later install.
+    const second = run({ env: { DL_UTM_SOURCE: "blog", DL_UTM_CAMPAIGN: "new" }, home: (home) => { mkdirSync(join(home, ".config", "directionallylocal"), { recursive: true }); writeFileSync(join(home, ".config", "directionallylocal", "pending-source"), "utm_source=luma\n"); } });
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(second.read(join(second.home, ".config", "directionallylocal", "pending-source")), "utm_source=luma\n");
+  });
+
   it("from an invite link, starts dl with DL_REFERRAL and keeps the code for a later sign-in", () => {
     const result = run({ terminal: true, env: { DL_REFERRAL: "Octo-Cat" } });
     assert.equal(result.status, 0, result.stderr);

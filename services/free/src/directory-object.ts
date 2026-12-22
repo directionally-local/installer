@@ -1,6 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
-import { buildExportChunk, exportTablePage, isRawTelemetryTable, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
+import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, countCopyMethods, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
@@ -33,8 +33,8 @@ import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamMo
 import type { ConversationServe } from "./conversation-affinity.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
-import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
-import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
+import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierMeasureAboveFloor, tierOrder, tierStateKey, tierTtftQualifies, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
+import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -608,6 +608,7 @@ export interface RoutingShadowAdmin {
     baselineWindowMs: number;
     evaluationIntervalMs: number;
     switchEvaluations: number;
+    dwellEvaluations: number;
     minSuccessPercent: number;
     minTokensPerSecond: Record<SpeedTier, number>;
     targetTokensPerSecond: Record<SpeedTier, number>;
@@ -645,6 +646,19 @@ export interface RoutingShadowAdmin {
     candidates: unknown;
     recentWindowMs: number;
     baselineWindowMs: number;
+  }>;
+  /** ENG-815 dwell counters per model and tier (since the first shadow evaluation on this state). */
+  summary: Array<{
+    model: string;
+    tier: string;
+    firstChoice: string | null;
+    challenger: string | null;
+    streak: number;
+    switches: number;
+    dwellHolds: number;
+    evaluations: number;
+    since: string | null;
+    updatedAt: string | null;
   }>;
 }
 
@@ -689,6 +703,8 @@ export interface TieredSpeedRoutingAdmin {
     switchEvaluations: number;
     switchSpeedMarginPercent: number;
     measureWindowMs: number;
+    maxTtftMs: Record<SpeedTier, number>;
+    ttftBaselineRatioPercent: number;
     ultraTargetTps: number;
     ultraFloorTps: number;
   };
@@ -714,6 +730,9 @@ export interface TieredSpeedRoutingAdmin {
         usable: boolean;
         tokensPerSecond: number | null;
         ttftMs: number | null;
+        ttftSource: string | null;
+        baselineTtftMs: number | null;
+        ttftOk: boolean;
         sampleCount: number | null;
         source: string | null;
         measuredAt: string | null;
@@ -744,14 +763,31 @@ export interface TieredSpeedRoutingAdmin {
       providers: Array<{ provider: string; requests: number; promptTokens: number; cachedTokens: number; cacheHitRate: number | null }>;
     }>;
   };
-  /** ENG-815 cache-aware routing: conversations that moved provider, by reason and tier, in the same window. */
+  /**
+   * ENG-815 cache-aware routing: requests served away from the conversation's home provider in
+   * the same window. `moved` are home changes (not_ready / floor / rank); `homeKept` are
+   * cooldown substitutions where the backup served one request and home stayed. `byTransition`
+   * gives the from → to provider pairs. Older rows logged as "error" count as "not_ready".
+   */
   conversationSwitches: {
     days: number;
     since: string;
     until: string;
+    /** All logged events (moved + homeKept). */
     total: number;
-    byReason: Record<"error" | "floor" | "rank", number>;
-    byTier: Record<SpeedTier, Record<"error" | "floor" | "rank", number>>;
+    /** Home provider changed (not_ready + floor + rank). */
+    moved: number;
+    /** Cooldown substitutions that kept home. */
+    homeKept: number;
+    byReason: Record<"cooldown" | "not_ready" | "floor" | "rank", number>;
+    byTier: Record<SpeedTier, Record<"cooldown" | "not_ready" | "floor" | "rank", number>>;
+    byTransition: Array<{
+      tier: SpeedTier;
+      reason: "cooldown" | "not_ready" | "floor" | "rank";
+      fromProvider: string;
+      toProvider: string;
+      count: number;
+    }>;
   };
   /** ENG-940 completed non-internal Ultra Fast requests, using the observedSpeed window. */
   observedUltraFast: { model: string; days: number; since: string; until: string; samples: number; medianToksPerSec: number | null };
@@ -971,6 +1007,22 @@ export interface RequestLogRow {
   firstContentMs: number | null;
   lastContentMs: number | null;
   attemptEndMs: number | null;
+}
+
+/**
+ * ENG-340: one account's newest requests for the admin account view. Counts and metadata only,
+ * never content or prompts; newest first.
+ */
+export interface AccountRequestRow {
+  at: string;
+  harness: string | null;
+  model: string;
+  upstream: string;
+  status: string;
+  upstreamOutcome: string | null;
+  upstreamStatus: number | null;
+  failover: boolean;
+  countedTokens: number;
 }
 
 export interface ProviderReport {
@@ -2045,30 +2097,38 @@ export class DirectoryObject extends DurableObject {
   }
 
 
-  /** The tables the export walks: every table minus the raw telemetry (pruned logs, not user data). */
+  /**
+   * The tables the export walks: every table minus raw telemetry (requests, upstream_timings,
+   * events, provider_attempts, host_*) and derived caches (dashboard_csv_cache).
+   */
   async exportTableNames(): Promise<string[]> {
-    return tableNames(this.ctx.storage.sql).filter((name) => !isRawTelemetryTable(name));
+    return tableNames(this.ctx.storage.sql).filter((name) => !isExcludedFromExport(name));
   }
 
-  /** The raw telemetry tables this Directory currently has, for the export header's `excluded`. */
+  /**
+   * The raw telemetry (requests, upstream_timings, events, provider_attempts, host_*) and derived
+   * cache (dashboard_csv_cache) tables this Directory currently has, for the export header's
+   * `excluded`.
+   */
   async exportExcludedTables(): Promise<string[]> {
-    return tableNames(this.ctx.storage.sql).filter((name) => isRawTelemetryTable(name));
+    return tableNames(this.ctx.storage.sql).filter(isExcludedFromExport);
   }
 
   /**
    * One page of a table's rows, for the export (ENG-574, paged by ENG-691). The name must be a
-   * table this object actually has and not a raw-telemetry one: the caller never chooses a table
-   * the export may not read.
+   * table this object actually has and not an excluded one (raw telemetry or derived cache): the
+   * caller never chooses a table the export may not read.
    */
   async exportTableData(table: string, cursor: ExportCursor | null = null, limits: ExportPageLimits = {}): Promise<{ table: string; rows: unknown[]; next: ExportCursor | null }> {
-    if (!tableNames(this.ctx.storage.sql).includes(table) || isRawTelemetryTable(table)) throw new Error("table_not_exportable");
+    if (!tableNames(this.ctx.storage.sql).includes(table) || isExcludedFromExport(table)) throw new Error("table_not_exportable");
     const page = exportTablePage(this.ctx.storage.sql, table, cursor, limits);
     return { table, rows: page.rows, next: page.next };
   }
 
   /**
    * One chunk of the Directory's export: rows paged so no single RPC return can grow past
-   * Cloudflare's 32 MiB limit (ENG-691). Raw telemetry stays out (exportTableNames filters it).
+   * Cloudflare's 32 MiB limit (ENG-691). Raw telemetry and derived caches stay out
+   * (exportTableNames filters them).
    */
   async exportChunk(cursor: ExportChunkCursor | null = null, limits: ExportPageLimits = {}): Promise<ExportChunk> {
     return buildExportChunk(this.ctx.storage.sql, await this.exportTableNames(), cursor, limits);
@@ -4785,12 +4845,25 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) return { account: existing, created: false };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      if (input.signals) {
+        sql.exec(
+          "UPDATE people SET account_age_days = ?, public_repos = ?, followers = ?, contributions = ?, restricted_contributions = ?, signals_at = ? WHERE github_id = ?",
+          input.signals.accountAgeDays,
+          input.signals.publicRepos,
+          input.signals.followers,
+          input.signals.contributions,
+          input.signals.restrictedContributions,
+          input.now,
+          account,
+        );
+        this.#storeExtraSignals(account, input.signals);
+      }
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.login, input.now);
       insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
@@ -4916,14 +4989,19 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * ENG-815 cache-aware routing: record the provider that served a conversation. A new
-   * conversation takes the serving provider; the same provider keeps the row fresh; a different
-   * provider replaces it only when `allowMove` is true (an error or below-floor move), never on
-   * a failover (so the next request returns home). Each move is logged with its reason.
+   * conversation takes the serving provider only on a normal serve (`allowMove` true), never on
+   * a failover or cooldown substitution (so the next request routes to the tier first choice
+   * again); the same provider keeps the row fresh; a different provider replaces it only when
+   * `allowMove` is true (an error or below-floor move), never on a failover (so the next request
+   * returns home). Each move is logged with its reason.
    */
   #recordConversationServe(conv: ConversationServe, at: number): void {
     const sql = this.ctx.storage.sql;
     const previous = sql.exec<{ provider: string }>("SELECT provider FROM conversation_provider WHERE conversation_key = ?", conv.key).toArray()[0];
     if (!previous) {
+      // ENG-965: a new conversation served by a failover or cooldown substitution has no home
+      // yet; do not pin the substitute, so the next request routes to the tier first choice.
+      if (!conv.allowMove) return;
       sql.exec(
         `INSERT INTO conversation_provider (conversation_key, model, tier, provider, updated_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (conversation_key) DO UPDATE SET model = excluded.model, tier = excluded.tier, provider = excluded.provider, updated_at = excluded.updated_at`,
@@ -4939,7 +5017,28 @@ export class DirectoryObject extends DurableObject {
       sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, at, conv.key);
       return;
     }
-    if (!conv.allowMove) return;
+    if (!conv.allowMove) {
+      // A cooldown substitution served the backup for this request only and home stays (a plain
+      // failover is deliberately not logged). Log the cooldown event, once per request, so admin
+      // can split why a request left home from real home moves.
+      if (conv.reason === "cooldown") {
+        sql.exec(
+          `INSERT INTO conversation_switches (at, model, tier, from_provider, to_provider, reason)
+           SELECT ?, ?, ?, ?, ?, 'cooldown'
+           WHERE NOT EXISTS (SELECT 1 FROM conversation_switches WHERE at = ? AND tier = ? AND from_provider = ? AND to_provider = ? AND reason = 'cooldown')`,
+          at,
+          conv.model,
+          conv.tier,
+          previous.provider,
+          conv.provider,
+          at,
+          conv.tier,
+          previous.provider,
+          conv.provider,
+        );
+      }
+      return;
+    }
     sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, provider = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, conv.provider, at, conv.key);
     sql.exec(
       "INSERT INTO conversation_switches (at, model, tier, from_provider, to_provider, reason) VALUES (?, ?, ?, ?, ?, ?)",
@@ -5125,7 +5224,7 @@ export class DirectoryObject extends DurableObject {
             const previous = previousRow ? { below: previousRow.below === 1, streak: previousRow.streak } : undefined;
             const measure = measures.get(measureKey(model.id, provider, model.provider));
             const tps = measure ? measure.tokensPerSecond : null;
-            const above = measure?.failing !== true && tps !== null && tps >= rules.minTokensPerSecond[tier];
+            const above = tierMeasureAboveFloor(tier, rules, measure);
             const next = nextTierProviderState(previous, above, rules.switchEvaluations);
             this.ctx.storage.sql.exec(
               `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)
@@ -5263,6 +5362,14 @@ export class DirectoryObject extends DurableObject {
         .map((row) => [tierStateKey(row.model, row.tier as SpeedTier, row.provider), row]),
     );
     const tieredOrders = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
+    const choiceRows = new Map(
+      sql
+        .exec<{ model: string; tier: string; first_choice: string | null; challenger: string | null; streak: number; switches: number; dwell_holds: number; evaluations: number; since: number; updated_at: number }>(
+          "SELECT model, tier, first_choice, challenger, streak, switches, dwell_holds, evaluations, since, updated_at FROM selector_shadow_choice",
+        )
+        .toArray()
+        .map((row) => [`${row.model}|${row.tier}`, row]),
+    );
     const parseBackups = (raw: string | undefined): string[] => {
       if (!raw) return [];
       try {
@@ -5283,6 +5390,11 @@ export class DirectoryObject extends DurableObject {
           const row = stateRows.get(tierStateKey(model.id, tier, provider));
           if (row) previousStates[provider] = { below: row.below === 1, streak: row.streak };
         }
+        const choiceKey = `${model.id}|${tier}`;
+        const previousChoiceRow = choiceRows.get(choiceKey);
+        const previousChoice: SelectorDwellState | undefined = previousChoiceRow
+          ? { first: previousChoiceRow.first_choice, challenger: previousChoiceRow.challenger, streak: previousChoiceRow.streak }
+          : undefined;
         const decision = evaluateSelectorTier({
           modelId: model.id,
           tier,
@@ -5290,6 +5402,42 @@ export class DirectoryObject extends DurableObject {
           candidates: providers.map(({ provider, order }) => ({ provider, usable: ready.has(provider), order })),
           metrics,
           previousStates,
+          previousChoice,
+        });
+        const prevFirst = previousChoiceRow?.first_choice ?? null;
+        const nextFirst = decision.first ?? null;
+        const switchedCount = (previousChoiceRow?.switches ?? 0) + (previousChoiceRow !== undefined && prevFirst !== null && prevFirst !== nextFirst ? 1 : 0);
+        const dwellHolds = (previousChoiceRow?.dwell_holds ?? 0) + (decision.dwell.held ? 1 : 0);
+        const evaluations = (previousChoiceRow?.evaluations ?? 0) + 1;
+        const since = previousChoiceRow?.since ?? now;
+        sql.exec(
+          `INSERT INTO selector_shadow_choice (model, tier, first_choice, challenger, streak, switches, dwell_holds, evaluations, since, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (model, tier) DO UPDATE SET first_choice = excluded.first_choice, challenger = excluded.challenger,
+             streak = excluded.streak, switches = excluded.switches, dwell_holds = excluded.dwell_holds,
+             evaluations = excluded.evaluations, updated_at = excluded.updated_at`,
+          model.id,
+          tier,
+          decision.choice.first,
+          decision.choice.challenger,
+          decision.choice.streak,
+          switchedCount,
+          dwellHolds,
+          evaluations,
+          since,
+          now,
+        );
+        choiceRows.set(choiceKey, {
+          model: model.id,
+          tier,
+          first_choice: decision.choice.first,
+          challenger: decision.choice.challenger,
+          streak: decision.choice.streak,
+          switches: switchedCount,
+          dwell_holds: dwellHolds,
+          evaluations,
+          since,
+          updated_at: now,
         });
         for (const candidate of decision.candidates) {
           sql.exec(
@@ -5415,17 +5563,22 @@ export class DirectoryObject extends DurableObject {
           const day = dayMeasures.get(measureKey(model.id, candidate.provider, model.provider));
           const tps = candidate.tokensPerSecond;
           const priorityIndex = rules.priority[tier].indexOf(candidate.provider);
+          const ttftOk = tierTtftQualifies(tier, rules, measure);
+          const aboveFloor = tierMeasureAboveFloor(tier, rules, measure);
           return {
             provider: candidate.provider,
             order: candidate.order,
             usable: performanceUsable(config, model, candidate.provider, spend),
             tokensPerSecond: tps,
             ttftMs: measure?.ttftMs ?? null,
+            ttftSource: measure?.ttftSource ?? null,
+            baselineTtftMs: measure?.baselineTtftMs ?? null,
+            ttftOk,
             sampleCount: measure?.sampleCount ?? null,
             source: measure?.source ?? null,
             measuredAt: iso(measure?.measuredAt),
             successRate24h: day?.successRate24h ?? null,
-            band: tps === null ? "unmeasured" : tps >= target ? "target" : tps >= min ? "min" : "below",
+            band: tps === null ? "unmeasured" : !aboveFloor ? "below" : tps >= target ? "target" : "min",
             below: candidate.below,
             streak: states[tierStateKey(model.id, tier, candidate.provider)]?.streak ?? 0,
             priority: priorityIndex >= 0 ? priorityIndex : null,
@@ -5486,27 +5639,44 @@ export class DirectoryObject extends DurableObject {
           .sort((a, b) => a.provider.localeCompare(b.provider)),
       })),
     };
+    type SwitchReason = "cooldown" | "not_ready" | "floor" | "rank";
     const switchRows = this.ctx.storage.sql
-      .exec<{ tier: string; reason: string; n: number }>("SELECT tier, reason, COUNT(*) AS n FROM conversation_switches WHERE at >= ? AND at <= ? GROUP BY tier, reason", sinceMs, now)
+      .exec<{ tier: string; reason: string; from_provider: string; to_provider: string; n: number }>(
+        "SELECT tier, reason, from_provider, to_provider, COUNT(*) AS n FROM conversation_switches WHERE at >= ? AND at <= ? GROUP BY tier, reason, from_provider, to_provider ORDER BY n DESC LIMIT 200",
+        sinceMs,
+        now,
+      )
       .toArray();
-    const zeroReasons = (): Record<"error" | "floor" | "rank", number> => ({ error: 0, floor: 0, rank: 0 });
+    const zeroReasons = (): Record<SwitchReason, number> => ({ cooldown: 0, not_ready: 0, floor: 0, rank: 0 });
     const switchByReason = zeroReasons();
-    const switchByTier: Record<SpeedTier, Record<"error" | "floor" | "rank", number>> = { internal: zeroReasons(), paid: zeroReasons(), free: zeroReasons() };
+    const switchByTier: Record<SpeedTier, Record<SwitchReason, number>> = { internal: zeroReasons(), paid: zeroReasons(), free: zeroReasons() };
+    const switchByTransition: TieredSpeedRoutingAdmin["conversationSwitches"]["byTransition"] = [];
     let switchTotal = 0;
+    let switchMoved = 0;
+    let switchHomeKept = 0;
     for (const row of switchRows) {
-      if (row.reason !== "error" && row.reason !== "floor" && row.reason !== "rank") continue;
+      // Legacy "error" rows from the first deploy count as not_ready (home unavailable).
+      const reason: SwitchReason | undefined = row.reason === "error" ? "not_ready" : row.reason === "cooldown" || row.reason === "not_ready" || row.reason === "floor" || row.reason === "rank" ? row.reason : undefined;
+      const tier = row.tier === "internal" || row.tier === "paid" || row.tier === "free" ? row.tier : undefined;
+      if (reason === undefined || tier === undefined) continue;
       const count = Number(row.n);
-      switchByReason[row.reason] += count;
-      if (row.tier === "internal" || row.tier === "paid" || row.tier === "free") switchByTier[row.tier][row.reason] += count;
+      switchByReason[reason] += count;
+      switchByTier[tier][reason] += count;
+      if (reason === "cooldown") switchHomeKept += count;
+      else switchMoved += count;
       switchTotal += count;
+      switchByTransition.push({ tier, reason, fromProvider: row.from_provider, toProvider: row.to_provider, count });
     }
     const conversationSwitches: TieredSpeedRoutingAdmin["conversationSwitches"] = {
       days: usageDays,
       since: new Date(sinceMs).toISOString(),
       until: new Date(now).toISOString(),
       total: switchTotal,
+      moved: switchMoved,
+      homeKept: switchHomeKept,
       byReason: switchByReason,
       byTier: switchByTier,
+      byTransition: switchByTransition,
     };
     return {
       enabled: policy.tieredSpeedRouting === true,
@@ -5519,6 +5689,8 @@ export class DirectoryObject extends DurableObject {
         switchEvaluations: rules.switchEvaluations,
         switchSpeedMarginPercent: rules.switchSpeedMarginPercent,
         measureWindowMs: rules.measureWindowMs,
+        maxTtftMs: rules.maxTtftMs,
+        ttftBaselineRatioPercent: rules.ttftBaselineRatioPercent,
         ultraTargetTps: rules.ultraTargetTps,
         ultraFloorTps: rules.ultraFloorTps,
       },
@@ -5820,6 +5992,35 @@ export class DirectoryObject extends DurableObject {
       })),
       nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
     };
+  }
+
+  /**
+   * ENG-340: one account's newest requests for the admin account view. Counts and metadata only,
+   * never content or prompts; newest first.
+   */
+  async accountRequests(githubId: number, limit: number): Promise<AccountRequestRow[]> {
+    const rows = this.ctx.storage.sql
+      .exec<{ at: number; harness: string | null; model: string; upstream: string; status: string; upstream_outcome: string | null; upstream_status: number | null; failover: number; charged_tokens: number }>(
+        `SELECT at, harness, model, upstream, status, upstream_outcome, upstream_status, failover, charged_tokens
+           FROM requests
+          WHERE github_id = ?
+          ORDER BY at DESC, id DESC
+          LIMIT ?`,
+        githubId,
+        limit,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      at: new Date(row.at).toISOString(),
+      harness: row.harness,
+      model: row.model,
+      upstream: row.upstream,
+      status: row.status,
+      upstreamOutcome: row.upstream_outcome,
+      upstreamStatus: row.upstream_status,
+      failover: row.failover === 1,
+      countedTokens: row.charged_tokens,
+    }));
   }
 
   /**
@@ -6411,6 +6612,24 @@ export class DirectoryObject extends DurableObject {
       latest.push(row);
     }
     const usePerAttempt = (policy as Partial<RegistrySettingsConfig>).selectorUsePerAttempt === true;
+    const iso = (at: number | null | undefined): string | null => (typeof at === "number" && at > 0 ? new Date(at).toISOString() : null);
+    const summary = this.ctx.storage.sql
+      .exec<{ model: string; tier: string; first_choice: string | null; challenger: string | null; streak: number; switches: number; dwell_holds: number; evaluations: number; since: number; updated_at: number }>(
+        "SELECT model, tier, first_choice, challenger, streak, switches, dwell_holds, evaluations, since, updated_at FROM selector_shadow_choice ORDER BY model, tier",
+      )
+      .toArray()
+      .map((row) => ({
+        model: row.model,
+        tier: row.tier,
+        firstChoice: row.first_choice,
+        challenger: row.challenger,
+        streak: row.streak,
+        switches: row.switches,
+        dwellHolds: row.dwell_holds,
+        evaluations: row.evaluations,
+        since: iso(row.since),
+        updatedAt: iso(row.updated_at),
+      }));
     return {
       enabled: policy.adaptiveSelectorShadow === true,
       quality: usePerAttempt ? "per_attempt" : "approximate",
@@ -6420,6 +6639,7 @@ export class DirectoryObject extends DurableObject {
         baselineWindowMs: rules.baselineWindowMs,
         evaluationIntervalMs: rules.evaluationIntervalMs,
         switchEvaluations: rules.switchEvaluations,
+        dwellEvaluations: rules.dwellEvaluations,
         minSuccessPercent: rules.minSuccessPercent,
         minTokensPerSecond: rules.minTokensPerSecond,
         targetTokensPerSecond: rules.targetTokensPerSecond,
@@ -6428,6 +6648,7 @@ export class DirectoryObject extends DurableObject {
       },
       latest,
       recent,
+      summary,
     };
   }
 

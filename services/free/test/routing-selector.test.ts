@@ -20,6 +20,7 @@ import {
   selectorRules,
   type SelectorCandidate,
   type SelectorCost,
+  type SelectorDwellState,
   type SelectorMetricsView,
   type SelectorProbeRow,
   type SelectorAttemptRow,
@@ -579,6 +580,103 @@ describe("Routing selector: approximate metrics and costs", () => {
   });
 });
 
+describe("Routing selector: first-choice dwell (Ash, 21 Dec 18:51)", () => {
+  it("a challenger must lead for 5 consecutive evals before paid/internal first choice switches", () => {
+    const metrics = metricsFor({ inferact: { tps: 400 }, relace: { tps: 900 } });
+    let previous: SelectorDwellState = { first: "inferact", challenger: null, streak: 0 };
+    for (let i = 1; i <= 4; i++) {
+      const decision = evaluateSelectorTier({ modelId: MODEL, tier: "paid", rules, candidates: candidates("inferact", "relace"), metrics, previousChoice: previous });
+      assert.equal(decision.first, "inferact");
+      assert.equal(decision.dwell.held, true);
+      assert.equal(decision.dwell.streak, i);
+      assert.equal(decision.dwell.challenger, "relace");
+      assert.deepEqual(decision.backups, ["relace"]);
+      assert.ok(decision.reasons.includes(`dwell_hold:relace:${i}/5`));
+      assert.deepEqual(decision.choice, { first: "inferact", challenger: "relace", streak: i });
+      previous = decision.choice;
+    }
+    const switched = evaluateSelectorTier({ modelId: MODEL, tier: "paid", rules, candidates: candidates("inferact", "relace"), metrics, previousChoice: previous });
+    assert.equal(switched.first, "relace");
+    assert.equal(switched.dwell.held, false);
+    assert.equal(switched.dwell.switched, true);
+    assert.equal(switched.dwell.via, "dwell");
+    assert.ok(switched.reasons.includes("dwell_switch:relace"));
+    assert.deepEqual(switched.choice, { first: "relace", challenger: null, streak: 0 });
+    // Internal follows the same dwell rule.
+    const internal = evaluateSelectorTier({ modelId: MODEL, tier: "internal", rules, candidates: candidates("inferact", "relace"), metrics, previousChoice: { first: "inferact", challenger: null, streak: 0 } });
+    assert.equal(internal.first, "inferact");
+    assert.equal(internal.dwell.held, true);
+  });
+
+  it("the challenger streak resets when the incumbent leads again", () => {
+    const first = evaluateSelectorTier({
+      modelId: MODEL,
+      tier: "paid",
+      rules,
+      candidates: candidates("inferact", "relace"),
+      metrics: metricsFor({ inferact: { tps: 400 }, relace: { tps: 900 } }),
+      previousChoice: { first: "inferact", challenger: null, streak: 0 },
+    });
+    assert.deepEqual(first.choice, { first: "inferact", challenger: "relace", streak: 1 });
+    const back = evaluateSelectorTier({
+      modelId: MODEL,
+      tier: "paid",
+      rules,
+      candidates: candidates("inferact", "relace"),
+      metrics: metricsFor({ inferact: { tps: 900 }, relace: { tps: 400 } }),
+      previousChoice: first.choice,
+    });
+    assert.equal(back.first, "inferact");
+    assert.equal(back.dwell.via, "same");
+    assert.deepEqual(back.choice, { first: "inferact", challenger: null, streak: 0 });
+  });
+
+  it("an incumbent demoted by the existing hysteresis streak switches at once, without waiting for dwell", () => {
+    const decision = evaluateSelectorTier({
+      modelId: MODEL,
+      tier: "paid",
+      rules,
+      candidates: candidates("inferact", "relace"),
+      metrics: metricsFor({ inferact: { tps: 100 }, relace: { tps: 400 } }),
+      previousStates: { inferact: { below: false, streak: 1 } },
+      previousChoice: { first: "inferact", challenger: null, streak: 0 },
+    });
+    assert.equal(decision.states.inferact!.below, true);
+    assert.equal(decision.first, "relace");
+    assert.equal(decision.dwell.switched, true);
+    assert.equal(decision.dwell.via, "demoted");
+    assert.deepEqual(decision.choice, { first: "relace", challenger: null, streak: 0 });
+  });
+
+  it("free stays as it is: no dwell, a better-ranked provider is first immediately", () => {
+    const decision = evaluateSelectorTier({
+      modelId: MODEL,
+      tier: "free",
+      rules,
+      candidates: candidates("openrelay", "deepinfra"),
+      metrics: metricsFor({ openrelay: { tps: 100, cost: 0.015 }, deepinfra: { tps: 900, cost: 0.005 } }),
+      previousChoice: { first: "openrelay", challenger: null, streak: 0 },
+    });
+    assert.equal(decision.first, "deepinfra");
+    assert.equal(decision.dwell.held, false);
+    assert.equal(decision.dwell.via, "free");
+    assert.deepEqual(decision.choice, { first: "deepinfra", challenger: null, streak: 0 });
+  });
+
+  it("the first evaluation with no previous choice elects the raw first choice and is not counted as a switch", () => {
+    const decision = evaluateSelectorTier({
+      modelId: MODEL,
+      tier: "paid",
+      rules,
+      candidates: candidates("inferact", "relace"),
+      metrics: metricsFor({ inferact: { tps: 900 }, relace: { tps: 400 } }),
+    });
+    assert.equal(decision.first, "inferact");
+    assert.equal(decision.dwell.switched, false);
+    assert.deepEqual(decision.choice, { first: "inferact", challenger: null, streak: 0 });
+  });
+});
+
 describe("Routing selector: comparison", () => {
   it("same decision has no diff; different first or backups are flagged with reasons", () => {
     const metrics = metricsFor({
@@ -620,7 +718,7 @@ describe("Routing selector: per-attempt adapter (ENG-862 #973 columns)", () => {
       { at: NOW - 30_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 500, attemptStartMs: 1000, headersMs: 1100, firstContentMs: 1400, lastContentMs: 2400 },
       // 150 ms to headers, 500 ms to first content, 1000 ms of visible generation for 600 tokens = 600 tok/s
       { at: NOW - 25_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 600, attemptStartMs: 2000, headersMs: 2150, firstContentMs: 2500, lastContentMs: 3500 },
-      { at: NOW - 20_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 12, attemptStartMs: 3000, headersMs: 3050, firstContentMs: 3100, lastContentMs: 5000 }, // < 20 tokens: no speed sample
+      { at: NOW - 20_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 12, attemptStartMs: 3000, headersMs: 3050, firstContentMs: 3100, lastContentMs: 5000 }, // < 100 tokens: TTFT counts, no speed sample
       { at: NOW - 15_000, model: MODEL, upstream: "inferact", status: "upstream_error", upstreamError: true, completionTokens: 0, attemptStartMs: 4000, headersMs: null, firstContentMs: null, lastContentMs: null },
       { at: NOW - 10_000, model: MODEL, upstream: "inferact", status: "ok", completionTokens: 500, attemptStartMs: null, headersMs: null, firstContentMs: null, lastContentMs: null }, // old row: skipped
     ];
@@ -640,6 +738,31 @@ describe("Routing selector: per-attempt adapter (ENG-862 #973 columns)", () => {
     assert.equal(evidence.ttfbMs, 100);
     assert.equal(evidence.successRate, 0.8); // 5 attempts, 1 failure
     assert.equal(evidence.tokensPerSecond, 500);
+  });
+
+  it("generation-only speed samples need at least 100 completion tokens", () => {
+    const row = (completionTokens: number, offset: number): SelectorAttemptRow => ({
+      at: NOW - offset,
+      model: MODEL,
+      upstream: "inferact",
+      status: "ok",
+      completionTokens,
+      attemptStartMs: 1000,
+      headersMs: 1100,
+      firstContentMs: 1200,
+      lastContentMs: 2200,
+    });
+    const short = buildPerAttemptSelectorMetrics({ now: NOW, rules, attempts: [row(99, 40_000), row(99, 30_000), row(99, 20_000)], probes: [] });
+    const shortStats = short.upstreams[selectorMeasureKey(MODEL, "inferact", "luminal")]!.recent;
+    assert.equal(shortStats.trafficSpeedSamples, 0);
+    assert.equal(shortStats.trafficTokensPerSecond, null);
+    assert.equal(shortStats.trafficAttempts, 3);
+    assert.equal(shortStats.trafficTtftMs, 200);
+
+    const enough = buildPerAttemptSelectorMetrics({ now: NOW, rules, attempts: [row(100, 40_000), row(100, 30_000), row(100, 20_000)], probes: [] });
+    const enoughStats = enough.upstreams[selectorMeasureKey(MODEL, "inferact", "luminal")]!.recent;
+    assert.equal(enoughStats.trafficSpeedSamples, 3);
+    assert.equal(enoughStats.trafficTokensPerSecond, 100);
   });
 
   it("per-attempt reliability uses the same 80% gate and falls back to probes when traffic is thin", () => {
@@ -867,6 +990,30 @@ describe("Routing selector: Directory shadow integration", () => {
     assert.equal(view.recent.length, 3);
   });
 
+  it("dwell summary counts evaluations and keeps the first choice per tier", async () => {
+    const service = await createService({ ...PAID_ENV, ADAPTIVE_SELECTOR_SHADOW: "true" });
+    const admin = await adminCookie(service);
+    setProbes(service, probeSet({ inferact: 395, relace: 260, deepinfra: 140, openrelay: 75 }, service.clock.now));
+    const first = await chat(service, 101, "bob");
+    assert.equal(first.status, 200, await first.clone().text());
+    service.clock.now += 61_000;
+    const second = await chat(service, 101, "bob");
+    assert.equal(second.status, 200, await second.clone().text());
+    const view = (await (await service.request("GET", "/v1/admin/routing-shadow", { headers: { cookie: admin } })).json()) as {
+      rules: { dwellEvaluations: number };
+      summary: Array<{ tier: string; firstChoice: string | null; challenger: string | null; streak: number; switches: number; dwellHolds: number; evaluations: number; since: string; updatedAt: string }>;
+    };
+    assert.equal(view.rules.dwellEvaluations, 5);
+    assert.equal(view.summary.length, 3);
+    const byTier = Object.fromEntries(view.summary.map((row) => [row.tier, row]));
+    for (const tier of ["internal", "paid", "free"]) {
+      assert.equal(byTier[tier]!.evaluations, 2);
+      assert.equal(byTier[tier]!.switches, 0);
+      assert.ok(byTier[tier]!.firstChoice !== null);
+      assert.ok(!Number.isNaN(Date.parse(byTier[tier]!.since!)));
+    }
+  });
+
   it("non-admin GET /admin/routing-shadow is rejected", async () => {
     const service = await createService(PAID_ENV);
     const response = await service.request("GET", "/v1/admin/routing-shadow");
@@ -887,6 +1034,7 @@ describe("Routing selector: runtime config", () => {
       selectorMinReliabilityAttempts: 6,
       selectorMaxSampleAgeMs: 900_000,
       selectorEvaluationIntervalMs: 30_000,
+      selectorDwellEvaluations: 7,
     });
     assert.ok("changes" in parsed);
     if (!("changes" in parsed)) return;
@@ -901,6 +1049,7 @@ describe("Routing selector: runtime config", () => {
     assert.equal(byKey.selectorMinReliabilityAttempts, 6);
     assert.equal(byKey.selectorMaxSampleAgeMs, 900_000);
     assert.equal(byKey.selectorEvaluationIntervalMs, 30_000);
+    assert.equal(byKey.selectorDwellEvaluations, 7);
 
     const invalid = parseSettingsUpdate({ selectorRecentWindowMs: -1 });
     assert.ok("error" in invalid);
@@ -916,5 +1065,6 @@ describe("Routing selector: runtime config", () => {
     assert.equal(config.selectorMinReliabilityAttempts, 5);
     assert.equal(config.selectorMaxSampleAgeMs, 1_800_000);
     assert.equal(config.selectorEvaluationIntervalMs, 60_000);
+    assert.equal(config.selectorDwellEvaluations, 5);
   });
 });

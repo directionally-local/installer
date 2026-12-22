@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.97.0](https://github.com/directionally-local/installer/compare/v0.96.0...v0.97.0) (2026-12-22)
+
+
+### Features
+
+* **free:** first-choice dwell for the shadow selector (ENG-815) ([#1023](https://github.com/directionally-local/installer/issues/1023)) ([da9081f](https://github.com/directionally-local/installer/commit/da9081f6b476bcf79c0a5b2466c51800e2d74438))
+* **free:** fold TTFT into the tiered speed floor and prefer traffic TTFT (ENG-966) ([#1028](https://github.com/directionally-local/installer/issues/1028)) ([5892e0d](https://github.com/directionally-local/installer/commit/5892e0d11c73996cb647400d667e11c55dbbd4c4))
+
+
+### Bug Fixes
+
+* **deps:** install Autopilot 3.41.0 ([#1026](https://github.com/directionally-local/installer/issues/1026)) ([78175e6](https://github.com/directionally-local/installer/commit/78175e656913c3753399ac68b00dd314a03c9ca7))
+* **free:** cooldown serves the backup for one request only; split switch reasons by cause (ENG-815) ([#1024](https://github.com/directionally-local/installer/issues/1024)) ([310b5eb](https://github.com/directionally-local/installer/commit/310b5eb52ce0072d72837fe5fa76e58614c12078))
+* **free:** do not alert provenance on canary rollback deployments (ENG-957) ([#1015](https://github.com/directionally-local/installer/issues/1015)) ([76b2ee2](https://github.com/directionally-local/installer/commit/76b2ee25942bdc2dd1a85bd9ba53c1b3f50a9003))
+* **free:** new conversation keeps no home after a failover (ENG-965) ([#1027](https://github.com/directionally-local/installer/issues/1027)) ([500d0a4](https://github.com/directionally-local/installer/commit/500d0a4fb6e64a0464bfd284206a29736f777dd2))
+* **free:** non-stream 2xx error/unreadable bodies in openaiChat and legacy openRouterChat retry or fail, never bill or pass as 200 (ENG-948) ([#1019](https://github.com/directionally-local/installer/issues/1019)) ([47a9e6a](https://github.com/directionally-local/installer/commit/47a9e6af1612c1661cb2574a6589e48d50ccfaa1))
+* **free:** retry transient 5xx on 1-token plan-model smoke probes (ENG-878) ([#1031](https://github.com/directionally-local/installer/issues/1031)) ([643b8bf](https://github.com/directionally-local/installer/commit/643b8bf33138bdbd67085f8dd393cefe41a8cc6a))
+
+## [0.96.0](https://github.com/directionally-local/installer/compare/v0.95.1...v0.96.0) (2026-12-21)
+
+
+### Features
+
+* **free:** automatic activation nudge email at 24-48h to sign-ups with no request (ENG-951) ([#1013](https://github.com/directionally-local/installer/issues/1013)) ([ac126c9](https://github.com/directionally-local/installer/commit/ac126c98aa60690b7c0fb5eaefe445edf077aa07))
+* **free:** record where each try key came from — referrer, UTM first-touch, dl version, OS, country (ENG-935) ([#1017](https://github.com/directionally-local/installer/issues/1017)) ([0b0abd8](https://github.com/directionally-local/installer/commit/0b0abd8700f668233e1dddad231aebe5b2e6e32f))
+* **free:** swap Joe's final copy into the ENG-951 activation nudge ([#1016](https://github.com/directionally-local/installer/issues/1016)) ([619a42e](https://github.com/directionally-local/installer/commit/619a42ed06b1f087a907ccb9e02d60b94f1f8c11))
+
+
+### Bug Fixes
+
+* **free:** admin routing-shadow enabled follows the runtime override (ENG-815) ([#1014](https://github.com/directionally-local/installer/issues/1014)) ([f46de8e](https://github.com/directionally-local/installer/commit/f46de8ea8f161c3a181ddbb1fd80d79e7652f81f))
+* **free:** make observational first-byte timeout notices Slack-only ([#1018](https://github.com/directionally-local/installer/issues/1018)) ([8689df1](https://github.com/directionally-local/installer/commit/8689df1b6c0d456cb7d990e2e443575ead6c382d))
+* **free:** per-attempt selector speed samples need at least 100 completion tokens (ENG-815) ([#1022](https://github.com/directionally-local/installer/issues/1022)) ([d8d1e17](https://github.com/directionally-local/installer/commit/d8d1e1761631d538582a853d6d21fb41cb0ec53b))
+* **free:** report latency_ms 0 for missing-key smoke checks (ENG-954) ([#1011](https://github.com/directionally-local/installer/issues/1011)) ([3518675](https://github.com/directionally-local/installer/commit/3518675f3a5821bda1287a26a25f855d679034b3))
+
 ## [0.95.1](https://github.com/directionally-local/installer/compare/v0.95.0...v0.95.1) (2026-12-21)
 
 

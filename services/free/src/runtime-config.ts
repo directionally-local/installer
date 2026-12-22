@@ -241,6 +241,14 @@ export const RUNTIME_SETTINGS = {
   tierSwitchSpeedMarginPercent: { kind: "count", env: "TIER_SWITCH_SPEED_MARGIN_PERCENT" },
   /** ENG-904: recent-traffic window (ms) for the tier speed measure, 30 to 60 minutes (default 2700000); clamped to that range. */
   tierMeasureWindowMs: { kind: "count", env: "TIER_MEASURE_WINDOW_MS" },
+  /** ENG-966: absolute TTFT cap (ms) for internal callers; 0 = off. */
+  "tierMaxTtftMs.internal": { kind: "count", env: "TIER_MAX_TTFT_MS_INTERNAL" },
+  /** ENG-966: absolute TTFT cap (ms) for paying callers; 0 = off. */
+  "tierMaxTtftMs.paid": { kind: "count", env: "TIER_MAX_TTFT_MS_PAID" },
+  /** ENG-966: absolute TTFT cap (ms) for free callers; 0 = off. */
+  "tierMaxTtftMs.free": { kind: "count", env: "TIER_MAX_TTFT_MS_FREE" },
+  /** ENG-966: percent of the 24h baseline TTFT a traffic-measured TTFT may reach before the provider is below floor; 0 = off. */
+  tierTtftBaselineRatioPercent: { kind: "count", env: "TIER_TTFT_BASELINE_RATIO_PERCENT" },
   /** ENG-904: Ultra Fast measured speed target (tok/s, default 1200); monitoring only in this slice. */
   ultraTargetTps: { kind: "count", env: "ULTRA_TARGET_TPS" },
   /** ENG-904: Ultra Fast measured speed floor (tok/s, default 800); below it is flagged in admin, routing unchanged. */
@@ -265,6 +273,8 @@ export const RUNTIME_SETTINGS = {
   selectorMaxSampleAgeMs: { kind: "count", env: "SELECTOR_MAX_SAMPLE_AGE_MS" },
   /** ENG-815: how often (ms) the shadow selector evaluates and logs (default 60000). */
   selectorEvaluationIntervalMs: { kind: "count", env: "SELECTOR_EVALUATION_INTERVAL_MS" },
+  /** ENG-815 dwell: consecutive evaluations a challenger must lead before paid/internal first choice switches (default 5; 0/1 = no dwell; free unchanged). */
+  selectorDwellEvaluations: { kind: "count", env: "SELECTOR_DWELL_EVALUATIONS" },
   /** DeepInfra "on" or "paused" (the default: nobody is served by it until the owner turns it on). */
   "providerStatus.deepinfra": { kind: "providerStatus", env: "DEEPINFRA_STATUS" },
   /** Prepaid DeepInfra credit, USD ($1,000 of promo credit by default). At 80% one alert; at 100% the model's next upstream serves. */

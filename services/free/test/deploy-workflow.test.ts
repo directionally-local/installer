@@ -159,6 +159,7 @@ describe("staging config derived from prod", () => {
     }
     assert.match(staging.routes[0].pattern, /^api-staging\.dl\.new\//);
     assert.equal(staging.routes.some((route: { pattern: string; zone_name?: string }) => route.pattern === "api-staging.dl.new/health" && route.zone_name === "dl.new"), true, "staging routes /health for the canary probe");
+    assert.equal(staging.routes.some((route: { pattern: string; zone_name?: string }) => route.pattern === "api-staging.dl.new/mcp" && route.zone_name === "dl.new"), true, "staging routes /mcp for the hosted MCP endpoint (ENG-970)");
     assert.deepEqual(stagingConfigErrors(staging), []);
   });
 

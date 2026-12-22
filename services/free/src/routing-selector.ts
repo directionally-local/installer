@@ -29,6 +29,8 @@ export interface SelectorRules {
   minReliabilityAttempts: number;
   maxSampleAgeMs: number;
   evaluationIntervalMs: number;
+  /** Ash, 21 Dec 18:51: a challenger must hold the lead this many consecutive evals before first choice switches (paid/internal; free unchanged). */
+  dwellEvaluations: number;
 }
 
 /** The selector rules from a config (or a partial policy): missing or invalid values fall back to REGISTRY_DEFAULTS. */
@@ -58,6 +60,7 @@ export function selectorRules(config: Partial<RegistrySettingsConfig>): Selector
     minReliabilityAttempts: Math.round(num("selectorMinReliabilityAttempts", d.selectorMinReliabilityAttempts, 1)),
     maxSampleAgeMs: Math.round(num("selectorMaxSampleAgeMs", d.selectorMaxSampleAgeMs, 1)),
     evaluationIntervalMs: Math.round(num("selectorEvaluationIntervalMs", d.selectorEvaluationIntervalMs, 1)),
+    dwellEvaluations: Math.round(num("selectorDwellEvaluations", d.selectorDwellEvaluations, 0)),
   };
 }
 
@@ -240,6 +243,28 @@ export interface SelectorDecision {
   candidates: SelectorDecisionCandidate[];
   states: Record<string, SelectorState>;
   reasons: string[];
+  /** First-choice dwell state after this evaluation. */
+  choice: SelectorDwellState;
+  dwell: SelectorDwellOutcome;
+}
+
+/** ENG-815 dwell: the current first choice and a challenger's consecutive-lead streak. */
+export interface SelectorDwellState {
+  first: string | null;
+  challenger: string | null;
+  streak: number;
+}
+
+export interface SelectorDwellOutcome {
+  /** True when the challenger led but the incumbent was held (dwell). */
+  held: boolean;
+  /** True when first choice changed from the previous evaluation. */
+  switched: boolean;
+  challenger: string | null;
+  streak: number;
+  required: number;
+  /** "dwell" | "demoted" | "no_incumbent" | "same" | "free" | null */
+  via: string | null;
 }
 
 interface WorkingCandidate extends SelectorDecisionCandidate {
@@ -303,6 +328,7 @@ export function evaluateSelectorTier(input: {
   candidates: readonly SelectorCandidate[];
   metrics: SelectorMetricsView;
   previousStates?: Readonly<Record<string, SelectorState>>;
+  previousChoice?: SelectorDwellState;
 }): SelectorDecision {
   const { modelId, tier, rules, metrics } = input;
   const ownProvider = modelById(modelId)?.provider ?? "";
@@ -367,14 +393,42 @@ export function evaluateSelectorTier(input: {
     .filter((candidate) => candidate.usable && !qualifyingSet.has(candidate.provider) && (candidate.evidence.tokensPerSecond === null || candidate.evidence.stale))
     .sort((a, b) => a.order - b.order);
 
-  let first: ProviderId | undefined;
-  let firstFromQualifying = false;
-  if (qualifyingPool.length > 0) {
-    first = qualifyingPool[0]!.provider;
-    firstFromQualifying = true;
-  } else if (emergencyMeasured.length > 0) {
-    first = emergencyMeasured[0]!.provider;
+  const rawFirst: ProviderId | undefined = qualifyingPool.length > 0 ? qualifyingPool[0]!.provider : emergencyMeasured.length > 0 ? emergencyMeasured[0]!.provider : undefined;
+  // Ash, 21 Dec 18:51 dwell rule: paid/internal keep the incumbent first choice until a
+  // challenger has led on N consecutive evaluations; an incumbent that drops out of the
+  // qualifying pool (demoted by the existing hysteresis streak, unreliable, unavailable or
+  // unmeasured) is replaced at once. Free is unchanged (no dwell).
+  const previous = input.previousChoice;
+  const required = rules.dwellEvaluations;
+  const dwellApplies = tier !== "free" && required > 1;
+  let first: ProviderId | undefined = rawFirst;
+  let dwell: SelectorDwellOutcome = { held: false, switched: false, challenger: null, streak: 0, required, via: null };
+  let choice: SelectorDwellState = { first: rawFirst ?? null, challenger: null, streak: 0 };
+  if (!dwellApplies) {
+    dwell.via = tier === "free" ? "free" : null;
+  } else if (previous === undefined || previous.first === null) {
+    dwell.switched = previous !== undefined && previous.first !== rawFirst;
+    dwell.via = "no_incumbent";
+  } else if (previous.first === rawFirst) {
+    dwell.via = "same";
+  } else if (!qualifyingSet.has(previous.first as ProviderId)) {
+    // Demoted by the existing hysteresis streak, or no longer usable/reliable/measured: switch at once.
+    dwell.switched = true;
+    dwell.via = "demoted";
+  } else if (rawFirst !== undefined) {
+    const streak = previous.challenger === rawFirst ? previous.streak + 1 : 1;
+    dwell.challenger = rawFirst;
+    dwell.streak = streak;
+    dwell.via = "dwell";
+    if (streak >= required) {
+      dwell.switched = true;
+    } else {
+      first = previous.first as ProviderId;
+      dwell.held = true;
+      choice = { first: first, challenger: rawFirst, streak };
+    }
   }
+  if (!dwell.held) choice = { first: first ?? null, challenger: null, streak: 0 };
 
   const backups: ProviderId[] = [];
   for (const candidate of [...qualifyingPool, ...emergencyMeasured, ...emergencyUnmeasured]) {
@@ -385,8 +439,10 @@ export function evaluateSelectorTier(input: {
   const reasons: string[] = [];
   let firstReason = "";
   if (first !== undefined) {
-    if (firstFromQualifying) {
-      const deciding = decidingReason(qualifyingPool[0]!, qualifyingPool[1]);
+    if (qualifyingSet.has(first)) {
+      const firstCand = qualifyingPool.find((candidate) => candidate.provider === first)!;
+      const secondCand = qualifyingPool.find((candidate) => candidate.provider !== first);
+      const deciding = decidingReason(firstCand, secondCand);
       reasons.push(deciding);
       firstReason = deciding === "only_qualified" ? "qualified" : `first_${deciding}`;
     } else {
@@ -394,6 +450,8 @@ export function evaluateSelectorTier(input: {
       firstReason = "emergency_fallback";
     }
   }
+  if (dwell.held && dwell.challenger !== null) reasons.push(`dwell_hold:${dwell.challenger}:${dwell.streak}/${required}`);
+  if (dwell.switched && dwell.via === "dwell" && dwell.challenger !== null) reasons.push(`dwell_switch:${dwell.challenger}`);
 
   for (const candidate of working) {
     if (candidate.provider === first) {
@@ -449,6 +507,8 @@ export function evaluateSelectorTier(input: {
     candidates,
     states,
     reasons,
+    choice,
+    dwell,
   };
 }
 
@@ -694,7 +754,11 @@ export function buildSelectorCosts(input: {
 }
 
 export const PER_ATTEMPT_QUALITY_NOTE =
-  "per_attempt: upstream TTFB = headers_ms - attempt_start_ms, TTFT = first_content_ms - attempt_start_ms, generation-only speed = completion_tokens/(last_content_ms - first_content_ms); Worker queue and route overhead excluded";
+  "per_attempt: upstream TTFB = headers_ms - attempt_start_ms, TTFT = first_content_ms - attempt_start_ms, generation-only speed = completion_tokens/(last_content_ms - first_content_ms) for attempts of at least 100 completion tokens; Worker queue and route overhead excluded";
+
+/** ENG-815: per-attempt generation-only speed needs at least this many completion tokens (short
+ * outputs make the first-to-last-content span a burst, not a steady decode rate). */
+export const PER_ATTEMPT_SPEED_MIN_TOKENS = 100;
 
 /** ENG-815 Tuesday adapter input: one request-attempt row with per-attempt timings (ENG-862 #973). */
 export interface SelectorAttemptRow {
@@ -726,7 +790,7 @@ function attemptWindowStats(attempts: readonly SelectorAttemptRow[], probes: rea
     if (row.headersMs !== null && row.headersMs >= row.attemptStartMs) ttfbs.push(row.headersMs - row.attemptStartMs);
     if (row.firstContentMs !== null && row.firstContentMs >= row.attemptStartMs) ttfts.push(row.firstContentMs - row.attemptStartMs);
     if (
-      row.completionTokens >= 20 &&
+      row.completionTokens >= PER_ATTEMPT_SPEED_MIN_TOKENS &&
       row.firstContentMs !== null &&
       row.lastContentMs !== null &&
       row.lastContentMs > row.firstContentMs

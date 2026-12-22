@@ -28,7 +28,7 @@
  */
 
 import type { FreeModel } from "./models.js";
-import { measureKey, type SpeedMeasure } from "./provider-store.js";
+import { measureKey, TTFT_BASELINE_MIN_SAMPLES, type SpeedMeasure } from "./provider-store.js";
 import { isProviderId, isRegistryProvider, providerSpec, REGISTRY_DEFAULTS, type ProviderId, type RegistrySettingsConfig } from "./providers.js";
 
 export type SpeedTier = "internal" | "paid" | "free";
@@ -40,7 +40,11 @@ export const TIER_MEASURE_WINDOW_MAX_MS = 60 * 60_000;
 export const ULTRA_TARGET_TPS = 1200;
 export const ULTRA_FLOOR_TPS = 800;
 
-/** The tiered rules resolved from runtime settings, with defaults. */
+/**
+ * The tiered rules resolved from runtime settings, with defaults. ENG-966: the floor gate also
+ * checks TTFT against an optional absolute cap per tier and an optional ratio of the 24h
+ * baseline TTFT (default thresholds 4000/6000/10000 ms and 200% baseline ratio; 0 turns them off).
+ */
 export interface TieredSpeedRules {
   minTokensPerSecond: Record<SpeedTier, number>;
   targetTokensPerSecond: Record<SpeedTier, number>;
@@ -51,6 +55,10 @@ export interface TieredSpeedRules {
   /** ENG-815: percent tok/s a challenger must beat the current first choice by before it moves (default 25). */
   switchSpeedMarginPercent: number;
   measureWindowMs: number;
+  /** ENG-966: absolute TTFT cap (ms) per tier; 0 = off. */
+  maxTtftMs: Record<SpeedTier, number>;
+  /** ENG-966: percent of the 24h baseline TTFT a traffic-measured TTFT may reach before the provider is below floor; 0 = off. */
+  ttftBaselineRatioPercent: number;
   ultraTargetTps: number;
   ultraFloorTps: number;
 }
@@ -74,6 +82,11 @@ export function tieredSpeedRules(config: Partial<RegistrySettingsConfig>): Tiere
     free: num("tierMinTokensPerSecond.free", d["tierMinTokensPerSecond.free"]),
   };
   const targetPaid = num("tierTargetTokensPerSecond.paid", d["tierTargetTokensPerSecond.paid"]);
+  const maxTtft = {
+    internal: num("tierMaxTtftMs.internal", d["tierMaxTtftMs.internal"]),
+    paid: num("tierMaxTtftMs.paid", d["tierMaxTtftMs.paid"]),
+    free: num("tierMaxTtftMs.free", d["tierMaxTtftMs.free"]),
+  };
   const windowRaw = Math.round(num("tierMeasureWindowMs", d.tierMeasureWindowMs, 1));
   const evaluationRaw = Math.round(num("tierEvaluationIntervalMs", d.tierEvaluationIntervalMs, 1));
   const switchRaw = Math.round(num("tierSwitchEvaluations", d.tierSwitchEvaluations, 1));
@@ -91,6 +104,8 @@ export function tieredSpeedRules(config: Partial<RegistrySettingsConfig>): Tiere
     switchEvaluations: switchRaw,
     switchSpeedMarginPercent: num("tierSwitchSpeedMarginPercent", d.tierSwitchSpeedMarginPercent),
     measureWindowMs: Math.min(TIER_MEASURE_WINDOW_MAX_MS, Math.max(TIER_MEASURE_WINDOW_MIN_MS, windowRaw)),
+    maxTtftMs: maxTtft,
+    ttftBaselineRatioPercent: num("tierTtftBaselineRatioPercent", d.tierTtftBaselineRatioPercent),
     ultraTargetTps: num("ultraTargetTps", d.ultraTargetTps),
     ultraFloorTps: num("ultraFloorTps", d.ultraFloorTps),
   };
@@ -187,6 +202,41 @@ export function nextTierProviderState(prev: TieredProviderState | undefined, abo
   if (below) return { below: true, streak: 0 };
   const next = streak + 1;
   return next >= n ? { below: true, streak: 0 } : { below: false, streak: next };
+}
+
+/**
+ * ENG-966: whether a measure's TTFT passes a tier's TTFT gates: the absolute cap
+ * (maxTtftMs[tier], 0 = off) and the relative baseline ratio (ttftBaselineRatioPercent, 0 = off;
+ * only for traffic-sourced TTFT with enough baseline samples). Missing measure or TTFT passes.
+ */
+export function tierTtftQualifies(
+  tier: SpeedTier,
+  rules: Pick<TieredSpeedRules, "maxTtftMs" | "ttftBaselineRatioPercent">,
+  measure: Pick<SpeedMeasure, "ttftMs" | "ttftSource" | "baselineTtftMs" | "baselineTtftSamples"> | undefined,
+): boolean {
+  if (!measure || measure.ttftMs === null || measure.ttftMs === undefined) return true;
+  const max = rules.maxTtftMs[tier];
+  if (max > 0 && measure.ttftMs > max) return false;
+  const ratio = rules.ttftBaselineRatioPercent;
+  if (
+    ratio > 0 &&
+    measure.ttftSource === "traffic" &&
+    typeof measure.baselineTtftMs === "number" &&
+    measure.baselineTtftMs > 0 &&
+    (measure.baselineTtftSamples ?? 0) >= TTFT_BASELINE_MIN_SAMPLES &&
+    measure.ttftMs * 100 > measure.baselineTtftMs * ratio
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** ENG-966: whether a measure is at or above a tier's floor: not failing, positive finite tok/s at or above the floor, and TTFT qualifies. */
+export function tierMeasureAboveFloor(tier: SpeedTier, rules: TieredSpeedRules, measure: SpeedMeasure | undefined): boolean {
+  if (!measure || measure.failing === true) return false;
+  const tps = measure.tokensPerSecond;
+  if (typeof tps !== "number" || !Number.isFinite(tps) || tps <= 0 || tps < rules.minTokensPerSecond[tier]) return false;
+  return tierTtftQualifies(tier, rules, measure);
 }
 
 /** One ready first-choice upstream as the tier order sees it. */

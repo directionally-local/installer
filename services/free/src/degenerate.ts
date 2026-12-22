@@ -43,11 +43,21 @@ export const HEAD_CHARS = 512;
 /** A head with this many bytes and still too little output (only empty chunks) is let through as it is. */
 const HEAD_MAX_BYTES = 256 * 1024;
 /**
- * The longest the head is held back: a model that thinks quietly before its first token (or an
- * upstream that goes silent) still gets its response to the client, which can then give up and
- * cancel; that stream is watched as it passes instead (no retry, but cut on junk).
+ * The longest the head is held back for a stream that has not produced reasoning yet: a model
+ * that thinks quietly before its first token (or an upstream that goes silent) still gets its
+ * response to the client, which can then give up and cancel; that stream is watched as it passes
+ * instead (no retry, but cut on junk). Once reasoning deltas arrive in `"no-visible"` mode,
+ * `REASONING_HOLD_MS` caps the hold instead.
  */
 export const HEAD_WAIT_MS = 3_000;
+/**
+ * How long a reasoning-only head is held back before it is passed to the client (ENG-922); data
+ * point: over 24 h 140/56,941 attempts outside a spike ended with no visible content, 34% ended
+ * within 500 ms of headers and 86% within 1 s, so this is the cap on holding reasoning before the
+ * client sees it; empty/truncated failover still applies to streams that finish with no visible
+ * content inside the hold.
+ */
+export const REASONING_HOLD_MS = 500;
 /**
  * Autoloops only (ENG-378): the longest the head may wait for visible content (text or a tool
  * call) after the caller asked for reasoning. It still buffers past HEAD_CHARS until visible
@@ -141,6 +151,8 @@ class SseText {
   finishReason: string | undefined;
   /** Whether any visible assistant content was emitted (non-empty content or tool_calls; reasoning does not count). */
   hasVisibleContent = false;
+  /** Whether any reasoning delta was emitted (non-empty reasoning_content or reasoning). */
+  hasReasoning = false;
 
   constructor(private readonly onText: (text: string) => void) {}
 
@@ -177,6 +189,8 @@ class SseText {
           if (delta) {
             if (typeof delta.content === "string" && delta.content.length > 0) this.hasVisibleContent = true;
             if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) this.hasVisibleContent = true;
+            if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) this.hasReasoning = true;
+            if (typeof delta.reasoning === "string" && delta.reasoning.length > 0) this.hasReasoning = true;
           }
           if (typeof choice?.finish_reason === "string") {
             this.finishReason = choice.finish_reason;
@@ -223,15 +237,20 @@ export type GuardResult = { degenerate: DegenerateInfo } | { empty: true; timedO
  * `{ empty: true }` for a stream that ended with no visible content once its head is in (the
  * stream ended or sent `[DONE]`), and for one that sent no content and no finish reason at all —
  * an empty 200 is a failure, not an answer. A stream that errors while its head is being read is
- * not retried: the failure surfaces as the stream's own. It keeps the one-shot HEAD_WAIT_MS: a
- * model that thinks silently for longer is passed through (its first byte reaches the client, and
- * a client that cancels is handled) rather than held with no response at all.
+ * not retried: the failure surfaces as the stream's own. It keeps the one-shot HEAD_WAIT_MS for a
+ * stream that has not produced reasoning yet: a model that thinks silently for longer is passed
+ * through (its first byte reaches the client, and a client that cancels is handled) rather than
+ * held with no response at all. Once reasoning deltas arrive, the head is held at most
+ * `reasoningHoldMs` (default REASONING_HOLD_MS, 500 ms) before it is passed through, so reasoning
+ * reaches the client instead of arriving in a burst at the first content chunk (ENG-922); a
+ * stream that finishes with no visible content inside the hold still returns `{ empty: true }`.
  */
-export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible"; idleTimeoutMs?: number; visibleWaitMs?: number; onTimeout?: (info: StreamTimeoutInfo) => void }): Promise<GuardResult> {
+export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible"; reasoningHoldMs?: number; idleTimeoutMs?: number; visibleWaitMs?: number; onTimeout?: (info: StreamTimeoutInfo) => void }): Promise<GuardResult> {
   const headChars = options.headChars ?? HEAD_CHARS;
   const headWaitMs = options.headWaitMs ?? HEAD_WAIT_MS;
   const emptyWaitMs = options.emptyWaitMs ?? EMPTY_VISIBLE_WAIT_MS;
   const emptyOnTruncated = options.emptyOnTruncated ?? false;
+  const reasoningHoldMs = options.reasoningHoldMs ?? REASONING_HOLD_MS;
   // Both modes wait for visible content (or the stream's end) instead of HEAD_CHARS.
   const waitForContent = emptyOnTruncated !== false;
   const reader = body.getReader();
@@ -247,6 +266,14 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   let lastProgressAt: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let emptyTimer: ReturnType<typeof setTimeout> | undefined;
+  let reasoningTimer: ReturnType<typeof setTimeout> | undefined;
+  let reasoningDeadline: Promise<"reasoning-hold"> | undefined;
+  const armReasoningDeadline = () => {
+    if (reasoningDeadline) return;
+    reasoningDeadline = new Promise<"reasoning-hold">((resolve) => {
+      reasoningTimer = setTimeout(() => resolve("reasoning-hold"), reasoningHoldMs);
+    });
+  };
   const deadline = new Promise<"wait">((resolve) => {
     timer = setTimeout(() => resolve("wait"), headWaitMs);
   });
@@ -274,12 +301,15 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
         return { empty: true, timedOut: true };
       }
       const pending = reader.read();
-      let result: ReadableStreamReadResult<Uint8Array> | "wait" | "empty-timeout";
+      let result: ReadableStreamReadResult<Uint8Array> | "wait" | "empty-timeout" | "reasoning-hold";
       try {
         // Only Autoloops keeps buffering until visible content (`true`), bounded by emptyWaitMs;
         // every other mode puts the shorter head wait first so a thinking model's first byte
-        // reaches the client and a cancel during the head is not a deadlock.
-        const racing = emptyOnTruncated === true ? [pending, emptyDeadline] : [pending, deadline];
+        // reaches the client and a cancel during the head is not a deadlock. In "no-visible" mode
+        // the reasoning hold joins the race once reasoning has arrived (ENG-922).
+        const racing: Array<Promise<ReadableStreamReadResult<Uint8Array> | "wait" | "empty-timeout" | "reasoning-hold">> =
+          emptyOnTruncated === true ? [pending, emptyDeadline] : [pending, deadline];
+        if (emptyOnTruncated === "no-visible" && reasoningDeadline) racing.push(reasoningDeadline);
         result = await Promise.race(racing);
       } catch (error) {
         // A failed read in the head: replay what came and let the failure surface as before.
@@ -293,6 +323,8 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
       // Too slow to judge before answering: the read still under way is the stream's next chunk.
       // This only applies when not in emptyOnTruncated mode (Autoloops).
       if (result === "wait") return { stream: replay(head, reader, guard, { pending }) };
+      // ENG-922: reasoning has been held long enough; pass it through and keep watching the rest.
+      if (result === "reasoning-hold") return { stream: replay(head, reader, guard, { pending }) };
       if (result.done) {
         sse.push(undefined);
         ended = true;
@@ -304,10 +336,12 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
         lastProgressAt = Date.now();
         guard.lastProgressAt = lastProgressAt;
       }
+      if (emptyOnTruncated === "no-visible" && sse.hasReasoning) armReasoningDeadline();
     }
   } finally {
     clearTimeout(timer);
     clearTimeout(emptyTimer);
+    clearTimeout(reasoningTimer);
   }
   if (caught) {
     await reader.cancel("degenerate").catch(() => undefined);

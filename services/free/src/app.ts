@@ -13,15 +13,16 @@ import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import { cleanInstallId, type FunnelEventInput } from "./funnel-events.js";
 import { r1Arm } from "./experiments.js";
-import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
+import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_MANAGEMENT_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
 import type { AuthObject, Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
-import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
+import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, MANAGEMENT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
@@ -810,6 +811,7 @@ async function route(c: Ctx): Promise<Response> {
     return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
   }
   if (path === "/health") return json({ ok: true, service: "free", version: VERSION });
+  if (path === "/mcp") return mcpRoute(c, method);
   if (path === "/live") return liveDashboard(c, directory);
   if (path === EXPORT_PATH) return exportDurableObjects(c);
 
@@ -1259,10 +1261,12 @@ async function authenticate(
   // API-key wording; a dl or Autopilot access token keeps "Sign in again".
   const modelApi = /^\/(?:v1|anthropic)\//.test(c.url.pathname);
   const bearer = match?.[1] ?? "";
-  const apiKeyCaller = modelApi && (!match || bearer.startsWith(API_KEY_PREFIX) || bearer.startsWith(AUTOPILOT_KEY_PREFIX) || bearer.startsWith("dlk_"));
+  const apiKeyCaller = modelApi && (!match || bearer.startsWith(API_KEY_PREFIX) || bearer.startsWith(AUTOPILOT_KEY_PREFIX) || bearer.startsWith("dlk_") || bearer.startsWith(MANAGEMENT_KEY_PREFIX));
   const invalid = () =>
     apiError(401, "invalid_token", apiKeyCaller ? API_KEY_MISSING_MESSAGE : "Sign in again: the access token is missing, invalid or expired.", {}, { "www-authenticate": 'Bearer error="invalid_token"' });
   if (!match) return invalid();
+  // ENG-970: a management key only manages API keys over /mcp; it never authenticates here.
+  if (bearer.startsWith(MANAGEMENT_KEY_PREFIX)) return apiError(401, "invalid_key", API_KEY_MISSING_MESSAGE, {}, { "www-authenticate": 'Bearer error="invalid_token"' });
   if (bearer.startsWith(TRY_KEY_PREFIX)) {
     // ENG-706: an unclaimed try key from before sign-in. Only the routes that accept one ask for
     // it (chat, the Anthropic endpoint, Responses, /v1/models, /v1/me, and /v1/harness-keys only
@@ -1765,7 +1769,7 @@ function servingModel(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
-): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
+): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; cooledFrom?: Upstream } | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
   return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
@@ -1776,13 +1780,15 @@ function servingModel(
  * an upstream cooling down for the requested model is skipped and gives way to the next
  * upstream, and is left out of the backups. With no other upstream to serve, it serves anyway.
  */
-export function withoutCooledDown<S extends { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] }>(requested: FreeModel, serving: S | undefined, cooled: readonly string[]): S | undefined {
+export function withoutCooledDown<S extends { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] }>(requested: FreeModel, serving: S | undefined, cooled: readonly string[]): (S & { cooledFrom?: Upstream }) | undefined {
   if (!serving || cooled.length === 0) return serving;
   const backups = (serving.backups ?? []).filter((provider) => !isCooledDown(cooled, provider, requested.id));
   if (!isCooledDown(cooled, serving.provider, requested.id)) return serving.backups ? { ...serving, backups } : serving;
   const [next, ...rest] = backups;
   if (!next) return serving;
-  return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest };
+  // ENG-815: a backup serving only because the planned provider is in cooldown; `cooledFrom`
+  // lets the conversation affinity keep home instead of re-homing to this backup.
+  return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest, cooledFrom: serving.provider };
 }
 
 /** Whether `provider` is cooling down for `modelId`: a provider-wide wait ("deepinfra"), or one for that model ("deepinfra:tencent/hy4-flash"). */
@@ -2004,6 +2010,8 @@ async function resetWeek(c: Ctx, now: number, dryRun: boolean): Promise<{ dryRun
 export const ADMIN_PEOPLE_CONCURRENCY = 16;
 /** The most people one page of the admin people list holds (`?limit=`). */
 export const ADMIN_PEOPLE_MAX_LIMIT = 500;
+/** ENG-340: how many of an account's newest requests GET /admin/account returns. */
+const ADMIN_ACCOUNT_REQUEST_LIMIT = 50;
 
 /** `fn` over `items`, at most `limit` at a time, results in the items' order. */
 export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -3236,8 +3244,11 @@ async function keys(c: Ctx, rest: string, method: string): Promise<Response> {
  */
 export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind: KeyKind, revokeHint: string, format: KeyFormat = "dlk", rawWeeklyLimit?: unknown, cliIssuance?: { beforeCreate: () => void }): Promise<Response> {
   const name = typeof rawName === "string" ? rawName.trim() : "";
-  if (!KEY_NAME.test(name)) return apiError(400, "invalid_request", kind === "tool" ? "Send {name}: 1 to 64 printable characters, e.g. the tool's name." : "Send {name}: 1 to 64 printable characters, e.g. the server's hostname.");
+  if (!KEY_NAME.test(name)) return apiError(400, "invalid_request", kind === "tool" || kind === "management" ? "Send {name}: 1 to 64 printable characters, e.g. the tool's name." : "Send {name}: 1 to 64 printable characters, e.g. the server's hostname.");
   let weeklyLimit: number | null = null;
+  if (kind === "management" && rawWeeklyLimit !== undefined && rawWeeklyLimit !== null) {
+    return apiError(400, "invalid_request", "Management keys can't have a weekly limit; they never serve inference.");
+  }
   if (rawWeeklyLimit !== undefined && rawWeeklyLimit !== null) {
     if (typeof rawWeeklyLimit !== "number" || !Number.isSafeInteger(rawWeeklyLimit) || rawWeeklyLimit <= 0) {
       return apiError(400, "invalid_request", "Send {weeklyLimit}: a positive whole number of tokens, or null for no limit.");
@@ -3247,14 +3258,15 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   const person = account(c, githubId);
   const stored = await directory(c).getPerson(githubId);
   let max = MAX_SERVER_KEYS;
-  if (kind === "tool") {
+  if (kind === "tool" || kind === "management") {
     const { config } = await runtime(c);
     // A dl.new plan's keys (dl_sk_) aren't held to the free tier's tool key switch and checks.
-    // ... nor are an open no-card trial's (trials.ts).
-    const paid = format === "dl_sk" && ((await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now())));
+    // ... nor are an open no-card trial's (trials.ts). Management keys (ENG-970) follow the same
+    // eligibility as dl_sk_ tool keys.
+    const paid = (format === "dl_sk" || kind === "management") && ((await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now())));
     if (!paid && !config.toolKeys) return apiError(403, "tool_keys_off", TOOL_KEYS_OFF_MESSAGE);
     if (!paid && stored?.status === "active" && !(await toolKeysAllowed(c, githubId, stored))) return apiError(403, "tool_keys_unavailable", TOOL_KEYS_UNAVAILABLE_MESSAGE);
-    max = paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax;
+    max = kind === "management" ? MAX_MANAGEMENT_KEYS : paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax;
   } else if (stored?.status === "active" && !(await serverKeysAllowed(c, githubId, stored))) {
     return serverKeysUnavailable();
   }
@@ -3278,7 +3290,9 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
   }
   switch (created.code) {
     case "key_limit_reached":
-      return kind === "tool"
+      return kind === "management"
+        ? apiError(409, "key_limit_reached", `This account already has ${MAX_MANAGEMENT_KEYS} management keys. Revoke one first.`, { max })
+        : kind === "tool"
         ? apiError(409, "key_limit_reached", `This account already has ${max} API keys for other tools. Revoke one first (${revokeHint}).`, { max })
         : apiError(409, "key_limit_reached", `This account already has ${MAX_SERVER_KEYS} server keys. Revoke one first.`, { max: MAX_SERVER_KEYS });
     case "key_name_taken":
@@ -3477,6 +3491,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
         batchFlagged: level.batchFlagged === true,
         networkLimited: !signupsLeft && level.level !== "full",
         ...(accountAgeDays === undefined ? {} : { accountAgeDays }),
+        ...(level.signals ? { signals: level.signals } : {}),
       },
       ...(signupCampaign ? { signupCampaign } : {}),
     });
@@ -3830,7 +3845,7 @@ async function readSignals(c: Ctx, user: { id: number; createdAt: number | undef
  * activity, the creation-batch check), the per-network sign-up limit (past it, only an account
  * that is Full on its own signals), and whether GitHub failed open. Never throws.
  */
-export async function trialAccountCheck(c: Ctx, user: { id: number; createdAt: number | undefined; publicRepos: number | undefined }, accessToken: string): Promise<{ level: Level; levelReason: string; batchFlagged: boolean; networkLimited: boolean; accountAgeDays: number | null }> {
+export async function trialAccountCheck(c: Ctx, user: { id: number; createdAt: number | undefined; publicRepos: number | undefined }, accessToken: string): Promise<{ level: Level; levelReason: string; batchFlagged: boolean; networkLimited: boolean; accountAgeDays: number | null; signals?: GithubSignals }> {
   // The GitHub account's age, for the Free plan's minimum (free-plan.ts); null when GitHub didn't say.
   const accountAgeDays = user.createdAt === undefined ? null : Math.max(0, Math.floor((c.now() - user.createdAt) / DAY_MS));
   try {
@@ -3839,7 +3854,7 @@ export async function trialAccountCheck(c: Ctx, user: { id: number; createdAt: n
     const signupKey = await rateKey(c, `signup:ip:${c.ipNet}`);
     const signupLimit = { capacity: config.networkSignupsPerDay, perHour: config.networkSignupsPerDay / 24 };
     const left = (await c.env.RATE_LIMITER.getByName(signupKey).check(signupKey, signupLimit, 1, c.now())).allowed;
-    return { level: signIn.level, levelReason: signIn.levelReason, batchFlagged: signIn.batchFlagged === true, networkLimited: !left && signIn.level !== "full", accountAgeDays };
+    return { level: signIn.level, levelReason: signIn.levelReason, batchFlagged: signIn.batchFlagged === true, networkLimited: !left && signIn.level !== "full", accountAgeDays, ...(signIn.signals ? { signals: signIn.signals } : {}) };
   } catch (error) {
     console.warn("trial account check failed open:", error instanceof Error ? error.message : "error");
     return { level: "full", levelReason: "qualifies", batchFlagged: false, networkLimited: false, accountAgeDays };
@@ -6767,7 +6782,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
       const sec = stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
       return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(retryNext ? { retry: retryNext } : {}) });
     }
-    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance, failingHosts });
+    return openRouterChat(c, { model, config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance, failingHosts, ...(retryNext ? { retry: retryNext } : {}) });
   };
   const first = await reserveTry(serving.model, serving.provider);
   if (first instanceof Response) return first;
@@ -7765,18 +7780,23 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // A backup provider or a fallback model served (a plan's fallback, a provider's failover).
     const failover = model.id !== asked.id || provider !== serving!.provider;
     // ENG-815 cache-aware routing: a successful, non-failover serve records the conversation's
-    // provider. A failover never overwrites it (the next request returns to the held provider).
+    // provider. A failover or a cooldown substitution serves the backup for this request only
+    // (home stays), so the next request returns to the held provider. Home moves only on
+    // below-floor, a home genuinely not ready, or the free-tier cash exclusion.
     let conversationServe: ConversationServe | undefined;
     if (conversation && conversationModelId === model.id && !chargeNothing && (status === "ok" || status === "no_usage")) {
       const home = conversation.home;
-      let reason: ConversationServe["reason"] = "error";
+      // The planned provider was skipped because it is in error cooldown (withoutCooledDown).
+      const cooledHome = home !== undefined && home !== provider && serving?.cooledFrom === home;
+      let reason: ConversationServe["reason"] = "not_ready";
       if (home !== undefined && home !== provider) {
         const homeBelow = gate.tiered?.states?.[tierStateKey(model.id, speedTier, home)]?.below === true;
         if (homeBelow) reason = "floor";
+        else if (cooledHome) reason = "cooldown";
         else if (speedTier === "free" && tieredSpeedRules(gate.config).excludeFromFirstFree.includes(home)) reason = "rank";
-        else reason = "error";
+        else reason = "not_ready";
       }
-      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover, reason };
+      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome, reason };
     }
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
@@ -8001,7 +8021,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       const sec = stream ? gate.config.deepinfraFirstByteTimeoutSeconds : gate.config.deepinfraNonStreamTimeoutSeconds;
       return registryOpenRouterChat(c, { model, body, stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(retry ? { retry } : {}) });
     }
-    return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts });
+    return openRouterChat(c, { model, config: gate.config, body, stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts, ...(retry ? { retry } : {}) });
   };
 
   // What this session is about, beside the request and never awaited by it (use-description.ts).
@@ -8618,6 +8638,8 @@ async function openRouterChat(
     settle: Settle;
     reservedAllowance: Allowance;
     failingHosts: readonly string[];
+    /** Retries on the model's fallback; undefined when it has none. */
+    retry?: Retry;
     attempt?: AttemptTiming;
   },
 ): Promise<Response> {
@@ -8722,19 +8744,76 @@ async function openRouterChat(
 
   const text = await response.text();
   if (input.attempt) input.attempt.endMs = c.now();
-  const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  const parsed = parseJson(text) as { usage?: unknown; error?: unknown; choices?: unknown } | undefined;
+  // ENG-948: compute the provider's usage before any failure path so a chargeNothing settle can
+  // still record the provider side of the attempt (see settle).
   const usage = parseUsage(parsed?.usage);
   const host = hostOf(parsed);
   const failure: HostFailure | undefined = parsed?.error ? { kind: "error_body", upstreamStatus: null } : undefined;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    // ENG-948: a 2xx we cannot read is a provider error, not a free request: retry the next
+    // upstream when there is one, and charge nothing for the failed attempt.
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(undefined, "upstream_unreadable", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      outputTokens: streamedOutputTokens(text.length, 0),
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openrouter" }, quotaHeaders(allowance));
+  }
+  const choices = parsed.choices;
+  const hasChoices = Array.isArray(choices) && choices.length > 0;
+  // ENG-948: a top-level error is an error only when there is no non-empty choices array; a
+  // valid answer with a stray error (or error: null) is still the answer.
+  if (parsed.error && !hasChoices) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_error", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      ...(host ? { host } : {}),
+      ...(failure ? { failure } : {}),
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openrouter" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
+  const firstChoice = hasChoices ? choices[0] : undefined;
+  if (!hasChoices || !firstChoice || typeof firstChoice !== "object" || Array.isArray(firstChoice)) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_empty", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+      ...(host ? { host } : {}),
+      ...(failure ? { failure } : {}),
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openrouter" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
   const allowance = await settle(usage, usage ? "ok" : "no_usage", {
     ttfbMs,
     upstreamId,
     upstreamStatus: httpStatus,
     ttftMs: c.now() - started,
     outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0),
-    ...(failure ? { upstreamError: true } : {}),
     ...(host ? { host } : {}),
-    ...(failure ? { failure } : {}),
   });
   return new Response(text, {
     status: 200,
@@ -9443,22 +9522,64 @@ async function openaiChat(
   // A finished response becomes a chat completion; anything else (an error body) passes as it is.
   const translated = isResponse(upstream) && !upstream.error;
   const text = translated ? JSON.stringify(toChatCompletion(upstream)) : upstreamText;
-  const parsed = parseJson(text) as { usage?: unknown; error?: unknown } | undefined;
+  const parsed = parseJson(text) as { usage?: unknown; error?: unknown; choices?: unknown } | undefined;
+  // ENG-948: compute the provider's usage before any failure path so a chargeNothing settle can
+  // still record the provider side of the attempt (see settle).
+  const usage = parseUsage(parsed?.usage);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    // A 2xx we cannot read is a provider error, not a free request: bill what came back.
+    // ENG-948: a 2xx we cannot read is a provider error, not a free request: retry the next
+    // upstream when there is one, and charge nothing for the failed attempt.
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
     const allowance = await settle(undefined, "upstream_unreadable", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
       ttfbMs,
       upstreamId,
       upstreamStatus: httpStatus,
-      upstreamError: true,
-      outcome: "error",
-      visibleError: true,
       outputTokens: streamedOutputTokens(text.length, 0),
     });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
     return apiError(502, "upstream_error", UPSTREAM_UNAVAILABLE_MESSAGE, { upstream: "openai" }, quotaHeaders(allowance));
   }
-  const usage = parseUsage(parsed?.usage);
-  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0), ...(parsed?.error ? { upstreamError: true } : {}) });
+  const choices = parsed.choices;
+  const hasChoices = Array.isArray(choices) && choices.length > 0;
+  // ENG-948: a top-level error is an error only when there is no non-empty choices array; a
+  // valid answer with a stray error (or error: null) is still the answer.
+  if (parsed.error && !hasChoices) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_error", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openai" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
+  const firstChoice = hasChoices ? choices[0] : undefined;
+  if (!hasChoices || !firstChoice || typeof firstChoice !== "object" || Array.isArray(firstChoice)) {
+    const canRetry = retryAvailable(input.retry);
+    const retryElapsedMs = c.now() - started;
+    const allowance = await settle(usage, "upstream_empty", {
+      chargeNothing: true,
+      upstreamError: true,
+      outcome: "error",
+      visibleError: !canRetry,
+      ttfbMs,
+      upstreamId,
+      upstreamStatus: httpStatus,
+    });
+    if (input.retry) return input.retry(canRetry, retryElapsedMs);
+    return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryAfter: DEFAULT_RETRY_AFTER_S, retryable: true, upstream: "openai" }, { ...quotaHeaders(allowance), "retry-after": String(DEFAULT_RETRY_AFTER_S) });
+  }
+  const allowance = await settle(usage, usage ? "ok" : "no_usage", { ttfbMs, upstreamId, upstreamStatus: httpStatus, ttftMs: c.now() - started, outputTokens: usage ? 0 : streamedOutputTokens(outputChars(parsed), 0) });
   return new Response(text, {
     status: 200,
     headers: { "content-type": translated ? "application/json" : contentType || "application/json", "cache-control": "no-store", ...quotaHeaders(allowance) },
@@ -10274,6 +10395,26 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       total: people.length,
       capHits: capHits.map((week) => ({ weekStart: isoDay(week.weekStart), cappedFree: week.cappedFree, cappedPaid: week.cappedPaid })),
     });
+  }
+
+  // ENG-340: GET /admin/account?id=acct_... (read-only, admins only). Returns the planUsageView
+  // payload from planUsageFor (the same numbers dl.new/usage shows), plus the last 50 requests
+  // (time, harness, model, upstream provider, status, counted tokens). Metadata only, never
+  // content or prompts. Keyed by acct_ id so card-only accounts (no GitHub id) work too.
+  if (rest === "account") {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/account?id=acct_... only.");
+    const raw = c.url.searchParams.get("id");
+    const accountNumber = raw === null ? undefined : parseAccountId(raw.trim());
+    if (accountNumber === undefined) return apiError(400, "invalid_request", "Send ?id=acct_... (an account id like acct_d3nvsorv85).");
+    // Recompute runtime() with this account as the caller so per-account overrides apply the same
+    // way the account's own request does (admin() already called runtime(c) for the admin caller).
+    c.callerId = accountNumber;
+    c.runtimeState = undefined;
+    const [usage, requests] = await Promise.all([
+      planUsageFor(c, accountNumber, now),
+      directory(c).accountRequests(accountNumber, ADMIN_ACCOUNT_REQUEST_LIMIT),
+    ]);
+    return json({ accountId: accountIdOf(accountNumber), usage, requests });
   }
 
   // GET /admin/people/:id/meters (read-only): one account's own plan meter this week, as its

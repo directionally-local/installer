@@ -21,7 +21,7 @@ Data sources, all our own:
 | --- | --- |
 | Visits, installs, sign-ins | Cloudflare request logs (`push_funnel.visits/installs/installs_distinct/signins`) |
 | New accounts | `GET /v1/admin/people`, filtered to the window by `admittedAt` |
-| Key made, first request, checkout started, paid | `GET /admin/funnel` (the funnel event log, live since 2 Dec) |
+| Key made, first request, checkout started, paid | `GET /admin/funnel` (the funnel event log, live since 2 Dec): distinct accounts, with step percentages from its account-based conversion map; Checkout started also shows the Checkout Session count, and Paid falls back to Stripe first payments in windows starting before the funnel log |
 | Free sign-in refusals by reason, request errors, cohorts | `GET /admin/metrics` |
 | Sessions now and today | GA4 (`ga.realtime`, `ga.today_sources`) |
 

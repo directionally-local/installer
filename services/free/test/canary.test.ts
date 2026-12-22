@@ -1833,6 +1833,186 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.match(alert, /Reason: .*2 runs matched by execution window/);
   });
 
+  it("prod canary rollback deployment: matches the version upload time against the run job window, no alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sourceSha = "dbe9498ac01e7c05cb44059b3942eef3b49e46e3";
+    const status = {
+      ...LIVE_DEPLOYMENT,
+      annotations: { "workers/message": "canary rollback: canary gate failed", "workers/triggered_by": "deployment" },
+      created_on: "2026-12-21T06:06:25.7515306Z",
+      versions: [{ version_id: OLD, percentage: 100 }],
+    };
+    const listOutput = [{
+      ...LIVE_VERSION,
+      id: OLD,
+      metadata: { ...LIVE_VERSION.metadata, created_on: "2026-12-21T05:59:14.542829Z" },
+      annotations: {
+        "workers/message": `canary ${sourceSha} run=50737771162 attempt=1 2026-12-21T05:48:20.000Z`,
+        "workers/triggered_by": "version_upload",
+      },
+    }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const run = {
+      id: 50737771162,
+      head_sha: "7e530b85f81e519b40e8c74c8341a3f9de4c1a70",
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "directionally-local/installer" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50737771162",
+      event: "workflow_run",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-21T05:48:20Z",
+      completed_at: "2026-12-21T05:59:47Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50737771162/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50737771162": run },
+        jobsByRunId: { "50737771162": [job] },
+        onSlack: (text) => slack.push(text),
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, /is a canary rollback of version/);
+    assert.match(joined, /deploy-free\.yml run 50737771162 job Canary deploy to prod/);
+    assert.match(joined, /no alert/);
+    assert.equal(slack.length, 1, "only the normal promoted post");
+    assert.equal(slack.some((text) => text.includes(ASH_MENTION)), false, "no provenance alert");
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("prod canary cleanup rollback deployment: matches the version upload time against the run job window, no alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sourceSha = "dbe9498ac01e7c05cb44059b3942eef3b49e46e3";
+    const status = {
+      ...LIVE_DEPLOYMENT,
+      annotations: { "workers/message": "canary cleanup rollback", "workers/triggered_by": "deployment" },
+      created_on: "2026-12-21T06:10:00.000000Z",
+      versions: [{ version_id: OLD, percentage: 100 }],
+    };
+    const listOutput = [{
+      ...LIVE_VERSION,
+      id: OLD,
+      metadata: { ...LIVE_VERSION.metadata, created_on: "2026-12-21T05:59:14.542829Z" },
+      annotations: {
+        "workers/message": `canary ${sourceSha} run=50737771162 attempt=1 2026-12-21T05:48:20.000Z`,
+        "workers/triggered_by": "version_upload",
+      },
+    }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const run = {
+      id: 50737771162,
+      head_sha: "7e530b85f81e519b40e8c74c8341a3f9de4c1a70",
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "directionally-local/installer" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50737771162",
+      event: "workflow_run",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-21T05:48:20Z",
+      completed_at: "2026-12-21T05:59:47Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50737771162/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50737771162": run },
+        jobsByRunId: { "50737771162": [job] },
+        onSlack: (text) => slack.push(text),
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, /is a canary rollback of version/);
+    assert.match(joined, /deploy-free\.yml run 50737771162 job Canary deploy to prod/);
+    assert.match(joined, /no alert/);
+    assert.equal(slack.length, 1, "only the normal promoted post");
+    assert.equal(slack.some((text) => text.includes(ASH_MENTION)), false, "no provenance alert");
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+  });
+
+  it("prod canary rollback deployment whose version upload time is outside the run job window: posts the provenance alert", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const sourceSha = "dbe9498ac01e7c05cb44059b3942eef3b49e46e3";
+    const status = {
+      ...LIVE_DEPLOYMENT,
+      annotations: { "workers/message": "canary rollback: canary gate failed", "workers/triggered_by": "deployment" },
+      created_on: "2026-12-21T06:06:25.7515306Z",
+      versions: [{ version_id: OLD, percentage: 100 }],
+    };
+    const listOutput = [{
+      ...LIVE_VERSION,
+      id: OLD,
+      metadata: { ...LIVE_VERSION.metadata, created_on: "2026-12-21T05:59:14.542829Z" },
+      annotations: {
+        "workers/message": `canary ${sourceSha} run=50737771162 attempt=1 2026-12-21T05:48:20.000Z`,
+        "workers/triggered_by": "version_upload",
+      },
+    }];
+    const { exec } = makeExec({ status, listOutput });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const run = {
+      id: 50737771162,
+      head_sha: "7e530b85f81e519b40e8c74c8341a3f9de4c1a70",
+      path: ".github/workflows/deploy-free.yml",
+      repository: { full_name: "directionally-local/installer" },
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50737771162",
+      event: "workflow_run",
+    };
+    const job = {
+      id: 1,
+      name: "Canary deploy to prod",
+      run_attempt: 1,
+      started_at: "2026-12-21T05:40:00Z",
+      completed_at: "2026-12-21T05:50:00Z",
+      html_url: "https://github.com/directionally-local/installer/actions/runs/50737771162/job/1",
+    };
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({
+        runById: { "50737771162": run },
+        jobsByRunId: { "50737771162": [job] },
+        onSlack: (text) => slack.push(text),
+      }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 2, "provenance alert plus the normal promoted post");
+    const alert = slack.find((text) => text.includes(ASH_MENTION));
+    assert.ok(alert, "provenance alert posted");
+    assert.match(alert, /no job execution window covers deployment created_on/);
+    assert.match(slack.find((text) => !text.includes(ASH_MENTION))!, /canary promoted \(prod\)/);
+  });
+
   it("upload message uses the checked-out source sha, run id and attempt, not the workflow metadata sha", async () => {
     const config = readConfig(BASE_ENV, parseArgs(fastArgs));
     const { exec, calls } = makeExec();

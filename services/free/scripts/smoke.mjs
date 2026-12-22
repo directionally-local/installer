@@ -21,7 +21,11 @@
 //     200 and no x-dl-fallback (empty content is expected at 1 token), so a renamed or dead id
 //     fails here before it reaches prod (ENG-802/ENG-828). Fast-plan ids use SMOKE_FAST_API_KEY,
 //     the rest SMOKE_API_KEY. Each plan-probe check reports model, route, status and latency_ms
-//     (detail: "<model> route=<route> status=<status> latency=<latency_ms>ms").
+//     (detail: "<model> route=<route> status=<status> latency=<latency_ms>ms"). A transient
+//     failure on a plan-model probe (HTTP status >= 500, error code/type upstream_unavailable, or
+//     a thrown fetch) is retried up to 2 times (3 attempts total, 250ms then 500ms backoff);
+//     4xx responses, x-dl-fallback 200s and invalid 200 bodies fail immediately. Retried checks
+//     append " retried <N>x" to the detail and report retried (ENG-878).
 //   - one Anthropic-route content check (models:anthropic:content): POST /anthropic/v1/messages
 //     with DEEPSEEK and max_tokens: 256 (enough for reasoning models to return content, ENG-764),
 //     200, no x-dl-fallback, and at least one non-empty text block in content. Reports model,
@@ -371,6 +375,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     if (guardErrors.length) return { ok: false, checks: [{ name: "staging-guard", ok: false, detail: guardErrors.join("; ") }], skipped: [] };
   }
   if (config.waitProbesSeconds > 0) await waitForFreshProbes(config, { fetchImpl, clock, ...(sleep ? { sleep } : {}) });
+  const sleepFn = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const checks = [];
   const skipped = [];
   const record = (name, ok, detail, extra = {}) => {
@@ -531,42 +536,66 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
         }
         await guard(name, async () => {
           const key = fast ? config.fastApiKey : config.apiKey;
-          const started = clock();
           let status = 0;
           let latency = 0;
+          let retries = 0;
           const detailBase = () => `${model} route=${route} status=${status} latency=${latency}ms`;
-          const result = (ok, suffix = "") => ({ ok, detail: suffix ? `${detailBase()} ${suffix}` : detailBase(), model, route, status, latency_ms: latency });
+          const result = (ok, suffix = "") => ({
+            ok,
+            detail: `${detailBase()}${suffix ? ` ${suffix}` : ""}${retries > 0 ? ` retried ${retries}x` : ""}`,
+            model,
+            route,
+            status,
+            latency_ms: latency,
+            ...(retries > 0 ? { retried: retries } : {}),
+          });
           if (!key) {
             // ENG-954: no request is made, so the latency is 0 (never a clock-dependent rounding).
             return result(false, `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}`);
           }
-          try {
-            const init = route === "openai"
-              ? { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) }
-              : { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) };
-            const { response, body, text } = await fetchJson(
-              fetchImpl,
-              joinUrl(config.apiBase, route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages"),
-              // 1 token: no content is expected (reasoning models spend tokens before content); this
-              // proves the id routes and answers without falling back.
-              init,
-              config.timeoutMs,
-            );
-            status = response.status;
-            latency = Math.max(0, Math.round(clock() - started));
-            const fallback = response.headers.get("x-dl-fallback");
-            if (status !== 200) {
-              const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
-              return result(false, error);
+          const init = route === "openai"
+            ? { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) }
+            : { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) };
+          const url = joinUrl(config.apiBase, route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages");
+          const maxRetries = 2;
+          for (let attempt = 0; ; attempt++) {
+            const started = clock();
+            let transient = false;
+            let failure = "";
+            try {
+              const { response, body, text } = await fetchJson(
+                fetchImpl,
+                url,
+                // 1 token: no content is expected (reasoning models spend tokens before content); this
+                // proves the id routes and answers without falling back.
+                init,
+                config.timeoutMs,
+              );
+              status = response.status;
+              latency = Math.max(0, Math.round(clock() - started));
+              const fallback = response.headers.get("x-dl-fallback");
+              if (status !== 200) {
+                const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
+                failure = error;
+                const errorCode = body?.error?.code ?? body?.error?.type;
+                // ENG-878: retry only transient upstream failures; 4xx is a real routing/auth bug.
+                transient = status >= 500 || (status < 400 && errorCode === "upstream_unavailable");
+              } else if (fallback) {
+                return result(false, `fell back to ${fallback} (x-dl-fallback)`);
+              } else {
+                const validBody = route === "openai" ? Array.isArray(body?.choices) && body.choices.length > 0 : Array.isArray(body?.content);
+                if (!validBody) return result(false, route === "openai" ? "response has no choices" : "response has no content array");
+                return result(true);
+              }
+            } catch (error) {
+              latency = Math.max(0, Math.round(clock() - started));
+              status = 0;
+              failure = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
+              transient = true;
             }
-            if (fallback) return result(false, `fell back to ${fallback} (x-dl-fallback)`);
-            const validBody = route === "openai" ? Array.isArray(body?.choices) && body.choices.length > 0 : Array.isArray(body?.content);
-            if (!validBody) return result(false, route === "openai" ? "response has no choices" : "response has no content array");
-            return result(true);
-          } catch (error) {
-            latency = Math.max(0, Math.round(clock() - started));
-            const message = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
-            return result(false, message);
+            if (!transient || attempt >= maxRetries) return result(false, failure);
+            retries++;
+            await sleepFn(250 * 2 ** attempt);
           }
         });
       }

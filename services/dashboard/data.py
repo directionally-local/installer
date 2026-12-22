@@ -16,6 +16,7 @@ __all__ = [
     "ms",
     "floor5s",
     "conversion",
+    "funnel_steps",
     "funnel",
     "web",
     "ga",
@@ -123,9 +124,79 @@ def conversion(steps):
     return out
 
 
+def funnel_steps(web, new_accounts, report, stripe_paid=None, log_limited=False):
+    """The funnel tiles from visits to paid, with every ratio one unit against the same unit.
+
+    Visits, installs and sign-ins are Cloudflare's own counts and new accounts the admin people
+    list; their percentages chain one to the next as before. From Key made on every tile is the
+    distinct-account count from the funnel event log (events[event].accounts — one unit per
+    account, never raw rows), and its percentage is the backend's account-based conversion map
+    (report["conversion"]), never recomputed from raw event counts. Checkout started is one row
+    per Stripe Checkout Session, so its note also shows how many sessions the accounts opened.
+    With log_limited=True (window starts before the funnel event log) the Paid tile is the Stripe
+    first-payments count (stripe_paid) instead, labelled "Stripe first payments" and with no
+    percentage: the funnel paid event would miss payments made before the log existed.
+
+    Returns a list of 8 dicts with keys name, title, value, pct, of, sub, note: pct is a
+    percent (0-100) or None; of names the step pct is a percent of; sub overrides the
+    conversion line (e.g. "Stripe first payments"); note is an extra small line.
+    """
+    web = web if isinstance(web, dict) else {}
+    report = report if isinstance(report, dict) else {}
+    events = report.get("events") if isinstance(report.get("events"), dict) else {}
+    rates = report.get("conversion") if isinstance(report.get("conversion"), dict) else {}
+
+    def number(value):
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    def entry(name):
+        item = events.get(name)
+        return item if isinstance(item, dict) else None
+
+    def accounts(name):
+        item = entry(name)
+        return number(item.get("accounts")) if item else None
+
+    def rate_pct(name):
+        rate = rates.get(name)
+        return round(rate * 100.0, 1) if isinstance(rate, (int, float)) and not isinstance(rate, bool) else None
+
+    steps = [
+        {"name": "Visits", "title": "Page visits", "value": web.get("visits"), "pct": None, "of": None, "sub": None, "note": None},
+        {"name": "Installs", "title": "Machines that ran the install command", "value": web.get("installsDistinct"), "pct": None, "of": None, "sub": None, "note": None},
+        {"name": "Sign-ins", "title": "Finished GitHub sign-ins", "value": web.get("signins"), "pct": None, "of": None, "sub": None, "note": None},
+        {"name": "New accounts", "title": "Accounts admitted", "value": new_accounts, "pct": None, "of": None, "sub": None, "note": None},
+    ]
+    top = conversion([(step["name"], step["value"]) for step in steps])
+    for index, step in enumerate(steps):
+        step["pct"] = top[index]["pct"]
+        if index > 0:
+            step["of"] = steps[index - 1]["name"].lower()
+
+    funnel_log = [
+        ("key_created", "Key made", "Distinct accounts that created a key (funnel event log)", "accounts created"),
+        ("first_request", "First request", "Distinct accounts whose first request was served (funnel event log)", "key made"),
+        ("checkout_started", "Checkout started", "Distinct accounts that opened a Stripe Checkout (funnel event log; one row per Checkout Session)", "first request"),
+        ("paid", "Paid", "Distinct accounts with a paid funnel event (funnel event log; first real payment of a subscription)", "checkout started"),
+    ]
+    for event, name, title, of in funnel_log:
+        step = {"name": name, "title": title, "value": accounts(event), "pct": rate_pct(event), "of": of, "sub": None, "note": None}
+        if event == "checkout_started" and step["value"] is not None:
+            total = number((entry(event) or {}).get("count"))
+            if total is not None:
+                step["note"] = "%d sessions from %d accounts" % (total, step["value"])
+        if event == "paid" and log_limited:
+            step["value"] = stripe_paid
+            step["pct"] = None
+            step["sub"] = "Stripe first payments"
+            step["title"] = "Stripe first payments (Checkout records; the window starts before the funnel log)"
+        steps.append(step)
+    return steps
+
+
 def funnel(since_ms, until_ms):
-    """GET /admin/funnel: counts per event and the accounts created in the window."""
-    empty = {"events": {}, "newAccounts": []}
+    """GET /admin/funnel: counts per event, the backend's account-based conversion map and the accounts created in the window."""
+    empty = {"events": {}, "conversion": {}, "newAccounts": []}
     try:
         import adm
 
@@ -137,6 +208,7 @@ def funnel(since_ms, until_ms):
             "ok": True,
             "error": None,
             "events": payload["events"],
+            "conversion": payload.get("conversion") if isinstance(payload.get("conversion"), dict) else {},
             "newAccounts": payload.get("newAccounts") or [],
         }
     except Exception as exc:  # noqa: BLE001 - one source must not take the page down
