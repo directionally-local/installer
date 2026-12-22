@@ -1520,13 +1520,14 @@ export async function alert(c: Ctx, alerts: readonly Alert[]): Promise<void> {
 }
 
 /**
- * ENG-883: posts each key-safety alert to #product-eng (PRODUCT_ENG_WEBHOOK_URL) with Ash's
- * mention: one post per alert (the settle emits at most one a key a UTC day), in the background
- * when the request has one, never delaying the response and never failing it. Alerts without
- * the key-safety subject (Directory moderation etc.) are left alone.
+ * ENG-883: posts each key-safety alert to #product-eng (PRODUCT_ENG_WEBHOOK_URL, else
+ * SLACK_ALERT_WEBHOOK_URL which posts to the same channel) with Ash's mention: one post per
+ * alert (the settle emits at most one a key a UTC day), in the background when the request has
+ * one, never delaying the response and never failing it. Alerts without the key-safety subject
+ * (Directory moderation etc.) are left alone.
  */
 export function queueKeySafetySlack(c: Ctx, alerts: readonly Alert[]): void {
-  const url = c.env.PRODUCT_ENG_WEBHOOK_URL;
+  const url = c.env.PRODUCT_ENG_WEBHOOK_URL ?? c.env.SLACK_ALERT_WEBHOOK_URL;
   if (!url) return;
   const posts = alerts.filter((alert) => alert.subject.startsWith(KEY_SAFETY_SUBJECT));
   if (posts.length === 0) return;
