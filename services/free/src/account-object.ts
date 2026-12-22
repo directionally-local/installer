@@ -27,7 +27,7 @@ import {
   type Usage,
 } from "./quota.js";
 import { weekEnd, weekStart } from "./week.js";
-import { formatApiKey, formatAutopilotKey } from "./accounts.js";
+import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError } from "./internal-accounts.js";
@@ -89,6 +89,8 @@ export const RESERVATION_TTL_MS = 30 * 60_000;
 export const PRO_GRACE_MS = 3 * 86_400_000;
 /** Server keys per account. */
 export const MAX_SERVER_KEYS = 5;
+/** Management keys per account (ENG-970): they manage API keys over /mcp, never serve inference. */
+export const MAX_MANAGEMENT_KEYS = 2;
 /**
  * What a `dlk_` key is for. "server": dl's server mode (Autopilot on a server; by grant, see
  * app.ts serverKeysAllowed). "tool": an API key the person pastes into any OpenAI- or
@@ -96,7 +98,7 @@ export const MAX_SERVER_KEYS = 5;
  * served like another coding agent (GPT-6 stays in Autopilot, the other agents' share applies).
  * Both live in `server_keys` and look the same; the kind is stored, never read from the key.
  */
-export const KEY_KINDS = ["server", "tool"] as const;
+export const KEY_KINDS = ["server", "tool", "management"] as const;
 export type KeyKind = (typeof KEY_KINDS)[number];
 /** `last_used_at` is written at most this often per key. */
 const KEY_TOUCH_MS = 60_000;
@@ -106,7 +108,7 @@ const SERVER_KEY = /^dlk_([1-9][0-9]{0,15})_([a-z0-9]{12})_([A-Za-z0-9_-]{43})$/
 
 /** A stored kind; anything unknown reads as a tool key, the narrower of the two. */
 function keyKind(value: string): KeyKind {
-  return value === "server" ? "server" : "tool";
+  return value === "server" ? "server" : value === "management" ? "management" : "tool";
 }
 
 export function parseServerKey(key: string): { githubId: number; id: string; secret: string } | undefined {
@@ -170,7 +172,7 @@ export interface ServerKeyView {
   lastTool: string | null;
   /** "dl_sk" for dl.new's API keys; "dlk" for the others. */
   format: KeyFormat;
-  /** The secret's last four characters (dl_sk keys only), for "dl_sk_…a1b2"; null otherwise. */
+  /** The secret's last four characters (dl_sk and dl_mk keys), for "dl_sk_…a1b2"; null otherwise. */
   hint: string | null;
   /** ENG-942: this key's weekly real-token limit; null when unset. */
   weeklyLimit: number | null;
@@ -526,8 +528,8 @@ export interface AccountSettings {
   fallback: boolean;
 }
 
-/** What `server_keys.format` says a key looks like: `dlk_<githubId>_…` or dl.new's `dl_sk_<account>_…`. */
-export type KeyFormat = "dlk" | "dl_sk";
+/** What `server_keys.format` says a key looks like: `dlk_<githubId>_…`, dl.new's `dl_sk_<account>_…`, or a management key `dl_mk_<account>_…`. */
+export type KeyFormat = "dlk" | "dl_sk" | "dl_mk";
 
 interface AccountRow {
   github_id: number;
@@ -2722,7 +2724,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const secret = randomToken();
     const hash = await sha256Hex(secret);
     const format = input.format ?? "dlk";
-    const hint = format === "dl_sk" ? secret.slice(-4) : null;
+    const hint = format !== "dlk" ? secret.slice(-4) : null;
     const weeklyLimit = input.weeklyLimit ?? null;
     // No await between checking the account/cap/name and inserting: concurrent RPCs must not
     // exceed the cap or race a name's UNIQUE constraint while hashing a fresh secret.
@@ -2757,7 +2759,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     } catch (error) {
       console.error("funnel: key_created write failed", error instanceof Error ? error.name : "error");
     }
-    const key = format === "dl_sk" ? formatApiKey(row.github_id, id, secret) : `dlk_${row.github_id}_${id}_${secret}`;
+    const key = format === "dl_sk" ? formatApiKey(row.github_id, id, secret) : format === "dl_mk" ? formatManagementKey(row.github_id, id, secret) : `dlk_${row.github_id}_${id}_${secret}`;
     return { ok: true, key, view: { id, name, kind, createdAt: input.now, lastUsedAt: null, lastTool: null, format, hint, weeklyLimit } };
   }
 
@@ -2769,7 +2771,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       .toArray()
       .map((key) => {
         const kind = keyKind(key.kind);
-        const format: KeyFormat = key.format === "dl_sk" ? "dl_sk" : "dlk";
+        const format: KeyFormat = key.format === "dl_sk" ? "dl_sk" : key.format === "dl_mk" ? "dl_mk" : "dlk";
         return { id: key.id, name: key.name, kind, createdAt: key.created_at, lastUsedAt: key.last_used_at, lastTool: kind === "tool" ? key.last_tool : null, format, hint: key.hint, weeklyLimit: key.weekly_limit };
       });
   }
@@ -2983,6 +2985,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       .toArray()[0];
     if (!row || !key || !timingSafeEqual(await sha256Hex(secret), key.key_hash)) return undefined;
     const kind = keyKind(key.kind);
+    // ENG-970: a management key only authenticates on /mcp (verifyManagementKey), never as a
+    // serving key, whatever prefix a caller sends it under.
+    if (kind === "management") return undefined;
     const lastTool = kind === "tool" && tool !== undefined ? tool.slice(0, 32) : key.last_tool;
     if (key.last_used_at === null || now - key.last_used_at >= KEY_TOUCH_MS) {
       this.ctx.storage.sql.exec("UPDATE server_keys SET last_used_at = ?, last_tool = ? WHERE id = ?", now, lastTool, id);
@@ -2998,6 +3003,22 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       kind,
       paid: (this.#billing().tier !== null && this.#plan(now) === "pro") || this.#noCardTrialOpen(now) || this.#onFreePlan() || readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined,
     };
+  }
+
+  /**
+   * ENG-970: the account behind a management key (`dl_mk_`), or undefined when the key is
+   * unknown, revoked, or not a management key. Updates last_used_at at most once a minute.
+   */
+  async verifyManagementKey(id: string, secret: string, now: number): Promise<{ githubId: number; login: string; status: AccountStatus } | undefined> {
+    const row = this.#row();
+    const key = this.ctx.storage.sql
+      .exec<{ key_hash: string; kind: string; last_used_at: number | null }>("SELECT key_hash, kind, last_used_at FROM server_keys WHERE id = ?", id)
+      .toArray()[0];
+    if (!row || !key || keyKind(key.kind) !== "management" || !timingSafeEqual(await sha256Hex(secret), key.key_hash)) return undefined;
+    if (key.last_used_at === null || now - key.last_used_at >= KEY_TOUCH_MS) {
+      this.ctx.storage.sql.exec("UPDATE server_keys SET last_used_at = ? WHERE id = ?", now, id);
+    }
+    return { githubId: row.github_id, login: row.login, status: row.status };
   }
 
   /**

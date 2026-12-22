@@ -46,8 +46,8 @@ import {
   webOrigin,
   type Ctx,
 } from "./app.js";
-import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, parseAccountId, type IdentityKind } from "./accounts.js";
-import type { BillingState, ServerKeyView, SubscriptionState } from "./account-object.js";
+import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, MANAGEMENT_KEY_PREFIX, parseAccountId, type IdentityKind } from "./accounts.js";
+import { MAX_MANAGEMENT_KEYS, type BillingState, type ServerKeyView, type SubscriptionState } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -192,6 +192,7 @@ const ROUTES: Record<string, PaidRoute> = {
   "/web/account/heard-from": { POST: heardFrom },
   "/web/settings": { GET: getSettings, PUT: putSettings },
   "/web/api-keys": { GET: listApiKeys, POST: createApiKey },
+  "/web/management-keys": { GET: listManagementKeys, POST: createManagementKey },
   "/web/billing": { GET: webAccount },
   "/web/billing/portal": { POST: billingPortal },
   "/web/topup/checkout": { POST: topupPackCheckout },
@@ -209,6 +210,8 @@ export function paidWebRoute(path: string): PaidRoute | undefined {
   if (checkout) return { GET: (c) => checkoutStatus(c, checkout[1]!) };
   const key = /^\/web\/api-keys\/([a-z0-9]{12})$/.exec(path);
   if (key) return { DELETE: (c) => revokeApiKey(c, key[1]!), PUT: (c) => updateApiKey(c, key[1]!) };
+  const managementKey = /^\/web\/management-keys\/([a-z0-9]{12})$/.exec(path);
+  if (managementKey) return { DELETE: (c) => revokeManagementKey(c, managementKey[1]!) };
   const cli = /^\/web\/cli-login\/([A-Za-z0-9-]{8,9})(?:\/(approve|deny))?$/.exec(path);
   if (cli) return cli[2] ? { POST: (c) => cliDecide(c, cli[1]!, cli[2] === "approve") } : { GET: (c) => cliView(c, cli[1]!) };
   return ROUTES[path];
@@ -1837,7 +1840,7 @@ async function listApiKeys(c: Ctx): Promise<Response> {
 }
 
 /** Makes a dl_sk_ key with app.ts's checks; a missing name becomes "key N". */
-async function makeApiKey(c: Ctx, accountNumber: number, rawName: unknown, revokeHint: string, rawWeeklyLimit?: unknown, cliIssuance?: { beforeCreate: () => void }): Promise<Response> {
+export async function makeApiKey(c: Ctx, accountNumber: number, rawName: unknown, revokeHint: string, rawWeeklyLimit?: unknown, cliIssuance?: { beforeCreate: () => void }): Promise<Response> {
   let name = rawName;
   if (name === undefined || name === null || name === "") {
     const count = (await account(c, accountNumber).keyCount("tool")) + 1;
@@ -1878,6 +1881,46 @@ async function revokeApiKey(c: Ctx, id: string): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
   if (!(await account(c, caller.account).revokeKey(id, "tool"))) return apiError(404, "key_not_found", "No API key with that id on this account.");
+  return json({ id, revoked: true });
+}
+
+// ─── Management keys (ENG-970) ──────────────────────────────────────────────
+
+function managementKeyView(key: ServerKeyView) {
+  return { ...keyView(key), format: key.format, hint: key.hint ? `${MANAGEMENT_KEY_PREFIX}…${key.hint}` : `${MANAGEMENT_KEY_PREFIX}…` };
+}
+
+async function listManagementKeys(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const keys = (await account(c, caller.account).listKeys()).filter((key) => key.kind === "management");
+  return json({ keys: keys.map(managementKeyView), max: MAX_MANAGEMENT_KEYS });
+}
+
+/** POST /web/management-keys {name?}: makes a dl_mk_ key; a missing name becomes "management key N". */
+async function createManagementKey(c: Ctx): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  const body = (await readJson(c)) ?? {};
+  if (body.weeklyLimit !== undefined && body.weeklyLimit !== null) {
+    return apiError(400, "invalid_request", "Management keys can't have a weekly limit; they never serve inference.");
+  }
+  let name = body.name;
+  if (name === undefined || name === null || name === "") {
+    const count = (await account(c, caller.account).keyCount("management")) + 1;
+    name = `management key ${count}`;
+  }
+  c.callerId = caller.account;
+  const response = await createKey(c, caller.account, name, "management", "on dl.new/keys", "dl_mk");
+  if (response.status !== 201) return response;
+  const made = (await response.json()) as Record<string, unknown> & { key: string };
+  return json({ ...made, format: "dl_mk", hint: `${MANAGEMENT_KEY_PREFIX}…${made.key.slice(-4)}` }, 201);
+}
+
+async function revokeManagementKey(c: Ctx, id: string): Promise<Response> {
+  const caller = await paidCaller(c);
+  if (caller instanceof Response) return caller;
+  if (!(await account(c, caller.account).revokeKey(id, "management"))) return apiError(404, "key_not_found", "No management key with that id on this account.");
   return json({ id, revoked: true });
 }
 
