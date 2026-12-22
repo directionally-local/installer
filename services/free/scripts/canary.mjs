@@ -724,6 +724,17 @@ export function isExceptionStatus(status) {
 }
 
 /**
+ * ENG-959: right after `wrangler versions upload`, the split `wrangler versions deploy` can fail
+ * with Cloudflare API error 100146 ("The requested Worker version could not be found") while the
+ * new version is still propagating. True only for that transient error.
+ */
+export function isTransientVersionNotFound(error) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : error?.message;
+  if (typeof message !== "string") return false;
+  return message.includes("100146") || /worker version could not be found/i.test(message);
+}
+
+/**
  * Sum `workersInvocationsAdaptive` rows per scriptVersion: requests, exceptions and 5xx.
  * Returns an object keyed by version id (every id in `versionIds` is present, zero-filled).
  */
@@ -1124,6 +1135,31 @@ async function runWrangler(config, rest, deps, label) {
   const result = await deps.exec(wranglerArgs(config, rest));
   if (result.code !== 0) throw commandError(label, result);
   return result;
+}
+
+/**
+ * ENG-959: the split `versions deploy` right after `versions upload` can hit Cloudflare error
+ * 100146 ("The requested Worker version could not be found") while the new version propagates.
+ * Retry only that transient error, up to 3 attempts total, waiting 400ms then 800ms. Any other
+ * error stops immediately and rethrows the original error. A cancellation request stops further
+ * retries and rethrows the last error so the existing catch path (rollback + notify) still runs.
+ */
+async function runSplitDeployWithRetry(config, rest, deps, label, log) {
+  const delays = [400, 800];
+  const maxAttempts = delays.length + 1;
+  const sleep = deps.sleep ?? defaultSleep;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await runWrangler(config, rest, deps, label);
+    } catch (error) {
+      if (!isTransientVersionNotFound(error) || attempt >= maxAttempts) throw error;
+      if (deps.isCancelled?.()) throw error;
+      const delay = delays[attempt - 1];
+      log(`canary: split deploy hit transient 100146 (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms`);
+      await sleep(delay);
+      if (deps.isCancelled?.()) throw error;
+    }
+  }
 }
 
 /**
@@ -1754,7 +1790,7 @@ export async function runCanary(config, deps = {}) {
   try {
     if (mode === "split") {
       log(`canary: split deploy ${newVersionId}@5% ${currentVersionId}@95% (gate ${config.gateSeconds}s)`);
-      await runWrangler(config, ["versions", "deploy", `${newVersionId}@5%`, `${currentVersionId}@95%`, "-y", "--message", "canary 5% split"], d, "wrangler versions deploy (split)");
+      await runSplitDeployWithRetry(config, ["versions", "deploy", `${newVersionId}@5%`, `${currentVersionId}@95%`, "-y", "--message", "canary 5% split"], d, "wrangler versions deploy (split)", log);
       log(`canary: split live; rollback command if needed: ${rollbackCommand(config, currentVersionId)}`);
     } else {
       const why = config.migrationsChanged ? "full deploy override (migrations changed / Deploy: full / full_deploy)" : "bootstrap (no current deployment)";
@@ -1764,6 +1800,12 @@ export async function runCanary(config, deps = {}) {
     saveState({ phase: "deployed" });
   } catch (error) {
     log(`canary: deploy failed: ${error?.message || String(error)}`);
+    // ENG-959: if the retry loop stopped because a cancel was requested, the cancel handler already
+    // rolled back and posted; never send a second rollback or a misleading "ROLLED BACK" notice.
+    if (cancel.requested) {
+      await cancelRun(cancel.signal);
+      return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+    }
     const rollback = await doRollback("deploy command failed");
     await notifyRollback({ summary: `The ${mode === "split" ? "split" : "full"} deploy command failed before the gate started.`, failures: [{ check: "deploy", detail: firstLine(error?.message || String(error), 300) }], rollback });
     return { ok: false, stage: "deploy", currentVersionId, newVersionId };

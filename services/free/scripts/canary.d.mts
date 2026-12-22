@@ -109,6 +109,7 @@ export function matchesDeployFreeJob(job: unknown, createdOn: string, runAttempt
 export function pickNewVersionId(entries: Array<{ id: string; createdOn: string }>, excludeId: string | null): string | null;
 export function rollbackCommand(config: { wrangler: string; config: string }, currentVersionId: string): string;
 export function isExceptionStatus(status: unknown): boolean;
+export function isTransientVersionNotFound(error: unknown): boolean;
 export function summarizeTraffic(
   rows: unknown,
   versionIds?: readonly string[],
