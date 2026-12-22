@@ -4177,20 +4177,24 @@ export interface PublicProviders {
       name: string;
       family: string;
       contextWindow: number;
-      access: "free" | "trusted" | "opt-in" | "pro";
+      access: "free" | "trusted" | "opt-in" | "pro" | "plan";
       /** The coding agents it can be used in: GPT-6 is ["autopilot"] while `gpt6Clients` is "autopilot". */
       clients: ModelClient[];
+      /**
+       * The listing upstream's own status and measurements (the model is listed once, under its
+       * first configured public upstream); `providers` has every upstream, this one included.
+       */
       status: "on" | "paused" | "out_of_credit";
       tokensPerSecond: number | null;
       ttftMs: number | null;
       successRate24h: number | null;
       measuredAt: string | null;
       /**
-       * The other upstreams that serve this model when this one can't (GLM 5.3 Flash on Open
-       * Relay), in the order they're tried, each with its own status and measured speed; absent
-       * for a model with one upstream. A model is listed once, under its first.
+       * Flat list of every public upstream that serves this model (e.g. DeepSeek on Open
+       * Relay, Luminal and DeepInfra), sorted by provider id so the JSON never implies an order, each with its own
+       * status and measured speed. Always present, even with one entry; no `backups`.
        */
-      backups?: Array<{
+      providers: Array<{
         provider: string;
         name: string;
         website: string;
@@ -4255,7 +4259,7 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
       models: entries.map(({ model, upstreams }) => {
         const primary = upstreams[0]!;
         const measure = measures[measureKey(model.id, primary, model.provider)];
-        const backups = upstreams.slice(1);
+        const sorted = [...upstreams].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
         return {
           id: model.id,
           name: model.name,
@@ -4268,20 +4272,20 @@ function publicProviders(gate: Runtime, measures: Record<string, { tokensPerSeco
           ttftMs: measure?.ttftMs ?? null,
           successRate24h: measure?.successRate24h ?? null,
           measuredAt: measure?.measuredAt != null ? new Date(measure.measuredAt).toISOString() : null,
-          ...(backups.length > 0 ? { backups: backups.map((provider) => {
-            const backup = providerSpec(provider);
+          providers: sorted.map((provider) => {
+            const spec = providerSpec(provider);
             const measured = measures[measureKey(model.id, provider, model.provider)];
             return {
               provider,
-              name: backup.name,
-              website: backup.website,
+              name: spec.name,
+              website: spec.website,
               status: publicUpstreamStatus(model, provider, gate),
               tokensPerSecond: measured?.tokensPerSecond ?? null,
               ttftMs: measured?.ttftMs ?? null,
               successRate24h: measured?.successRate24h ?? null,
               measuredAt: measured?.measuredAt != null ? new Date(measured.measuredAt).toISOString() : null,
             };
-          }) } : {}),
+          }),
         };
       }),
     });
@@ -5812,8 +5816,9 @@ function modelEntry(config: FreeConfig, model: FreeModel, weekUsd: Partial<Recor
     context_window: model.contextWindow,
     max_output_tokens: model.maxOutputTokens,
     vision: model.vision,
-    // "free", "trusted" (GPT-6), "opt-in" (a credit-limited provider, with its own weekly cap)
-    // or "pro" (dl Pro only; listed for Pro and admins, never for a free account).
+    // "free" (DeepSeek: the Free plan), "trusted" (GPT-6), "opt-in" (a credit-limited provider,
+    // with its own weekly cap), "pro" (dl Pro only; listed for Pro and admins, never for a free
+    // account) or "plan" (a paid-plan model: GLM 5.3 Flash, Hy4 Flash; never on Free).
     access: accessOf(config, model),
     // A capped model's weekly ration for this person (Pro-only, or GLM 5.3 Flash's cap), else
     // absent (see /v1/me `proModels` and `cappedModels`).

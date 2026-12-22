@@ -1022,8 +1022,8 @@ export function offeredModels(config: ProviderConfig & ProviderKeys, options: { 
 
 /**
  * The upstreams a registry model is configured on (a key, and on in `providerModels.<id>`), in
- * order, whatever their credit: the first is where /v1/providers lists it, the rest its backups.
- * A `hidden` provider (a per-person pilot) is never listed or named here.
+ * order, whatever their credit: the first is where /v1/providers lists it, the rest its other
+ * providers. A `hidden` provider (a per-person pilot) is never listed or named here.
  */
 export function configuredUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel): RegistryProviderId[] {
   return upstreamsOf(model)
@@ -1040,8 +1040,10 @@ export function listedUpstream(config: ProviderConfig & ProviderKeys, model: Fre
 }
 
 /**
- * The providers public GET /v1/providers should name for `model`, in order: [primary, ...backups],
- * derived from the routing inputs only. A hidden provider (Fireworks) is never named.
+ * The providers public GET /v1/providers should name for `model`, in order: the listing upstream
+ * first, then the rest, derived from the routing inputs only. The endpoint sorts them by provider
+ * id in each model's flat `providers` list (no order promise). A hidden provider (Fireworks) is
+ * never named.
  * `ownUnready` says the model's own legacy provider (Luminal or OpenAI) is out of credit: it is
  * left out while a first-choice upstream can serve, and still listed when nothing else can.
  * ENG-783: with performanceRouting or tieredSpeedRouting on, the order is neutral (configured
@@ -1081,16 +1083,22 @@ export function publicUpstreams(config: ProviderConfig & ProviderKeys, model: Fr
   return own ? [own] : [];
 }
 
-/** What /v1/providers says about a model's access. */
-export type Access = "free" | "trusted" | "opt-in" | "pro";
+/**
+ * What /v1/providers, /v1/models and /v1/me say about a model's access. `free`: the models the
+ * Free plan serves (DeepSeek V4.1 Flash); `trusted`: GPT-6; `pro`: dl Pro only; `opt-in`: a
+ * credit-limited provider; `plan`: a paid-plan model (GLM 5.3 Flash, Hy4 Flash: on the paid
+ * plans with their own weekly caps, never on Free, which is DeepSeek only).
+ */
+export type Access = "free" | "trusted" | "opt-in" | "pro" | "plan";
 
 export function accessOf(config: ProviderConfig, model: FreeModel): Access {
   if (model.family === "gpt6") return "trusted";
   if (!isRegistryProvider(model.provider)) return "free";
-  // A model's own plans (GLM 5.3 Flash) override its provider's plans and opt-in.
-  if (model.plans) return model.plans === "pro" ? "pro" : "free";
+  // A model's own plans (GLM 5.3 Flash "all", Kimi K3.1 "pro") override its provider's plans
+  // and opt-in.
+  if (model.plans) return model.plans === "pro" ? "pro" : "plan";
   const settings = providerSettings(config, model.provider);
-  return settings.plans === "pro" ? "pro" : settings.optIn ? "opt-in" : "free";
+  return settings.plans === "pro" ? "pro" : settings.optIn ? "opt-in" : "plan";
 }
 
 /** What the Pro-only lines need: the ration's size, the Upgrade link (null while Pro isn't offered) and when the week resets. */

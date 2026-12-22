@@ -119,6 +119,20 @@ describe("dl models", () => {
     assert.doesNotMatch(formatProvidersTable(parseProviders(BODY)!), /dl Pro only/);
   });
 
+  it("marks paid-plan models plan and says what they give and where to upgrade", () => {
+    const glm = { id: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash", family: "glm", contextWindow: 1_048_576, access: "plan", status: "on", tokensPerSecond: 160, ttftMs: 400, successRate24h: 1, measuredAt: "2026-11-23T08:55:00.000Z" };
+    const hy4 = { id: "tencent/hy4-flash", name: "Hy4 Flash", family: "hy4", contextWindow: 1_048_576, access: "plan", status: "paused", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null };
+    const list = parseProviders({ ...BODY, providers: [...BODY.providers, { id: "deepinfra", name: "DeepInfra", models: [glm, hy4] }] })!;
+    const table = formatProvidersTable(list);
+    assert.match(table, /DeepInfra\s+GLM 5\.3 Flash\s+1M\s+plan\s+on\s+~160 tok\/s\s+~0\.4 s/);
+    assert.match(table, /DeepInfra\s+Hy4 Flash\s+1M\s+plan\s+paused\n/);
+    assert.match(table, /plan: on Starter, Plus and Max plans, a weekly allowance, then DeepSeek\. Upgrade: https:\/\/dl\.new\/upgrade/);
+    assert.equal(freeModelLine("z-ai/glm-5.3-flash", list), "GLM 5.3 Flash · DeepInfra · ~160 tok/s · plan");
+    assert.equal(freeModelLine("tencent/hy4-flash", list), "Hy4 Flash · DeepInfra · plan · paused");
+    // A model on a paid plan isn't unknown: --json keeps access "plan" as the server sent it.
+    assert.equal(list.providers.find((p) => p.id === "deepinfra")!.models[0]!.access, "plan");
+  });
+
   it("says when it shows the built-in list", async () => {
     let out = "";
     assert.equal(await modelsCommand({ out: (t) => (out += t) }, options(() => new Response("", { status: 404 }))), 0);
