@@ -21,6 +21,7 @@ import {
   readConfig,
   runSmoke,
   stagingGuardErrors,
+  stagingTargetErrors,
   waitForFreshProbes,
 } from "../scripts/smoke.mjs";
 
@@ -80,7 +81,7 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number; missingStatusTarget?: string; emptyProviderTarget?: string; statusUptimeStatus?: number } = {}) {
   const calls: Recorded[] = [];
   const transientSeen = new Set<string>();
   const issuedKey = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -152,6 +153,23 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     if (url.pathname === "/v1/admin/config") {
       if (headers.authorization !== "Bearer admin-jwt-123" && headers.authorization !== "Bearer direct-admin-456") return json({ error: { code: "invalid_token", message: "Admins only: sign in at /admin." } }, 401);
       return json({ effective: { freePlan: "on", planTokens: {} }, paused: false, overrides: [], ownerAlerts: { emailBinding: true } }, overrides.configStatus ?? 200);
+    }
+    if (url.pathname === "/v1/admin/status/uptime") {
+      if (!isAdmin(headers)) return json({ error: { code: "invalid_token", message: "Admins only: sign in at /admin." } }, 401);
+      if (overrides.statusUptimeStatus !== undefined) return json({ error: { code: "unavailable", message: "status unavailable" } }, overrides.statusUptimeStatus);
+      return json({
+        now: NOW,
+        targets: REQUIRED_PROBE_TARGETS.filter((id) => id !== overrides.missingStatusTarget).map((id) => ({
+          id,
+          name: id,
+          probes: 0,
+          ok: 0,
+          fast: id === "fast-deepseek",
+          modelId: id,
+          provider: overrides.emptyProviderTarget === id ? "" : "luminal",
+        })),
+        days: [],
+      });
     }
     if (url.pathname === "/web/checkout/plan") {
       return json({ url: `https://checkout.stripe.com/c/pay/${String(body?.plan)}`, sessionId: "cs_test_abc123", trial: false, seats: 1 });
@@ -259,7 +277,6 @@ describe("probeFreshnessErrors: uptime probes fresh for every target", () => {
   it("accepts a probe in the current hour for every target", () => {
     assert.deepEqual(probeFreshnessErrors(validProbes(NOW), NOW), []);
   });
-
   it("accepts a probe from the previous hour at the hour boundary", () => {
     const probes = validProbes(NOW);
     for (const id of REQUIRED_PROBE_TARGETS) probes.days[0]!.hours[id] = [{ hour: Math.floor((NOW % DAY_MS) / HOUR_MS) - 1, probes: 1, ok: 1 }];
@@ -278,6 +295,72 @@ describe("probeFreshnessErrors: uptime probes fresh for every target", () => {
     const missing = validProbes(NOW);
     missing.targets = missing.targets.filter((t) => t.id !== "hy4");
     assert.match(probeFreshnessErrors(missing, NOW).join("\n"), /target hy4: no probes recorded/);
+  });
+});
+
+describe("stagingTargetErrors: every required status target has a serving provider (ENG-918)", () => {
+  const readyBody = () => ({ targets: REQUIRED_PROBE_TARGETS.map((id) => ({ id, name: id, provider: "luminal" })) });
+
+  it("accepts every required target with a serving provider", () => {
+    assert.deepEqual(stagingTargetErrors(readyBody()), []);
+  });
+
+  it("names a target absent from the staging targets (the dropped DeepSeek case)", () => {
+    const body = readyBody();
+    body.targets = body.targets.filter((t: any) => t.id !== "deepseek");
+    assert.match(stagingTargetErrors(body).join("\n"), /target deepseek: not in the staging status targets/);
+  });
+
+  it("names a target whose provider is empty (only a historical row, no serving provider)", () => {
+    const body = readyBody();
+    body.targets.find((t: any) => t.id === "kimi")!.provider = "";
+    assert.match(stagingTargetErrors(body).join("\n"), /target kimi: no serving provider on the staging Worker/);
+  });
+
+  it("rejects a malformed body", () => {
+    assert.match(stagingTargetErrors({}).join("\n"), /no targets array/);
+    assert.match(stagingTargetErrors(null).join("\n"), /no targets array/);
+  });
+});
+
+describe("runSmoke: staging status-target readiness fails fast (ENG-918)", () => {
+  it("fails before waiting for probes when a required target has no serving provider", async () => {
+    const site = fakeSite({ missingStatusTarget: "deepseek" });
+    let sleeps = 0;
+    const result = await runSmoke({ ...site.cfg, staging: true, waitProbesSeconds: 600 }, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => { sleeps += 1; } });
+    assert.equal(result.ok, false);
+    assert.equal(sleeps, 0, "must not wait out --wait-probes when a target is already known to be missing");
+    assert.deepEqual(result.checks.map((c) => c.name), ["status-targets"]);
+    assert.equal(result.checks[0]!.ok, false);
+    assert.match(result.checks[0]!.detail, /target deepseek: not in the staging status targets/);
+    assert.equal(site.calls.some((c) => c.url === "/v1/admin/status/uptime?days=1"), true);
+    assert.equal(site.calls.some((c) => c.url === "/web/checkout/plan" || c.url === "/v1/chat/completions"), false, "stops before the rest of the smoke traffic");
+  });
+
+  it("names a target whose provider is empty", async () => {
+    const site = fakeSite({ emptyProviderTarget: "hy4" });
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.checks.map((c) => c.name), ["status-targets"]);
+    assert.match(result.checks[0]!.detail, /target hy4: no serving provider on the staging Worker/);
+  });
+
+  it("passes with every required target served and records the check", async () => {
+    const site = fakeSite();
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    const check = result.checks.find((c) => c.name === "status-targets")!;
+    assert.equal(check.ok, true);
+    assert.match(check.detail, /5 required targets have a serving provider/);
+  });
+
+  it("records it as skipped (not a silent pass) when no admin credential is set; admin-config still fails", async () => {
+    const site = fakeSite();
+    const result = await runSmoke({ ...site.cfg, staging: true, adminToken: "", adminRefreshToken: "" }, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.some((c) => c.name === "status-targets"), false);
+    assert.ok(result.skipped.some((s) => s.name === "status-targets"));
+    assert.match(result.checks.find((c) => c.name === "admin-config")!.detail, /missing SMOKE_ADMIN_TOKEN or SMOKE_ADMIN_REFRESH_TOKEN/);
   });
 });
 

@@ -20,6 +20,7 @@ export function stagingGuardErrors(config: { staging: boolean; apiBase: string; 
 
 export function planCatalogErrors(body: unknown): string[];
 export function probeFreshnessErrors(body: unknown, now: number, maxAgeHours?: number): string[];
+export function stagingTargetErrors(body: unknown): string[];
 export function planModelIds(catalog: unknown): Array<{ model: string; fast: boolean }>;
 export function waitForFreshProbes(
   config: ReturnType<typeof readConfig>,
