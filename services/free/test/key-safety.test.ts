@@ -113,7 +113,7 @@ describe("ENG-883 key-safety: through the service", () => {
 
   const safetyWebhooks = (service: Service) => service.calls.webhooks.filter((call) => JSON.stringify(call.body).includes("No automatic block was applied"));
 
-  it("first request records the network without alerting; a request from another IP alerts once and reaches the owner alert webhook and #product-eng", async () => {
+  it("first request records the network without alerting; a request from another IP alerts once to #product-eng only (never the owner alert webhook or email)", async () => {
     const { service, key, keyId } = await world({ PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/product-eng" });
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
@@ -123,27 +123,26 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
     await service.settle();
     assert.equal(safetyWebhooks(service).length, 0, "same network again: no alert");
-    // Different network: alert to ALERT_WEBHOOK_URL and to #product-eng with Ash's mention.
+    // Different network: one #product-eng post with Ash's mention and no owner alert webhook (deliver() skipped).
     assert.equal((await chat(service, key, "198.51.100.9")).status, 200);
     await service.settle();
     const hooks = safetyWebhooks(service);
-    assert.equal(hooks.length, 2, "one owner alert webhook and one #product-eng Slack post");
-    const owner = hooks.find((call) => call.url === "https://alerts.test/hook")!;
+    assert.equal(hooks.length, 1, "only the #product-eng Slack post");
+    assert.equal(hooks.filter((call) => call.url === "https://alerts.test/hook").length, 0, "no owner alert webhook");
     const slack = hooks.find((call) => call.url === "https://hooks.slack.com/services/product-eng")!;
-    assert.ok(owner && slack);
-    assert.match(String(owner.body.text), /new network/i);
-    assert.match(String(owner.body.text), /GitHub id 100/);
-    assert.match(String(owner.body.text), /"hetzner-1"/);
-    assert.match(String(owner.body.text), /dlk_/);
-    assert.match(String(owner.body.text), /No automatic block was applied/);
-    assert.doesNotMatch(JSON.stringify(owner.body), /abnormal burn/i);
-    assert.doesNotMatch(JSON.stringify(owner.body), /203\.0\.113\.7|198\.51\.100\.9/, "never the raw IP");
-    assert.doesNotMatch(JSON.stringify(owner.body), new RegExp(key.split("_").pop()!), "never the secret");
+    assert.ok(slack);
     assert.match(String(slack.body.text), /^<@U0CM8BFKG85> dl key safety: new network/);
+    assert.match(String(slack.body.text), /GitHub id 100/);
+    assert.match(String(slack.body.text), /"hetzner-1"/);
+    assert.match(String(slack.body.text), /dlk_/);
+    assert.match(String(slack.body.text), /No automatic block was applied/);
+    assert.doesNotMatch(JSON.stringify(slack.body), /abnormal burn/i);
+    assert.doesNotMatch(JSON.stringify(slack.body), /203\.0\.113\.7|198\.51\.100\.9/, "never the raw IP");
+    assert.doesNotMatch(JSON.stringify(slack.body), new RegExp(key.split("_").pop()!), "never the secret");
     // The day is now used: another network change the same day does not alert again.
     assert.equal((await chat(service, key, "192.0.2.55")).status, 200);
     await service.settle();
-    assert.equal(safetyWebhooks(service).length, 2, "one alert per key per UTC day");
+    assert.equal(safetyWebhooks(service).length, 1, "one alert per key per UTC day");
     // The key's network is stored only as a keyed hash (not the IP), and the day dedupe row exists.
     const sql = (service.account(100) as any).ctx.storage.sql;
     const stored = sql.exec("SELECT net_hash FROM key_networks WHERE key_id = ?", keyId).toArray()[0] as { net_hash: string };
@@ -153,8 +152,8 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.equal(sql.exec("SELECT COUNT(*) AS n FROM key_safety_alerts WHERE alert_key LIKE ?", `key-alert:${keyId}:%`).toArray()[0]!.n, 1);
     // No burn table in the AccountObject any more (ENG-986 owns the burn alert).
     assert.equal(sql.exec("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'key_burn'").toArray()[0]!.n, 0);
-    // No owner email was sent (ENG-883: internal alert only, no user/owner email copy yet).
-    assert.equal(service.calls.emails.filter((mail) => /dl key safety/i.test(mail.raw)).length, 0);
+    // No owner alert email was sent (ENG-883: internal alert to #product-eng only, same as ENG-1014).
+    assert.equal(service.calls.emails.filter((mail) => /dl key safety|new network|No automatic block was applied/i.test(mail.raw)).length, 0);
   });
 
   it("only dlk_/dl_sk_ keys are checked: a harness key call from a new network never records a network or alerts", async () => {
@@ -180,29 +179,30 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
     assert.equal((await chat(service, key, "198.51.100.9")).status, 200);
     await service.settle();
-    assert.equal(safetyWebhooks(service).length, 2);
+    assert.equal(safetyWebhooks(service).length, 1);
     service.clock.now += DAY;
     assert.equal((await chat(service, key, "198.51.100.9")).status, 200);
     await service.settle();
-    assert.equal(safetyWebhooks(service).length, 2, "same network on the next day: nothing new");
+    assert.equal(safetyWebhooks(service).length, 1, "same network on the next day: nothing new");
     assert.equal((await chat(service, key, "192.0.2.55")).status, 200);
     await service.settle();
-    assert.equal(safetyWebhooks(service).length, 4, "new network on the next UTC day alerts again");
+    assert.equal(safetyWebhooks(service).length, 2, "new network on the next UTC day alerts again");
   });
 
-  it("a network change on a settle emits one owner alert and one #product-eng post, and revoking the key clears its state", async () => {
+  it("a network change on a settle emits one #product-eng post (no owner alert email/webhook), and revoking the key clears its state", async () => {
     const { service, key, keyId, alice } = await world({ PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/product-eng" });
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
     const response = await chat(service, key, "198.51.100.9");
     assert.equal(response.status, 200, await response.clone().text());
     const hooks = safetyWebhooks(service);
-    assert.equal(hooks.filter((call) => call.url === "https://alerts.test/hook").length, 1, "one owner alert for the settle");
-    const owner = hooks.find((call) => call.url === "https://alerts.test/hook")!;
-    assert.match(String(owner.body.text), /new network/i);
-    assert.match(String(owner.body.text), /"hetzner-1"/);
-    assert.match(String(owner.body.text), /8M|real tokens this week/);
-    assert.equal(hooks.filter((call) => call.url === "https://hooks.slack.com/services/product-eng").length, 1, "one #product-eng post for the alert");
+    assert.equal(hooks.filter((call) => call.url === "https://alerts.test/hook").length, 0, "no owner alert webhook for the settle");
+    const slack = hooks.find((call) => call.url === "https://hooks.slack.com/services/product-eng")!;
+    assert.ok(slack);
+    assert.match(String(slack.body.text), /new network/i);
+    assert.match(String(slack.body.text), /"hetzner-1"/);
+    assert.match(String(slack.body.text), /8M|real tokens this week/);
+    assert.equal(hooks.length, 1, "one #product-eng post for the alert");
     // Revoke the key: its key_networks and key_safety_alerts rows are gone.
     const sql = (service.account(100) as any).ctx.storage.sql;
     assert.equal((await service.request("DELETE", `/v1/keys/${keyId}`, { token: alice.access_token })).status, 200);
@@ -216,7 +216,9 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
     assert.equal((await chat(service, key, "198.51.100.9")).status, 200);
     await service.settle();
-    const slack = safetyWebhooks(service).filter((call) => call.url === "https://hooks.slack.com/services/alerts");
+    const hooks = safetyWebhooks(service);
+    assert.equal(hooks.filter((call) => call.url === "https://alerts.test/hook").length, 0, "no owner alert webhook");
+    const slack = hooks.filter((call) => call.url === "https://hooks.slack.com/services/alerts");
     assert.equal(slack.length, 1, "falls back to SLACK_ALERT_WEBHOOK_URL (#product-eng)");
     assert.match(String(slack[0]!.body.text), /^<@U0CM8BFKG85> dl key safety: new network/);
   });
