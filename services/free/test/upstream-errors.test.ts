@@ -43,7 +43,7 @@ describe("upstreamRefusal", () => {
     const out = upstreamRefusal(body({ code: "invalid_request_error", message: "the request was rejected by the model", type: "invalid_request_error" }));
     assert.equal(out.message, GENERIC);
     assert.match(out.message, /Send your message again/);
-    assert.match(out.message, /dl update/);
+    assert.match(out.message, /try again in a minute/);
     for (const message of [GENERIC, REJECTED_AFTER_REPAIR]) {
       assert.doesNotMatch(message, /\/clear|new conversation|start over|start a new/i);
     }

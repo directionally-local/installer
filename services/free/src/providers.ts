@@ -1127,23 +1127,22 @@ export function formatRationTokens(n: number): string {
 /**
  * The 402 a blocked registry model gets: the same shape as `gpt_limit`, with DeepSeek as the
  * alternative. `plans` "pro" changes two lines: a free account's (`pro_only`) names the Pro perk
- * and its Upgrade link, and Pro's used-up ration (`person_cap`) says when it resets. `paid` (a
- * plan's request) drops the free-token wording from the provider's own blocks.
+ * and its Upgrade link, and Pro's used-up ration (`person_cap`) says when it resets. Provider
+ * names and credit wording are never shown (ENG-822).
  */
 export function providerLimitMessage(model: FreeModel, block: ProviderBlock, providerName: string, plans: ProviderPlans = "all", pro: ProLimitContext = {}): string {
   const use = `Use ${DEEPSEEK_MODEL} instead: /model.`;
   // Plain "DeepSeek": the alternative's id is in the error's `alternative`.
   const deepseek = "DeepSeek";
-  const free = pro.paid ? "" : "free ";
   switch (block) {
     case "no_key":
     case "paused":
-      return `${model.name} on ${providerName} is paused${pro.paid ? "" : " for free tokens"} right now. ${use}`;
+      return `${model.name} is unavailable right now. ${use}`;
     case "out_of_credit":
-      return `${model.name} on ${providerName} is out of ${free}credit for now. ${use}`;
+      return `${model.name} is unavailable right now. ${use}`;
     case "weekly_budget": {
       const resets = pro.resetsAt ? ` It resets on ${resetDay(pro.resetsAt)}.` : "";
-      return `${model.name} on ${providerName} has used its ${free}budget for this week.${resets} ${use}`;
+      return `${model.name} is unavailable right now.${resets} ${use}`;
     }
     case "pro_only": {
       const ration = rationPhrase(pro.approxTokensPerWeek);
@@ -1165,19 +1164,19 @@ export function providerLimitMessage(model: FreeModel, block: ProviderBlock, pro
 
 /**
  * The one line a request served by a model's fallback carries (header `x-dl-notice`), when the
- * requested model's provider was at a limit (FALLBACK_BLOCKS): what ran out, which model served
- * instead, and when the requested one is back. `resetsAt` (ISO) is the week's end, for the weekly
- * blocks; out of credit has no reset day.
+ * requested model's provider was at a limit (FALLBACK_BLOCKS): which model served instead, and
+ * when the requested one is back. Provider names and credit wording are never shown (ENG-822).
+ * `resetsAt` (ISO) is the week's end, for the weekly blocks; out of credit has no reset day.
  */
 export function providerFallbackNotice(model: FreeModel, block: ProviderBlock, providerName: string, fallbackName: string, input: { resetsAt?: string | null; approxTokensPerWeek?: number; paid?: boolean } = {}): string {
   const until = input.resetsAt ? ` until it resets on ${resetDay(input.resetsAt)}` : " for now";
-  const free = input.paid ? "" : "free ";
+  const back = input.resetsAt ? `until it resets on ${resetDay(input.resetsAt)}` : "until it's back";
   if (block === "person_cap") {
     const ration = rationPhrase(input.approxTokensPerWeek);
     return `You've used this week's free ${model.name}${ration ? ` (${ration})` : ""}; ${fallbackName} serves${until}.`;
   }
-  if (block === "weekly_budget") return `${model.name} on ${providerName} has used its ${free}budget for this week; ${fallbackName} serves${until}.`;
-  return `${model.name} on ${providerName} is out of ${free}credit; ${fallbackName} serves for now.`;
+  if (block === "weekly_budget") return `${model.name} is unavailable right now; ${fallbackName} serves ${back}.`;
+  return `${model.name} is unavailable right now; ${fallbackName} serves until it's back.`;
 }
 
 /** Model ids a registry provider serves (any of them, as its own, a backup or a first choice). */

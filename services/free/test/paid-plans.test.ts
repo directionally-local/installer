@@ -383,7 +383,7 @@ describe("paid plans: through the API", () => {
     assert.equal(error.code, "provider_limit");
     assert.equal(error.reason, "paused");
     assert.doesNotMatch(error.message, /free/i, error.message);
-    assert.match(error.message, /Kimi K3\.1 .*is paused right now\./);
+    assert.match(error.message, /Kimi K3\.1 is unavailable right now\./);
   });
 
   it("serves Plus its Kimi past the old Pro ration, then falls back to DeepSeek with the notice in the answer", async () => {

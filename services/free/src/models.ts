@@ -255,7 +255,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
   // Moonshot's list price is $2 / $0.20 / $10.
   {
     id: "moonshotai/kimi-k3.1-pro",
-    name: "Kimi K3.1 Pro",
+    name: "Kimi K3.1",
     provider: "openrelay",
     upstreamModel: "openrelay/kimi-k3.1-pro",
     pool: "deepseek",

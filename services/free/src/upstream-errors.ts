@@ -15,22 +15,23 @@ export interface UpstreamRefusal {
 /**
  * Anything unknown. Never tells the person to discard the conversation: tool-history.ts repairs a
  * history an interrupted step left broken before any upstream sees it, so resending the message
- * is what to do, and `dl update` if it keeps happening.
+ * is what to do, and trying again in a minute if it keeps happening (ENG-822: no `dl update`, no
+ * /provider).
  */
-export const GENERIC = "The model provider couldn't take this request. Send your message again; if it keeps happening, run `dl update`.";
+export const GENERIC = "The model provider couldn't take this request. Send your message again; if it keeps happening, try again in a minute.";
 
 /**
  * An unknown refusal of a request whose history tool-history.ts had to repair (after any fallback
  * upstreams refused it too). Should essentially never happen; app.ts logs each one.
  */
 export const REJECTED_AFTER_REPAIR =
-  "The model couldn't take this request (it was rejected after we cleaned up an interrupted step). Send your message again; if it keeps happening, run `dl update`.";
+  "The model couldn't take this request (it was rejected after we cleaned up an interrupted step). Send your message again; if it keeps happening, try again in a minute.";
 
 /** Known failures, by what the provider's message, code or type says: the first that matches wins. */
 const KNOWN: ReadonlyArray<{ test: RegExp; message: string }> = [
   {
     test: /context[_ ]length|context[_ ]window|maximum context|too many tokens|prompt is too long|input is too long|reduce the length/i,
-    message: "The model provider refused the request: the conversation is longer than the model's context window. Compact it or start a new one.",
+    message: "The conversation is longer than this model's context window. Compact it, or switch to a model with a longer context.",
   },
   {
     test: /max[_ ](output[_ ])?tokens|max_completion_tokens/i,

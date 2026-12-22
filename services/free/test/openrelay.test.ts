@@ -214,7 +214,7 @@ describe("Open Relay: what the endpoints say", () => {
         website: "https://openrelay.inc/",
         logo: "/logos/openrelay.svg",
         models: [
-          [KIMI, "Kimi K3.1 Pro", "kimi", "pro", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
+          [KIMI, "Kimi K3.1", "kimi", "pro", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
           [GLM_FLASH, "GLM 5.3 Flash", "glm", "free", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
         ],
       },
@@ -275,12 +275,12 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const stopped = await errorOf(await chat(service, token, GLM_FLASH));
     assert.equal(stopped.reason, "weekly_budget");
-    assert.match(stopped.message, /has used its free budget for this week\. It resets on Monday 9 Nov, 00:00 UTC\. Use /);
+    assert.match(stopped.message, /^GLM 5\.3 Flash is unavailable right now\. It resets on Monday 9 Nov, 00:00 UTC\. Use /);
     const key = await opencodeKey(service, token);
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
-    assert.match(served.headers.get("x-dl-notice") ?? "", /^GLM 5\.3 Flash on Open Relay has used its free budget for this week; DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    assert.match(served.headers.get("x-dl-notice") ?? "", /^GLM 5\.3 Flash is unavailable right now; DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     assert.equal(pub.providers.find((provider) => provider.id === "openrelay")!.models[0].status, "paused");
   });
@@ -290,13 +290,13 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
-    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: Kimi K3.1 Pro moves to DeepInfra; GLM 5.3 Flash moves to DeepInfra, then DeepSeek V4.1 Flash 1214.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
+    assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: Kimi K3.1 moves to DeepInfra; GLM 5.3 Flash moves to DeepInfra, then DeepSeek V4.1 Flash 1214.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
     const refused = await errorOf(await chat(service, token, GLM_FLASH));
     assert.deepEqual({ reason: refused.reason, resetsAt: refused.resetsAt, alternative: refused.alternative }, { reason: "out_of_credit", resetsAt: null, alternative: MODEL });
     const key = await opencodeKey(service, token);
     const served = await chat(service, key, GLM_FLASH);
     assert.equal(served.status, 200);
-    assert.equal(served.headers.get("x-dl-notice"), "GLM 5.3 Flash on Open Relay is out of free credit; DeepSeek V4.1 Flash 1214 serves for now.");
+    assert.equal(served.headers.get("x-dl-notice"), "GLM 5.3 Flash is unavailable right now; DeepSeek V4.1 Flash 1214 serves until it's back.");
   });
 
   it("a pause is not a fallback: another agent gets the 402 too", async () => {

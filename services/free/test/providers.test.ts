@@ -223,7 +223,7 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
   const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: SECRET, STRIPE_PRICE_TOPUP: "price_topup123" };
   /** Open Relay on; Kimi's own per-person cap defaults to $0.25 a week. */
   const PRO_ONLY = { OPENRELAY_API_KEY: RELAY_KEY, OPENRELAY_STATUS: "on" };
-  const PERK = "Kimi K3.1 Pro is a dl Pro perk: about 330K tokens a week, then DeepSeek. Upgrade: https://dl.new/account";
+  const PERK = "Kimi K3.1 is a dl Pro perk: about 330K tokens a week, then DeepSeek. Upgrade: https://dl.new/account";
 
   async function makePro(service: Service, githubId: number): Promise<void> {
     const at = Math.floor(service.clock.now / 1000);
@@ -254,7 +254,7 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
     assert.ok(!(await listed(service, token)).includes(KIMI));
     const me = await meOf(service, token);
     assert.deepEqual(me.proModels, [
-      { id: KIMI, name: "Kimi K3.1 Pro", provider: "openrelay", access: "pro", available: false, usdPerWeek: 0.25, approxTokensPerWeek: 330_000, ration: null, text: "Kimi K3.1 Pro is a dl Pro perk: about 330K tokens a week, then DeepSeek." },
+      { id: KIMI, name: "Kimi K3.1", provider: "openrelay", access: "pro", available: false, usdPerWeek: 0.25, approxTokensPerWeek: 330_000, ration: null, text: "Kimi K3.1 is a dl Pro perk: about 330K tokens a week, then DeepSeek." },
     ]);
     const providers = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; access: string }> }> };
     const relay = providers.providers.find((provider) => provider.id === "openrelay")!;
@@ -267,7 +267,7 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
     const { service, token } = await member({ ...PRO_ONLY, PRO_OFFERED: "false" });
     const error = await errorOf(await chat(service, token, KIMI));
     assert.equal(error.reason, "pro_only");
-    assert.equal(error.message, `Kimi K3.1 Pro is for dl Pro subscribers only. Use ${MODEL} instead: /model.`);
+    assert.equal(error.message, `Kimi K3.1 is for dl Pro subscribers only. Use ${MODEL} instead: /model.`);
     assert.equal(error.upgradeUrl, null);
     assert.equal(seen(service), 0);
   });
@@ -280,7 +280,7 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
     const before = await meOf(service, token);
     assert.equal(before.proModels[0].available, true);
     assert.equal(before.proModels[0].ration.approxTokensLeft, 330_000);
-    assert.equal(before.proModels[0].text, "Kimi K3.1 Pro with dl Pro: about 330K of 330K tokens left this week (resets Monday 9 Nov, 00:00 UTC).");
+    assert.equal(before.proModels[0].text, "Kimi K3.1 with dl Pro: about 330K of 330K tokens left this week (resets Monday 9 Nov, 00:00 UTC).");
     const models = (await (await service.request("GET", "/v1/models", { token, ip: ip() })).json()) as { data: Array<Record<string, any>> };
     const kimi = models.data.find((model) => model.id === KIMI)!;
     assert.equal(kimi.access, "pro");
@@ -297,10 +297,10 @@ describe("Kimi is a dl Pro perk (models.ts plans \"pro\")", () => {
     const error = await errorOf(capped);
     assert.equal(error.reason, "person_cap");
     assert.equal(error.resetsAt, "2026-11-09T00:00:00.000Z");
-    assert.equal(error.message, "You've used this week's Kimi K3.1 Pro with dl Pro (about 330K tokens a week). It resets on Monday 9 Nov, 00:00 UTC; DeepSeek keeps working: /model.");
+    assert.equal(error.message, "You've used this week's Kimi K3.1 with dl Pro (about 330K tokens a week). It resets on Monday 9 Nov, 00:00 UTC; DeepSeek keeps working: /model.");
     assert.equal(service.calls.openrelay.length, 3);
     assert.ok(!(await listed(service, token)).includes(KIMI));
-    assert.equal((await meOf(service, token)).proModels[0].text, "Kimi K3.1 Pro: this week's dl Pro ration is used up. It resets on Monday 9 Nov, 00:00 UTC; DeepSeek keeps working.");
+    assert.equal((await meOf(service, token)).proModels[0].text, "Kimi K3.1: this week's dl Pro ration is used up. It resets on Monday 9 Nov, 00:00 UTC; DeepSeek keeps working.");
     assert.deepEqual(refusals(service), [{ reason: "provider_limit:person_cap", client: "autopilot", n: 1 }]);
     assert.equal(seen(service), 0, "Pro isn't shown a Pro prompt");
     assert.equal((await chat(service, token, MODEL)).status, 200);
@@ -583,7 +583,7 @@ describe("GET /v1/providers", () => {
       models: [
         {
           id: KIMI,
-          name: "Kimi K3.1 Pro",
+          name: "Kimi K3.1",
           family: "kimi",
           contextWindow: 1_048_576,
           access: "pro",
