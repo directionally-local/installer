@@ -37,6 +37,7 @@ export type AlertState = {
 export function parseArgs(argv: string[]): ParsedArgs;
 export function generateEmail(nowMs: number, randHex?: string, domain?: string): string;
 export function safeDetail(value: unknown, max?: number): string;
+export function accountNumberFromToken(token: unknown): number | null;
 export function extractCode(body: unknown): string;
 export function classifyPlans(status: number, body: unknown): { ok: boolean; available: boolean; capacityFull: boolean; detail: string };
 export function nextState(prevState: AlertState | undefined, result: { ok: boolean }, now: number): { state: AlertState; action: "alert" | "recovery" | "none" };
