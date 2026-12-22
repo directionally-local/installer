@@ -978,6 +978,58 @@ describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
     assert.equal(byVisitor.installs, 1);
   });
 
+  it("adds d1Request and week1Active stickiness to joined rows (ENG-995)", async () => {
+    const service = await world();
+    await setConfig(service, { freePlan: "on" });
+    const createdAt = new Date(NOW - 400 * DAY).toISOString();
+    // Account 8160: signs up from a tagged visit, then makes a request on day 0 and on day 1.
+    const visit = { visitorId: VID, path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/x" };
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: visit, ip: "192.0.2.50" })).status, 204);
+    await service.settle();
+    const joined = await github(service, { id: 8160, login: "sticky", email: "sticky@example.com", createdAt }, "/signin", {
+      visitorId: VID,
+      firstTouch: { source: "producthunt", medium: "social", campaign: "launch", ref: "www.producthunt.com", path: "/pricing", at: NOW - 60_000 },
+    });
+    assert.equal(joined.status, 200, await joined.clone().text());
+    const signup = (await joined.json()) as any;
+    const account = parseAccountId(signup.account.accountId);
+    assert.ok(account, signup.account.accountId);
+    const made = await service.request("POST", "/web/api-keys", { token: signup.token, body: { name: "cc" }, headers: DL });
+    assert.equal(made.status, 201, await made.clone().text());
+    const key = ((await made.json()) as { key: string }).key;
+    const day0 = await service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "day zero" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(day0.status, 200, await day0.clone().text());
+    service.clock.now += DAY;
+    const day1 = await service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "day one" }] }, headers: { "user-agent": "claude-cli/2.1 (external, cli)" } });
+    assert.equal(day1.status, 200, await day1.clone().text());
+    // Account 8161: signs up from a different landing path and makes no request.
+    const VID2 = "3f2b9c1e-7a4d-4e2a-9b6c-1d8f5a0c2e22";
+    assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VID2, path: "/free", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/x" }, ip: "192.0.2.51" })).status, 204);
+    await service.settle();
+    const quiet = await github(service, { id: 8161, login: "quiet", email: "quiet@example.com", createdAt }, "/signin", {
+      visitorId: VID2,
+      firstTouch: { source: "producthunt", medium: "social", campaign: "launch", ref: "www.producthunt.com", path: "/free", at: NOW - 60_000 },
+    });
+    assert.equal(quiet.status, 200, await quiet.clone().text());
+    const report = await funnel(service, "?since=0");
+    const row = report.joined.bySource.find((entry: any) => entry.source === "producthunt" && entry.campaign === "launch");
+    assert.ok(row, JSON.stringify(report.joined.bySource));
+    assert.equal(row.signUps, 2);
+    assert.equal(row.d1Request, 1);
+    assert.equal(row.week1Active, 1);
+    const activePath = report.joined.byPath.find((entry: any) => entry.path === "/pricing");
+    assert.ok(activePath, JSON.stringify(report.joined.byPath));
+    assert.equal(activePath.d1Request, 1);
+    assert.equal(activePath.week1Active, 1);
+    const quietPath = report.joined.byPath.find((entry: any) => entry.path === "/free");
+    assert.ok(quietPath, JSON.stringify(report.joined.byPath));
+    assert.equal(quietPath.signUps, 1);
+    assert.equal(quietPath.d1Request, 0);
+    assert.equal(quietPath.week1Active, 0);
+    assert.equal(report.joined.totals.d1Request, 1);
+    assert.equal(report.joined.totals.week1Active, 1);
+  });
+
   it("keeps a malformed visitor id out of every row without refusing the request", async () => {
     const service = await world();
     assert.equal((await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: "not valid!", path: "/" } })).status, 400);
