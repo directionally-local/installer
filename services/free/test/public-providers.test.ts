@@ -80,3 +80,48 @@ describe("GET /v1/providers derives from live routing config (ENG-754)", () => {
     assert.equal(modelUnder(body, "luminal", MODEL), undefined);
   });
 });
+
+describe("ENG-783: /v1/providers order under performanceRouting / tieredSpeedRouting", () => {
+  const DEEPINFRA_FIRST = {
+    OPENRELAY_MODELS: [MODEL, KIMI].join(","),
+    OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "0",
+    DEEPINFRA_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
+  };
+
+  it("flag off: order still follows firstChoicePercent", async () => {
+    const body = await providers(await service(DEEPINFRA_FIRST));
+    const deepseek = modelUnder(body, "deepinfra", MODEL);
+    assert.ok(deepseek);
+    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => backup.provider), ["openrelay", "luminal"]);
+    assert.equal(modelUnder(body, "openrelay", MODEL), undefined);
+  });
+
+  it("performanceRouting on: ignores firstChoicePercent, lists ready upstreams in configured order", async () => {
+    const body = await providers(await service({ ...DEEPINFRA_FIRST, PERFORMANCE_ROUTING: "true" }));
+    const deepseek = modelUnder(body, "openrelay", MODEL);
+    assert.ok(deepseek);
+    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => backup.provider), ["deepinfra", "luminal"]);
+    assert.equal(modelUnder(body, "deepinfra", MODEL), undefined);
+  });
+
+  it("tieredSpeedRouting on: same neutral configured order", async () => {
+    const body = await providers(await service({ ...DEEPINFRA_FIRST, TIERED_SPEED_ROUTING: "true" }));
+    const deepseek = modelUnder(body, "openrelay", MODEL);
+    assert.ok(deepseek);
+    assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => backup.provider), ["deepinfra", "luminal"]);
+    assert.equal(modelUnder(body, "deepinfra", MODEL), undefined);
+  });
+
+  it("flags on: ready first-choice upstreams come before the model's own provider even with no firstChoicePercent", async () => {
+    const env = { OPENRELAY_MODELS: [MODEL, KIMI].join(",") };
+    const off = modelUnder(await providers(await service(env)), "luminal", MODEL);
+    assert.ok(off);
+    assert.deepEqual(off.backups.map((backup: Record<string, any>) => backup.provider), ["openrelay", "deepinfra"]);
+    for (const flag of ["PERFORMANCE_ROUTING", "TIERED_SPEED_ROUTING"]) {
+      const body = await providers(await service({ ...env, [flag]: "true" }));
+      const deepseek = modelUnder(body, "openrelay", MODEL);
+      assert.ok(deepseek, flag);
+      assert.deepEqual(deepseek.backups.map((backup: Record<string, any>) => backup.provider), ["deepinfra", "luminal"], flag);
+    }
+  });
+});
