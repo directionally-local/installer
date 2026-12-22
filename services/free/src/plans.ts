@@ -903,57 +903,27 @@ export function planCostCeiling(plan: Plan, config: PlanSettingsConfig & { planC
  * is refusing; `model` and `realLimit` let planRefusalResponse carry the top-up offer and the
  * plan_cap email. The token numbers are untouched: this is the plan's own week.
  */
-/** Real tokens without a tilde, as the guard refusal writes them: "343.1M", "24.1K", "1.03B". */
-function guardRealText(v: number): string {
-  const n = Math.max(0, v);
-  if (n <= 0) return "0";
-  const [div, unit] = n >= 1e9 ? [1e9, "B"] : n >= 1e6 ? [1e6, "M"] : n >= 1e3 ? [1e3, "K"] : [1, ""];
-  if (!unit) return String(Math.round(n));
-  const x = n / div;
-  const shown = x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2);
-  return `${shown.includes(".") ? shown.replace(/\.?0+$/, "") : shown}${unit}`;
-}
-
-/** A cache share as the copy writes it: 0.595 -> "59.5%", 0.98 -> "98%". */
-function guardCacheText(share: number): string {
-  return `${Math.round(Math.min(1, Math.max(0, share)) * 1000) / 10}%`;
-}
-
 /**
- * ENG-993: when a paid plan's week reaches the weekly real-token cap (ENG-317, costRefusal), say
- * the number in real tokens, this week's cache share, when the week resets, and the way to keep it:
- *
- *   You've used this week's ~343M real DeepSeek tokens on Plus (343.1M real tokens this week,
- *   96.5% cached). Resets Mon 00:00 UTC (in 4d 12h). Weekly real-token ceiling:
- *   https://dl.new/caching#ceiling
- *
- * The ceiling is the guard's own number (real DeepSeek tokens a week); the cache share is the
- * week's share from planState (cached ÷ prompt, 0..1). Only the numbers the week states are
- * printed. Never an upgrade line, never a provider name.
+ * ENG-993 follow-up: the customer-facing wording is on hold until Sina OKs the ENG-993 copy
+ * (Joe's v2/v3; Ash hold 22 Dec 16:05 SGT). Back to the previous live message, with no
+ * dl.new/caching#ceiling link until that page has the section. The real-token numbers and the
+ * costGuard fields in /v1/usage are unchanged.
  */
-export function costGuardNote(plan: Plan, week: { realUsed: number; share: number | null } | undefined, limitReal: number, now: number): string {
-  const share = week?.share !== undefined && week.share !== null && Number.isFinite(week.share) ? guardCacheText(week.share) : undefined;
-  const real = week?.realUsed !== undefined && week.realUsed > 0 ? guardRealText(week.realUsed) : undefined;
-  const fact = real !== undefined ? ` (${real} real tokens this week${share !== undefined ? `, ${share} cached` : ""})` : share !== undefined ? ` (${share} cached)` : "";
-  return `You've used this week's ${approxTokens(limitReal)} real DeepSeek tokens on ${planName(plan)}${fact}. Resets Mon 00:00 UTC (in ${timeLeft(now, weekEnd(now))}). Weekly real-token ceiling: https://dl.new/caching#ceiling`;
-}
-
 /**
- * ENG-993: `week` is this week's real-token count and cache share, so the refusal says why a bar
- * with room refused (the real-token cap, the week's cache share, how to keep the week).
+ * The refusal for a plan whose week reached its real-token cap (ENG-317): the previous live
+ * message (ENG-993 wording and the ceiling link wait on Sina's OK, then ship in the next PR).
  */
 export function costRefusal(
   plan: PaidPlan,
-  config: PlanSettingsConfig & { cachedTokenWeight: number; planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> },
+  config: PlanSettingsConfig & { planCostGuard: CostGuardMode; planCostGuardByPlan?: Partial<Record<StandardPlan, CostGuardMode>> },
   now: number,
-  week?: { realUsed: number; share: number | null },
 ): { status: 402; code: "plan_limit"; message: string; details: Record<string, unknown> } {
   const resetsAt = new Date(weekEnd(now)).toISOString();
   const realLimit = planCostCeiling(plan, config)?.limitRealTokens ?? (config[`planCost.${plan}` as PlanCostKey] as number | undefined) ?? 0;
   return {
     status: 402,
     code: "plan_limit",
-    message: costGuardNote(plan, week, realLimit, now),
+    message: `You've used this week's ${approxTokens(realLimit)} DeepSeek tokens on ${planName(plan)}. Resets Mon 00:00 UTC (in ${timeLeft(now, weekEnd(now))}).`,
     details: { plan, model: DEEPSEEK_MODEL, reason: "cost", realLimit, resetsAt, retryAfterSeconds: Math.max(1, Math.ceil((weekEnd(now) - now) / 1000)) },
   };
 }
