@@ -4467,9 +4467,11 @@ export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number)
  * ENG-986: the per-account hourly burn-rate alert (burn-alert.ts), on the 10-minute cron. Reads
  * the Directory's request log (accounts whose rolling hour has at least the threshold's real
  * tokens), asks each one's AccountObject for its plan and weekly budget, flags the accounts
- * burning abnormally, claims their UTC-day marks, and sends one internal alert listing them
- * together (the configured alert email/webhook, as every other alert). Returns what it flagged
- * (the admin check endpoint uses it too). Never blocks or pauses an account.
+ * burning abnormally, claims their UTC-day marks, and posts one internal alert listing them
+ * together to #product-eng only (PRODUCT_ENG_WEBHOOK_URL, else SLACK_ALERT_WEBHOOK_URL which
+ * posts to the same channel), mentioning the CTO. It never sends the owner alert email/webhook:
+ * deliver() is deliberately skipped because the alert carries engineer detail. Same dedupe, no
+ * block or pause. Returns what it flagged (the admin check endpoint uses it too).
  */
 export async function runBurnAlert(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<BurnFlag[]> {
   const at = now();
@@ -4498,9 +4500,9 @@ export async function runBurnAlert(env: Env, fetcher: Fetch, now: () => number, 
   const deliverable = flagged.filter((flag) => claimed.has(flag.githubId));
   if (deliverable.length === 0) return [];
   const alert = burnAlert(deliverable);
-  await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [alert]);
-  // The internal channel too (#product-eng), like the other internal alarms.
-  if (env.PRODUCT_ENG_WEBHOOK_URL) await postSlackText(env.PRODUCT_ENG_WEBHOOK_URL, `${PRODUCT_ENG_OWNER_MENTION} ${alert.subject}\n${alert.text}`, fetcher, 5000, "burn alert");
+  // #product-eng only: no owner alert email/webhook because the alert carries engineer detail.
+  const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
+  if (slack) await postSlackText(slack, `${PRODUCT_ENG_OWNER_MENTION} ${alert.subject}\n${alert.text}`, fetcher, 5000, "burn alert");
   return deliverable;
 }
 

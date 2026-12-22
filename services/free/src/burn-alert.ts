@@ -176,7 +176,7 @@ export function burnFlags(now: number, accounts: readonly BurnAccount[], thresho
   return flags;
 }
 
-/** The email and Slack text for the accounts flagged today. */
+/** The Slack text for the accounts flagged today. */
 export function burnAlert(flags: readonly BurnFlag[]): Alert {
   const first = flags[0]!;
   const names = flags.length === 1 ? `@${first.login}` : `@${first.login} +${flags.length - 1} more`;

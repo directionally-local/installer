@@ -26,6 +26,8 @@ const { runBurnAlert } = await import("../src/app.js");
 const HOUR = BURN_HOUR_MS;
 const DAY = 24 * HOUR;
 const HOOK = "https://alerts.test/hook";
+const ENG_HOOK = "https://hooks.slack.com/services/eng";
+const ALERTS_HOOK = "https://hooks.slack.com/services/alerts";
 /** Monday 2026-12-14 00:00 UTC: a week start (three days before the harness clock). */
 const WEEK = Date.UTC(2026, 11, 14);
 /** Wednesday 2026-12-16 15:00 UTC: mid-week, three days in, the baseline can be trusted. */
@@ -74,7 +76,7 @@ async function tick(service: Service, at: number): Promise<void> {
   await (service.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: PROBE_CRON, scheduledTime: at }, service.env as never);
 }
 
-const burnTexts = (service: Service) => service.calls.webhooks.filter((hook) => hook.url === HOOK).map((hook) => String(hook.body.text)).filter((text) => text.includes("burn-rate alert"));
+const burnTexts = (service: Service) => service.calls.webhooks.filter((hook) => (hook.url === ENG_HOOK || hook.url === ALERTS_HOOK) && String(hook.body.text).includes("burn-rate alert")).map((hook) => String(hook.body.text));
 
 /** A paying account (setPlanTier + an active subscription) on `tier`. */
 async function member(service: Service, githubId: number, login: string, tier: "starter" | "plus" | "max" | "fast60"): Promise<void> {
@@ -163,7 +165,7 @@ describe("ENG-986: burn-alert rules", () => {
 
 describe("ENG-986: the 10-minute cron end to end", () => {
   it("flags a runaway paid account on its rolling hour and stays quiet on the second tick and for normal users", async () => {
-    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/eng", DL_ONLY: "false", PAID_PLANS: "true" });
+    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, ALERT_EMAIL_TO: "owner@example.com", PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, DL_ONLY: "false", PAID_PLANS: "true" }, { email: true });
     service.clock.now = MID;
     await member(service, 100, "alice", "plus");
     await member(service, 200, "bob", "plus");
@@ -182,17 +184,36 @@ describe("ENG-986: the 10-minute cron end to end", () => {
     assert.match(texts[0]!, /\$2 provider cost/);
     assert.doesNotMatch(texts[0]!, /bob/);
     // The internal #product-eng post mentions the owner and carries the same line.
-    const slack = service.calls.webhooks.filter((hook) => hook.url === "https://hooks.slack.com/services/eng" && String(hook.body.text).includes("dl free tier: burn alert:"));
+    const slack = service.calls.webhooks.filter((hook) => hook.url === ENG_HOOK && String(hook.body.text).includes("dl free tier: burn alert:"));
     assert.equal(slack.length, 1);
     assert.match(String(slack[0]!.body.text), /<@U0CM8BFKG85> dl free tier: burn alert: @alice burned abnormally fast/);
+    // No owner alert webhook or email: deliver() is deliberately skipped for the burn alert.
+    assert.equal(service.calls.webhooks.filter((hook) => hook.url === HOOK && /burn[- ]alert/i.test(String(hook.body.text))).length, 0);
+    assert.equal(service.calls.emails.filter((email) => /burn[- ]alert/i.test(email.raw)).length, 0);
     // Next tick: the same day, already alerted: nothing more.
     service.clock.now = MID + 20 * 60_000;
     await tick(service, service.clock.now);
     assert.equal(burnTexts(service).length, 1);
   });
 
+  it("falls back to SLACK_ALERT_WEBHOOK_URL for the #product-eng post and never emails or webs the owner", async () => {
+    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, ALERT_EMAIL_TO: "owner@example.com", SLACK_ALERT_WEBHOOK_URL: ALERTS_HOOK, DL_ONLY: "false", PAID_PLANS: "true" }, { email: true });
+    service.clock.now = MID;
+    await member(service, 100, "alice", "plus");
+    await log(service, { githubId: 100, at: MID - 20 * 60_000, real: 170_000_000, credit: 2.0 });
+    service.clock.now = MID + 10 * 60_000;
+    await tick(service, service.clock.now);
+    const alerts = service.calls.webhooks.filter((hook) => hook.url === ALERTS_HOOK && String(hook.body.text).includes("dl free tier: burn alert:"));
+    assert.equal(alerts.length, 1);
+    const text = String(alerts[0]!.body.text);
+    assert.match(text, /<@U0CM8BFKG85> dl free tier: burn alert: @alice burned abnormally fast/);
+    assert.match(text, /burn-rate alert \(ENG-986\)/);
+    assert.equal(service.calls.webhooks.filter((hook) => hook.url === HOOK && /burn[- ]alert/i.test(String(hook.body.text))).length, 0);
+    assert.equal(service.calls.emails.filter((email) => /burn[- ]alert/i.test(email.raw)).length, 0);
+  });
+
   it("is off when burnAlert is false and does nothing for an hour under the floor", async () => {
-    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, DL_ONLY: "false", PAID_PLANS: "true", BURN_ALERT: "false" });
+    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, DL_ONLY: "false", PAID_PLANS: "true", BURN_ALERT: "false" });
     service.clock.now = MID;
     await member(service, 100, "alice", "plus");
     await log(service, { githubId: 100, at: MID - 20 * 60_000, real: 170_000_000, credit: 2.0 });
@@ -222,7 +243,7 @@ describe("ENG-986: the 10-minute cron end to end", () => {
   });
 
   it("a 2-hour 3x baseline run on a low-budget Starter account flags by the baseline rule, once per day", async () => {
-    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, DL_ONLY: "false", PAID_PLANS: "true" });
+    const service = await createService({ ...KEY, OPEN_ADMISSION: "true", ALERT_WEBHOOK_URL: HOOK, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, DL_ONLY: "false", PAID_PLANS: "true" });
     service.clock.now = MID;
     await member(service, 100, "alice", "starter");
     // Six quiet hours of 1M in the week, then two hot hours of 12M each: 8-13x the 1M median, and
