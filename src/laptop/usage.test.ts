@@ -549,4 +549,87 @@ describe("dl usage", () => {
     assert.doesNotMatch(text, / of /, "no bar while the service sends no limit (0.82.x behaves the same)");
   });
 
+  it("ENG-993: prints the weekly real-token ceiling row with the week's real tokens and cache share, under the plan block", async () => {
+    const usage = {
+      plan: "plus",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 270_000_000 },
+        { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 450_000_000, usedAtPlanMix: 0 },
+      ],
+      budget: { usedUnits: 17_307_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 90 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x" },
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, cachedTokenWeight: 0.02, countedFactor: 0.0641 },
+      costGuard: { plan: "plus", limitRealTokens: 343_000_000, usedRealTokens: 212_000_000, cacheShare: 0.97, mode: "observe", binds: false },
+      resetsAt: RESET,
+    };
+    const fake = fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: usage } });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    // the row sits after the budget block, before the model rows
+    assert.match(result.out, /One weekly budget[^\n]*\n\n  deepseek real 212M of 343M ceiling · cache share 97%\n  DeepSeek {4}/);
+    // under 80% of the ceiling the plan's assumed mix is not stated beside it
+    assert.doesNotMatch(result.out, /the plan assumes/);
+    // observe mode never claims the week pauses
+    assert.doesNotMatch(result.out, /pauses/);
+  });
+
+  it("ENG-993: a week within 80% of the ceiling names the assumed mix; an enforcing cap stop says DeepSeek pauses until the reset", async () => {
+    const usage = {
+      plan: "lite",
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 25_000_000, usedAtPlanMix: 20_000_000 }],
+      budget: { usedUnits: 1_602_500, limitUnits: 1_602_500, left: 0, sharePct: 100 },
+      costGuard: { plan: "lite", limitRealTokens: 25_000_000, usedRealTokens: 25_000_000, cacheShare: 0.98, mode: "enforce", binds: true },
+      resetsAt: RESET,
+    };
+    const result = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: usage } }).fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /deepseek real 25M of 25M ceiling · cache share 98% \(the plan assumes 95\.5%\) · at the ceiling: DeepSeek pauses until the week resets/);
+    assert.match(result.out, /\(your time\)/);
+    // a near-cap week (80% or more) also names the assumed mix, inside a budget that still has room
+    const near = { ...usage, plan: "starter", budget: undefined, costGuard: { plan: "starter", limitRealTokens: 120_000_000, usedRealTokens: 100_000_000, cacheShare: 0.958, mode: "enforce", binds: false } };
+    const nearResult = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: near } }).fetch });
+    assert.equal(nearResult.code, 0, nearResult.err);
+    assert.match(nearResult.out, /deepseek real 100M of 120M ceiling · cache share 95\.8% \(the plan assumes 95\.5%\)\n/);
+    assert.doesNotMatch(nearResult.out, /pauses/);
+    // observe mode at the cap says the ceiling is reached, never that requests pause
+    const observed = { ...near, costGuard: { plan: "starter", limitRealTokens: 120_000_000, usedRealTokens: 120_000_000, cacheShare: 0.96, mode: "observe", binds: true } };
+    const observedResult = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: observed } }).fetch });
+    assert.match(observedResult.out, /120M of 120M ceiling[^\n]* · at the ceiling\n/);
+    assert.doesNotMatch(observedResult.out, /pauses/);
+  });
+
+  it("ENG-993: an older service that sends the guard only on the DeepSeek row still gets the row; no guard means no row; --json carries it", async () => {
+    const rowOnly = {
+      plan: "plus",
+      models: [
+        { model: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 10_000_000, costGuard: { limitRealTokens: 343_000_000, usedRealTokens: 150_000_000, cacheShare: 0.955, binds: false } },
+        { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 450_000_000, usedAtPlanMix: 0, costGuard: { limitRealTokens: 1, usedRealTokens: 0 } },
+      ],
+      budget: { usedUnits: 600_000, limitUnits: 19_230_000, left: 290_000_000, sharePct: 3 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x" },
+      resetsAt: RESET,
+    };
+    const result = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: rowOnly } }).fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /deepseek real 150M of 343M ceiling · cache share 95\.5%\n/);
+    assert.doesNotMatch(result.out, /DeepSeek V4\.1 Flash .*costGuard/i);
+    // JSON carries the top-level guard (from the DeepSeek row here), the row's guard, and the mix
+    const asJson = await run(["--json"], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: rowOnly } }).fetch });
+    const parsed = JSON.parse(asJson.out);
+    assert.equal(parsed.costGuard.limitRealTokens, 343_000_000);
+    assert.equal(parsed.costGuard.usedRealTokens, 150_000_000);
+    assert.equal(parsed.costGuard.cacheShare, 0.955);
+    assert.equal(parsed.models[0].costGuard.limitRealTokens, 343_000_000);
+    assert.equal(parsed.models[1].costGuard, undefined, "another model's guard is not read as the DeepSeek row's");
+    // no guard sent (Free plan / older service): no row, output unchanged
+    const free = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: freeMe }, "GET /v1/usage": { status: 200, body: freeUsage } }).fetch });
+    assert.doesNotMatch(free.out, /deepseek real/);
+    const plain = { plan: "plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 10_000_000 }], resetsAt: RESET };
+    const noGuard = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } }, "GET /v1/usage": { status: 200, body: plain } }).fetch });
+    assert.doesNotMatch(noGuard.out, /deepseek real|ceiling/);
+    // a Free account's /v1/usage is never given a guard row, even when a guard object is present
+    const freeWithGuard = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: freeMe }, "GET /v1/usage": { status: 200, body: { ...freeUsage, costGuard: { limitRealTokens: 25_000_000, usedRealTokens: 1_000_000, cacheShare: 0.9 } } } }).fetch });
+    assert.doesNotMatch(freeWithGuard.out, /deepseek real|ceiling/);
+  });
+
 });

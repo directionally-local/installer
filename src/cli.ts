@@ -176,7 +176,8 @@ On your laptop:
   dl status               where your agents run, their provider, model and versions, and what they're doing
                           (on a GPU box, first: models, coding agent, team chat, agent server and Tailscale)
   dl usage                this week's shared budget and each model's tokens used and left,
-                          your plan, the GPT-6 bonus and when the week resets
+                          your plan, the weekly real-token ceiling and cache share,
+                          the GPT-6 bonus and when the week resets
                           (dl usage --json: as JSON)
   dl invite               your personal invite link (dl.new/r/<code>) and what a friend gets
                           (dl invite --json: as JSON)

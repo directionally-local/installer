@@ -56,6 +56,8 @@ export interface UsageModel {
    * shared budget's `left` on the shared-budget rows for a paid plan (ENG-985). Never derived.
    */
   left: number | null;
+  /** ENG-993: the weekly real-token guard (ENG-317) on the DeepSeek row of a paid plan, when /v1/usage sends it. */
+  costGuard?: UsageCostGuard;
 }
 
 /** The shared Free pool being full: their own week is untouched but no request is served. */
@@ -105,6 +107,25 @@ export interface UsageView {
   plans?: UsagePlan[];
   /** ENG-416: this week's pro-rata upgrade extra, when /v1/usage says one applies. */
   planExtra?: UsagePlanExtra;
+  /** ENG-993: the weekly real-token guard on the plan (ENG-317), when /v1/usage sends it. */
+  costGuard?: UsageCostGuard;
+  /** ENG-993: the plan mix's cached share (0..1, /v1/usage `mix.cached`), when the service sends it. */
+  mixCached?: number;
+}
+
+/**
+ * ENG-993: the weekly real-token guard a paid plan's week is held to (ENG-317), as /v1/usage
+ * sends it: the cap in real DeepSeek tokens, this week's real tokens and cache share, the mode
+ * ("enforce" refuses at the cap; "observe" only counts) and whether the week has reached the cap.
+ */
+export interface UsageCostGuard {
+  plan?: string;
+  limitRealTokens: number;
+  usedRealTokens: number;
+  /** Cached prompt ÷ prompt this week, 0..1; absent when the service sent none (no prompt tokens). */
+  cacheShare?: number;
+  mode?: string;
+  binds?: boolean;
 }
 
 /**
@@ -347,6 +368,8 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     const shared = !freePlan && budget !== undefined && isBudgetModel(id, rawRates);
     const own = !freePlan && id === "moonshotai/kimi-k3.1-pro";
     const name = str(model.name) ?? str(model.model) ?? "model";
+    // ENG-993: the real-token guard on the DeepSeek row, when the service sends it there.
+    const rowGuard = !freePlan && id.startsWith("deepseek/") ? rowCostGuardOf(model.costGuard) : undefined;
     rows.push({
       name,
       ...(own ? { own: true } : {}),
@@ -354,6 +377,7 @@ export function usageView(me: Rec, usage: Rec): UsageView {
       used: used ?? null,
       limit: limit ?? null,
       ...(shared && budget?.left !== undefined ? { left: budget.left } : { left: null }),
+      ...(rowGuard ? { costGuard: rowGuard } : {}),
     });
   }
   // The Free plan's own week, from /v1/me: the service's used, limit and left, as they are.
@@ -397,6 +421,11 @@ export function usageView(me: Rec, usage: Rec): UsageView {
   // ENG-985: the plans held and the pro-rata upgrade extra, only when the service lists them.
   const plans = plansOf(usage);
   const planExtra = planExtraOf(usage);
+  // ENG-993: the weekly real-token guard (ENG-317) as /v1/usage sends it (top-level `costGuard`,
+  // or the same object on the DeepSeek row of an older service), and the plan mix it assumes.
+  const costGuard = costGuardOf(usage, freePlan);
+  const mixCachedRaw = num(rec(usage.mix).cached);
+  const mixCached = mixCachedRaw !== undefined && mixCachedRaw > 0 && mixCachedRaw <= 1 ? mixCachedRaw : undefined;
 
   // The shared Free pool is full: the service says so with a queue place, or by reporting nothing
   // left in any of the shared pools while their own week still has room. A pool used up on its
@@ -434,7 +463,84 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     ...(rates ? { rates } : {}),
     ...(plans ? { plans } : {}),
     ...(planExtra ? { planExtra } : {}),
+    ...(costGuard ? { costGuard } : {}),
+    ...(mixCached !== undefined ? { mixCached } : {}),
   };
+}
+
+/**
+ * ENG-993: `/v1/usage` `costGuard` (`{plan, limitRealTokens, usedRealTokens, cacheShare, mode,
+ * binds}`), or the same object on a model row's `costGuard`. Undefined when the service sends
+ * neither, or when the numbers are unusable (a cap <= 0 or a missing used count): never guessed.
+ */
+function costGuardOf(usage: Rec, freePlan: boolean): UsageCostGuard | undefined {
+  if (freePlan) return undefined;
+  const top = costGuardFrom(usage.costGuard);
+  if (top) return top;
+  // An older service that sends it on the DeepSeek row only: take the first usable one.
+  for (const entry of Array.isArray(usage.models) ? usage.models : []) {
+    const guard = costGuardFrom(rec(entry).costGuard);
+    if (guard) return guard;
+  }
+  return undefined;
+}
+
+function costGuardFrom(value: unknown): UsageCostGuard | undefined {
+  const body = rec(value);
+  const limit = num(body.limitRealTokens);
+  const used = num(body.usedRealTokens);
+  if (limit === undefined || limit <= 0 || used === undefined) return undefined;
+  const shareRaw = num(body.cacheShare);
+  const cacheShare = shareRaw !== undefined && shareRaw <= 1 ? shareRaw : undefined;
+  const mode = str(body.mode);
+  const plan = planLabel(body.plan) ?? str(body.plan);
+  return {
+    ...(plan ? { plan } : {}),
+    limitRealTokens: limit,
+    usedRealTokens: used,
+    ...(cacheShare !== undefined ? { cacheShare } : {}),
+    ...(mode ? { mode } : {}),
+    ...(body.binds === true ? { binds: true } : {}),
+  };
+}
+
+/** A `costGuard` as a model row may carry it (same fields, no plan): undefined when absent or unusable. */
+function rowCostGuardOf(value: unknown): UsageCostGuard | undefined {
+  return value === undefined || value === null ? undefined : costGuardFrom(value);
+}
+
+/**
+ * ENG-993: the weekly real-token guard's row, next to the model rows, in the service's numbers:
+ *
+ *   deepseek real   212M of 343M ceiling · cache share 97%
+ *   deepseek real   275M of 343M ceiling · cache share 96% (the plan assumes 95.5%)
+ *   deepseek real   343M of 343M ceiling · cache share 97% · at the ceiling: DeepSeek pauses until the week resets Mon 00:00 UTC
+ *
+ * The ceiling only binds in a well cached week, so a cache share under the plan's mix is not
+ * called out as the cause; it is printed beside the ceiling (and the assumed mix once the week is
+ * within 80% of the ceiling) so the two numbers can be read together. The guard counts real
+ * tokens (cached input at 2%, fresh input and output at 100%); "pauses" is claimed only when the
+ * service says it enforces (`mode: "enforce"`), otherwise the row names the ceiling alone.
+ */
+function costGuardRow(guard: UsageCostGuard, mixCached: number | undefined, resetsAt: string | undefined, options: { now?: number; timeZone?: string }): string {
+  const label = "deepseek real".length < LABEL_WIDTH ? "deepseek real".padEnd(LABEL_WIDTH) : "deepseek real ";
+  const parts = [`${formatRealTokens(guard.usedRealTokens)} of ${formatRealTokens(guard.limitRealTokens)} ceiling`];
+  const assumed = mixCached !== undefined ? mixCached * 100 : 95.5;
+  const atCap = guard.binds === true || guard.usedRealTokens >= guard.limitRealTokens;
+  if (guard.cacheShare !== undefined) {
+    const share = `cache share ${pctText(guard.cacheShare * 100)}%`;
+    // The assumed mix is named only where it could matter: within 80% of the ceiling, where a very
+    // well cached week is what would run into it.
+    const near = guard.limitRealTokens > 0 && guard.usedRealTokens >= guard.limitRealTokens * 0.8;
+    parts.push(atCap || near ? `${share} (the plan assumes ${pctText(assumed)}%)` : share);
+  }
+  if (atCap && guard.mode === "enforce") {
+    const resets = resetsAt ? ` until the week resets ${formatLocalTime(Date.parse(resetsAt), options)} (your time)` : " until the week resets";
+    parts.push(`at the ceiling: DeepSeek pauses${resets}`);
+  } else if (atCap) {
+    parts.push("at the ceiling");
+  }
+  return `  ${label}${parts.join(" · ")}`;
 }
 
 /** A share as the page writes it: 31.4 -> "31.4", 31 -> "31", 31.47 -> "31.5". */
@@ -638,6 +744,20 @@ export function usageText(view: UsageView, options: { now?: number; timeZone?: s
     if (budget.usedUnits !== undefined && budget.limitUnits !== undefined) lines.push(`  Budget meter:  ${budget.usedUnits.toLocaleString("en-US")} of ${budget.limitUnits.toLocaleString("en-US")} units (counted)`);
     if (view.rates && view.rates.length) lines.push(`  One weekly budget; each model counts at its rate: ${view.rates.map((rate) => `${rate.name} ${rate.rate}`).join(", ")}`);
     lines.push("");
+  } else if (view.costGuard) {
+    // ENG-993: the real-token ceiling can exist on a plan whose budget block is absent (trial
+    // week, older service); it rides beside the rows below, after the block's blank line.
+    lines.push("");
+  }
+  // ENG-993: the weekly real-token guard (ENG-317) on the plan's DeepSeek row, when /v1/usage
+  // sends it: the ceiling, the week's real tokens and cache share, and when the week pauses.
+  // Top-level `costGuard` for the plan's ceiling; a guard only on the DeepSeek row is used when
+  // the top-level one is absent.
+  const rowGuard = view.models.find((model) => model.costGuard)?.costGuard;
+  const guard = view.costGuard ?? rowGuard;
+  const guardResets = view.resetsAt;
+  if (guard) {
+    lines.push(costGuardRow(guard, view.mixCached, guardResets, { now: options.now, timeZone: options.timeZone }));
   }
   for (const model of view.models) {
     const rowLabel = `${label(model.name)}${model.own ? "(own weekly allowance) " : ""}`;

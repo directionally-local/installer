@@ -557,6 +557,16 @@ Device-code style; the CLI never sees a password or pastes a key.
   "0.667x", "z-ai/glm-5.3-flash": "3.33x"}`); only the budget models the account's Standard
   grants include: `{}` for a Fast-only account, Free, or anything without Standard capacity.
   Kimi never counts in the budget (ENG-310).
+- `costGuard` (ENG-993, on `GET /v1/usage`, whose payload is `planUsageView`): this week's weekly
+  real-token guard (ENG-317) on the account's active standard plan, or null when no guard applies
+  (Free, Fast, team, the uncapped test): `{"plan": "plus", "limitRealTokens": 343000000,
+  "usedRealTokens": 214000000, "cacheShare": 0.957, "mode": "enforce", "binds": false}`. The cap
+  is real DeepSeek tokens a week; `usedRealTokens` is this week's count (the guard's number);
+  `cacheShare` is cached prompt ÷ prompt over the week (0..1, null with no prompt tokens); `binds`
+  is true once real tokens reach the cap (the week is refused then, 402 `plan_limit`
+  `reason: "cost"`). Each DeepSeek row of `models[]` carries the same guard as `costGuard`
+  (`{limitRealTokens, usedRealTokens, cacheShare, mode, binds}`), the same fields as the
+  dashboard bar's `/web/account` `limits[].costGuard` plus `cacheShare`.
 - `tools[].tool`: `"autopilot"`, `"claude-code"`, `"opencode"`, `"pi"`, or the tool key's tool
   (`"cursor"`, `"cline"`…), `"other"` when unknown.
 - Read from the account's per-model meters (part B's `planUsageFor`, `plan-meter.ts`), which keep

@@ -164,9 +164,21 @@ export function planUsageView(input: {
     const output = (row?.output ?? 0) + (legacy?.output ?? 0) + (topupRow?.output ?? 0);
     // ENG-514: while the test serves this account uncapped, DeepSeek has no bar (there is no cap).
     const noCap = input.deepseekTest?.uncapped === true && model === DEEPSEEK_MODEL;
+    // ENG-993: the weekly real-token guard (ENG-317) on the standard plans' DeepSeek row: the cap
+    // in real DeepSeek tokens, this week's real tokens and cache share (the numbers the guard
+    // counts and its refusal names), the mode and whether the week has reached the cap. Same
+    // fields as the dashboard bar's `costGuard` (planLimitsView), plus `cacheShare` (0..1, null
+    // with no prompt tokens). Absent on a plan with no guard: Free, Fast, team, the uncapped test.
+    const guardCeiling = !noCap && model === DEEPSEEK_MODEL && state.tier !== "none"
+      ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" })
+      : undefined;
+    const costGuard = guardCeiling
+      ? { limitRealTokens: guardCeiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: guardCeiling.mode, binds: state.costTokensUsed >= guardCeiling.limitRealTokens }
+      : undefined;
     return {
       model,
       name,
+      ...(costGuard ? { costGuard } : {}),
       realLimit: noCap ? null : (limit?.realTokens ?? null),
       countedLimit: noCap ? null : (limit?.countedTokens ?? null),
       countedUsed: counted,
@@ -234,6 +246,20 @@ export function planUsageView(input: {
     /** ENG-985: what each budget model counts at in the shared budget ("1x", "0.667x", "3.33x"), keyed by model id; {} without a Standard plan. */
     budgetRates: planBudgetRates(state, config),
     models,
+    /**
+     * ENG-993: this week's real-token guard (ENG-317) on the account's active standard plan, for
+     * `dl usage`: `{ plan, limitRealTokens, usedRealTokens, cacheShare, mode, binds }`, or null when
+     * no guard applies (Free, Fast, team, the uncapped test). `cacheShare` is cached prompt ÷
+     * prompt over the week (0..1, null with no prompt tokens); `binds` once real tokens reach the
+     * cap. The same numbers as each DeepSeek row's `costGuard`.
+     */
+    costGuard: (() => {
+      // ENG-514: no guard while the test serves this account uncapped (there is no cap).
+      const uncapped = input.deepseekTest?.uncapped === true;
+      const ceiling = plan !== "none" && !uncapped ? planCostCeiling(plan, { ...config, planCostGuard: config.planCostGuard ?? "off" }) : undefined;
+      if (!ceiling) return null;
+      return { plan, limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens };
+    })(),
     totals: {
       realTokens: real,
       countedTokens: counted,
