@@ -49,6 +49,7 @@ import {
 } from "./trials.js";
 import { BUDGET_UNITS, budgetRate, capacityBudget, capacityLimits, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, planName, PLAN_CACHED_SHARE, STANDARD_PLANS, usdPerMillionReal, withSeats, type PaidPlan, type Plan as BillingPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
+import { KEY_SAFETY_SCHEMA, claimKeySafetyAlert, keySafetyAlert, recordKeyNetwork } from "./key-safety.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
 import { freePlanCountedLimit } from "./free-plan.js";
@@ -669,6 +670,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       for (const statement of SCHEMA) this.ctx.storage.sql.exec(statement);
+      for (const statement of KEY_SAFETY_SCHEMA) this.ctx.storage.sql.exec(statement);
       for (const statement of METER_SCHEMA) this.ctx.storage.sql.exec(statement);
       for (const statement of DEEPSEEK_TEST_SCHEMA) this.ctx.storage.sql.exec(statement);
       // The week's pro-rata upgrade extra (ENG-416): one row per week, reset with the plan budget.
@@ -1578,6 +1580,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     /** With `record`: the effective settings and serving state its alerts are computed with (directory.recordRequest). */
     policy?: Policy;
     serving?: ServingContext;
+    /** ENG-883: the API key's network changed at verifyKey for this request (key-safety.ts). */
+    keyNetworkChanged?: boolean;
     /**
      * With `record`: what the caller knows about the provider's credit: a charge the provider
      * reported, a failed upstream, and the serving model's credit prices (provider-specific: the
@@ -1751,7 +1755,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const recordForWrite = input.record
       ? { ...input.record, ...(reservation.key_id !== null ? { keyId: reservation.key_id } : {}), ...(providerAttempt ? { providerAttempt } : {}), ...(settledCacheSignal ? { cacheSignal: settledCacheSignal } : {}) }
       : undefined;
-    const alerts = await this.#writeRecord(
+    let alerts = await this.#writeRecord(
       recordForWrite ? { ...input, record: recordForWrite } : input,
       input.usage ?? estimate?.usage,
       finalCharged,
@@ -1759,6 +1763,12 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       reservation.paid === 1,
       estimate,
     );
+    // ENG-883: the API key's new-network internal alert, merged with any the Directory returned;
+    // never replaces them. One alert per key per UTC day.
+    if (reservation.key_id !== null && input.keyNetworkChanged === true) {
+      const safety = this.#keySafetyAlert(reservation.key_id, reservation.pool, row, input.now, input.limits);
+      if (safety) alerts = [...(alerts ?? []), safety];
+    }
     return {
       charged: finalCharged,
       costUsd: finalCost,
@@ -1772,6 +1782,44 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         ? { ledger: { actualUsd: providerAttempt.actualUsd, shadowUsd: providerAttempt.shadowUsd, incrementalUsd: providerAttempt.incrementalUsd, estimated: providerAttempt.estimated, uncapped: providerAttempt.uncapped } }
         : {}),
     };
+  }
+
+  /** The account's plan as the alert names it ("Free", "Starter", "Plus"…, or "none"). */
+  #planLabel(now: number): string {
+    if (this.#plan(now) === "pro") {
+      const tier = this.#billing().tier;
+      return isPaidPlan(tier) ? planName(tier) : "Pro";
+    }
+    return this.#onFreePlan() ? "Free" : "none";
+  }
+
+  /**
+   * ENG-883: the new-network alert for the request's API key, or undefined when the key already
+   * had its one alert this UTC day. The day's key_safety_alerts row is claimed with INSERT OR
+   * IGNORE, so concurrent settles emit at most one alert a day. Never throws: an alert must not
+   * fail the request that triggered it.
+   */
+  #keySafetyAlert(keyId: string, pool: Pool, row: AccountRow, now: number, limits: Limits): Alert | undefined {
+    try {
+      const sql = this.ctx.storage.sql;
+      const key = sql.exec<{ name: string; hint: string | null; format: string; kind: string }>("SELECT name, hint, format, kind FROM server_keys WHERE id = ?", keyId).toArray()[0];
+      if (!key) return undefined;
+      // Only the call that inserted the day's row alerts.
+      if (!claimKeySafetyAlert(sql, keyId, now)) return undefined;
+      const allowance = this.#allowance(row, now, limits, pool);
+      const weekReal = keyUsageThisWeek(sql, now)[keyId]?.real ?? 0;
+      return keySafetyAlert(["new_network"], {
+        account: row.github_id,
+        login: row.login,
+        key: { id: keyId, name: key.name, hint: key.hint, kind: keyKind(key.kind) === "server" ? "server" : "tool" },
+        plan: this.#planLabel(now),
+        weekReal,
+        ...(allowance.tokensPerWeek !== null && allowance.tokensPerWeek > 0 ? { weekLimit: allowance.tokensPerWeek } : {}),
+      });
+    } catch (error) {
+      console.error("key safety alert failed", error instanceof Error ? error.name : "error");
+      return undefined;
+    }
   }
 
   /**
@@ -2894,6 +2942,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     if (found) {
       this.ctx.storage.sql.exec("DELETE FROM server_keys WHERE id = ?", id);
       this.ctx.storage.sql.exec("DELETE FROM key_usage WHERE key_id = ?", id);
+      // ENG-883: a new key starts with a clean network and alert-day history.
+      this.ctx.storage.sql.exec("DELETE FROM key_networks WHERE key_id = ?", id);
+      this.ctx.storage.sql.exec("DELETE FROM key_safety_alerts WHERE alert_key LIKE ?", `key-alert:${id}:%`);
       // The Autopilot keys it minted end with it.
       this.ctx.storage.sql.exec("DELETE FROM autopilot_keys WHERE parent = ?", id);
     }
@@ -2905,6 +2956,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const count = this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM server_keys").toArray()[0]?.n ?? 0;
     this.ctx.storage.sql.exec("DELETE FROM server_keys");
     this.ctx.storage.sql.exec("DELETE FROM key_usage");
+    this.ctx.storage.sql.exec("DELETE FROM key_networks");
+    this.ctx.storage.sql.exec("DELETE FROM key_safety_alerts");
     this.ctx.storage.sql.exec("DELETE FROM harness_keys");
     this.ctx.storage.sql.exec("DELETE FROM autopilot_keys");
     return count;
@@ -3028,7 +3081,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * The account behind a key and the key's kind, or undefined when the key is unknown or revoked.
    * `tool`: the tool the request came from (tool-keys.ts toolName), kept on a tool key as its last tool.
    */
-  async verifyKey(id: string, secret: string, now: number, tool?: string): Promise<{ githubId: number; login: string; kind: KeyKind; paid: boolean } | undefined> {
+  async verifyKey(id: string, secret: string, now: number, tool?: string, options?: { netHash?: string }): Promise<{ githubId: number; login: string; kind: KeyKind; paid: boolean; networkChanged?: boolean } | undefined> {
     const row = this.#row();
     const key = this.ctx.storage.sql
       .exec<{ key_hash: string; kind: string; last_used_at: number | null; last_tool: string | null }>("SELECT key_hash, kind, last_used_at, last_tool FROM server_keys WHERE id = ?", id)
@@ -3044,6 +3097,14 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     } else if (lastTool !== key.last_tool) {
       this.ctx.storage.sql.exec("UPDATE server_keys SET last_tool = ? WHERE id = ?", lastTool, id);
     }
+    // ENG-883: record the keyed network hash; a change from the key's last network returns true
+    // (the first use only records it). Atomic inside one transaction, so concurrent requests see one change.
+    let networkChanged = false;
+    if (options?.netHash) {
+      this.ctx.storage.transactionSync(() => {
+        networkChanged = recordKeyNetwork(this.ctx.storage.sql, id, options.netHash!, now);
+      });
+    }
     // `paid`: a dl.new plan is on (its keys skip the free tier's tool key switch).
     // An open no-card trial's keys too (trials.ts), and the Free plan's: dl.new accounts without a paid plan.
     // An internal service account's keys too (internal-accounts.ts): they skip the switch like a paying account's.
@@ -3052,6 +3113,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       login: row.login,
       kind,
       paid: (this.#billing().tier !== null && this.#plan(now) === "pro") || this.#noCardTrialOpen(now) || this.#onFreePlan() || readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined,
+      ...(networkChanged ? { networkChanged: true } : {}),
     };
   }
 
