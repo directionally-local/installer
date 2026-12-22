@@ -9418,6 +9418,7 @@ export class DirectoryObject extends DurableObject {
       from,
       until,
     ).toArray());
+    const external = externalActivity(sql, { from, until, fromDay, untilDay, adminIds: input.adminIds ?? [] });
     const errorEventsByDay = countMap(sql.exec<{ k: number; n: number }>(
       `SELECT day AS k, SUM(error_events) AS n FROM daily_activity WHERE day >= ? AND day < ? AND error_events > 0 GROUP BY k`,
       fromDay,
@@ -9468,8 +9469,10 @@ export class DirectoryObject extends DurableObject {
       const sorted = latencies.get(key) ?? [];
       daily.push({
         date: isoDay(day),
-        activePeople: activeByDay.get(key) ?? 0,
-        newSignups: signupsByDay.get(key) ?? 0,
+        activePeople: external.activeByDay.get(key) ?? 0,
+        newSignups: external.signupsByDay.get(key) ?? 0,
+        activePeopleInclInternal: activeByDay.get(key) ?? 0,
+        newSignupsInclInternal: signupsByDay.get(key) ?? 0,
         requests: row?.requests ?? 0,
         tokensIn: row?.tokens_in ?? 0,
         tokensCached: row?.cached ?? 0,
@@ -9506,8 +9509,10 @@ export class DirectoryObject extends DurableObject {
     for (let week = weekStart(from); week < until; week += WEEK_MS) {
       weeklyActive.push({
         weekStart: isoDay(week),
-        activePeople: weeklyActiveMap.get(week) ?? 0,
-        activePeopleNotBlocked: weeklyActiveNotBlockedMap.get(week) ?? 0,
+        activePeople: external.weeklyActive.get(week) ?? 0,
+        activePeopleNotBlocked: external.weeklyActiveNotBlocked.get(week) ?? 0,
+        activePeopleInclInternal: weeklyActiveMap.get(week) ?? 0,
+        activePeopleInclInternalNotBlocked: weeklyActiveNotBlockedMap.get(week) ?? 0,
       });
     }
 
@@ -9532,6 +9537,13 @@ export class DirectoryObject extends DurableObject {
       list.push(person.github_id);
       cohorts.set(week, list);
     }
+    const externalCohorts = new Map<number, number[]>();
+    for (const person of external.cohort) {
+      const week = weekStart(person.admitted_at);
+      const list = externalCohorts.get(week) ?? [];
+      list.push(person.github_id);
+      externalCohorts.set(week, list);
+    }
     // The same with blocked accounts (farms, bots, abuse) left out: the numbers about real people.
     const blockedIds = new Set(cohort.filter((person) => person.status === "blocked").map((person) => person.github_id));
     const retentionOf = (cohortMap: Map<number, number[]>) => [...cohortMap.entries()]
@@ -9546,8 +9558,10 @@ export class DirectoryObject extends DurableObject {
         }
         return { signupWeek: isoDay(week), size: members.length, weeks };
       });
-    const retention = retentionOf(cohorts);
-    const retentionNotBlocked = retentionOf(new Map([...cohorts.entries()].map(([week, members]) => [week, members.filter((id) => !blockedIds.has(id))])));
+    const retention = retentionOf(externalCohorts);
+    const retentionNotBlocked = retentionOf(new Map([...externalCohorts.entries()].map(([week, members]) => [week, members.filter((id) => !blockedIds.has(id))])));
+    const retentionInclInternal = retentionOf(cohorts);
+    const retentionInclInternalNotBlocked = retentionOf(new Map([...cohorts.entries()].map(([week, members]) => [week, members.filter((id) => !blockedIds.has(id))])));
 
     const has = (query: string) => new Set(sql.exec<{ github_id: number }>(query).toArray().map((row) => row.github_id));
     // All time, from the rollups: anyone with a request, a session.end, a pr.opened.
@@ -9598,6 +9612,20 @@ export class DirectoryObject extends DurableObject {
     }
     const firstPicks = new Map<number, string>();
     for (const row of sql.exec<{ github_id: number; first_agent: string }>("SELECT github_id, first_agent FROM agent_pick_people").toArray()) firstPicks.set(row.github_id, row.first_agent);
+    const paidIds = new Set(sql.exec<{ github_id: number }>(
+      "SELECT github_id FROM subscriptions WHERE state IN ('active', 'past_due') UNION SELECT github_id FROM payments WHERE kind = 'pro' AND amount_cents > 0",
+    ).toArray().map((row) => row.github_id));
+    const retentionCuts = retentionCutsOf({
+      cohort: external.cohort,
+      weeksByPerson,
+      funnelAgent,
+      firstPicks,
+      paidIds,
+      blockedIds,
+      currentWeek,
+      from,
+      until,
+    });
     const topCounts = (counts: Map<string, number>, name: string) => {
       const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
       return foldTopCounts(sorted, name);
@@ -9749,6 +9777,9 @@ export class DirectoryObject extends DurableObject {
       weeklyActive,
       retention,
       retentionNotBlocked,
+      retentionInclInternal,
+      retentionInclInternalNotBlocked,
+      retentionCuts,
       // ENG-88, per sign-up week: time to the first request, the agent it came from (and where
       // that came from), and the sign-up link's first-touch source/campaign ("unknown" when the
       // sign-up carried none, e.g. paid-web checkouts; those rows are kept, never dropped).
@@ -10375,6 +10406,186 @@ function databaseSize(sql: unknown): number | null {
 
 function countMap(rows: Array<{ k: number; n: number }>): Map<number, number> {
   return new Map(rows.map((row) => [row.k, row.n]));
+}
+
+/**
+ * ENG-892: external accounts are everyone except admins (ADMIN_GITHUB_IDS, admitted_via 'admin',
+ * or a person_daily row flagged is_admin) and internal service accounts (internal_accounts). The
+ * same population as users.csv: blocked accounts stay in (they are a separate flag).
+ */
+function externalActivity(
+  sql: Sql,
+  input: { from: number; until: number; fromDay: number; untilDay: number; adminIds: readonly number[] },
+): {
+  activeByDay: Map<number, number>;
+  signupsByDay: Map<number, number>;
+  weeklyActive: Map<number, number>;
+  weeklyActiveNotBlocked: Map<number, number>;
+  cohort: Array<{ github_id: number; admitted_at: number; status: string; signup_source: string | null }>;
+} {
+  const admins = JSON.stringify(input.adminIds);
+  const { from, until, fromDay, untilDay } = input;
+  const activeByDay = countMap(sql.exec<{ k: number; n: number }>(
+    `SELECT a.day AS k, COUNT(*) AS n FROM ${ACTIVE_DAYS} a
+     WHERE a.day >= ? AND a.day < ?
+       AND a.github_id NOT IN (SELECT value FROM json_each(?))
+       AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
+       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
+     GROUP BY k`,
+    fromDay,
+    untilDay,
+    admins,
+  ).toArray());
+  const signupsByDay = countMap(sql.exec<{ k: number; n: number }>(
+    `SELECT p.admitted_at / ${DAY_MS} AS k, COUNT(*) AS n FROM people p
+     WHERE p.admitted_at >= ? AND p.admitted_at < ?
+       AND p.admitted_via != 'admin'
+       AND p.github_id NOT IN (SELECT value FROM json_each(?))
+       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+     GROUP BY k`,
+    from,
+    until,
+    admins,
+  ).toArray());
+  const weeklyActive = countMap(sql.exec<{ k: number; n: number }>(
+    `SELECT ${WEEK_OF_DAY("a.day")} AS k, COUNT(DISTINCT a.github_id) AS n FROM ${ACTIVE_DAYS} a
+     WHERE a.day >= ? AND a.day < ?
+       AND a.github_id NOT IN (SELECT value FROM json_each(?))
+       AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
+       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
+     GROUP BY k`,
+    weekStart(from) / DAY_MS,
+    untilDay,
+    admins,
+  ).toArray());
+  const weeklyActiveNotBlocked = countMap(sql.exec<{ k: number; n: number }>(
+    `SELECT ${WEEK_OF_DAY("a.day")} AS k, COUNT(DISTINCT a.github_id) AS n FROM ${ACTIVE_DAYS} a
+     WHERE a.day >= ? AND a.day < ?
+       AND a.github_id NOT IN (SELECT value FROM json_each(?))
+       AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
+       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
+       AND a.github_id NOT IN (SELECT github_id FROM people WHERE status = 'blocked')
+     GROUP BY k`,
+    weekStart(from) / DAY_MS,
+    untilDay,
+    admins,
+  ).toArray());
+  const cohort = sql.exec<{ github_id: number; admitted_at: number; status: string; signup_source: string | null }>(
+    `SELECT p.github_id, p.admitted_at, p.status, p.signup_source FROM people p
+     WHERE p.admitted_at >= ? AND p.admitted_at < ?
+       AND p.admitted_via != 'admin'
+       AND p.github_id NOT IN (SELECT value FROM json_each(?))
+       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)`,
+    from,
+    until,
+    admins,
+  ).toArray();
+  return { activeByDay, signupsByDay, weeklyActive, weeklyActiveNotBlocked, cohort };
+}
+
+/** Keys that are never folded into "other" in retentionCuts. */
+const CUT_PROTECTED_KEYS = new Set(["unknown", "direct", "paid", "free"]);
+
+/** Keep every key when there are at most 12; else the top 10 by size plus the rest under "other". */
+function foldCutKeys(entries: Array<[string, number[]]>): Array<[string, number[]]> {
+  if (entries.length <= 12) return entries;
+  const sorted = [...entries].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  const kept = sorted.slice(0, 10);
+  const keptKeys = new Set(kept.map(([key]) => key));
+  for (const entry of sorted.slice(10)) {
+    if (CUT_PROTECTED_KEYS.has(entry[0]) && !keptKeys.has(entry[0])) {
+      kept.push(entry);
+      keptKeys.add(entry[0]);
+    }
+  }
+  const rest = sorted.filter(([key]) => !keptKeys.has(key));
+  if (rest.length === 0) return kept;
+  const folded = rest.flatMap(([, members]) => members);
+  const other = kept.find(([key]) => key === "other");
+  if (other) {
+    other[1].push(...folded);
+    return kept;
+  }
+  return [...kept, ["other", folded]];
+}
+
+/**
+ * ENG-892: retention by plan, sign-up source and first agent, per sign-up week, external accounts
+ * only (admins and internal service accounts left out). `byPlan` / `bySource` / `byFirstAgent`
+ * keep blocked accounts in, as the headline `retention` does; `*NotBlocked` are the same cut with
+ * abuse-blocked accounts left out (as `retentionNotBlocked`). `paid` means the account is on a
+ * paid plan now (subscriptions.state 'active' or 'past_due') or has paid a paid-plan invoice
+ * (payments kind 'pro', amount_cents > 0): a payer who later cancels stays `paid`, a card trial
+ * that never paid is `free`; otherwise `free`. `bySource` is people.signup_source ?? "unknown";
+ * `byFirstAgent` is the first `first_request` funnel row's props.tool, else
+ * agent_pick_people.first_agent, else "unknown".
+ */
+function retentionCutsOf(input: {
+  cohort: Array<{ github_id: number; admitted_at: number; status: string; signup_source: string | null }>;
+  weeksByPerson: Map<number, Set<number>>;
+  funnelAgent: Map<number, string>;
+  firstPicks: Map<number, string>;
+  paidIds: ReadonlySet<number>;
+  blockedIds: ReadonlySet<number>;
+  currentWeek: number;
+  from: number;
+  until: number;
+}) {
+  type CutRow = { key: string; signupWeek: string; size: number; weeks: Array<{ offset: number; active: number; rate: number }> };
+  const cuts = {
+    byPlan: new Map<number, Map<string, number[]>>(),
+    bySource: new Map<number, Map<string, number[]>>(),
+    byFirstAgent: new Map<number, Map<string, number[]>>(),
+  };
+  const add = (cut: Map<number, Map<string, number[]>>, week: number, key: string, id: number) => {
+    const byKey = cut.get(week) ?? new Map<string, number[]>();
+    cut.set(week, byKey);
+    const members = byKey.get(key) ?? [];
+    byKey.set(key, members);
+    members.push(id);
+  };
+  for (const person of input.cohort) {
+    const week = weekStart(person.admitted_at);
+    add(cuts.byPlan, week, input.paidIds.has(person.github_id) ? "paid" : "free", person.github_id);
+    add(cuts.bySource, week, person.signup_source ?? "unknown", person.github_id);
+    add(cuts.byFirstAgent, week, input.funnelAgent.get(person.github_id) ?? input.firstPicks.get(person.github_id) ?? "unknown", person.github_id);
+  }
+  // Fold once per cut (foldCutKeys merges into the member lists), then read the rows twice: with
+  // every external account and with the blocked ones left out.
+  const weeksOf = (cut: Map<number, Map<string, number[]>>) =>
+    [...cut.entries()].sort(([a], [b]) => a - b).map(([week, byKey]) => ({ week, groups: foldCutKeys([...byKey.entries()]) }));
+  const rowsOf = (weeks: ReturnType<typeof weeksOf>, notBlocked: boolean) => {
+    const rows: CutRow[] = [];
+    for (const { week, groups } of weeks) {
+      for (const [key, all] of groups) {
+        const members = notBlocked ? all.filter((id) => !input.blockedIds.has(id)) : all;
+        if (members.length === 0) continue;
+        const weeks = [];
+        for (let offset = 0; week + offset * WEEK_MS <= input.currentWeek; offset++) {
+          const target = week + offset * WEEK_MS;
+          const active = members.filter((id) => input.weeksByPerson.get(id)?.has(target)).length;
+          weeks.push({ offset, active, rate: round(active / members.length, 4) });
+        }
+        rows.push({ key, signupWeek: isoDay(week), size: members.length, weeks });
+      }
+    }
+    return rows.sort((a, b) => a.signupWeek.localeCompare(b.signupWeek) || b.size - a.size || a.key.localeCompare(b.key));
+  };
+  const plans = weeksOf(cuts.byPlan);
+  const sources = weeksOf(cuts.bySource);
+  const agents = weeksOf(cuts.byFirstAgent);
+  return {
+    window: { from: isoDay(input.from), to: isoDay(input.until - DAY_MS) },
+    byPlan: rowsOf(plans, false),
+    byPlanNotBlocked: rowsOf(plans, true),
+    bySource: rowsOf(sources, false),
+    bySourceNotBlocked: rowsOf(sources, true),
+    byFirstAgent: rowsOf(agents, false),
+    byFirstAgentNotBlocked: rowsOf(agents, true),
+  };
 }
 
 /** Nearest-rank percentile of an ascending list; null when empty. */

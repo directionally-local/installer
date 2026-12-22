@@ -40,7 +40,7 @@ async function fixture(vars: Record<string, string> = {}) {
   const service = await createService({ SPEED_PROBES: "false", ...vars });
   const directory = service.directory();
   const admit = (githubId: number, at: number) =>
-    directory.admit({ githubId, login: `p${githubId}`, isAdmin: true, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, maxActive: 50, now: at });
+    directory.admit({ githubId, login: `p${githubId}`, isAdmin: githubId === ADMIN_ID, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: at });
   for (const id of [ADMIN_ID, 10, 11, 12, 13]) await admit(id, OLD - DAY);
   const record = (githubId: number, at: number, options: { prompt?: number; cached?: number; out?: number; cost?: number; latency?: number; status?: string; isAdmin?: boolean } = {}) =>
     directory.recordRequest({
@@ -115,7 +115,9 @@ describe("raw log retention", () => {
     assert.equal(before.storage.rawLogKeepDays, 35);
     // The pruned days are in the numbers compared below.
     const oldDay = (before.metrics.daily as Array<Record<string, unknown>>).find((day) => day.date === "2026-11-04")!;
-    assert.deepEqual([oldDay.requests, oldDay.activePeople, oldDay.latencyP50Ms, oldDay.latencyP95Ms], [4, 2, 200, 300]);
+    // ENG-892: activePeople is external-only (the admin's request is in `requests` and in
+    // activePeopleInclInternal, not in activePeople).
+    assert.deepEqual([oldDay.requests, oldDay.activePeople, oldDay.activePeopleInclInternal, oldDay.latencyP50Ms, oldDay.latencyP95Ms], [4, 1, 2, 200, 300]);
     assert.equal((before.metrics.daily as Array<Record<string, unknown>>).find((day) => day.date === "2026-11-05")!.errorEvents, 1);
     assert.deepEqual(before.metrics.funnel, { signedIn: 5, firstRequest: 4, firstOkRequest: 4, firstSessionEnd: 1, activeSecondWeek: 2, firstPrOpened: 1 });
     assert.deepEqual((before.people[10] as any).sessions, { count: 2, started: 2, ended: 1, totalDurationMs: 600_000, totalTurns: 6, lastEventAt: new Date(TODAY - 2 * DAY).toISOString() });
