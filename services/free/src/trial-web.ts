@@ -12,6 +12,7 @@
  * Routed from paid-web.ts (claim, sign-in, webhooks) and app.ts (chat: conversion, 80% notice).
  */
 
+import type { GithubSignals } from "./admission.js";
 import { accountIdOf } from "./accounts.js";
 import { account, alert, countRefusal, directory, grantLaunchBonus, networkHash, runtime, spendTrialSignup, userEmail, type Ctx } from "./app.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, PUBLIC_EMAIL_DOMAINS } from "./email-guard.js";
@@ -310,6 +311,34 @@ export interface TrialCheck {
   networkLimited: boolean;
   /** The GitHub account's age in days (the Free plan's minimum), when GitHub said. */
   accountAgeDays?: number;
+  /** The GitHub signals read at the gate, numbers only. */
+  signals?: GithubSignals;
+}
+
+function parseTrialSignals(raw: unknown): GithubSignals | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  if (!finite(r.accountAgeDays) || !finite(r.publicRepos) || !finite(r.followers) || !finite(r.contributions) || !finite(r.restrictedContributions)) return undefined;
+  const optional = (v: unknown): number | null | undefined => (finite(v) ? v : v === null ? null : undefined);
+  const signals: GithubSignals = {
+    accountAgeDays: r.accountAgeDays,
+    publicRepos: r.publicRepos,
+    followers: r.followers,
+    contributions: r.contributions,
+    restrictedContributions: r.restrictedContributions,
+  };
+  const createdDay = optional(r.createdDay);
+  if (createdDay !== undefined) signals.createdDay = createdDay;
+  const activeWeeks = optional(r.activeWeeks);
+  if (activeWeeks !== undefined) signals.activeWeeks = activeWeeks;
+  const outsideContributions = optional(r.outsideContributions);
+  if (outsideContributions !== undefined) signals.outsideContributions = outsideContributions;
+  const oldestRepoCreatedAt = optional(r.oldestRepoCreatedAt);
+  if (oldestRepoCreatedAt !== undefined) signals.oldestRepoCreatedAt = oldestRepoCreatedAt;
+  const social = optional(r.social);
+  if (social !== undefined) signals.social = social;
+  return signals;
 }
 
 export function parseTrialCheck(details: string | null): TrialCheck | undefined {
@@ -317,7 +346,8 @@ export function parseTrialCheck(details: string | null): TrialCheck | undefined 
   try {
     const parsed = JSON.parse(details) as Partial<TrialCheck>;
     if (parsed.trial !== true || typeof parsed.level !== "string") return undefined;
-    return { trial: true, level: parsed.level, batchFlagged: parsed.batchFlagged === true, networkLimited: parsed.networkLimited === true, ...(typeof parsed.accountAgeDays === "number" ? { accountAgeDays: parsed.accountAgeDays } : {}) };
+    const signals = parseTrialSignals(parsed.signals);
+    return { trial: true, level: parsed.level, batchFlagged: parsed.batchFlagged === true, networkLimited: parsed.networkLimited === true, ...(typeof parsed.accountAgeDays === "number" ? { accountAgeDays: parsed.accountAgeDays } : {}), ...(signals ? { signals } : {}) };
   } catch {
     return undefined;
   }
@@ -446,7 +476,7 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE, "email_used");
   const domain = emailDomain(norm);
   if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check !== undefined && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
-  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), touch: input.firstTouch ?? input.lastTouch, now: c.now() });
+  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, now: c.now() });
   if (!started.created) return started;
   const person = account(c, started.account);
   const stored = await dir.getPerson(started.account);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { Service } from "./harness.js";
+import type { GitHubUserFixture, Service } from "./harness.js";
 
 /**
  * dl.new's paid launch in tests: a small stateful Stripe (Checkout Sessions, subscriptions,
@@ -507,7 +507,7 @@ export async function emailSignIn(service: Service, email: string, sessionId?: s
  */
 export async function githubRoundTrip(
   service: Service,
-  user: { id: number; login: string; email?: string | null; createdAt?: string; publicRepos?: number; contributions?: number },
+  user: GitHubUserFixture,
   returnTo = "https://dl.new/account",
   options: { ref?: string; ip?: string } = {},
 ): Promise<string> {
