@@ -258,7 +258,7 @@ describe("metrics", () => {
     const adminCookie = await adminSignIn(service.request);
     const directory = service.directory();
     const admit = (githubId: number, at: number, isAdmin = false) =>
-      directory.admit({ githubId, login: `p${githubId}`, isAdmin: true, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, maxActive: 50, now: at }).then(() => isAdmin);
+      directory.admit({ githubId, login: `p${githubId}`, isAdmin, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: at }).then(() => isAdmin);
     await admit(ADMIN_ID, MON);
     await admit(10, MON + 1000);
     await admit(11, MON + DAY);
@@ -291,9 +291,9 @@ describe("metrics", () => {
     const after = await get();
     assert.deepEqual(after.funnel, before.funnel, "the all-accounts funnel is unchanged");
     assert.deepEqual(after.weeklyActive, [
-      { weekStart: "2026-10-26", activePeople: 3, activePeopleNotBlocked: 2 },
-      { weekStart: "2026-11-02", activePeople: 2, activePeopleNotBlocked: 1 },
-    ], "the all-accounts weekly series is untouched and the not-blocked one drops person 10");
+      { weekStart: "2026-10-26", activePeople: 2, activePeopleNotBlocked: 1, activePeopleInclInternal: 3, activePeopleInclInternalNotBlocked: 2 },
+      { weekStart: "2026-11-02", activePeople: 2, activePeopleNotBlocked: 1, activePeopleInclInternal: 2, activePeopleInclInternalNotBlocked: 1 },
+    ], "the external weekly series drops person 10 when blocked; the incl-internal one keeps the admin");
     assert.equal(after.funnelNotBlocked.blocked, 1);
     assert.equal(after.funnelNotBlocked.signedIn, before.funnel.signedIn - 1);
     assert.equal(after.funnelNotBlocked.firstPrOpened, before.funnel.firstPrOpened - 1, "person 10 opened the only PR");
@@ -313,8 +313,10 @@ describe("metrics", () => {
       { ...monday },
       {
         date: "2026-10-26",
-        activePeople: 2,
-        newSignups: 2,
+        activePeople: 1,
+        newSignups: 1,
+        activePeopleInclInternal: 2,
+        newSignupsInclInternal: 2,
         requests: 3,
         tokensIn: 3100,
         tokensCached: 1900,
@@ -340,17 +342,22 @@ describe("metrics", () => {
     assert.equal(metrics.daily[2].latencyP50Ms, null);
 
     assert.deepEqual(metrics.weeklyActive, [
-      { weekStart: "2026-10-26", activePeople: 3, activePeopleNotBlocked: 3 },
-      { weekStart: "2026-11-02", activePeople: 2, activePeopleNotBlocked: 2 },
+      { weekStart: "2026-10-26", activePeople: 2, activePeopleNotBlocked: 2, activePeopleInclInternal: 3, activePeopleInclInternalNotBlocked: 3 },
+      { weekStart: "2026-11-02", activePeople: 2, activePeopleNotBlocked: 2, activePeopleInclInternal: 2, activePeopleInclInternalNotBlocked: 2 },
     ]);
 
     const [october, november] = metrics.retention;
     assert.equal(october.signupWeek, "2026-10-26");
-    assert.equal(october.size, 3);
-    assert.deepEqual(october.weeks.map((week: any) => week.active), [3, 1]);
-    assert.equal(october.weeks[1].rate, 0.3333);
+    assert.equal(october.size, 2);
+    assert.deepEqual(october.weeks.map((week: any) => week.active), [2, 1]);
+    assert.equal(october.weeks[1].rate, 0.5);
     assert.equal(november.size, 1);
     assert.deepEqual(november.weeks.map((week: any) => week.active), [1]);
+    const [octoberIncl, novemberIncl] = metrics.retentionInclInternal;
+    assert.equal(octoberIncl.size, 3);
+    assert.deepEqual(octoberIncl.weeks.map((week: any) => week.active), [3, 1]);
+    assert.equal(octoberIncl.weeks[1].rate, 0.3333);
+    assert.equal(novemberIncl.size, 1);
 
     assert.deepEqual(metrics.funnel, { signedIn: 4, firstRequest: 4, firstOkRequest: 3, firstSessionEnd: 1, activeSecondWeek: 1, firstPrOpened: 1 });
 
