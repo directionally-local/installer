@@ -14,12 +14,15 @@ import {
   TIER_MEASURE_WINDOW_MAX_MS,
   TIER_MEASURE_WINDOW_MIN_MS,
   tieredSpeedRules,
+  tierMeasureAboveFloor,
   tierOrder,
   tierStateKey,
+  tierTtftQualifies,
   ultraFastStatus,
   type SpeedTier,
   type TieredProviderState,
   type TieredRoutingView,
+  type TieredSpeedRules,
 } from "../src/tiered-speed-routing.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -386,6 +389,56 @@ describe("Tiered speed routing: routeServing", () => {
   });
 });
 
+describe("Tiered speed routing: TTFT floor gates (ENG-966)", () => {
+  const rules = (overrides: Partial<Pick<TieredSpeedRules, "maxTtftMs" | "ttftBaselineRatioPercent">> = {}) => ({
+    maxTtftMs: { internal: 0, paid: 0, free: 0 },
+    ttftBaselineRatioPercent: 0,
+    ...overrides,
+  });
+  const measure = (extra: Partial<SpeedMeasure> = {}): SpeedMeasure => speed(300, { ttftMs: 1000, ttftSource: "traffic", baselineTtftMs: null, baselineTtftSamples: 0, ...extra });
+
+  it("absolute cap: fails only when ttftMs exceeds maxTtftMs[tier]; 0 disables; missing measure or TTFT passes", () => {
+    const capped = rules({ maxTtftMs: { internal: 5000, paid: 5000, free: 5000 } });
+    assert.equal(tierTtftQualifies("paid", capped, measure({ ttftMs: 5000 })), true);
+    assert.equal(tierTtftQualifies("paid", capped, measure({ ttftMs: 5001 })), false);
+    assert.equal(tierTtftQualifies("paid", capped, undefined), true);
+    assert.equal(tierTtftQualifies("paid", capped, measure({ ttftMs: null })), true);
+    assert.equal(tierTtftQualifies("paid", rules(), measure({ ttftMs: 999_999 })), true);
+  });
+
+  it("relative baseline ratio: exactly 2x passes, over 2x fails; ignored for probe TTFT or fewer than 20 baseline samples", () => {
+    const relative = rules({ ttftBaselineRatioPercent: 200 });
+    const base = { baselineTtftMs: 2000, baselineTtftSamples: 20 };
+    assert.equal(tierTtftQualifies("paid", relative, measure({ ttftMs: 4000, ...base })), true);
+    assert.equal(tierTtftQualifies("paid", relative, measure({ ttftMs: 4001, ...base })), false);
+    assert.equal(tierTtftQualifies("paid", relative, measure({ ttftMs: 9000, ttftSource: "probes", ...base })), true);
+    assert.equal(tierTtftQualifies("paid", relative, measure({ ttftMs: 9000, baselineTtftMs: 2000, baselineTtftSamples: 19 })), true);
+    assert.equal(tierTtftQualifies("paid", relative, measure({ ttftMs: 9000, baselineTtftMs: null, baselineTtftSamples: 25 })), true);
+    assert.equal(tierTtftQualifies("paid", rules(), measure({ ttftMs: 9000, ...base })), true);
+  });
+
+  it("tierMeasureAboveFloor requires a non-failing measure, positive finite tok/s at or above the floor, and TTFT qualifying", () => {
+    const full = tieredSpeedRules(readFreeConfig(BASE_ENV));
+    assert.equal(tierMeasureAboveFloor("paid", full, measure({ tokensPerSecond: 200 })), true);
+    assert.equal(tierMeasureAboveFloor("paid", full, measure({ tokensPerSecond: 199.9 })), false);
+    assert.equal(tierMeasureAboveFloor("paid", full, measure({ tokensPerSecond: 0 })), false);
+    assert.equal(tierMeasureAboveFloor("paid", full, measure({ tokensPerSecond: Number.NaN })), false);
+    assert.equal(tierMeasureAboveFloor("paid", full, measure({ failing: true })), false);
+    assert.equal(tierMeasureAboveFloor("paid", full, undefined), false);
+    const capped = { ...full, maxTtftMs: { internal: 0, paid: 5000, free: 0 } };
+    assert.equal(tierMeasureAboveFloor("paid", capped, measure({ tokensPerSecond: 300, ttftMs: 5001 })), false);
+    assert.equal(tierMeasureAboveFloor("paid", capped, measure({ tokensPerSecond: 300, ttftMs: 5000 })), true);
+  });
+
+  it("reads the TTFT thresholds from env: TIER_MAX_TTFT_MS_PAID and TIER_TTFT_BASELINE_RATIO_PERCENT", () => {
+    const rulesFromEnv = tieredSpeedRules(readFreeConfig({ ...BASE_ENV, TIER_MAX_TTFT_MS_PAID: "5000", TIER_TTFT_BASELINE_RATIO_PERCENT: "200" }));
+    assert.deepEqual(rulesFromEnv.maxTtftMs, { internal: 0, paid: 5000, free: 0 });
+    assert.equal(rulesFromEnv.ttftBaselineRatioPercent, 200);
+    assert.equal(tierTtftQualifies("paid", rulesFromEnv, measure({ ttftMs: 5001 })), false);
+    assert.equal(tierTtftQualifies("paid", rulesFromEnv, measure({ ttftMs: 4001, baselineTtftMs: 2000, baselineTtftSamples: 20 })), false);
+  });
+});
+
 // ─── Recent measures (provider-store.ts) ─────────────────────────────────────
 
 type Sql = Parameters<typeof recentMeasures>[0];
@@ -444,7 +497,19 @@ describe("Tiered speed routing: recent measures", () => {
     assert.equal(fresh.source, "probes");
     assert.equal(fresh.sampleCount, 3);
     assert.equal(fresh.tokensPerSecond, 140);
-    assert.equal(fresh.ttftMs, 300);
+    // ENG-966: 9 traffic rows are too few for traffic speed, but their TTFT (200) beats the probe TTFT (300).
+    assert.equal(fresh.ttftMs, 200);
+    assert.equal(fresh.ttftSource, "traffic");
+    assert.equal(fresh.trafficTtftSamples, 9);
+    // With only 2 traffic rows, TTFT stays from the probes.
+    db.prepare("DELETE FROM requests").run();
+    insertRequest(db, Array.from({ length: 2 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "deepinfra", completion: 30, ttft: 200, latency: 1000 })));
+    const thin = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "deepinfra", "luminal"))!;
+    assert.equal(thin.source, "probes");
+    assert.equal(thin.sampleCount, 3);
+    assert.equal(thin.ttftMs, 300);
+    assert.equal(thin.ttftSource, "probes");
+    assert.equal(thin.trafficTtftSamples, 2);
     // Probes older than the window but inside 24h still measure (thin traffic fallback).
     db.prepare("DELETE FROM provider_probes").run();
     for (const tps of [150, 170, 190]) insertProbe.run(now - 3 * 60 * 60_000, "openrelay", MODEL, 1, 400, tps, 40);
@@ -456,6 +521,44 @@ describe("Tiered speed routing: recent measures", () => {
     for (const tps of [150, 170]) insertProbe.run(now - 60_000, "relace", MODEL, 1, 400, tps, 40);
     insertProbe.run(now - 60_000, "relace", MODEL, 0, null, null, null);
     assert.equal(recentMeasures(sqlOf(db), now, 45 * 60_000).has(measureKey(MODEL, "relace", "luminal")), false);
+  });
+
+  it("ENG-966: prefers traffic TTFT over probe TTFT when 3+ successful traffic rows exist, even while speed comes from probes", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    const insertProbe = db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)");
+    for (const tps of [348, 348, 348]) insertProbe.run(now - 5 * 60_000, "inferact", MODEL, 1, 729, tps, 50);
+    insertRequest(db, [4800, 5000, 5200, 19000].map((ttft, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", completion: 30, ttft, latency: 20_000 })));
+    const measure = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "inferact", "luminal"))!;
+    assert.equal(measure.source, "probes");
+    assert.equal(measure.tokensPerSecond, 348);
+    assert.equal(measure.ttftMs, 5100);
+    assert.equal(measure.ttftSource, "traffic");
+    assert.equal(measure.trafficTtftSamples, 4);
+    assert.equal(measure.sampleCount, 3);
+  });
+
+  it("ENG-966: computes the 24h baseline TTFT median only with 20+ successful traffic samples", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    const insertProbe = db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)");
+    for (const tps of [300, 310, 320]) insertProbe.run(now - 5 * 60_000, "inferact", MODEL, 1, 500, tps, 50);
+    insertRequest(db, Array.from({ length: 25 }, (_, i) => ({ at: now - 3 * 3_600_000 + i * 1000, provider: "inferact", completion: 30, ttft: 2000, latency: 3000 })));
+    const withBaseline = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "inferact", "luminal"))!;
+    assert.equal(withBaseline.baselineTtftMs, 2000);
+    assert.equal(withBaseline.baselineTtftSamples, 25);
+    // Fewer than 20 baseline samples: no baseline median.
+    db.prepare("DELETE FROM requests").run();
+    insertRequest(db, Array.from({ length: 19 }, (_, i) => ({ at: now - 3 * 3_600_000 + i * 1000, provider: "inferact", completion: 30, ttft: 2000, latency: 3000 })));
+    const withoutBaseline = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "inferact", "luminal"))!;
+    assert.equal(withoutBaseline.baselineTtftMs, null);
+    assert.equal(withoutBaseline.baselineTtftSamples, 19);
   });
 
   it("ENG-939: no 24h probe fallback when the recent window has failed attempts", async () => {
@@ -769,6 +872,64 @@ describe("Tiered speed routing: Directory evaluation (integration)", () => {
     assert.equal((await newChat(service, 100, "alice")).status, 200);
     assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
     assert.equal(lastUpstream(service), "inferact");
+  });
+
+  it("ENG-966: an absolute TTFT cap demotes a provider whose traffic TTFT exceeds it even while speed comes from probes", async () => {
+    const { service, admin } = await worldNoMargin({ TIER_MAX_TTFT_MS_PAID: "5000" });
+    await subscribe(service, "plus", 100);
+    setProbes(service, probeSet({ inferact: 395, relace: 260 }, service.clock.now));
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
+    assert.equal(lastUpstream(service), "inferact");
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 0 });
+
+    // 4 recent Inferact traffic rows with TTFT 9000 ms: too few for traffic speed, but enough for traffic TTFT.
+    const db = dbOf(service);
+    const now = service.clock.now;
+    insertRequest(db, Array.from({ length: 4 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", completion: 30, ttft: 9000, latency: 9100 })));
+
+    advance(service);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
+    assert.equal(lastUpstream(service), "inferact");
+
+    advance(service);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal(orderRow(service, "paid").first_choice, "relace");
+
+    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as {
+      routing: { tiered: { models: Array<{ id: string; tiers: Array<{ tier: string; candidates: Array<Record<string, any>> }> }> } };
+    };
+    const paidTier = view.routing.tiered.models.find((entry) => entry.id === MODEL)!.tiers.find((tier) => tier.tier === "paid")!;
+    const inferact = paidTier.candidates.find((candidate) => candidate.provider === "inferact")!;
+    assert.deepEqual({ ttftMs: inferact.ttftMs, ttftSource: inferact.ttftSource, ttftOk: inferact.ttftOk, band: inferact.band }, { ttftMs: 9000, ttftSource: "traffic", ttftOk: false, band: "below" });
+  });
+
+  it("ENG-966: a relative baseline TTFT ratio demotes a provider whose traffic TTFT exceeds 2x its 24h baseline", async () => {
+    const { service } = await worldNoMargin({ TIER_MAX_TTFT_MS_PAID: "0", TIER_TTFT_BASELINE_RATIO_PERCENT: "200" });
+    await subscribe(service, "plus", 100);
+    setProbes(service, probeSet({ inferact: 395, relace: 260 }, service.clock.now));
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
+    assert.equal(lastUpstream(service), "inferact");
+
+    const db = dbOf(service);
+    const now = service.clock.now;
+    // 25 baseline rows 3h ago (outside the 45 min recent window, inside 24h): baseline TTFT 2000 ms.
+    insertRequest(db, Array.from({ length: 25 }, (_, i) => ({ at: now - 3 * 3_600_000 + i * 1000, provider: "inferact", completion: 30, ttft: 2000, latency: 3000 })));
+    // 4 recent rows with TTFT 5200 ms: 2.6x the baseline, over the 200% ratio.
+    insertRequest(db, Array.from({ length: 4 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "inferact", completion: 30, ttft: 5200, latency: 5300 })));
+
+    advance(service);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 0, streak: 1 });
+    assert.equal(lastUpstream(service), "inferact");
+
+    advance(service);
+    assert.equal((await newChat(service, 100, "alice")).status, 200);
+    assert.deepEqual({ below: tierRow(service, "paid", "inferact").below, streak: tierRow(service, "paid", "inferact").streak }, { below: 1, streak: 0 });
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal(orderRow(service, "paid").first_choice, "relace");
   });
 
   it("Ultra Fast monitoring: rolling median against the 800 floor with 2-evaluation hysteresis, so one slow evaluation does not flag it", async () => {

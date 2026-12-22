@@ -33,7 +33,7 @@ import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamMo
 import type { ConversationServe } from "./conversation-affinity.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
-import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierOrder, tierStateKey, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
+import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierMeasureAboveFloor, tierOrder, tierStateKey, tierTtftQualifies, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
@@ -703,6 +703,8 @@ export interface TieredSpeedRoutingAdmin {
     switchEvaluations: number;
     switchSpeedMarginPercent: number;
     measureWindowMs: number;
+    maxTtftMs: Record<SpeedTier, number>;
+    ttftBaselineRatioPercent: number;
     ultraTargetTps: number;
     ultraFloorTps: number;
   };
@@ -728,6 +730,9 @@ export interface TieredSpeedRoutingAdmin {
         usable: boolean;
         tokensPerSecond: number | null;
         ttftMs: number | null;
+        ttftSource: string | null;
+        baselineTtftMs: number | null;
+        ttftOk: boolean;
         sampleCount: number | null;
         source: string | null;
         measuredAt: string | null;
@@ -5177,7 +5182,7 @@ export class DirectoryObject extends DurableObject {
             const previous = previousRow ? { below: previousRow.below === 1, streak: previousRow.streak } : undefined;
             const measure = measures.get(measureKey(model.id, provider, model.provider));
             const tps = measure ? measure.tokensPerSecond : null;
-            const above = measure?.failing !== true && tps !== null && tps >= rules.minTokensPerSecond[tier];
+            const above = tierMeasureAboveFloor(tier, rules, measure);
             const next = nextTierProviderState(previous, above, rules.switchEvaluations);
             this.ctx.storage.sql.exec(
               `INSERT INTO tier_speed_routing (model, tier, provider, below, streak, tokens_per_second, source, samples, measured_at, evaluated_at)
@@ -5516,17 +5521,22 @@ export class DirectoryObject extends DurableObject {
           const day = dayMeasures.get(measureKey(model.id, candidate.provider, model.provider));
           const tps = candidate.tokensPerSecond;
           const priorityIndex = rules.priority[tier].indexOf(candidate.provider);
+          const ttftOk = tierTtftQualifies(tier, rules, measure);
+          const aboveFloor = tierMeasureAboveFloor(tier, rules, measure);
           return {
             provider: candidate.provider,
             order: candidate.order,
             usable: performanceUsable(config, model, candidate.provider, spend),
             tokensPerSecond: tps,
             ttftMs: measure?.ttftMs ?? null,
+            ttftSource: measure?.ttftSource ?? null,
+            baselineTtftMs: measure?.baselineTtftMs ?? null,
+            ttftOk,
             sampleCount: measure?.sampleCount ?? null,
             source: measure?.source ?? null,
             measuredAt: iso(measure?.measuredAt),
             successRate24h: day?.successRate24h ?? null,
-            band: tps === null ? "unmeasured" : tps >= target ? "target" : tps >= min ? "min" : "below",
+            band: tps === null ? "unmeasured" : !aboveFloor ? "below" : tps >= target ? "target" : "min",
             below: candidate.below,
             streak: states[tierStateKey(model.id, tier, candidate.provider)]?.streak ?? 0,
             priority: priorityIndex >= 0 ? priorityIndex : null,
@@ -5637,6 +5647,8 @@ export class DirectoryObject extends DurableObject {
         switchEvaluations: rules.switchEvaluations,
         switchSpeedMarginPercent: rules.switchSpeedMarginPercent,
         measureWindowMs: rules.measureWindowMs,
+        maxTtftMs: rules.maxTtftMs,
+        ttftBaselineRatioPercent: rules.ttftBaselineRatioPercent,
         ultraTargetTps: rules.ultraTargetTps,
         ultraFloorTps: rules.ultraFloorTps,
       },
