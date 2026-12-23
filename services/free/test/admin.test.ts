@@ -174,6 +174,25 @@ describe("admin auth", () => {
     assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next.refresh_token } })).status, 200);
   });
 
+  it("a familyOf result without usedAt (old AuthObject during a deploy) still mints an admin session (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    // During the 5% canary a new Worker can reach an AuthObject still running the old code, whose
+    // familyOf() has no usedAt field at all. That is an unused token, not a replay.
+    const authObject = service.namespaces.AUTH!.getByName("auth") as { familyOf: (token: string) => Promise<Record<string, unknown> | undefined> };
+    const original = authObject.familyOf.bind(authObject);
+    authObject.familyOf = async (token: string) => {
+      const found = await original(token);
+      if (!found) return undefined;
+      const { usedAt: _omit, ...skewed } = found;
+      return skewed;
+    };
+    const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } });
+    assert.equal(exchange.status, 200, await exchange.clone().text());
+    // Nothing was revoked: the token still refreshes.
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: admin.refresh_token } })).status, 200);
+  });
+
   it("refuses a dl_sk_ key as a bearer on /admin", async () => {
     const service = await createService();
     await service.signIn({ id: ADMIN_ID, login: "owner" });

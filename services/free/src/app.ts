@@ -12514,7 +12514,7 @@ async function adminSessionExchange(c: Ctx): Promise<Response> {
   // /v1/token/refresh, so spending (or deleting) this token here would end that session.
   const session = await auth(c).familyOf(token);
   if (!session) return invalid();
-  if (session.usedAt !== null) {
+  if (typeof session.usedAt === "number") {
     // ENG-1064: a rotated token presented here is a replay. Inside the same 5-minute grace rotate()
     // gives a refresh (REFRESH_REUSE_GRACE_MS), refuse it without revoking: a concurrent holder of
     // the same sign-in may have rotated it moments ago. After the grace, end the family and its
