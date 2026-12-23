@@ -562,3 +562,50 @@ class JoinedCoverageTests(unittest.TestCase):
         out = data.joined_coverage(joined)
         self.assertEqual(out["withVisitor"], 0)
         self.assertEqual(out["visitorShare"], 0.0)
+
+
+class WeeklyCohortsTests(unittest.TestCase):
+    """data.weekly_cohorts groups daily cohorts by UTC Monday and weights by size."""
+
+    def call_with(self, cohorts):
+        import types
+
+        fake = types.ModuleType("adm")
+        fake.tok = lambda: "token"
+        fake.call = lambda method, path, body, token: {"cohorts": cohorts}
+        with mock.patch.dict(sys.modules, {"adm": fake}):
+            return data.weekly_cohorts()
+
+    def test_d1_and_d3_are_size_weighted_and_d0_d7_unchanged(self):
+        out = self.call_with(
+            [
+                {"day": "2026-12-07", "size": 10, "d": {"0": 0.5, "1": 0.4, "3": 0.2, "7": 0.1}},
+                {"day": "2026-12-08", "size": 30, "d": {"0": 0.1, "1": 0.2, "3": None, "7": 0.3}},
+            ]
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["weeks"]), 1)
+        week = out["weeks"][0]
+        self.assertEqual(week["weekStart"], "2026-12-07")
+        self.assertEqual(week["accounts"], 40)
+        self.assertAlmostEqual(week["d0"], 0.2)
+        self.assertAlmostEqual(week["d1"], 0.25)
+        self.assertAlmostEqual(week["d3"], 0.2)
+        self.assertAlmostEqual(week["d7"], 0.25)
+
+    def test_missing_or_null_offsets_are_excluded_and_none_when_no_day_has_them(self):
+        out = self.call_with(
+            [
+                {"day": "2026-12-14", "size": 5, "d": {"0": 0.6, "7": 0.2}},
+                {"day": "2026-12-15", "size": 0, "d": {"0": 0.9, "1": 0.9, "3": 0.9, "7": 0.9}},
+                {"day": "2026-12-16", "size": 5, "d": {"0": 0.4, "1": None, "3": None, "7": 0.4}},
+            ]
+        )
+        self.assertTrue(out["ok"])
+        week = out["weeks"][0]
+        self.assertEqual(week["weekStart"], "2026-12-14")
+        self.assertEqual(week["accounts"], 10)
+        self.assertAlmostEqual(week["d0"], 0.5)
+        self.assertIsNone(week["d1"])
+        self.assertIsNone(week["d3"])
+        self.assertAlmostEqual(week["d7"], 0.3)
