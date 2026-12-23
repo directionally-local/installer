@@ -586,16 +586,17 @@ export class AuthObject extends DurableObject {
   /**
    * Rotates a refresh token: the old one stops working and a new one is returned. Presenting
    * an already-rotated token after the grace window revokes the whole family, since one copy
-   * of it is in the wrong hands.
+   * of it is in the wrong hands; it returns `{ reused: true }` so the caller can end the
+   * family's live sessions too (ENG-1064).
    */
-  async rotate(refreshToken: string, now: number): Promise<(Identity & { refreshToken: string; family: string }) | undefined> {
+  async rotate(refreshToken: string, now: number): Promise<(Identity & { refreshToken: string; family: string }) | { reused: true; family: string; githubId: number } | undefined> {
     const tokenHash = await sha256Hex(refreshToken);
     const row = this.ctx.storage.sql.exec<RefreshRow>("SELECT * FROM refresh_tokens WHERE token_hash = ?", tokenHash).toArray()[0];
     if (!row) return undefined;
     if (row.used_at !== null) {
       if (now - row.used_at > REFRESH_REUSE_GRACE_MS) {
         this.ctx.storage.sql.exec("DELETE FROM refresh_tokens WHERE family = ?", row.family);
-        return undefined;
+        return { reused: true, family: row.family, githubId: row.github_id };
       }
       // Another session of this sign-in rotated it moments ago: give this one its own new token.
       if (row.expires_at <= now) return undefined;
@@ -612,14 +613,16 @@ export class AuthObject extends DurableObject {
   }
 
   /**
-   * The sign-in session (family) and person behind a refresh token, used or not. `expiresAt` is for
-   * readers that must not hand out a session for an expired token (POST /admin/session; /v1/token/refresh
-   * doesn't need it: rotate refuses an expired one itself). Revoked or deleted tokens have no row.
+   * The sign-in session (family) and person behind a refresh token, used or not; `usedAt` is when
+   * it was rotated (null while it is the family's current token). `expiresAt` and `usedAt` are for
+   * readers that must not hand out a session for an expired or already-rotated token
+   * (POST /admin/session; /v1/token/refresh doesn't need them: rotate refuses those itself).
+   * Revoked or deleted tokens have no row.
    */
-  async familyOf(refreshToken: string, now?: number): Promise<{ family: string; githubId: number; login: string; expiresAt: number } | undefined> {
+  async familyOf(refreshToken: string, now?: number): Promise<{ family: string; githubId: number; login: string; expiresAt: number; usedAt: number | null } | undefined> {
     const row = this.ctx.storage.sql.exec<RefreshRow>("SELECT * FROM refresh_tokens WHERE token_hash = ?", await sha256Hex(refreshToken)).toArray()[0];
     if (!row || (now !== undefined && row.expires_at <= now)) return undefined;
-    return { family: row.family, githubId: row.github_id, login: row.login, expiresAt: row.expires_at };
+    return { family: row.family, githubId: row.github_id, login: row.login, expiresAt: row.expires_at, usedAt: row.used_at };
   }
 
   /** Deletes every refresh token of these families, so none of them can be refreshed again. */

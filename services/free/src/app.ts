@@ -16,7 +16,7 @@ import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-
 import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_MANAGEMENT_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
-import type { AuthObject, Identity } from "./auth-object.js";
+import { REFRESH_REUSE_GRACE_MS, type AuthObject, type Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, MANAGEMENT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
@@ -326,6 +326,9 @@ const LIMITS = {
   // a sign-in takes two or three, so twice the device codes a network may ask for.
   devicePageIp: { capacity: 120, perHour: 120 },
   adminSignInIp: { capacity: 10, perHour: 10 },
+  // ENG-1064: POST /admin/session has its own per-network bucket (10/h): a refresh token exchange is
+  // cheap and scripts cache the admin token for its hour, so a network needs only a handful.
+  adminSessionIp: { capacity: 10, perHour: 10 },
   // Device-code polling, every 5 s per sign-in in progress: raised with deviceCodeIp.
   pollIp: perMinute(720),
   refreshIp: { capacity: 600, perHour: 600 },
@@ -3213,6 +3216,12 @@ async function refresh(c: Ctx): Promise<Response> {
   if (family && (await directory(c).getPerson(family.githubId))?.status === "blocked") return blockedError();
   const rotated = await auth(c).rotate(token, c.now());
   if (!rotated) return invalid();
+  if ("reused" in rotated) {
+    // ENG-1064: a rotated token presented again is a replay; rotate() deleted the family, and the
+    // family's live access tokens and harness keys end with it.
+    await account(c, rotated.githubId).revokeSessions({ sids: [rotated.family], until: c.now() + REVOKED_SESSION_TTL_MS, now: c.now() });
+    return invalid();
+  }
   return tokenResponse(c, rotated, rotated.refreshToken, rotated.family);
 }
 
@@ -12482,17 +12491,20 @@ async function adminWebTools(c: Ctx): Promise<Response> {
 
 /**
  * POST /admin/session {refresh_token}: a short-lived admin token for scripts and timers that must
- * call /admin or /v1/admin with no browser. adm.py and the usage timer call it right after a CLI
- * sign-in. The refresh token is only looked up (never rotated or deleted), so the CLI session it
- * belongs to keeps refreshing at /v1/token/refresh; it shares that route's per-network limiter.
- * Unknown or expired tokens are 401; a blocked account, or one not in ADMIN_GITHUB_IDS, is
- * refused, and nothing is spent either way. The answer is a JWT with typ "admin" (1 hour, signed
- * as the dashboard cookie is; its `sid` is the refresh token's session, so revoking that sign-in
- * revokes this token), which `adminSession` takes as a bearer: `{access_token, token_type:
- * "Bearer", expires_in}`.
+ * call /admin or /v1/admin with no browser. adm.py and the usage timer rotate the shared CLI
+ * sign-in at /v1/token/refresh and call this right after. Only the sign-in's current (unused)
+ * refresh token is accepted, and it is only looked up (never rotated), so the CLI session it
+ * belongs to keeps refreshing at /v1/token/refresh; the route has its own per-network limiter
+ * (10/h, ENG-1064). Presenting a rotated token is a replay: 401, and after the same 5-minute
+ * grace rotate() gives a refresh, its whole family is revoked, live sessions included. Inside
+ * the grace it is refused without revoking. Unknown or expired tokens are 401; a blocked
+ * account, or one not in ADMIN_GITHUB_IDS, is refused, and nothing is spent either way. The
+ * answer is a JWT with typ "admin" (1 hour, signed as the dashboard cookie is; its `sid` is the
+ * refresh token's session, so revoking that sign-in revokes this token), which `adminSession`
+ * takes as a bearer: `{access_token, token_type: "Bearer", expires_in}`.
  */
 async function adminSessionExchange(c: Ctx): Promise<Response> {
-  const retry = await limited(c, `refresh:ip:${c.ipNet}`, LIMITS.refreshIp);
+  const retry = await limited(c, `admin-session:ip:${c.ipNet}`, LIMITS.adminSessionIp);
   if (retry !== undefined) return rateLimited(retry);
   const body = await readJson(c);
   const token = body?.refresh_token;
@@ -12500,8 +12512,19 @@ async function adminSessionExchange(c: Ctx): Promise<Response> {
   if (typeof token !== "string" || !token) return invalid();
   // A read, never a rotation: adm.py and the usage timer share one CLI sign-in with
   // /v1/token/refresh, so spending (or deleting) this token here would end that session.
-  const session = await auth(c).familyOf(token, c.now());
+  const session = await auth(c).familyOf(token);
   if (!session) return invalid();
+  if (session.usedAt !== null) {
+    // ENG-1064: a rotated token presented here is a replay. Inside the same 5-minute grace rotate()
+    // gives a refresh (REFRESH_REUSE_GRACE_MS), refuse it without revoking: a concurrent holder of
+    // the same sign-in may have rotated it moments ago. After the grace, end the family and its
+    // live sessions: one copy of the token is in the wrong hands.
+    if (c.now() - session.usedAt <= REFRESH_REUSE_GRACE_MS) return invalid();
+    await auth(c).revokeFamilies([session.family]);
+    await account(c, session.githubId).revokeSessions({ sids: [session.family], until: c.now() + REVOKED_SESSION_TTL_MS, now: c.now() });
+    return invalid();
+  }
+  if (session.expiresAt <= c.now()) return invalid();
   if ((await directory(c).getPerson(session.githubId))?.status === "blocked") return blockedError();
   if (!Number.isSafeInteger(session.githubId) || !c.config.adminGithubIds.has(session.githubId)) return apiError(403, "forbidden", "Admins only.");
   // The refresh token's family is the admin token's session id: revoking that CLI sign-in (sign-out,

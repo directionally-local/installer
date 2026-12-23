@@ -41,6 +41,7 @@ describe("tokens", () => {
     assert.equal(replay.status, 401);
     assert.equal(await errorCode(replay), "invalid_grant");
     assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: second.refresh_token } })).status, 401, "theft detected: the family is gone");
+    assert.equal((await service.request("GET", "/v1/me", { token: second.access_token })).status, 401, "the family's live access tokens end too (ENG-1064)");
   });
 
   it("expires refresh tokens after 30 days and access tokens after an hour", async () => {
