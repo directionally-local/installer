@@ -307,3 +307,6 @@ Autopilot's own, with Autopilot's whole allowance. Threads are Autopilot session
   lists what works over ACP.
 - With no provider set up, the editor offers **Sign in to dl**: `dl acp --login` in a terminal
   (the free tier's GitHub sign-in), or in the browser.
+- `dl acp` starts Autopilot without stopping to sign in when there is no usable saved dl key, so
+  the editor always gets Autopilot's sign-in methods (`initialize` authMethods) and drives
+  sign-in itself.

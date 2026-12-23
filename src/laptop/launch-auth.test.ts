@@ -105,11 +105,16 @@ for (const path of ["autopilot", "acp", "router", "t3-setup"] as const) {
     } else {
       throw new Error("unknown launch path");
     }
+    // A non-terminal (editor) dl acp never stops to sign in: without a usable saved key it starts
+    // Autopilot unsigned once (initialize offers authMethods), and a revoked key is not handed over.
+    const acpUnsigned = path === "acp" && "terminal" in row && !row.terminal;
+    const expectedStarts = acpUnsigned ? 1 : row.starts;
     assert.equal(logins, row.logins);
-    assert.equal(starts, row.starts);
-    assert.equal(code, row.starts ? (path === "t3-setup" ? 0 : 7) : 1);
+    assert.equal(starts, expectedStarts);
+    assert.equal(code, expectedStarts ? (path === "t3-setup" ? 0 : 7) : 1);
     assert.equal(checks, row.saved ? 1 : 0);
-    if ("terminal" in row && !row.terminal) assert.match(err, /dl login/);
+    if (acpUnsigned) assert.doesNotMatch(err, /dl login/);
+    else if ("terminal" in row && !row.terminal) assert.match(err, /dl login/);
     if (row.saved && row.status !== 200 && row.status !== 401) assert.match(err, /unchanged.*retry/);
   });
 }
@@ -232,21 +237,20 @@ for (const args of [["-p", "--help"], ["--", "--help"], ["--task", "--version"]]
   });
 }
 
-it("ACP --login explicitly opts into Autopilot's login on protocol stdio, unlike default noTTY", async () => {
-  let starts = 0;
+it("ACP --login passes the login flag to Autopilot on protocol stdio, and starts unsigned without it", async () => {
+  const seen: string[][] = [];
   let err = "";
   const deps = {
     env: { HOME: testHome }, autopilot: async () => ({ command: "/stub", args: ["prefix"] }), supportsAcp: async () => true,
     readKey: async () => undefined, provider: async () => undefined, terminal: false,
     signIn: async () => assert.fail("ACP --login belongs to Autopilot"), fetch: async () => assert.fail("no dl network"),
-    run: async (_command: string, args: string[]) => { starts++; assert.deepEqual(args, ["prefix", "acp", "--login"]); return 7; },
+    run: async (_command: string, args: string[]) => { seen.push(args); return args.includes("--login") ? 7 : 0; },
   };
   const io = { out: () => assert.fail("protocol stdout"), err: (text: string) => { err += text; } };
-  assert.equal(await acpCommand([], io, deps), 1);
-  assert.equal(starts, 0);
-  assert.match(err, /dl login/);
+  // ACP owns stdout and --login goes to Autopilot; no --login still passes only to Autopilot.
   assert.equal(await acpCommand(["--login"], io, deps), 7);
-  assert.equal(starts, 1);
+  assert.deepEqual(seen, [["prefix", "acp", "--login"]]);
+  assert.equal(err, "");
 });
 
 it("nonTTY refuses before try-key acquisition or credential-making migration, including injected grants", async () => {
