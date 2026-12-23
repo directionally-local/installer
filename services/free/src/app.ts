@@ -39,7 +39,7 @@ import { policyOf, waitText, type Policy } from "./queue.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
-import { postSlackText, queueSlackFeedback } from "./slack-feedback.js";
+import { PAID_REVIEW_WINDOW_DAYS, paidReviewSlackText, postSlackText, queueSlackFeedback } from "./slack-feedback.js";
 import { KEY_SAFETY_SUBJECT } from "./key-safety.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
@@ -208,8 +208,10 @@ import { GUARD_GPT6_MESSAGE, outcomesOf, runGuard } from "./presend-guard.js";
 import { TRUST_REASON, UNTRUSTED_GPT6_MESSAGE, type Trust } from "./gpt6-trust.js";
 import {
   allowlisted,
+  cleanReason,
   MODERATION_INPUT_CHARS,
   MODERATION_MAX_TOKENS,
+  MODERATION_REASON_CHARS,
   MODERATION_REASONING_ROOM,
   MODERATION_RETRY_ROOM,
   MODERATION_TIMEOUT_SECONDS,
@@ -8625,6 +8627,35 @@ function providerFailure(failure: ModerationFailure | null): boolean {
 }
 
 /**
+ * ENG-1022: one Slack post to #dl-feedback (SLACK_FEEDBACK_WEBHOOK_URL) for a paid_review
+ * decision: a paying account flagged by moderation but NOT blocked, with the score, category,
+ * reviewer's cleaned reason, repeat count and a real @Nicole mention so she contacts the
+ * customer about dl.new's terms. Fail-soft: logs and returns when the webhook secret is
+ * missing or the post fails. Never goes through the user-feedback daily cap.
+ */
+async function paidReviewSlackAlert(c: Ctx, input: { githubId: number; login: string; confidence: number; category: string; reason: string; now: number }): Promise<void> {
+  try {
+    const webhookUrl = c.env.SLACK_FEEDBACK_WEBHOOK_URL;
+    if (!webhookUrl) {
+      console.log("paid_review slack alert skipped: SLACK_FEEDBACK_WEBHOOK_URL is not set");
+      return;
+    }
+    const flagged = await directory(c).paidReviewCount({ githubId: input.githubId, since: input.now - PAID_REVIEW_WINDOW_DAYS * DAY_MS });
+    const text = paidReviewSlackText({
+      login: input.login,
+      accountId: accountIdOf(input.githubId),
+      confidence: input.confidence,
+      category: input.category,
+      reason: cleanReason(input.reason, MODERATION_REASON_CHARS),
+      flagged,
+    });
+    await postSlackText(webhookUrl, text, c.fetch, 5000, "paid review alert");
+  } catch (error) {
+    console.error("paid review slack alert failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/**
  * Runs a claimed moderation review (moderation.ts): the case from the Directory, one DeepSeek
  * call with the flagged text (in flight only), then the action (a confident block in "enforce"
  * mode blocks the person and revokes their tokens, the admin block's own code path), the decision
@@ -8716,6 +8747,10 @@ async function moderate(c: Ctx, gate: Runtime, input: { githubId: number; decisi
       blockUrl: blockUrl(c),
     });
     await alert(c, alerts);
+    // ENG-1022: a paying account flagged for a block is NOT blocked: also tell #dl-feedback and Nicole.
+    if (action === "paid_review") {
+      await paidReviewSlackAlert(c, { githubId: input.githubId, login: facts.login, confidence: answer.confidence, category: input.label.category, reason: answer.reason, now: c.now() });
+    }
     console.log(`moderation review: ${answer.verdict} ${answer.confidence} ${action}${failure ? ` (failed: ${failure})` : ""}`);
   } catch (error) {
     console.error("moderation review failed", error instanceof Error ? error.name : "error");

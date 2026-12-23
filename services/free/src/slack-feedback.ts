@@ -182,6 +182,39 @@ export async function postSlackMessage(webhookUrl: string, item: SlackItem, fetc
   return postSlackText(webhookUrl, slackMessage(item), fetcher, timeoutMs);
 }
 
+/**
+ * ENG-1022: @Nicole's Slack user id in this workspace. A real Slack mention token, never escaped.
+ */
+export const NICOLE_SLACK_MENTION = "<@U0CLY28MG0P>";
+/** How far back paid_review decisions are counted for the repeat-flag line. */
+export const PAID_REVIEW_WINDOW_DAYS = 30;
+
+export interface PaidReviewSlackInput {
+  login: string;
+  /** The public acct_<base36> id. */
+  accountId: string;
+  confidence: number;
+  category: string;
+  /** The reviewer's reason, already cleaned by cleanReason (moderation.ts). */
+  reason: string;
+  /** paid_review decisions for this account in the window, including this one. */
+  flagged: number;
+  windowDays?: number;
+}
+
+/** One Slack alert for a paid_review moderation decision (ENG-1022): a paying account, NOT blocked. */
+export function paidReviewSlackText(input: PaidReviewSlackInput): string {
+  const windowDays = input.windowDays ?? PAID_REVIEW_WINDOW_DAYS;
+  const times = input.flagged === 1 ? "1 time" : `${input.flagged} times`;
+  return [
+    `*Paid account NOT blocked or deleted*: @${escapeSlackText(input.login)} (account id ${escapeSlackText(input.accountId)}) was flagged by moderation, but paying accounts are never auto-blocked.`,
+    `Reviewer verdict: block (confidence ${input.confidence.toFixed(2)}, category ${escapeSlackText(input.category)})`,
+    `Reason: ${escapeSlackText(input.reason)}`,
+    `Flagged in paid_review: ${times} in the last ${windowDays} days`,
+    `${NICOLE_SLACK_MENTION} please contact the customer about dl.new's terms: https://dl.new/terms`,
+  ].join("\n");
+}
+
 export interface SlackContext {
   env: {
     SLACK_FEEDBACK_WEBHOOK_URL?: string;

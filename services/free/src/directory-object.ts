@@ -8298,6 +8298,13 @@ export class DirectoryObject extends DurableObject {
     return { decisions: allocatorDecisions(sql, input), daily: allocatorDaily(sql, input.now, input.days) };
   }
 
+  /** ENG-1022: paid_review decisions for this account in the window, including one just finished. */
+  async paidReviewCount(input: { githubId: number; since: number }): Promise<number> {
+    return this.ctx.storage.sql
+      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM moderation_decisions WHERE github_id = ? AND action = 'paid_review' AND created_at >= ?", input.githubId, input.since)
+      .one().n;
+  }
+
   /** Moderation decisions since `since`, newest first, optionally one verdict (GET /admin/moderation). */
   async moderationDecisions(input: { since: number; verdict?: ModerationVerdict; limit: number }): Promise<ModerationRow[]> {
     return this.ctx.storage.sql
