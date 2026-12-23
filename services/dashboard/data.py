@@ -592,7 +592,7 @@ def errors_today():
 
 
 def weekly_cohorts(days=56):
-    """New accounts per UTC week and the share active on day 0 and day 7.
+    """New accounts per UTC week and the share active on day 0, 1, 3 and 7.
 
     Built from /admin/metrics' daily cohorts: each day's cohort size and retention
     fractions, grouped by the Monday (UTC) of the sign-up day.
@@ -613,10 +613,28 @@ def weekly_cohorts(days=56):
         except (KeyError, TypeError, ValueError):
             continue
         monday = day - _dt.timedelta(days=day.weekday())
-        week = weeks.setdefault(monday, {"accounts": 0, "d0_n": 0, "d0_sum": 0.0, "d7_n": 0, "d7_sum": 0.0})
+        week = weeks.setdefault(
+            monday,
+            {
+                "accounts": 0,
+                "d0_n": 0,
+                "d0_sum": 0.0,
+                "d1_n": 0,
+                "d1_sum": 0.0,
+                "d3_n": 0,
+                "d3_sum": 0.0,
+                "d7_n": 0,
+                "d7_sum": 0.0,
+            },
+        )
         size = int(row.get("size") or 0)
         week["accounts"] += size
-        for offset, n_key, sum_key in (("0", "d0_n", "d0_sum"), ("7", "d7_n", "d7_sum")):
+        for offset, n_key, sum_key in (
+            ("0", "d0_n", "d0_sum"),
+            ("1", "d1_n", "d1_sum"),
+            ("3", "d3_n", "d3_sum"),
+            ("7", "d7_n", "d7_sum"),
+        ):
             value = (row.get("d") or {}).get(offset)
             if value is not None and size:
                 week[n_key] += size
@@ -630,6 +648,8 @@ def weekly_cohorts(days=56):
                 "weekStart": monday.isoformat(),
                 "accounts": week["accounts"],
                 "d0": (week["d0_sum"] / week["d0_n"]) if week["d0_n"] else None,
+                "d1": (week["d1_sum"] / week["d1_n"]) if week["d1_n"] else None,
+                "d3": (week["d3_sum"] / week["d3_n"]) if week["d3_n"] else None,
                 "d7": (week["d7_sum"] / week["d7_n"]) if week["d7_n"] else None,
             }
         )

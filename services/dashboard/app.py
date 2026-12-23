@@ -453,6 +453,8 @@ def dashboard(window, custom):
                         "Week starting (UTC)": c["weekStart"],
                         "New accounts": c["accounts"],
                         "Active day 0": f"{c['d0'] * 100:.0f}%" if c.get("d0") is not None else "—",
+                        "Active day 1": f"{c['d1'] * 100:.0f}%" if c.get("d1") is not None else "—",
+                        "Active day 3": f"{c['d3'] * 100:.0f}%" if c.get("d3") is not None else "—",
                         "Active day 7": f"{c['d7'] * 100:.0f}%" if c.get("d7") is not None else "—",
                     }
                     for c in cohorts["weeks"]

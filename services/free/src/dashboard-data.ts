@@ -83,8 +83,8 @@ export const WEEKS_SHOWN = 8;
 export const COHORT_WEEKS = 12;
 /** Retention is shown for these weeks after the sign-up week (week 0). */
 export const RETENTION_OFFSETS = [1, 2, 4] as const;
-/** Daily retention: the last this many sign-up days (UTC days with at least one sign-up). */
-export const DAILY_COHORTS = 21;
+/** Daily retention: the last this many sign-up days (UTC days with at least one sign-up). 56 days = 8 weeks so the weekly cohorts table spans the 56 days it asks for. */
+export const DAILY_COHORTS = 56;
 /** Daily retention is shown for these days after the sign-up day (day 0). */
 export const RETENTION_DAYS = [0, 1, 2, 3, 4, 5, 6, 7, 14] as const;
 /** Days of activity in one week that make someone a regular. */
