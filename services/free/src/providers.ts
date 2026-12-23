@@ -1203,6 +1203,26 @@ export function isRegistryModelList(value: readonly unknown[]): value is string[
 export const OPENRELAY_FIELDS = ["messages", "tools", "tool_choice", "parallel_tool_calls", "response_format", "temperature", "top_p", "stop", "seed", "frequency_penalty", "presence_penalty", "reasoning_effort"] as const;
 
 /**
+ * The client chat-completion fields forwarded to every OpenAI-compatible upstream that used to
+ * spread the raw client body (ENG-440). Same standard set as Open Relay: no routing, privacy,
+ * logging, metadata, client `user`, `stream_options`, `thinking` or unknown fields.
+ */
+export const CHAT_FIELDS = [...OPENRELAY_FIELDS] as const;
+
+/**
+ * A chat completions body built only from CHAT_FIELDS, with OpenRouter's `reasoning: {effort}`
+ * mapped to `reasoning_effort` when not already set, then `extra` merged on top (model, output
+ * cap, `user`, `stream`, `stream_options`, provider routing, etc.).
+ */
+export function chatPayload(body: Record<string, unknown>, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const field of CHAT_FIELDS) if (body[field] !== undefined) payload[field] = body[field];
+  const effort = (body.reasoning as { effort?: unknown } | null | undefined)?.effort;
+  if (typeof effort === "string" && payload.reasoning_effort === undefined) payload.reasoning_effort = effort;
+  return { ...payload, ...extra };
+}
+
+/**
  * A chat completions body for Open Relay: the client's fields above, Open Relay's model id, the
  * reservation's output limit as `max_tokens`, usage on streams (the gateway adds it anyway), and
  * the person's hashed id as `user` (never the GitHub id). OpenRouter's `reasoning: {effort}`

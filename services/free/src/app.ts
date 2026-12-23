@@ -129,7 +129,7 @@ import { meterStream, outputChars, outputText } from "./sse.js";
 import { parseInferactUsage } from "./inferact-usage.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate, logStreamTimeout } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute, RegistrySettingsConfig } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, chatPayload, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { publicSpeedFromPolicy, speedTierFor, tieredSpeedRules, tierOrder, tierStateKey, type PublicSpeed, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { conversationKeyFor, type ConversationServe } from "./conversation-affinity.js";
@@ -276,7 +276,6 @@ export const AUTOLOOPS_URL = `${providerSpec("autoloops").baseUrl}/chat/completi
 /** OpenAI's Responses API: its chat completions API refuses function tools while GPT-6 reasons. */
 export const OPENAI_URL = "https://api.openai.com/v1/responses";
 /** OpenRouter-only request fields Luminal's OpenAI-compatible API doesn't take. */
-const OPENROUTER_ONLY_FIELDS = ["provider", "usage", "models", "route", "transforms", "plugins", "session_id", "reasoning", "max_tokens"] as const;
 /** Retry-After for a transient Luminal error that didn't say, in seconds. */
 const DEFAULT_RETRY_AFTER_S = 5;
 export const ACCESS_TTL_S = 3600;
@@ -8756,14 +8755,15 @@ async function openRouterChat(
 ): Promise<Response> {
   const { body, stream, started, settle, model } = input;
   // OpenRouter's id for the model is the public one (the Luminal id is Luminal's own).
-  const payload: Record<string, unknown> = { ...body, model: model.id, max_tokens: input.maxTokens, usage: { include: true } };
-  delete payload.max_completion_tokens;
-  delete payload.models;
-  delete payload.route;
-  payload.provider = providerPreferences(input.config, input.failingHosts);
-  payload.user = input.user;
+  const payload: Record<string, unknown> = chatPayload(body, {
+    model: model.id,
+    max_tokens: input.maxTokens,
+    usage: { include: true },
+    provider: providerPreferences(input.config, input.failingHosts),
+    user: input.user,
+    stream,
+  });
   if (input.sessionId && /^[\x21-\x7e]{1,256}$/.test(input.sessionId)) payload.session_id = input.sessionId;
-  else delete payload.session_id;
   if (stream) payload.stream_options = { include_usage: true };
 
   const send = (outgoing: Record<string, unknown>) =>
@@ -8987,13 +8987,13 @@ async function luminalChat(
   },
 ): Promise<Response> {
   const { body, stream } = input;
-  const payload: Record<string, unknown> = { ...body, model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user };
-  // OpenRouter's `reasoning: {effort}` is `reasoning_effort` in the OpenAI shape.
-  const effort = (body.reasoning as { effort?: unknown } | undefined)?.effort;
-  if (typeof effort === "string" && payload.reasoning_effort === undefined) payload.reasoning_effort = effort;
-  for (const field of OPENROUTER_ONLY_FIELDS) delete payload[field];
+  const payload: Record<string, unknown> = chatPayload(body, {
+    model: input.model.upstreamModel,
+    max_completion_tokens: input.maxTokens,
+    user: input.user,
+    stream,
+  });
   if (stream) payload.stream_options = { include_usage: true };
-  else delete payload.stream_options;
   return compatibleChat(c, { upstream: "luminal", url: LUMINAL_URL, key: c.config.luminalApiKey, payload }, input);
 }
 
@@ -9050,7 +9050,7 @@ async function deepinfraChat(
     retry?: Retry;
   },
 ): Promise<Response> {
-  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user };
+  const payload: Record<string, unknown> = chatPayload(input.body, { model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user, stream: input.stream });
   return compatibleChat(c, { upstream: "deepinfra", url: DEEPINFRA_URL, key: c.config.deepinfraApiKey, payload }, input);
 }
 
@@ -9078,7 +9078,7 @@ async function relaceChat(
     retry?: Retry;
   },
 ): Promise<Response> {
-  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user };
+  const payload: Record<string, unknown> = chatPayload(input.body, { model: input.model.upstreamModel, max_completion_tokens: input.maxTokens, user: input.user, stream: input.stream });
   return compatibleChat(c, { upstream: "relace", url: RELACE_URL, key: c.config.relaceApiKey, payload }, input);
 }
 
@@ -9100,10 +9100,8 @@ async function inferactChat(
     retry?: Retry;
   },
 ): Promise<Response> {
-  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
-  delete payload.max_completion_tokens;
+  const payload: Record<string, unknown> = chatPayload(input.body, { model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user, stream: input.stream });
   if (input.stream) payload.stream_options = { include_usage: true };
-  else delete payload.stream_options;
   return compatibleChat(c, { upstream: "inferact", url: INFERACT_URL, key: c.config.inferactApiKey, payload, usageParser: parseInferactUsage }, input);
 }
 
@@ -9132,16 +9130,12 @@ async function autoloopsChat(
     retry?: Retry;
   },
 ): Promise<Response> {
-  const payload: Record<string, unknown> = { ...input.body, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
+  const payload: Record<string, unknown> = chatPayload(input.body, { model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user, stream: input.stream });
   // Autoloops doesn't take OpenRouter's `reasoning` object, and only the `max_tokens` spelling.
-  delete payload.reasoning;
-  delete payload.max_completion_tokens;
   const reasoning = input.body.reasoning as { effort?: unknown; enabled?: unknown } | null | undefined;
   const askedForReasoning = input.body.reasoning_effort !== undefined || (typeof reasoning === "object" && reasoning !== null && (reasoning.effort !== undefined || reasoning.enabled === true));
-  if (askedForReasoning) delete payload.thinking;
-  else payload.thinking = { type: "disabled" };
+  if (!askedForReasoning) payload.thinking = { type: "disabled" };
   if (input.stream) payload.stream_options = { include_usage: true };
-  else delete payload.stream_options;
   return compatibleChat(c, { upstream: "autoloops", url: AUTOLOOPS_URL, key: c.config.autoloopsApiKey, payload }, input);
 }
 
@@ -9169,11 +9163,7 @@ async function fireworksChat(
     retry?: Retry;
   },
 ): Promise<Response> {
-  const { max_completion_tokens: _maxCompletion, reasoning, ...rest } = input.body;
-  const payload: Record<string, unknown> = { ...rest, model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user };
-  // OpenRouter's `reasoning: {effort}` is `reasoning_effort` in the OpenAI shape; the object itself isn't sent.
-  const effort = (reasoning as { effort?: unknown } | null | undefined)?.effort;
-  if (typeof effort === "string" && payload.reasoning_effort === undefined) payload.reasoning_effort = effort;
+  const payload: Record<string, unknown> = chatPayload(input.body, { model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user, stream: input.stream });
   return compatibleChat(c, { upstream: "fireworks", url: FIREWORKS_URL, key: c.config.fireworksApiKey, payload }, input);
 }
 
