@@ -99,19 +99,21 @@ describe("requests that end without usage", () => {
     await reader.cancel();
     const after = await week(service, token);
     const promptTokens = realisticPromptTokens(Math.ceil(bytesOf(agentBody()) / 2));
-    const billed: Usage = { promptTokens, cachedTokens: 0, completionTokens: 0, costUsd: undefined };
+    const cachedTokens = Math.floor(promptTokens * 0.96);
+    const billed: Usage = { promptTokens, cachedTokens, completionTokens: 0, costUsd: undefined };
     assert.equal(after.tokens - start.tokens, chargedTokens(billed, WEIGHT));
     assert.ok(after.tokens - start.tokens > 0);
+    assert.ok(after.tokens - start.tokens < promptTokens / 5, "warm cache: the cached/fresh split, not fully fresh");
     assert.ok(Math.abs(after.usd - start.usd - costAtPrices(billed, DEEPSEEK.prices)) < 1e-6);
     const row = lastRow(service);
     assert.equal(row.status, "no_usage");
     assert.equal(row.prompt_tokens, promptTokens);
-    assert.equal(row.cached_tokens, 0);
+    assert.equal(row.cached_tokens, cachedTokens);
     assert.equal(row.completion_tokens, 0);
     assert.equal(row.charged_tokens, chargedTokens(billed, WEIGHT));
     assert.ok(row.cost_usd > 0);
     // The upstream read the prompt: the credit records a realistic estimate of it, at Luminal's prices.
-    const expected = costAtPrices({ promptTokens, cachedTokens: Math.floor(promptTokens * 0.96), completionTokens: 0, costUsd: undefined }, DEEPSEEK.creditPrices!);
+    const expected = costAtPrices(billed, DEEPSEEK.creditPrices!);
     assert.ok(Math.abs(row.credit_usd - expected) < 1e-9, `credit ${row.credit_usd} vs ${expected}`);
   });
 

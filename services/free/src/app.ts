@@ -9012,13 +9012,13 @@ async function openRouterChat(
   if (clientStream && response.body && contentType.includes("text/event-stream")) {
     const metered = meterStream(
       response.body,
-      async ({ usage, errored, upstreamFailed, host, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, cancelled, host, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
         if (input.attempt) {
           input.attempt.firstContentMs = firstContentAt;
           input.attempt.lastContentMs = lastContentAt;
           input.attempt.endMs = endedAt ?? c.now();
         }
-        // ENG-1074: a client cancel after headers: the provider read the prompt, so bill it.
+        // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
@@ -9028,7 +9028,7 @@ async function openRouterChat(
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
-          ...(errored && !upstreamFailed ? { billPrompt: true } : {}),
+          ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
           ...(host ? { host } : {}),
           ...(upstreamFailed ? { failure: { kind: "stream", upstreamStatus: null } as HostFailure } : {}),
         });
@@ -9624,7 +9624,7 @@ async function compatibleChat(
     const head = guarded.stream;
     const metered = meterStream(
       target.toolNames ? restoreToolNamesInStream(head, target.toolNames) : head,
-      async ({ usage, errored, upstreamFailed, firstContentAt, lastContentAt, endedAt, chargeUsd, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, cancelled, firstContentAt, lastContentAt, endedAt, chargeUsd, outputTokens }) => {
         if (input.attempt) {
           input.attempt.firstContentMs = firstContentAt;
           input.attempt.lastContentMs = lastContentAt;
@@ -9664,7 +9664,7 @@ async function compatibleChat(
           });
           return;
         }
-        // ENG-1074: a client cancel after headers: the provider read the prompt, so bill it.
+        // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
@@ -9674,7 +9674,7 @@ async function compatibleChat(
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
-          ...(errored && !upstreamFailed ? { billPrompt: true } : {}),
+          ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
           ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
         });
       },
@@ -9917,13 +9917,13 @@ async function openaiChat(
   if (clientStream && response.body && contentType.includes("text/event-stream")) {
     const metered = meterStream(
       toChatStream(response.body),
-      async ({ usage, errored, upstreamFailed, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, cancelled, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
         if (input.attempt) {
           input.attempt.firstContentMs = firstContentAt;
           input.attempt.lastContentMs = lastContentAt;
           input.attempt.endMs = endedAt ?? c.now();
         }
-        // ENG-1074: a client cancel after headers: the provider read the prompt, so bill it.
+        // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
@@ -9933,7 +9933,7 @@ async function openaiChat(
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
-          ...(errored && !upstreamFailed ? { billPrompt: true } : {}),
+          ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
         });
       },
       c.now,
