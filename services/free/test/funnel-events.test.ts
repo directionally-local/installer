@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, approveTerminal, authorize, completion, createService, FakeState, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
-import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
+import { countCopyMethods, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelJoins, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA } from "../src/internal-accounts.js";
 import { adminCookie } from "./admin-web.js";
@@ -1041,5 +1041,189 @@ describe("funnel-events: the end-to-end all-visitor join (ENG-988)", () => {
     assert.equal(started.status, 200, await started.clone().text());
     const { userCode } = (await started.json()) as any;
     assert.equal(rowOf(service, "id = ?", `cli:${userCode}`)!.visitor, null);
+  });
+});
+
+describe("funnel-events: per-account event joins (ENG-997)", () => {
+  function joinState(): FakeState {
+    const state = funnelState();
+    state.storage.sql.exec("CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY AUTOINCREMENT, github_id INTEGER NOT NULL, is_admin INTEGER NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL)");
+    state.storage.sql.exec("CREATE TABLE IF NOT EXISTS person_daily (day INTEGER NOT NULL, github_id INTEGER NOT NULL, is_admin INTEGER NOT NULL, requests INTEGER NOT NULL, errors INTEGER NOT NULL, PRIMARY KEY (day, github_id, is_admin))");
+    state.storage.sql.exec("CREATE TABLE IF NOT EXISTS people (github_id INTEGER PRIMARY KEY, login TEXT NOT NULL)");
+    return state;
+  }
+
+  it("returns zeros and the three email keys on an empty window, and funnelReport carries joins", () => {
+    const state = joinState();
+    const joins = funnelJoins(state.storage.sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins, {
+      limitHit: { accounts: 0, hadRequestBefore: 0, checkoutAfter: 0, paidAfter: 0 },
+      freeRefused: { accounts: 0, signedUp: 0, checkoutAfter: 0, paidAfter: 0 },
+      emails: {
+        a1_sent: { sent: 0, requestWithin48h: 0, share: 0 },
+        d1_sent: { sent: 0, requestWithin48h: 0, share: 0 },
+        c1_sent: { sent: 0, requestWithin48h: 0, share: 0 },
+      },
+    });
+    const report = funnelReport(state.storage.sql, { since: 1000, until: 5000 });
+    assert.deepEqual(report.joins, joins);
+  });
+
+  it("joins limit_hit to a prior request, a later checkout and a later paid", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    recordFunnelEvent(sql, { id: "10-fr", at: 1000, event: "first_request", account: 10 });
+    recordFunnelEvent(sql, { id: "10-lh", at: 1500, event: "limit_hit", account: 10 });
+    recordFunnelEvent(sql, { id: "10-co", at: 2000, event: "checkout_started", account: 10 });
+    recordFunnelEvent(sql, { id: "10-paid", at: 3000, event: "paid", account: 10 });
+    recordFunnelEvent(sql, { id: "11-lh", at: 1500, event: "limit_hit", account: 11 });
+    recordFunnelEvent(sql, { id: "12-lh", at: 1500, event: "limit_hit", account: 12 });
+    recordFunnelEvent(sql, { id: "12-paid", at: 1400, event: "paid", account: 12 });
+    recordFunnelEvent(sql, { id: "13-lh", at: 500, event: "limit_hit", account: 13 });
+    recordFunnelEvent(sql, { id: "13-co", at: 2000, event: "checkout_started", account: 13 });
+    const joins = funnelJoins(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins.limitHit, { accounts: 3, hadRequestBefore: 1, checkoutAfter: 1, paidAfter: 1 });
+  });
+
+  it("joins limit_hit to a later checkout/paid from the earliest limit_hit, not an arbitrary row", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    // Two limit_hit rows (1000 and 3000) with a checkout at 2000 and paid at 3500: the checkout is
+    // after the earliest limit_hit, so it counts even though it is before the latest one.
+    recordFunnelEvent(sql, { id: "60-lh-1", at: 1000, event: "limit_hit", account: 60 });
+    recordFunnelEvent(sql, { id: "60-lh-2", at: 3000, event: "limit_hit", account: 60 });
+    recordFunnelEvent(sql, { id: "60-co", at: 2000, event: "checkout_started", account: 60 });
+    recordFunnelEvent(sql, { id: "60-paid", at: 3500, event: "paid", account: 60 });
+    // A single limit_hit at 3000 with a checkout at 2000: the checkout is before it, so it does not count.
+    recordFunnelEvent(sql, { id: "61-lh", at: 3000, event: "limit_hit", account: 61 });
+    recordFunnelEvent(sql, { id: "61-co", at: 2000, event: "checkout_started", account: 61 });
+    const joins = funnelJoins(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins.limitHit, { accounts: 2, hadRequestBefore: 0, checkoutAfter: 1, paidAfter: 1 });
+  });
+
+  it("counts hadRequestBefore against the earliest limit_hit in the window, not the latest", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    // limit_hits at 1000 and 3000, first_request at 2000: after the earliest limit_hit, so not before.
+    recordFunnelEvent(sql, { id: "62-lh-1", at: 1000, event: "limit_hit", account: 62 });
+    recordFunnelEvent(sql, { id: "62-lh-2", at: 3000, event: "limit_hit", account: 62 });
+    recordFunnelEvent(sql, { id: "62-fr", at: 2000, event: "first_request", account: 62 });
+    // limit_hits at 1000 and 3000, first_request at 900: at or before the earliest limit_hit, so before.
+    recordFunnelEvent(sql, { id: "63-lh-1", at: 1000, event: "limit_hit", account: 63 });
+    recordFunnelEvent(sql, { id: "63-lh-2", at: 3000, event: "limit_hit", account: 63 });
+    recordFunnelEvent(sql, { id: "63-fr", at: 900, event: "first_request", account: 63 });
+    // limit_hits at 1000 and 3000, first_ok_request at 900: the same boundary for first_ok_request.
+    recordFunnelEvent(sql, { id: "64-lh-1", at: 1000, event: "limit_hit", account: 64 });
+    recordFunnelEvent(sql, { id: "64-lh-2", at: 3000, event: "limit_hit", account: 64 });
+    recordFunnelEvent(sql, { id: "64-ok", at: 900, event: "first_ok_request", account: 64 });
+    const joins = funnelJoins(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins.limitHit, { accounts: 3, hadRequestBefore: 2, checkoutAfter: 0, paidAfter: 0 });
+  });
+
+  it("counts hadRequestBefore as the union of first_request and first_ok_request", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    // first_ok_request before limit_hit, with no first_request row at all.
+    recordFunnelEvent(sql, { id: "70-ok", at: 900, event: "first_ok_request", account: 70 });
+    recordFunnelEvent(sql, { id: "70-lh", at: 1000, event: "limit_hit", account: 70 });
+    // A first_request after limit_hit does not count as before.
+    recordFunnelEvent(sql, { id: "71-lh", at: 1000, event: "limit_hit", account: 71 });
+    recordFunnelEvent(sql, { id: "71-fr", at: 1500, event: "first_request", account: 71 });
+    const joins = funnelJoins(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins.limitHit, { accounts: 2, hadRequestBefore: 1, checkoutAfter: 0, paidAfter: 0 });
+  });
+
+  it("joins free_refused to sign-up, checkout and paid, counting each account once", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    recordFunnelEvent(sql, { id: "20-ref", at: 1500, event: "free_refused", account: 20 });
+    recordFunnelEvent(sql, { id: "20-created", at: 1800, event: "account_created", account: 20 });
+    recordFunnelEvent(sql, { id: "20-paid", at: 2500, event: "paid", account: 20 });
+    recordFunnelEvent(sql, { id: "21-ref-1", at: 1500, event: "free_refused", account: 21 });
+    recordFunnelEvent(sql, { id: "21-ref-2", at: 1600, event: "free_refused", account: 21 });
+    const joins = funnelJoins(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins.freeRefused, { accounts: 2, signedUp: 1, checkoutAfter: 0, paidAfter: 1 });
+  });
+
+  it("leaves out internal accounts, rows with no account and explicit exclusions", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (30, 'bot', 0, 1)");
+    recordFunnelEvent(sql, { id: "30-lh", at: 1500, event: "limit_hit", account: 30 });
+    recordFunnelEvent(sql, { id: "30-paid", at: 2000, event: "paid", account: 30 });
+    recordFunnelEvent(sql, { id: "null-lh", at: 1500, event: "limit_hit" });
+    recordFunnelEvent(sql, { id: "31-lh", at: 1500, event: "limit_hit", account: 31 });
+    recordFunnelEvent(sql, { id: "32-lh", at: 1500, event: "limit_hit", account: 32 });
+    sql.exec("INSERT INTO people (github_id, login) VALUES (32, 'Priya')");
+    const joins = funnelJoins(sql, { since: 1000, until: 5000, excludeLogins: ["priya"] });
+    assert.deepEqual(joins.limitHit, { accounts: 1, hadRequestBefore: 0, checkoutAfter: 0, paidAfter: 0 });
+    const excluded = funnelJoins(sql, { since: 1000, until: 5000, excludeAccounts: [31] });
+    assert.equal(excluded.limitHit.accounts, 1);
+  });
+
+  it("joins email kinds to a non-error request within 48h via requests or person_daily", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    const T = 10 * DAY;
+    recordFunnelEvent(sql, { id: "40-a1", at: T, event: "a1_sent", account: 40 });
+    sql.exec("INSERT INTO requests (github_id, is_admin, at, status) VALUES (40, 0, ?, 'ok')", T + 3_600_000);
+    recordFunnelEvent(sql, { id: "41-d1", at: T, event: "d1_sent", account: 41 });
+    sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, errors) VALUES (?, 41, 0, 3, 0)", Math.floor((T + 47 * 3_600_000) / DAY));
+    recordFunnelEvent(sql, { id: "42-c1", at: T, event: "c1_sent", account: 42 });
+    sql.exec("INSERT INTO requests (github_id, is_admin, at, status) VALUES (42, 0, ?, 'ok')", T + 49 * 3_600_000);
+    recordFunnelEvent(sql, { id: "43-c1", at: T, event: "c1_sent", account: 43 });
+    sql.exec("INSERT INTO requests (github_id, is_admin, at, status) VALUES (43, 0, ?, 'error')", T + 3_600_000);
+    sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, errors) VALUES (?, 43, 0, 2, 2)", Math.floor((T + 3_600_000) / DAY));
+    const joins = funnelJoins(sql, { since: T - 1000, until: T + 1000 });
+    assert.deepEqual(joins.emails.a1_sent, { sent: 1, requestWithin48h: 1, share: 1 });
+    assert.deepEqual(joins.emails.d1_sent, { sent: 1, requestWithin48h: 1, share: 1 });
+    assert.deepEqual(joins.emails.c1_sent, { sent: 2, requestWithin48h: 0, share: 0 });
+  });
+
+  it("counts a person_daily fallback only for a UTC day wholly inside the 48h window", () => {
+    const state = joinState();
+    const sql = state.storage.sql;
+    const T = 10 * DAY;
+    // 45: sent mid-day (12:00 UTC); a person_daily row only on the send's own UTC day is not counted.
+    const midDay = T + 12 * 3_600_000;
+    recordFunnelEvent(sql, { id: "45-a1", at: midDay, event: "a1_sent", account: 45 });
+    sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, errors) VALUES (?, 45, 0, 3, 0)", Math.floor(midDay / DAY));
+    // 46: sent at 00:00 UTC; the day that starts at +48h crosses the window's end, so it is not counted.
+    recordFunnelEvent(sql, { id: "46-a1", at: T, event: "a1_sent", account: 46 });
+    sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, errors) VALUES (?, 46, 0, 3, 0)", Math.floor((T + 48 * 3_600_000) / DAY));
+    // 47: sent at 00:00 UTC; the next UTC day is wholly inside [T, T + 48h], so it is counted.
+    recordFunnelEvent(sql, { id: "47-a1", at: T, event: "a1_sent", account: 47 });
+    sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, errors) VALUES (?, 47, 0, 3, 0)", Math.floor((T + 24 * 3_600_000) / DAY));
+    const joins = funnelJoins(sql, { since: T - 1000, until: midDay + 1000 });
+    assert.deepEqual(joins.emails.a1_sent, { sent: 3, requestWithin48h: 1, share: 0.3333 });
+  });
+
+  it("rounds the email share to 4 decimals and skips missing tables", () => {
+    const state = funnelState();
+    const sql = state.storage.sql;
+    const T = 10 * DAY;
+    recordFunnelEvent(sql, { id: "50-a1", at: T, event: "a1_sent", account: 50 });
+    recordFunnelEvent(sql, { id: "51-a1", at: T, event: "a1_sent", account: 51 });
+    recordFunnelEvent(sql, { id: "52-a1", at: T, event: "a1_sent", account: 52 });
+    const joins = funnelJoins(sql, { since: T - 1000, until: T + 1000 });
+    assert.deepEqual(joins.emails.a1_sent, { sent: 3, requestWithin48h: 0, share: 0 });
+    sql.exec("CREATE TABLE requests (github_id INTEGER NOT NULL, is_admin INTEGER NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL)");
+    sql.exec("INSERT INTO requests (github_id, is_admin, at, status) VALUES (50, 0, ?, 'ok'), (51, 0, ?, 'ok')", T + 1000, T + 1000);
+    const withRequests = funnelJoins(sql, { since: T - 1000, until: T + 1000 });
+    assert.deepEqual(withRequests.emails.a1_sent, { sent: 3, requestWithin48h: 2, share: 0.6667 });
+  });
+
+  it("runs funnelJoins and funnelReport without an internal_accounts table and counts the row", () => {
+    const state = new FakeState("funnel");
+    for (const statement of FUNNEL_EVENT_SCHEMA) state.storage.sql.exec(statement);
+    const sql = state.storage.sql;
+    recordFunnelEvent(sql, { id: "80-lh", at: 1500, event: "limit_hit", account: 80 });
+    recordFunnelEvent(sql, { id: "80-created", at: 1600, event: "account_created", account: 80 });
+    const joins = funnelJoins(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(joins.limitHit, { accounts: 1, hadRequestBefore: 0, checkoutAfter: 0, paidAfter: 0 });
+    const report = funnelReport(sql, { since: 1000, until: 5000 });
+    assert.deepEqual(report.events.limit_hit, { count: 1, accounts: 1 });
+    assert.deepEqual(report.events.account_created, { count: 1, accounts: 1 });
+    assert.deepEqual(report.newAccounts.map((entry) => entry.account), [80]);
   });
 });
