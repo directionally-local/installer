@@ -66,3 +66,29 @@ export function internalAlerts(sql: Sql, now: number, models: readonly ModelAvai
   }
   return out;
 }
+
+/** ENG-1035: alert when more than 2% of paid DeepSeek Standard traffic in a UTC hour is off the paid list. */
+export const PAID_OFF_LIST_ALERT_SHARE = 0.02;
+
+export function paidOffListAlert(hourStart: number, hourEnd: number, paidList: readonly string[], rows: readonly { upstream: string; requests: number }[]): Alert | undefined {
+  let total = 0;
+  let offList = 0;
+  const off: Array<{ upstream: string; requests: number }> = [];
+  for (const row of rows) {
+    total += row.requests;
+    if (!paidList.includes(row.upstream)) {
+      offList += row.requests;
+      off.push(row);
+    }
+  }
+  if (total === 0 || offList / total <= PAID_OFF_LIST_ALERT_SHARE) return undefined;
+  const counts = off
+    .slice()
+    .sort((a, b) => b.requests - a.requests)
+    .map((row) => `${row.upstream} ${row.requests}`)
+    .join(", ");
+  return {
+    subject: "dl router: paid DeepSeek traffic served off the paid list",
+    text: `${new Date(hourStart).toISOString()}..${new Date(hourEnd).toISOString()}: ${offList} of ${total} paid DeepSeek Standard requests (${percentOf(offList / total)}) were served by providers outside tierPriority.paid [${paidList.join(", ")}]: ${counts}. No routing settings were changed.`,
+  };
+}

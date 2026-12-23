@@ -6005,6 +6005,19 @@ export class DirectoryObject extends DurableObject {
     };
   }
 
+  /** ENG-1035: paid DeepSeek Standard requests per upstream in a window, busiest first. */
+  async paidRequestsByUpstream(since: number, until: number, modelId: string): Promise<Array<{ upstream: string; requests: number }>> {
+    return this.ctx.storage.sql
+      .exec<{ upstream: string; requests: number }>(
+        `SELECT upstream, COUNT(*) AS requests FROM requests WHERE at >= ? AND at < ? AND model = ? AND speed_tier = 'paid' GROUP BY upstream ORDER BY requests DESC`,
+        since,
+        until,
+        modelId,
+      )
+      .toArray()
+      .map((row) => ({ upstream: row.upstream, requests: Number(row.requests) }));
+  }
+
   /**
    * GET /admin/requests: rows of the raw request log, newest first, for one person, harness,
    * session or any combination of them, over an explicit window. Counts and routing only, no
