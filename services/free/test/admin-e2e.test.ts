@@ -129,6 +129,24 @@ describe("admin /admin/e2e (the end-to-end test's shortcuts)", () => {
     assert.equal(other.status, 200, await other.clone().text());
   });
 
+  it("ENG-1050: broadcasts keep their own bucket, so an exhausted admin session can still dry-run one", async () => {
+    const { service } = await world(ALLOWED);
+    const session = await freshAdminBearer(service, "10.250.0.4");
+    const call = () => service.request("POST", "/admin/e2e/login-code", { headers: session, body: { email: TEST_EMAIL } });
+    for (let i = 0; i < 60; i++) assert.equal((await call()).status, 200);
+    assert.equal((await call()).status, 429);
+    const dry = await service.request("POST", "/admin/emails/broadcast", {
+      headers: session,
+      body: {
+        subject: "a quick check-in",
+        text: "hey,\n\nhow is dl going? reply to sina@directionallylocal.com or see https://dl.new/Docs.\n\nsina",
+        audience: "all",
+        dryRun: true,
+      },
+    });
+    assert.equal(dry.status, 200, await dry.clone().text());
+  });
+
   it("sets a plan only for a listed address, a known plan and an account that exists", async () => {
     const { service, bearer } = await world(ALLOWED);
     const { accountId, token } = await freeAccount(service);

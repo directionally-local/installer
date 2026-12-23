@@ -10225,8 +10225,12 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const identity: Identity = session;
   // ENG-1050: key the admin limiter per admin session so one busy admin script (all scripts
   // share one admin GitHub account) cannot 429 the monitors. Keep an account-wide ceiling as a
-  // safety net; check the per-session bucket first.
-  const retry = (await limited(c, `admin:sid:${session.sid}`, LIMITS.apiPerson)) ?? (await limited(c, `admin:gh:${identity.githubId}`, LIMITS.adminAccount));
+  // safety net; check the per-session bucket first. Bulk broadcasts get their own buckets, so a
+  // scan sharing the CLI session cannot 429 a broadcast dry run or send either.
+  const broadcasts = rest === "emails/broadcast";
+  const sessionKey = broadcasts ? `admin:broadcast:sid:${session.sid}` : `admin:sid:${session.sid}`;
+  const accountKey = broadcasts ? `admin:broadcast:gh:${identity.githubId}` : `admin:gh:${identity.githubId}`;
+  const retry = (await limited(c, sessionKey, LIMITS.apiPerson)) ?? (await limited(c, accountKey, LIMITS.adminAccount));
   if (retry !== undefined) return rateLimited(retry);
   const now = c.now();
   const { config, paused } = await runtime(c);
