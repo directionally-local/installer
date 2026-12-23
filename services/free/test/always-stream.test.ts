@@ -229,6 +229,48 @@ describe("ENG-1036: always stream upstream", () => {
     assert.match(text, /"content":"hi"/);
     assert.match(text, /data: \[DONE\]/);
   });
+  it("streaming client: a reasoning-first stream longer than the first-content limit is not cut (reasoning counts as content)", async () => {
+    const { service, token } = await member({
+      ALWAYS_STREAM_UPSTREAM: "true",
+      OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "0.05",
+    });
+    const encoder = new TextEncoder();
+    service.setOpenRelay(() => new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (chunk: Record<string, unknown>) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+        // Reasoning-first, as DeepSeek (relace/deepinfra) streams before any visible text.
+        send({ id: "or_1", model: "openrelay/glm-5.3-flash", created: 100, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "Thinking" }, finish_reason: null }] });
+        for (let i = 0; i < 12; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          send({ choices: [{ index: 0, delta: { reasoning_content: ` step ${i};` }, finish_reason: null }] });
+        }
+        send({ choices: [{ index: 0, delta: { content: " hi" }, finish_reason: null }] });
+        send({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+        send({ choices: [], usage: openRelayUsage(100, 10), openrelay: { cost_nano_usd: 23_355, priced_at: "online" } });
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    service.setLuminal(() => sse([
+      JSON.stringify({ choices: [{ index: 0, delta: { content: "backup" }, finish_reason: "stop" }] }),
+      JSON.stringify({ choices: [], usage: luminalUsage(100, 10) }),
+    ]));
+
+    const response = await chat(service, token, { stream: true });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.ok(!text.includes("stream_timeout"), "not cut by the first-content guard");
+    assert.match(text, /"reasoning_content":"Thinking"/);
+    assert.match(text, /"content":" hi"/);
+    assert.ok(text.trimEnd().endsWith("data: [DONE]"));
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 0, "no failover: reasoning counts as progress");
+    const recorded = rows(service);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0]!.upstream, "openrelay");
+    assert.equal(recorded[0]!.status, "ok");
+  });
+
   it("non-stream client: a reasoning stream longer than the first-content limit is not cut (reasoning counts as progress)", async () => {
     const { service, token } = await member({
       ALWAYS_STREAM_UPSTREAM: "true",

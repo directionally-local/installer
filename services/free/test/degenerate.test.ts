@@ -510,6 +510,68 @@ describe("stream stall timeouts (ENG-896)", () => {
     assert.equal(cancelled, "idle-timeout");
     assert.equal(timeout?.reason, "idle");
   });
+
+  it("ENG-1036: a reasoning-first stream outlasting firstContentWaitMs is not cut (reasoning counts as content)", async () => {
+    const parts: string[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      parts.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: `thinking ${index}; ` } }] })}\n\n`);
+    }
+    parts.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "answer" }, finish_reason: "stop" }] })}\n\n`);
+    parts.push("data: [DONE]\n\n");
+    const expected = parts.join("");
+    let step = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = parts[step];
+        step += 1;
+        if (!next) {
+          controller.close();
+          return;
+        }
+        // First reasoning chunk at 30 ms, just inside the 40 ms first-content limit: the reasoning
+        // hold (200 ms) is longer than the limit, so only clearing the head deadline saves it.
+        await new Promise((resolve) => setTimeout(resolve, step === 1 ? 30 : 15));
+        controller.enqueue(encoder.encode(next));
+      },
+    });
+    let timeout: { reason: string } | undefined;
+    const guarded = await guardStream(body, {
+      emptyOnTruncated: "no-visible",
+      firstContentWaitMs: 40,
+      visibleWaitMs: 600_000,
+      idleTimeoutMs: 300,
+      reasoningHoldMs: 200,
+      onTimeout: (info) => (timeout = info),
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.ok("stream" in guarded, "reasoning kept the stream alive past the first-content limit");
+    assert.equal(await new Response(guarded.stream).text(), expected);
+    assert.equal(timeout, undefined, "no visible-content or idle cut");
+  });
+
+  it("ENG-1036: a stream with headers and only keepalives fails at firstContentWaitMs", async () => {
+    let cancelled = "";
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (cancelled) return;
+        controller.enqueue(encoder.encode(": ping\n\n"));
+      },
+      cancel(reason) {
+        cancelled = String(reason);
+      },
+    });
+    const started = Date.now();
+    const guarded = await guardStream(body, {
+      emptyOnTruncated: "no-visible",
+      firstContentWaitMs: 40,
+      visibleWaitMs: 600_000,
+      onDegenerate: () => assert.fail("not junk"),
+    });
+    assert.deepEqual(guarded, { empty: true, timedOut: true });
+    assert.ok(Date.now() - started < 1_000, "fails at the first-content limit");
+    assert.equal(cancelled, "visible-timeout");
+  });
 });
 
 describe("reasoning hold (ENG-922)", () => {

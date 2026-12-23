@@ -249,13 +249,16 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   const headChars = options.headChars ?? HEAD_CHARS;
   const emptyWaitMs = options.emptyWaitMs ?? EMPTY_VISIBLE_WAIT_MS;
   const emptyOnTruncated = options.emptyOnTruncated ?? false;
-  // ENG-1036: in "no-visible" mode with firstContentWaitMs, the wait for the first visible content
-  // (content or a tool call) is that limit instead of HEAD_WAIT_MS; when it expires with none, the
-  // upstream is cancelled and treated as empty+timedOut so the turn fails over. Reasoning deltas
-  // still pass through after reasoningHoldMs (ENG-922).
+  // ENG-1036: in "no-visible" mode, firstContentWaitMs bounds the wait for ANY content (text,
+  // reasoning or a tool call; hasContent) instead of HEAD_WAIT_MS; when nothing at all has
+  // arrived by then, the upstream is cancelled and treated as empty+timedOut so the turn fails
+  // over. A stream that is already making progress (reasoning deltas) is never cut at this limit:
+  // it passes through after reasoningHoldMs (ENG-922) and is bounded afterwards by the idle
+  // timeout. (Cutting reasoning-only streams at firstContentWaitMs failed 237 live requests in
+  // 1,000 on 23 Dec.)
   const firstContentWaitMs = options.firstContentWaitMs;
   const visibleGuard = emptyOnTruncated === "no-visible" && firstContentWaitMs !== undefined;
-  const headWaitMs = options.headWaitMs ?? (emptyOnTruncated === "no-visible" && firstContentWaitMs !== undefined ? firstContentWaitMs : HEAD_WAIT_MS);
+  const headWaitMs = options.headWaitMs ?? (visibleGuard ? firstContentWaitMs : HEAD_WAIT_MS);
   const reasoningHoldMs = options.reasoningHoldMs ?? REASONING_HOLD_MS;
   // Both modes wait for visible content (or the stream's end) instead of HEAD_CHARS.
   const waitForContent = emptyOnTruncated !== false;
@@ -265,6 +268,8 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
   const sse = new SseText((text) => {
     caught = watch.push(text);
   });
+  /** Whether any content at all has arrived (text, reasoning or a tool call): the firstContentWaitMs deadline clears. */
+  const hasAnyContent = () => sse.hasVisibleContent || sse.hasReasoning;
 
   const head: Uint8Array[] = [];
   let headBytes = 0;
@@ -306,7 +311,10 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
         await reader.cancel("empty-timeout").catch(() => undefined);
         return { empty: true, timedOut: true };
       }
-      if (visibleGuard && Date.now() - startedAt >= headWaitMs) {
+      // ENG-1036: nothing at all within the first-content limit (not even reasoning): give up.
+      // Once reasoning has arrived the stream is making progress; the idle timer bounds it after
+      // the head instead (below, and in replay()).
+      if (visibleGuard && !hasAnyContent() && Date.now() - startedAt >= headWaitMs) {
         await reader.cancel("visible-timeout").catch(() => undefined);
         return { empty: true, timedOut: true };
       }
@@ -333,10 +341,12 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
       // Too slow to judge before answering: the read still under way is the stream's next chunk.
       // This only applies when not in emptyOnTruncated mode (Autoloops).
       if (result === "wait") {
-        if (visibleGuard) {
+        if (visibleGuard && !hasAnyContent()) {
           await reader.cancel("visible-timeout").catch(() => undefined);
           return { empty: true, timedOut: true };
         }
+        // Reasoning arrived and the head timer fired: pass it through and keep watching, as the
+        // reasoning hold does (ENG-1036); the idle timeout bounds it from here.
         return { stream: replay(head, reader, guard, { pending }) };
       }
       // ENG-922: reasoning has been held long enough; pass it through and keep watching the rest.
@@ -351,6 +361,12 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
       if (sse.push(result.value)) {
         lastProgressAt = Date.now();
         guard.lastProgressAt = lastProgressAt;
+      }
+      // ENG-1036: once any content (including reasoning) has arrived the first-content deadline
+      // has been met; clear it so it cannot cut a reasoning stream that just started.
+      if (visibleGuard && hasAnyContent() && timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
       }
       if (emptyOnTruncated === "no-visible" && sse.hasReasoning) armReasoningDeadline();
     }
