@@ -323,12 +323,13 @@ describe("the API at api.dl.new", () => {
     assert.ok(local.verification_uri.startsWith("https://free.test/"), local.verification_uri);
   });
 
-  it("routes only /v1/*, /anthropic/* and /mcp on api.dl.new to this Worker", async () => {
+  it("routes only /v1/*, /anthropic/*, /web/* and /mcp on api.dl.new to this Worker", async () => {
     const { readFile } = await import("node:fs/promises");
     const config = JSON.parse(await readFile(new URL("../wrangler.cloudflare.jsonc", import.meta.url), "utf8")) as { routes: Array<{ pattern: string; zone_name?: string; custom_domain?: boolean }> };
     const api = config.routes.filter((route) => route.pattern.startsWith("api.dl.new"));
     assert.deepEqual(api, [
       { pattern: "api.dl.new/v1/*", zone_name: "dl.new" },
+      { pattern: "api.dl.new/web/*", zone_name: "dl.new" },
       { pattern: "api.dl.new/anthropic/*", zone_name: "dl.new" },
       { pattern: "api.dl.new/mcp", zone_name: "dl.new" },
     ]);

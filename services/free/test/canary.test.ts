@@ -1056,12 +1056,13 @@ describe("Workers route sync (ENG-977)", () => {
   it("planZoneRouteSync: creates a missing route (the ENG-970 api.dl.new/mcp case)", () => {
     const existing = [
       { pattern: "api.dl.new/v1/*", script: "directionallylocal-free" },
+      { pattern: "api.dl.new/web/*", script: "directionallylocal-free" },
       { pattern: "api.dl.new/anthropic/*", script: "directionallylocal-free" },
       { pattern: "api.dl.new/*", script: "dlnew-website" },
     ];
     const plan = planZoneRouteSync(prodZoneRoutes, existing, "directionallylocal-free");
     assert.deepEqual(plan.create, ["api.dl.new/mcp"]);
-    assert.deepEqual(plan.unchanged, ["api.dl.new/v1/*", "api.dl.new/anthropic/*"]);
+    assert.deepEqual(plan.unchanged, ["api.dl.new/v1/*", "api.dl.new/web/*", "api.dl.new/anthropic/*"]);
     assert.deepEqual(plan.conflicts, []);
     assert.deepEqual(plan.removed, []);
     assert.deepEqual(plan.ignored, ["api.dl.new/*"]);
@@ -1186,6 +1187,7 @@ describe("Workers route sync (ENG-977)", () => {
       zoneRoutePages: [
         [
           { pattern: "api.dl.new/v1/*", script: "directionallylocal-free" },
+          { pattern: "api.dl.new/web/*", script: "directionallylocal-free" },
           { pattern: "api.dl.new/anthropic/*", script: "directionallylocal-free" },
         ],
         [{ pattern: "api.dl.new/mcp", script: "directionallylocal-free" }],
