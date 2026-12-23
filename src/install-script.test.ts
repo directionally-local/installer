@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,6 +9,26 @@ import { parseOsRelease } from "./detect.js";
 import { assertConfined, createScriptSandbox, fakeNpm } from "./test-support/script-sandbox.js";
 
 const SCRIPT = new URL("../install.sh", import.meta.url).pathname;
+
+/**
+ * A test minisign keypair: an Ed25519 key and a minisign public key line (base64 of "Ed", an
+ * 8-byte key id and the 32-byte raw public key). Signs a list's bytes the way minisign's
+ * default "ED" signature does: Ed25519 over BLAKE2b-512 of the file.
+ */
+const testKeys = (() => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const jwk = publicKey.export({ format: "jwk" }) as { x?: string };
+  const rawPub = Buffer.from(jwk.x!, "base64url");
+  const keyId = Buffer.from("0102030405060708", "hex");
+  const publicKeyLine = Buffer.concat([Buffer.from("Ed"), keyId, rawPub]).toString("base64");
+  const signList = (list: Buffer | string): string => {
+    const bytes = typeof list === "string" ? Buffer.from(list) : list;
+    const hash = createHash("blake2b512").update(bytes).digest();
+    const sig = sign(null, hash, privateKey);
+    return `untrusted comment: test\n${Buffer.concat([Buffer.from("ED"), keyId, sig]).toString("base64")}\ntrusted comment: test\n${Buffer.alloc(64).toString("base64")}\n`;
+  };
+  return { publicKeyLine, signList };
+})();
 
 /** install.sh only runs on Ubuntu or Debian: it reads the real /etc/os-release. */
 function supportedHost(): boolean {
@@ -178,9 +198,10 @@ function laptopInstall(options: { os?: "Darwin" | "Linux"; machine?: string; and
   // What this system's libc says: a 64-bit one with a new enough glibc unless a test says otherwise.
   const getconf = { LONG_BIT: "64", GNU_LIBC_VERSION: "glibc 2.39", ...options.getconf };
   stub("getconf", `case "$1" in LONG_BIT) echo ${getconf.LONG_BIT} ;; GNU_LIBC_VERSION) echo "${getconf.GNU_LIBC_VERSION}" ;; *) exit 1 ;; esac`);
-  // A Node: -e is the CVE check; anything else runs dl's entry, which answers --version.
+  // A Node: -e is the CVE check, except the bundle list's signature check (blake2b512), which
+  // runs the real Node; anything else runs dl's entry, which answers --version.
   // With options.ivm, npm installs an isolated-vm that loads only after its own install script ran.
-  const node = (patched: boolean) => `case "$1" in -e) case "$3" in *isolated-vm) [ -f "$3/built" ] || ${options.ivm === "loads" ? "true" : "false"}; exit $? ;; esac; exit ${patched ? 0 : 1} ;; -v) echo v24.22.1 ;; *) if [ "$2" = --version ]; then echo 0.10.0; elif [ "$2 $3" = "agents --plain" ]; then echo "$*" >> "${dir}/agents.log"; printf '${(options.agents ?? "").replace(/\t/g, "\\t").replace(/\n/g, "\\n")}'; else echo "dl $* in $(pwd)" >> "${dir}/started.log"; echo "\${DL_REFERRAL-unset}" >> "${dir}/referral.log"; echo "\${DL_INSTALL_CODE-unset}" >> "${dir}/install-code.log"; exit ${options.dlExit ?? 0}; fi ;; esac`;
+  const node = (patched: boolean) => `case "$1" in -e) case "$2" in *blake2b512*) exec ${JSON.stringify(process.execPath)} "$@" ;; esac; case "$3" in *isolated-vm) [ -f "$3/built" ] || ${options.ivm === "loads" ? "true" : "false"}; exit $? ;; esac; exit ${patched ? 0 : 1} ;; -v) echo v24.22.1 ;; *) if [ "$2" = --version ]; then echo 0.10.0; elif [ "$2 $3" = "agents --plain" ]; then echo "$*" >> "${dir}/agents.log"; printf '${(options.agents ?? "").replace(/\t/g, "\\t").replace(/\n/g, "\\n")}'; else echo "dl $* in $(pwd)" >> "${dir}/started.log"; echo "\${DL_REFERRAL-unset}" >> "${dir}/referral.log"; echo "\${DL_INSTALL_CODE-unset}" >> "${dir}/install-code.log"; exit ${options.dlExit ?? 0}; fi ;; esac`;
   stub("node", node(options.nodePatched ?? true));
   // npm: records its arguments and installs a dl entry point under --prefix (or npm_config_prefix,
   // as the server path's `npm install -g` uses), refusing a prefix that's empty or outside `dir`.
@@ -207,7 +228,7 @@ if [ -n "$head" ]; then printf 'HTTP/2 200\\r\\ncontent-length: %s\\r\\n\\r\\n' 
   const tty = join(dir, "terminal");
   if (options.terminal) writeFileSync(tty, options.ttyInput ?? "");
   {
-    const env = { ...box.env, DL_NO_TELEMETRY: "1", SHELL: options.shell ?? "/bin/zsh", DL_NODE_DIST: "https://nodejs.example/dist", DL_TTY: options.terminal ? tty : join(dir, "no-terminal"), ...(options.terminal ? { DL_START: "1" } : {}), DL_SERVER_STATE: join(dir, "no-server-state"), ...options.env, ...options.envIn?.(dir), ...(extraPath ? { PATH: `${extraPath}:${box.env.PATH}` } : {}) };
+    const env = { ...box.env, DL_NO_TELEMETRY: "1", SHELL: options.shell ?? "/bin/zsh", DL_NODE_DIST: "https://nodejs.example/dist", DL_TTY: options.terminal ? tty : join(dir, "no-terminal"), ...(options.terminal ? { DL_START: "1" } : {}), DL_SERVER_STATE: join(dir, "no-server-state"), DL_BUNDLES_PUBKEY: testKeys.publicKeyLine, ...options.env, ...options.envIn?.(dir), ...(extraPath ? { PATH: `${extraPath}:${box.env.PATH}` } : {}) };
     assertConfined(dir, env, home);
     const result = spawnSync("sh", [SCRIPT], { cwd: home, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const read = (path: string) => existsSync(path) ? readFileSync(path, "utf8") : undefined;
@@ -249,7 +270,7 @@ function nodeDist(dist: string, options: { corrupt?: boolean; platform?: string;
  * dl's prebuilt bundles as the release publishes them: dl-bundles.txt and one .tar.gz per
  * platform, holding lib/node_modules/directionallylocal as npm lays it out under --prefix.
  */
-function bundleDist(dist: string, options: { platform?: string; node?: number; corrupt?: boolean; missing?: boolean } = {}): void {
+function bundleDist(dist: string, options: { platform?: string; node?: number; corrupt?: boolean; missing?: boolean; noSignature?: boolean; tamperList?: boolean } = {}): void {
   const platform = options.platform ?? "darwin-arm64";
   const file = `dl-0.14.0-${platform}.tar.gz`;
   const build = join(dist, "bundle-build");
@@ -260,7 +281,13 @@ function bundleDist(dist: string, options: { platform?: string; node?: number; c
   const sum = createHash("sha256").update(readFileSync(tarball)).digest("hex");
   const bytes = statSync(tarball).size;
   if (options.missing) rmSync(tarball);
-  writeFileSync(join(dist, "dl-bundles.txt"), `# dl 0.14.0\nlinux-x64 dl-0.14.0-linux-x64.tar.gz ${"0".repeat(64)} 123 24\n${platform} ${file} ${options.corrupt ? "f".repeat(64) : sum} ${bytes} ${options.node ?? 24}\n`);
+  const list = `# dl 0.14.0\nlinux-x64 dl-0.14.0-linux-x64.tar.gz ${"0".repeat(64)} 123 24\n${platform} ${file} ${options.corrupt ? "f".repeat(64) : sum} ${bytes} ${options.node ?? 24}\n`;
+  writeFileSync(join(dist, "dl-bundles.txt"), list);
+  if (!options.noSignature) {
+    writeFileSync(join(dist, "dl-bundles.txt.minisig"), testKeys.signList(list));
+    // A valid signature for the original list, then the list changed after signing.
+    if (options.tamperList) writeFileSync(join(dist, "dl-bundles.txt"), list.replace("# dl 0.14.0", "# dl 0.14.0 tampered"));
+  }
 }
 
 describe("install.sh on a laptop", () => {
@@ -631,7 +658,7 @@ describe("install.sh on a laptop", () => {
     assert.equal(result.status, 0, result.stderr);
     const root = join(result.home, ".directionallylocal");
     assert.equal(result.npm, undefined, "no npm");
-    assert.match(result.curl ?? "", /^-fsSL --proto =https --tlsv1\.2 https:\/\/dl\.new\/dl\/latest\/dl-bundles\.txt\n-fsSL --proto =https --tlsv1\.2 https:\/\/dl\.new\/dl\/0\.14\.0\/dl-0\.14\.0-darwin-arm64\.tar\.gz -o /m, "the list, then this computer's bundle (its size is in the list)");
+    assert.match(result.curl ?? "", /^-fsSL --proto =https --tlsv1\.2 https:\/\/dl\.new\/dl\/latest\/dl-bundles\.txt\n-fsSL --proto =https --tlsv1\.2 https:\/\/dl\.new\/dl\/latest\/dl-bundles\.txt\.minisig\n-fsSL --proto =https --tlsv1\.2 https:\/\/dl\.new\/dl\/0\.14\.0\/dl-0\.14\.0-darwin-arm64\.tar\.gz -o /m, "the list, its signature, then this computer's bundle (its size is in the list)");
     assert.equal(result.read(join(root, "dl", "lib", "node_modules", "directionallylocal", "bin", "directionallylocal.mjs")), "// dl from the bundle\n");
     assert.match(result.read(join(root, "bin", "dl")) ?? "", /directionallylocal\.mjs" "\$@"/);
     assert.deepEqual(readdirSync(root).sort(), ["bin", "dl"], "no download or unpacking directory left");
@@ -644,13 +671,32 @@ describe("install.sh on a laptop", () => {
     assert.equal(pinned.npm, undefined);
   });
 
-  it("falls back to npm when the bundle doesn't check out, isn't there, or isn't for this computer", () => {
+  it("stops when the bundle doesn't match the signed list's checksum, instead of falling back to npm", () => {
     const corrupt = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
-    assert.equal(corrupt.status, 0, corrupt.stderr);
-    assert.match(corrupt.stdout, /The prebuilt download didn't work \(it didn't match its checksum\); installing with npm instead\.\n/);
-    assert.match(corrupt.npm ?? "", /^install -g --prefix /m);
-    assert.deepEqual(readdirSync(join(corrupt.home, ".directionallylocal")).sort(), ["bin", "dl"], "the bad download is removed");
+    assert.equal(corrupt.status, 1);
+    assert.match(corrupt.stderr, /didn't match the signed list \(checksum mismatch\)/);
+    assert.equal(corrupt.npm, undefined, "no npm install");
+    assert.ok(!existsSync(join(corrupt.home, ".directionallylocal", "dl")), "dl not installed");
+    assert.ok(!existsSync(join(corrupt.home, ".directionallylocal", "dl-0.14.0-darwin-arm64.tar.gz.download")), "the bad download is removed");
+  });
 
+  it("stops when the bundle list's signature is missing or doesn't verify", () => {
+    const tampered = run({ dist: (dist) => bundleDist(dist, { tamperList: true }) });
+    assert.equal(tampered.status, 1);
+    assert.match(tampered.stderr, /failed its signature check/);
+    assert.equal(tampered.npm, undefined, "no npm install");
+    assert.ok(!existsSync(join(tampered.home, ".directionallylocal", "dl")), "dl not installed");
+    assert.doesNotMatch(tampered.curl ?? "", /\.tar\.gz/, "no tarball downloaded");
+
+    const unsigned = run({ dist: (dist) => bundleDist(dist, { noSignature: true }) });
+    assert.equal(unsigned.status, 1);
+    assert.match(unsigned.stderr, /has no signature/);
+    assert.equal(unsigned.npm, undefined, "no npm install");
+    assert.ok(!existsSync(join(unsigned.home, ".directionallylocal", "dl")), "dl not installed");
+    assert.doesNotMatch(unsigned.curl ?? "", /\.tar\.gz/, "no tarball downloaded");
+  });
+
+  it("falls back to npm when the bundle isn't there or isn't for this computer", () => {
     const missing = run({ dist: (dist) => bundleDist(dist, { missing: true }) });
     assert.equal(missing.status, 0, missing.stderr);
     assert.match(missing.stdout, /The prebuilt download didn't work \(the download didn't finish\); installing with npm instead\./);
@@ -823,11 +869,11 @@ describe("install.sh: the anonymous install count", () => {
     const { installId, ...rest } = bundled.counts()[0]!.body;
     assert.match(String(installId), /^[0-9a-f]{32}$/);
     assert.deepEqual(rest, { os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "0.10.0", result: "ok", via: "run" });
-    const fellBack = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
+    const fellBack = run({ dist: (dist) => bundleDist(dist, { missing: true }) });
     assert.equal(fellBack.status, 0, fellBack.stderr);
     assert.match(fellBack.stdout, /installing with npm instead/);
     assert.deepEqual(fellBack.counts().map((count) => count.body.result), ["ok"], "a bundle that didn't work isn't a failed install");
-    const failed = run({ dist: (dist) => bundleDist(dist, { corrupt: true }), npmFails: true });
+    const failed = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
     assert.equal(failed.status, 1);
     assert.deepEqual(failed.counts().map((count) => [count.body.result, count.body.failedStep]), [["failed", "install_dl"]]);
   });

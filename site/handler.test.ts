@@ -129,6 +129,10 @@ describe("directionallylocal.run download counts", () => {
       const bundle = new Request("https://directionallylocal.run/dl/0.14.0/dl-0.14.0-linux-x64.tar.gz", { headers: { "User-Agent": "curl/8.5.0", Accept: "*/*" } });
       assert.equal((await worker.fetch(bundle, { BUNDLES: store }, ctx)).status, 200);
       assert.equal((await worker.fetch(bundle.clone(), {}, ctx)).status, 302);
+      // Nor is the list's signature.
+      const signature = new Request("https://directionallylocal.run/dl/latest/dl-bundles.txt.minisig", { headers: { "User-Agent": "curl/8.5.0", Accept: "*/*" } });
+      assert.equal((await worker.fetch(signature, { BUNDLES: store }, ctx)).status, 200);
+      assert.equal((await worker.fetch(signature.clone(), {}, ctx)).status, 302);
       await Promise.all(waits);
       assert.deepEqual(posted, [`${TELEMETRY_URL} {"route":"run","client":"curl"}`]);
     } finally {
@@ -148,6 +152,13 @@ describe("directionallylocal.run/dl/: dl's prebuilt bundles", () => {
     assert.equal(tarball.status, 302);
     assert.equal(tarball.headers.get("location"), `${RELEASES}/download/v0.14.0/dl-0.14.0-darwin-arm64.tar.gz`);
     assert.equal((await fetchBundle("/dl/0.14.0/dl-bundles.txt")).headers.get("location"), `${RELEASES}/download/v0.14.0/dl-bundles.txt`);
+    // The list's minisign signature, at the latest and at a version.
+    const latestSig = await fetchBundle("/dl/latest/dl-bundles.txt.minisig");
+    assert.equal(latestSig.status, 302);
+    assert.equal(latestSig.headers.get("location"), `${RELEASES}/latest/download/dl-bundles.txt.minisig`);
+    const versionSig = await fetchBundle("/dl/0.14.0/dl-bundles.txt.minisig");
+    assert.equal(versionSig.status, 302);
+    assert.equal(versionSig.headers.get("location"), `${RELEASES}/download/v0.14.0/dl-bundles.txt.minisig`);
   });
 
   it("serves from the bucket when it has the file, and falls back to GitHub when it doesn't", async () => {
@@ -168,6 +179,26 @@ describe("directionallylocal.run/dl/: dl's prebuilt bundles", () => {
     const missing = await fetchBundle("/dl/latest/dl-bundles.txt", store);
     assert.equal(missing.status, 302);
     assert.deepEqual(keys, ["dl/0.14.0/dl-0.14.0-linux-x64.tar.gz", "dl/latest/dl-bundles.txt"]);
+  });
+
+  it("serves the list's minisign signature from the bucket as plain text, with the list's cache rule", async () => {
+    const keys: string[] = [];
+    const store: BundleStore = {
+      async get(key) {
+        keys.push(key);
+        return { body: new Response("untrusted comment: signature from minisign secret key\n").body!, size: 48, httpEtag: '"sig"' };
+      },
+    };
+    const latest = await fetchBundle("/dl/latest/dl-bundles.txt.minisig", store);
+    assert.equal(latest.status, 200);
+    assert.equal(latest.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.equal(latest.headers.get("cache-control"), "public, max-age=300");
+    assert.equal(await latest.text(), "untrusted comment: signature from minisign secret key\n");
+    const versioned = await fetchBundle("/dl/0.14.0/dl-bundles.txt.minisig", store);
+    assert.equal(versioned.status, 200);
+    assert.equal(versioned.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.match(versioned.headers.get("cache-control") ?? "", /immutable/, "a version's files never change");
+    assert.deepEqual(keys, ["dl/latest/dl-bundles.txt.minisig", "dl/0.14.0/dl-bundles.txt.minisig"]);
   });
 
   it("serves only bundle files: anything else under /dl/ is the plain 404", async () => {

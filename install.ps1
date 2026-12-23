@@ -216,6 +216,8 @@ try {
 
   Enable-ScriptExecution
 
+  # Windows has no prebuilt-bundle list: integrity comes from the npm registry (signatures and
+  # provenance) and --ignore-scripts, like the sh installer's npm fallback.
   # --ignore-scripts, like the sh installer: dl needs no dependency install script, and its only
   # dependency (yaml) has none.
   Write-Step "installing the dl CLI with npm"

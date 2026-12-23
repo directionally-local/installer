@@ -20,8 +20,9 @@ export const RELEASES = "https://github.com/directionally-local/installer/releas
 
 /**
  * The bundles' R2 bucket, bound as BUNDLES once it's set up (site/wrangler.toml). The
- * release workflow puts each version's files at dl/<version>/<file>, and the newest list at
- * dl/latest/dl-bundles.txt. Only what this Worker uses of R2's API.
+ * release workflow puts each version's files at dl/<version>/<file>, and the newest list and
+ * its signature at dl/latest/dl-bundles.txt and dl/latest/dl-bundles.txt.minisig. Only what
+ * this Worker uses of R2's API.
  */
 export interface BundleStore {
   get(key: string): Promise<{ body: ReadableStream; size: number; httpEtag: string } | null>;
@@ -29,10 +30,11 @@ export interface BundleStore {
 
 /**
  * /dl/<version>/<file>, where version is a release or "latest" and file is that release's
- * dl-bundles.txt or one of its dl-<version>-<platform>.tar.gz. "latest" serves only the list,
- * which names the version to download.
+ * dl-bundles.txt, its minisign signature dl-bundles.txt.minisig, or one of its
+ * dl-<version>-<platform>.tar.gz. "latest" serves only the list and its signature, which name
+ * the version to download.
  */
-const BUNDLE_PATH = /^\/dl\/(latest|\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)\/(dl-bundles\.txt|dl-[0-9A-Za-z.+-]+\.tar\.gz)$/;
+const BUNDLE_PATH = /^\/dl\/(latest|\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)\/(dl-bundles\.txt(?:\.minisig)?|dl-[0-9A-Za-z.+-]+\.tar\.gz)$/;
 
 /**
  * A bundle file: from the R2 bucket when one is bound and has it, otherwise a redirect to
@@ -42,9 +44,10 @@ export async function bundle(url: URL, method: string, store: BundleStore | unde
   const match = BUNDLE_PATH.exec(url.pathname);
   if (!match) return undefined;
   const [, version, file] = match as unknown as [string, string, string];
-  const list = file === "dl-bundles.txt";
+  // The list and its signature are text; the tarballs are gzip.
+  const list = file.startsWith("dl-bundles.txt");
   if (version === "latest" && !list) return undefined;
-  // A version's files never change; the latest list does, with each release.
+  // A version's files never change; the latest list (and its signature) does, with each release.
   const cache = version === "latest" ? "public, max-age=300" : "public, max-age=31536000, immutable";
   const object = store ? await store.get(`dl/${version}/${file}`) : null;
   if (object) {
