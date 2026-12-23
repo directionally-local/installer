@@ -7052,7 +7052,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       : { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) };
     return apiError(402, "free_plan_limit", message, { reason: "free_plan_limit", plansUrl: FREE_PLAN_URL, upgrade, resetsAt: new Date(weekEnd(c.now())).toISOString() }, extraHeaders);
   };
-  let freeMeter: { limit: number; counted: number } | undefined;
+  // ENG-872: `lapseStart` is set when the account is on Free because a failed renewal is being
+  // retried; the meter then reads and writes the lapse counter, never the paid week.
+  let freeMeter: { limit: number; counted: number; lapseStart: number | null } | undefined;
   // Set when this request's automatic top-up serves it (Path E, ENG-104): the notice below.
   let freeAutoTopupNotice: string | undefined;
   if (onFree && planState) {
@@ -7098,7 +7100,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
       }
     }
-    freeMeter = { limit, counted };
+    freeMeter = { limit, counted, lapseStart: planState.lapseStart };
   }
   if (tool && identity.keyId && !internal) {
     const retry = await limited(c, `api:key:${identity.githubId}:${identity.keyId}`, perMinute(Math.max(1, gate.config.toolKeyRequestsPerMinute)));
@@ -7305,7 +7307,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     planServe = {
       kind: "serve",
       model: DEEPSEEK_MODEL,
-      meter: { kind: "tokens", model: DEEPSEEK_MODEL, limit: freeMeter.limit, cachedTokenWeight: gate.config.cachedTokenWeight },
+      meter: { kind: "tokens", model: DEEPSEEK_MODEL, limit: freeMeter.limit, cachedTokenWeight: gate.config.cachedTokenWeight, ...(freeMeter.lapseStart !== null ? { lapseStart: freeMeter.lapseStart } : {}) },
       view: undefined,
       notices: [...(freeAutoTopupNotice ? [freeAutoTopupNotice] : [])],
       ...(requested.id !== DEEPSEEK_MODEL ? { serveNotice: notOnFreeNotice(planDisplayName(requested)) } : {}),
@@ -7596,7 +7598,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // A trial: its own meter for DeepSeek, nothing for any other model.
     if (planServe && trialMeter) return modelId === planServe.model ? planServe.meter : { kind: "trial" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
     // The Free plan: the week's meter for DeepSeek, nothing for any other model.
-    if (planServe && freeMeter) return modelId === planServe.model ? planServe.meter : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
+    if (planServe && freeMeter) return modelId === planServe.model ? planServe.meter : { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight, ...(freeMeter.lapseStart !== null ? { lapseStart: freeMeter.lapseStart } : {}) };
     if (!planServe || !paidPlan || !planState || capacity === undefined) return undefined;
     if (modelId === planServe.model) return allowTest ? planServe.meter : stripTest(planServe.meter);
     // ENG-751/ENG-753: a retry, failover or fallback is held to the summed meter of the grants
@@ -7912,7 +7914,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       }
       conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome, reason };
     }
-    const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}) };
+    const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}), ...(freeMeter?.lapseStart !== undefined && freeMeter.lapseStart !== null ? { lapseStart: freeMeter.lapseStart } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
     // its record are then one call, so a client that hangs up (or any other way the request ends
     // after the charge) can't leave the person counted for a request the usage stats never see.

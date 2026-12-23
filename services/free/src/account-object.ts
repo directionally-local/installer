@@ -31,7 +31,7 @@ import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./account
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError } from "./internal-accounts.js";
-import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, cacheHealthThisWeek, cacheSignal, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, priorConversationCache, pruneMeters, readMeta, recordCacheHealth, recordConversationCache, recordCostGuard, recordKeyUsage, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type CacheSignal, type MeterSnapshot } from "./plan-meter.js";
+import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, cacheHealthThisWeek, cacheSignal, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, lapseCountedThisWeek, lapseMeterSnapshot, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, priorConversationCache, pruneMeters, readMeta, recordCacheHealth, recordConversationCache, recordCostGuard, recordKeyUsage, recordLapseMeter, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type CacheSignal, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
   ACCOUNT_TRIAL_SCHEMA,
@@ -88,6 +88,13 @@ export interface TopupRow {
 export const RESERVATION_TTL_MS = 30 * 60_000;
 /** Pro stays on this long past the paid period's end, so a renewal webhook that runs late doesn't cut anyone off. A subscription set to end at its period end gets none of it (#plan, ENG-470). */
 export const PRO_GRACE_MS = 3 * 86_400_000;
+/**
+ * ENG-872 (Sina, 22 Dec 15:05): a failed renewal keeps the paid plan for 3 days (PRO_GRACE_MS),
+ * then the account is put on the Free plan while Stripe keeps retrying (Smart Retries, 8 attempts
+ * over 2 weeks). This is the full Stripe retry window: past it the plan ends even if Stripe has
+ * not yet marked the subscription unpaid/canceled.
+ */
+export const RETRY_WINDOW_MS = 14 * 86_400_000;
 /** Server keys per account. */
 export const MAX_SERVER_KEYS = 5;
 /** Management keys per account (ENG-970): they manage API keys over /mcp, never serve inference. */
@@ -308,6 +315,12 @@ export interface ReserveMeter {
    * and latches the account back onto the shadow meter once the guard is reached.
    */
   test?: { guardUsd: number };
+  /**
+   * ENG-872: served under the Free lapse of a failed renewal being retried (its start, Unix ms):
+   * the meter is the lapse counter (its own Free allowance, fresh at the lapse), never the paid
+   * week, and its settle writes only the lapse meter (no model_usage/budget_usage/plan_cost_usage).
+   */
+  lapseStart?: number;
 }
 
 /** An account's plan state (plans.ts): its tier, since when it pays, and the fallback setting. */
@@ -339,6 +352,12 @@ export interface PlanState {
   converting: boolean;
   /** The account is on dl.new's Free plan (free-plan.ts): no card, DeepSeek only, a weekly cap. */
   freePlan: boolean;
+  /**
+   * ENG-872: the start (Unix ms) of the Free lapse when the account is on Free because a failed
+   * renewal is being retried past its 3-day grace; null otherwise. While set, `counted` and the
+   * usage views read the lapse meter (its own Free allowance), never the paid week's meter.
+   */
+  lapseStart: number | null;
   /**
    * This week's shared budget actually drawn, in budget units (ENG-428): each request at the rate
    * of the model the person asked for. Undefined before the first draw of the week (before
@@ -709,6 +728,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
       if (!columns.includes("shadow_cap_counted")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN shadow_cap_counted INTEGER");
       // ENG-942: the API key that made the reservation, for its in-flight key-limit check.
       if (!columns.includes("key_id")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN key_id TEXT");
+      // ENG-872: the Free lapse's start (Unix ms) when this reservation was admitted under the
+      // lapse; null otherwise. Settle records it in the lapse meter and nowhere in the paid week.
+      if (!columns.includes("lapse_start")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN lapse_start INTEGER");
       // Dollar top-ups: `usd` is the usage dollars bought (null on a token top-up), `used_usd` what is spent.
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
@@ -1005,11 +1027,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const model = modelById(input.model ?? meter.model);
     const share = this.#cachedShareOrUndefined(row.github_id);
-    const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight);
+    // ENG-872: a request served under the Free lapse is held to (and recorded in) the lapse meter
+    // alone; its in-flight reservations are separate from the plan week's.
+    const lapseStart = meter.lapseStart ?? null;
+    const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight, lapseStart);
     const outputCap = model?.family === "deepseek" ? Math.min(model.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS;
     const plan = planReservation(input.promptEstimate, input.requestedMaxTokens, Number.MAX_SAFE_INTEGER, outputCap)!;
     const cost = model ? estimateCostUsd(input.promptEstimate, plan.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + plan.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
-    const used = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : countedThisWeek(sql, meter.model, input.now);
+    const used = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, meter.model, input.now) : countedThisWeek(sql, meter.model, input.now);
     const inFlight = meter.kind === "bonus" ? flight.usd : flight.counted;
     const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight);
     // The plan's one weekly budget (ENG-281): everything this person drew this week, at each
@@ -1030,7 +1055,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const costGuard = meter.kind === "tokens" && servingModel === DEEPSEEK_MODEL ? meter.cost : undefined;
     const guardMode = uncappedDeepseek ? "observe" : costGuard?.mode;
     const usedCostTokens = planCostThisWeek(sql, input.now).realTokens;
-    const planFlight = sql.exec<{ n: number; tokens: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(cost_tokens),0) AS tokens FROM reservations WHERE source = 'weekly'").toArray()[0]!;
+    const planFlight = sql.exec<{ n: number; tokens: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(cost_tokens),0) AS tokens FROM reservations WHERE source = 'weekly' AND lapse_start IS NULL").toArray()[0]!;
     const ownCostTokens = costGuard === undefined ? 0 : Math.max(0, input.promptEstimate) + Math.min(Math.max(0, plan.maxTokens), ESTIMATE_OUTPUT_TOKENS);
     const costOver = costGuard !== undefined && (usedCostTokens >= costGuard.limitRealTokens || (planFlight.n > 0 && usedCostTokens + planFlight.tokens + ownCostTokens > costGuard.limitRealTokens));
     // The counted meter and the shared budget are the lower guards: a request they refuse is
@@ -1090,7 +1115,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const reservationId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id, lapse_start) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       reservationId,
       plan.amount,
       input.now,
@@ -1108,6 +1133,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       input.stopLossId ?? null,
       input.shadowCapCounted ?? null,
       input.keyId ?? null,
+      lapseStart,
     );
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > expiresAt) await this.ctx.storage.setAlarm(expiresAt);
@@ -1152,8 +1178,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
         writeMeta(sql, META.paidSince, String(now));
       }
     }
+    // ENG-872: during a Free lapse the counters are the lapse meter's (its own Free allowance),
+    // never the paid week's; the paid week's meter stays the pre-lapse paid usage only.
+    const lapseStart = this.#lapseStart(now);
     const counted: Record<string, number> = {};
-    for (const model of models) counted[model] = countedThisWeek(sql, model, now);
+    for (const model of models) counted[model] = lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, model, now) : countedThisWeek(sql, model, now);
     // ENG-753: the week's pro-rata extra belongs to the subscription that upgraded: computed for
     // that grant's tier and seats, so it survives when another plan is higher and applies to its
     // grant only (no subscription id on an old row: the target tier at the top seats).
@@ -1169,7 +1198,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // ENG-751: a plan kept from a mid-period Standard↔Fast switch (none while not paying, or past
     // its end); a team seat holds its own single tier, so no kept plan then.
     const kept = team === undefined ? built.kept : undefined;
-    return { tier, seats, plans: built.grants, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now), budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
+    return { tier, seats, plans: built.grants, paidSince, fallback: readMeta(sql, META.fallback) !== "off", counted, bonusUsd: bonusUsdThisWeek(sql, now), trial: this.#trialMeter(now, tier), converting: trialConverting(sql, now), freePlan: this.#onFreePlan() || this.#packOnEndedPlan(now) || lapseStart !== null, lapseStart, budgetDrawnUnits: budgetUsageUnits(sql, now), costTokensUsed: planCostThisWeek(sql, now).realTokens, cacheShare: weekCacheShare(sql, now), costUsdUsed: planCostThisWeek(sql, now).usd, deepseekTestSpendUsd: deepseekTestSpendThisWeek(sql, now), deepseekGuardLatched: deepseekTestLatched(sql, now), deepseekTestLatchGuardUsd: deepseekTestLatchGuard(sql, now), deepseekTestBudgetUnits: deepseekTestUsageThisWeek(sql, now).units, deepseekTestCounted: deepseekTestUsageThisWeek(sql, now).counted, ...(extra ? { extra } : {}), ...(team ? { team } : {}), ...(kept ? { kept } : {}) };
   }
 
   /** ENG-753: every subscription row, oldest first (rowid breaks a same-second tie). */
@@ -1177,14 +1206,68 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return this.ctx.storage.sql.exec<SubscriptionRow>("SELECT rowid AS rid, * FROM subscriptions ORDER BY created_at ASC, rid ASC").toArray();
   }
 
+  /**
+   * ENG-872: whether a past_due subscription that is still inside its retry window is in the
+   * 3-day grace (plan on), or past it (account on Free while Stripe retries). A subscription
+   * ending at its period end gets no grace, and one past RETRY_WINDOW_MS is over, so neither is
+   * a dunning lapse.
+   */
+  #pastDuePhase(row: SubscriptionRow, now: number, firstPaidAt: number | null, trialKind: string | undefined): "grace" | "retrying" | "over" {
+    const eligible = row.tier !== null && row.state === "past_due" && (firstPaidAt !== null || trialKind !== "card");
+    if (!eligible) return "over";
+    // A subscription set to end at its period end renews nothing (ENG-470): 0 grace, no retries.
+    if (row.cancel_at_period_end === 1) return "over";
+    if (row.period_end === null) return "grace";
+    if (now < row.period_end + PRO_GRACE_MS) return "grace";
+    if (now < row.period_end + RETRY_WINDOW_MS) return "retrying";
+    return "over";
+  }
+
   /** Whether one subscription row is paying now (same rules as the old single-row #plan). */
   #rowOn(row: SubscriptionRow, now: number, firstPaidAt: number | null, trialKind: string | undefined): boolean {
-    // Past due keeps a plan on while Stripe retries, but only once something was paid: a card
-    // trial whose first real charge failed never gets the plan (trials.ts).
-    const pastDueOn = row.tier !== null && row.state === "past_due" && (firstPaidAt !== null || trialKind !== "card");
-    const on = row.state === "active" || pastDueOn;
-    const grace = row.state === "active" && row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
-    return on && (row.period_end === null || now < row.period_end + grace);
+    if (row.state === "active") {
+      const grace = row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
+      return row.period_end === null || now < row.period_end + grace;
+    }
+    // ENG-872: past_due keeps the plan for the first 3 days only; after that the account is on
+    // Free (see #pastDuePhase) while Stripe keeps retrying.
+    return this.#pastDuePhase(row, now, firstPaidAt, trialKind) === "grace";
+  }
+
+  /**
+   * ENG-872: the start (Unix ms) of the account's Free lapse while Stripe retries a failed
+   * renewal — the retrying subscription's 3-day grace end — or null when not lapsed. The lapse
+   * meter is keyed by it, so a new lapse always starts its Free allowance fresh.
+   */
+  #lapseStart(now: number): number | null {
+    // ENG-872: the lapse is account-level. While any subscription row is on (including its own
+    // grace) or a team seat holds, the account is paid, never on the Free lapse: another
+    // subscription retrying past its grace must not turn a paying account's meters into the
+    // lapse counter.
+    if (this.#teamSeat(now) !== undefined) return null;
+    const rows = this.#subscriptionRows();
+    if (rows.length > 0) {
+      const firstPaidAt = this.#billing().firstPaidAt;
+      const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+      if (rows.some((row) => this.#rowOn(row, now, firstPaidAt, trialKind))) return null;
+      let start: number | null = null;
+      for (const row of rows) {
+        if (this.#pastDuePhase(row, now, firstPaidAt, trialKind) !== "retrying" || row.period_end === null) continue;
+        const at = row.period_end + PRO_GRACE_MS;
+        if (start === null || at < start) start = at;
+      }
+      return start;
+    }
+    const billing = this.#billing();
+    const pastDueEligible = billing.tier !== null && billing.proState === "past_due" && (billing.firstPaidAt !== null || readAccountTrial(this.ctx.storage.sql, now)?.kind !== "card");
+    if (!pastDueEligible || billing.cancelAtPeriodEnd || billing.periodEnd === null) return null;
+    const start = billing.periodEnd + PRO_GRACE_MS;
+    return now >= start && now < billing.periodEnd + RETRY_WINDOW_MS ? start : null;
+  }
+
+  /** ENG-872: the account has lapsed to the Free plan while Stripe retries a failed renewal. */
+  #lapsedToFree(now: number): boolean {
+    return this.#lapseStart(now) !== null;
   }
 
   /**
@@ -1381,9 +1464,19 @@ export class AccountObject extends DurableObject<AccountEnv> {
     releaseTrialConversion(this.ctx.storage.sql, declinedAt);
   }
 
-  /** Whether the account may use its keys now without a plan: an open no-card trial (trials.ts) or the Free plan (free-plan.ts). */
+  /**
+   * Whether the account may use its keys now without a plan: an open no-card trial (trials.ts)
+   * or the Free plan (free-plan.ts). ENG-872: a paid account in its Free lapse (a failed renewal
+   * Stripe is still retrying, past the 3-day grace) counts as on Free here too, so CLI sign-in
+   * approval, key creation and key listing treat it as Free.
+   */
   async trialAccess(now: number): Promise<boolean> {
-    return this.#noCardTrialOpen(now) || this.#onFreePlan();
+    return this.#noCardTrialOpen(now) || this.#onFreePlan() || this.#lapsedToFree(now);
+  }
+
+  /** ENG-872: whether the account is on the Free plan because a failed renewal is being retried (past the 3-day grace). */
+  async lapsedFree(now: number): Promise<boolean> {
+    return this.#lapsedToFree(now);
   }
 
   /** Puts the account on dl.new's Free plan (free-plan.ts); true when this call did. */
@@ -1488,7 +1581,12 @@ export class AccountObject extends DurableObject<AccountEnv> {
   async meters(now: number, at = now): Promise<MeterSnapshot> {
     this.#retryModelIdMigration();
     pruneMeters(this.ctx.storage.sql, now);
-    return meterSnapshot(this.ctx.storage.sql, Math.min(at, now));
+    // ENG-872: while lapsed (and for any time at or after the lapse started), the snapshot is the
+    // lapse meter: Free's own allowance, never the paid week's usage.
+    const lapseStart = this.#lapseStart(now);
+    const when = Math.min(at, now);
+    if (lapseStart !== null && when >= lapseStart) return lapseMeterSnapshot(this.ctx.storage.sql, lapseStart, when);
+    return meterSnapshot(this.ctx.storage.sql, when);
   }
 
   /**
@@ -1562,8 +1660,12 @@ export class AccountObject extends DurableObject<AccountEnv> {
     providerUsageEstimated?: boolean;
     /** With `charged` undefined: what was streamed, the serving model's prices (undefined: none known) and the cached-token weight. */
     noUsage?: { outputTokens: number; prices: TokenPrices | undefined; cachedTokenWeight: number };
-    /** For the per-model meters (plan-meter.ts): the client, whether a backup or fallback served, and whether the GPT-6 bonus paid. */
-    meter?: { tool: string; failover: boolean; bonus: boolean; trial?: boolean };
+    /**
+     * For the per-model meters (plan-meter.ts): the client, whether a backup or fallback served,
+     * whether the GPT-6 bonus paid, whether a free trial paid it, and (ENG-872) the Free lapse
+     * start it was served under: a lapse request goes to the lapse meter only.
+     */
+    meter?: { tool: string; failover: boolean; bonus: boolean; trial?: boolean; lapseStart?: number };
     /**
      * The model the person asked for, when it draws the shared budget (ENG-428): the budget is
      * recorded at its rate, not the rate of the fallback that served. Undefined: no budget draw.
@@ -1590,8 +1692,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
     credit?: { cash?: boolean; reportedUsd?: number; upstreamError?: boolean; chargeNothing?: boolean; prices: TokenPrices };
   }): Promise<{ charged: number; costUsd: number; paid: boolean; allowance: Allowance; estimate?: NoUsageEstimate; trial?: TrialMeter | null; alerts?: Alert[] }> {
     const reservation = this.ctx.storage.sql
-      .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null; shadow_cap_counted: number | null; key_id: string | null }>(
-        "SELECT amount, source, paid, pool, model, prompt_estimate, uncapped, test_guard, shadow_cap_counted, key_id FROM reservations WHERE id = ?",
+      .exec<{ amount: number; source: Source; paid: number; pool: Pool; model: string | null; prompt_estimate: number | null; uncapped: number | null; test_guard: number | null; shadow_cap_counted: number | null; key_id: string | null; lapse_start: number | null }>(
+        "SELECT amount, source, paid, pool, model, prompt_estimate, uncapped, test_guard, shadow_cap_counted, key_id, lapse_start FROM reservations WHERE id = ?",
         input.reservationId,
       )
       .toArray()[0];
@@ -1639,7 +1741,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // A grant paid (a top-up reservation on a plan's meter): it comes off the grant, never the
       // plan's week, so it is not recorded to the meter (nor to a trial's count).
       if (input.meter && reservation.model && reservation.source !== "topup") {
-        recordMeter(this.ctx.storage.sql, {
+        const meterRecord = {
           model: reservation.model,
           counted: finalCharged,
           usage: input.usage ?? estimate?.usage,
@@ -1650,7 +1752,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
           ...(input.meter.trial ? { trial: true } : {}),
           budget: budgetRate(budgetModel),
           now: input.now,
-        });
+        };
+        // ENG-872: a request admitted under the Free lapse goes to the lapse meter alone: the paid
+        // week's meter (model_usage, budget_usage) stays the pre-lapse paid usage only.
+        if (reservation.lapse_start !== null) recordLapseMeter(this.ctx.storage.sql, reservation.lapse_start, meterRecord);
+        else recordMeter(this.ctx.storage.sql, meterRecord);
       }
       if (input.meter && reservation.model && reservation.source === "topup") {
         recordTopupMeter(this.ctx.storage.sql, {
@@ -1679,8 +1785,9 @@ export class AccountObject extends DurableObject<AccountEnv> {
         addTrialUsage(this.ctx.storage.sql, { counted: finalCharged, prompt: usage?.promptTokens ?? 0, cached: usage?.cachedTokens ?? 0, output: usage?.completionTokens ?? 0, costUsd: finalCost });
       }
       // The plan's week's real DeepSeek tokens (ENG-317): the gate's accumulator, and the plan-mix
-      // dollar cost the admin margin view reads. A grant's top-up is not the plan's week.
-      if (input.credit && reservation.source === "weekly" && reservation.model === DEEPSEEK_MODEL && (realTokens > 0 || planUsd > 0)) addPlanCost(this.ctx.storage.sql, input.now, realTokens, planUsd);
+      // dollar cost the admin margin view reads. A grant's top-up is not the plan's week, and
+      // neither is a request served under the Free lapse (ENG-872).
+      if (input.credit && reservation.source === "weekly" && reservation.model === DEEPSEEK_MODEL && reservation.lapse_start === null && (realTokens > 0 || planUsd > 0)) addPlanCost(this.ctx.storage.sql, input.now, realTokens, planUsd);
       if (input.usage && input.usage.promptTokens > 0) {
         this.ctx.storage.sql.exec(
           "UPDATE account SET prompt_seen = prompt_seen + ?, cached_seen = cached_seen + ? WHERE github_id = ?",
@@ -2077,14 +2184,15 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       return rows.some((row) => this.#rowOn(row, now, firstPaidAt, trialKind)) ? "pro" : "free";
     }
     const billing = this.#billing();
-    // Past due keeps a plan on while Stripe retries, but only once something was paid: a card
-    // trial whose first real charge failed never gets the plan (trials.ts).
+    // Past due keeps a plan on during its 3-day grace (ENG-872), but only once something was
+    // paid: a card trial whose first real charge failed never gets the plan (trials.ts).
     const pastDueOn = billing.tier !== null && billing.proState === "past_due" && (billing.firstPaidAt !== null || readAccountTrial(this.ctx.storage.sql, now)?.kind !== "card");
     const on = billing.proState === "active" || pastDueOn;
     // The grace is for a renewal whose webhook runs late. A subscription set to end at its period
     // end (a Customer Portal cancellation: cancel_at_period_end or cancel_at) renews nothing, so
     // it stops at the period end the customer paid for (ENG-470): no free days at the plan's
-    // allowance after it, whatever webhook lands or doesn't.
+    // allowance after it, whatever webhook lands or doesn't. ENG-872: past the grace, a past_due
+    // subscription stays off the plan too (the account is on Free while Stripe retries).
     const grace = billing.proState === "active" && billing.cancelAtPeriodEnd ? 0 : PRO_GRACE_MS;
     return on && (billing.periodEnd === null || now < billing.periodEnd + grace) ? "pro" : "free";
   }
@@ -3107,12 +3215,14 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     }
     // `paid`: a dl.new plan is on (its keys skip the free tier's tool key switch).
     // An open no-card trial's keys too (trials.ts), and the Free plan's: dl.new accounts without a paid plan.
+    // ENG-872: a paid account in its Free lapse too (it is on Free while Stripe retries: its keys
+    // must not meet the free tier's switch either).
     // An internal service account's keys too (internal-accounts.ts): they skip the switch like a paying account's.
     return {
       githubId: row.github_id,
       login: row.login,
       kind,
-      paid: (this.#billing().tier !== null && this.#plan(now) === "pro") || this.#noCardTrialOpen(now) || this.#onFreePlan() || readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined,
+      paid: (this.#billing().tier !== null && this.#plan(now) === "pro") || this.#noCardTrialOpen(now) || this.#onFreePlan() || this.#lapsedToFree(now) || readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined,
       ...(networkChanged ? { networkChanged: true } : {}),
     };
   }
@@ -3147,8 +3257,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   async sweep(now: number): Promise<number> {
     const row = this.#current(now);
     const stale = this.ctx.storage.sql
-      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null; key_id: string | null }>(
-        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted, key_id FROM reservations WHERE expires_at <= ?",
+      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null; key_id: string | null; lapse_start: number | null }>(
+        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted, key_id, lapse_start FROM reservations WHERE expires_at <= ?",
         now,
       )
       .toArray();
@@ -3167,8 +3277,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         else this.ctx.storage.sql.exec("DELETE FROM reservations WHERE id = ?", reservation.id);
         // The plan's week's real DeepSeek tokens (ENG-317), like settle: an abandoned weekly request
         // still read the prompt, so its real tokens and plan-mix cost are recorded. A top-up is not
-        // the plan's week.
-        if (reservation.source === "weekly" && reservation.model === DEEPSEEK_MODEL) {
+        // the plan's week, and neither is a request admitted under the Free lapse (ENG-872).
+        if (reservation.source === "weekly" && reservation.model === DEEPSEEK_MODEL && reservation.lapse_start === null) {
           const real = Math.max(0, reservation.prompt_estimate ?? 0);
           const usd = model ? (usdPerMillionReal(creditPrices(model)) * real) / 1_000_000 : 0;
           if (real > 0 || usd > 0) addPlanCost(this.ctx.storage.sql, now, real, usd);
