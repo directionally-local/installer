@@ -674,9 +674,16 @@ export function createHandler(options: HandlerOptions = {}): {
         }
         // ENG-902: copy one bounded batch of retained raw requests into request_finance.
         try {
-          await backfillRequestFinance(env);
+          await backfillRequestFinance(env, now());
         } catch (error) {
           console.error("request finance backfill: run failed", error instanceof Error ? error.name : "error");
+          // ENG-924: best-effort safe failure signal (a count and time, never the message).
+          try {
+            const directoryStub = env.DIRECTORY.getByName("directory");
+            if (typeof directoryStub.noteRequestFinanceTick === "function") await directoryStub.noteRequestFinanceTick({ at: now(), failed: true });
+          } catch (noteError) {
+            console.error("request finance backfill: tick note failed", noteError instanceof Error ? noteError.name : "error");
+          }
         }
         // ENG-926: refresh the cached admin dashboard CSVs (referrals, upstreams) once per tick.
         try {
@@ -4936,9 +4943,10 @@ async function pruneRawLogs(env: Env, now: () => number): Promise<void> {
 }
 
 /** ENG-902: one bounded batch of the retained raw request log into request_finance per tick. */
-async function backfillRequestFinance(env: Env): Promise<void> {
+async function backfillRequestFinance(env: Env, at: number): Promise<void> {
   const directoryStub = env.DIRECTORY.getByName("directory");
-  await directoryStub.backfillRequestFinance(REQUEST_FINANCE_BACKFILL_ROWS);
+  const result = await directoryStub.backfillRequestFinance(REQUEST_FINANCE_BACKFILL_ROWS);
+  await directoryStub.noteRequestFinanceTick({ at, copied: result.copied });
 }
 
 /** ENG-926: builds the cached admin dashboard CSVs (referrals, upstreams) from one dashboard() read. */
@@ -10357,6 +10365,21 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-727: named read-only cross-account queries for agents (admin-queries.ts).
   if (rest === "queries" || rest.startsWith("queries/")) return adminQueries(c, rest === "queries" ? undefined : rest.slice("queries/".length), method, now, config);
   if (method === "GET" && rest === "metrics") return adminMetrics(c);
+  if (rest === "request-finance") {
+    // ENG-924: request_finance backfill progress: cursor, completion flag, retained row count,
+    // last successful scheduled tick (UTC time, rows copied) and the safe failure signal (a count
+    // and the last failure time, never a message). Aggregate-only and read-only.
+    if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/request-finance.");
+    const status = await directory(c).requestFinanceStatus();
+    return json({
+      cursor: status.cursor,
+      done: status.done,
+      rows: status.rows,
+      lastTick: status.lastTick ? { at: new Date(status.lastTick.at).toISOString(), copied: status.lastTick.copied } : null,
+      errorCount: status.errorCount,
+      lastErrorAt: status.lastErrorAt === null ? null : new Date(status.lastErrorAt).toISOString(),
+    });
+  }
   // ENG-609: sign-ups and paid subscriptions by campaign (first and last touch), full list, and
   // one campaign's last 7 days for the link's owner. Counts only, never an identity.
   if (rest === "campaigns" || rest.startsWith("campaigns/")) {

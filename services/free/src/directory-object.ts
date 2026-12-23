@@ -1969,6 +1969,12 @@ const BURN_DAILY_READY = "burn_daily:backfilled";
 const REQUEST_FINANCE_READY = "request_finance:backfilled";
 /** ENG-902: last request id copied into request_finance by the batched backfill. */
 const REQUEST_FINANCE_CURSOR = "request_finance:backfill_cursor";
+/** ENG-924: when the last scheduled request_finance backfill tick succeeded and how many rows it copied. */
+const REQUEST_FINANCE_LAST_TICK_AT = "request_finance:last_tick_at";
+const REQUEST_FINANCE_LAST_TICK_COPIED = "request_finance:last_tick_copied";
+/** ENG-924: how many scheduled backfill ticks failed, and when the last one did (counts only, never a message). */
+const REQUEST_FINANCE_TICK_ERRORS = "request_finance:tick_errors";
+const REQUEST_FINANCE_LAST_ERROR_AT = "request_finance:last_error_at";
 /** Rows of the retained raw request log one batched request_finance backfill call copies at most. */
 export const REQUEST_FINANCE_BACKFILL_ROWS = 5000;
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
@@ -2383,6 +2389,54 @@ export class DirectoryObject extends DurableObject {
       const done = rows.length < bounded;
       if (done) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", REQUEST_FINANCE_READY);
       return { done, copied };
+    });
+  }
+
+  /**
+   * ENG-924: read-only aggregate status of the request_finance backfill for the admin endpoint.
+   * Reads only the backfill settings keys and one COUNT(*) of request_finance: never request rows
+   * or account ids. Timestamps are epoch milliseconds; absent or invalid values read as 0/null.
+   */
+  async requestFinanceStatus(): Promise<{ cursor: number; done: boolean; rows: number; lastTick: { at: number; copied: number } | null; errorCount: number; lastErrorAt: number | null }> {
+    const sql = this.ctx.storage.sql;
+    const setting = (key: string): string | undefined => sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", key).toArray()[0]?.value;
+    const positive = (raw: string | undefined): number | null => {
+      const parsed = raw === undefined ? Number.NaN : Number(raw);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+    };
+    const cursor = positive(setting(REQUEST_FINANCE_CURSOR)) ?? 0;
+    const done = setting(REQUEST_FINANCE_READY) === "1";
+    const rows = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM request_finance").one().n;
+    const lastTickAt = positive(setting(REQUEST_FINANCE_LAST_TICK_AT));
+    const lastTickCopied = positive(setting(REQUEST_FINANCE_LAST_TICK_COPIED)) ?? 0;
+    const lastTick = lastTickAt === null ? null : { at: lastTickAt, copied: lastTickCopied };
+    const errorCount = positive(setting(REQUEST_FINANCE_TICK_ERRORS)) ?? 0;
+    const lastErrorAt = positive(setting(REQUEST_FINANCE_LAST_ERROR_AT));
+    return { cursor, done, rows, lastTick, errorCount, lastErrorAt };
+  }
+
+  /**
+   * ENG-924: records the outcome of one scheduled request_finance backfill tick in the Directory.
+   * Only counts and timestamps are stored: a failed tick bumps the error count and its time,
+   * never an error message or any request detail.
+   */
+  async noteRequestFinanceTick(input: { at: number; copied?: number; failed?: boolean }): Promise<void> {
+    const at = Math.floor(Number.isFinite(input.at) ? input.at : 0);
+    if (!(at > 0)) return;
+    const sql = this.ctx.storage.sql;
+    const put = (key: string, value: string) => sql.exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value);
+    this.ctx.storage.transactionSync(() => {
+      if (input.failed === true) {
+        const previousRow = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", REQUEST_FINANCE_TICK_ERRORS).toArray()[0];
+        const previous = previousRow ? Number(previousRow.value) : 0;
+        const next = (Number.isFinite(previous) && previous > 0 ? Math.floor(previous) : 0) + 1;
+        put(REQUEST_FINANCE_TICK_ERRORS, String(next));
+        put(REQUEST_FINANCE_LAST_ERROR_AT, String(at));
+        return;
+      }
+      const copied = Math.max(0, Math.floor(Number(input.copied) || 0));
+      put(REQUEST_FINANCE_LAST_TICK_AT, String(at));
+      put(REQUEST_FINANCE_LAST_TICK_COPIED, String(copied));
     });
   }
 
