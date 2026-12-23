@@ -27,6 +27,8 @@ export interface StreamOutcome {
   lastContentAt: number | undefined;
   /** Whether any content reached the client. */
   contentSent: boolean;
+  /** The client cancelled the stream (the response body's cancel was called). */
+  cancelled: boolean;
   /**
    * Output tokens the stream carried (text, reasoning and tool calls), counted from what passed
    * through (quota.ts streamedOutputTokens): what a stream that ends without usage is charged
@@ -115,6 +117,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
   let chunks = 0;
   let chargeUsd: number | undefined;
   let ended = false;
+  let cancelled = false;
 
   const scan = (final: boolean) => {
     const lines = buffer.split("\n");
@@ -152,7 +155,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
   const finish = async () => {
     if (ended) return;
     ended = true;
-    await onEnd({ usage, errored, upstreamFailed, host, firstContentAt, lastContentAt, contentSent: firstContentAt !== undefined, outputTokens: firstContentAt === undefined ? 0 : streamedOutputTokens(chars, chunks), ...(chargeUsd !== undefined ? { chargeUsd } : {}), endedAt: now() });
+    await onEnd({ usage, errored, upstreamFailed, cancelled, host, firstContentAt, lastContentAt, contentSent: firstContentAt !== undefined, outputTokens: firstContentAt === undefined ? 0 : streamedOutputTokens(chars, chunks), ...(chargeUsd !== undefined ? { chargeUsd } : {}), endedAt: now() });
   };
 
   return new ReadableStream<Uint8Array>({
@@ -181,6 +184,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
     },
     async cancel(reason) {
       errored = true;
+      cancelled = true;
       await finish();
       await reader.cancel(reason).catch(() => undefined);
     },

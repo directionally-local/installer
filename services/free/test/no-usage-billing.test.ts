@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, adminSignIn, createInvite, createService, luminalUsage, MODEL, openaiResponse, openRelayCompletion, openRelayUsage, responsesUsage, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createInvite, createService, luminalUsage, MODEL, openaiResponse, openRelayCompletion, openRelayUsage, responsesUsage, usage, type Service } from "./harness.js";
 import { modelById } from "../src/models.js";
 import { chargedTokens, costAtPrices, costAtPricesOrFallback, DEEPSEEK_MAX_OUTPUT_TOKENS, estimatedUsage, FALLBACK_USD_PER_MILLION_TOKENS, realisticPromptTokens, streamedOutputTokens, type Usage } from "../src/quota.js";
 import { adminCookie } from "./admin-web.js";
@@ -87,7 +87,7 @@ function before(body: Record<string, unknown>): { tokens: number; usd: number } 
 }
 
 describe("requests that end without usage", () => {
-  it("charges nothing when the client cancels before any output", async () => {
+  it("charges the prompt estimate when the client cancels after headers, before any output (ENG-1074)", async () => {
     const { service, token } = await member();
     await prime(service, token);
     const start = await week(service, token);
@@ -98,13 +98,74 @@ describe("requests that end without usage", () => {
     await reader.read();
     await reader.cancel();
     const after = await week(service, token);
-    assert.deepEqual([after.tokens - start.tokens, after.usd - start.usd], [0, 0], `before the fix: ${JSON.stringify(before(agentBody()))}`);
+    const promptTokens = realisticPromptTokens(Math.ceil(bytesOf(agentBody()) / 2));
+    const cachedTokens = Math.floor(promptTokens * 0.96);
+    const billed: Usage = { promptTokens, cachedTokens, completionTokens: 0, costUsd: undefined };
+    assert.equal(after.tokens - start.tokens, chargedTokens(billed, WEIGHT));
+    assert.ok(after.tokens - start.tokens > 0);
+    assert.ok(after.tokens - start.tokens < promptTokens / 5, "warm cache: the cached/fresh split, not fully fresh");
+    assert.ok(Math.abs(after.usd - start.usd - costAtPrices(billed, DEEPSEEK.prices)) < 1e-6);
     const row = lastRow(service);
-    assert.deepEqual([row.status, row.charged_tokens, row.cost_usd], ["no_usage", 0, 0]);
+    assert.equal(row.status, "no_usage");
+    assert.equal(row.prompt_tokens, promptTokens);
+    assert.equal(row.cached_tokens, cachedTokens);
+    assert.equal(row.completion_tokens, 0);
+    assert.equal(row.charged_tokens, chargedTokens(billed, WEIGHT));
+    assert.ok(row.cost_usd > 0);
     // The upstream read the prompt: the credit records a realistic estimate of it, at Luminal's prices.
-    const prompt = realisticPromptTokens(Math.ceil(bytesOf(agentBody()) / 2));
-    const expected = costAtPrices({ promptTokens: prompt, cachedTokens: Math.floor(prompt * 0.96), completionTokens: 0, costUsd: undefined }, DEEPSEEK.creditPrices!);
+    const expected = costAtPrices(billed, DEEPSEEK.creditPrices!);
     assert.ok(Math.abs(row.credit_usd - expected) < 1e-9, `credit ${row.credit_usd} vs ${expected}`);
+  });
+
+  it("ENG-1074 PoC B1: three streams cancelled after headers before the first chunk are each billed to the caller", async () => {
+    const { service, token } = await member();
+    service.setLuminal(() => upstream([], "hang"));
+    const body = agentBody();
+    const promptTokens = realisticPromptTokens(Math.ceil(bytesOf(body) / 2));
+    for (let index = 0; index < 3; index++) {
+      const response = await chat(service, token, body);
+      assert.equal(response.status, 200);
+      await response.body!.cancel();
+    }
+    const after = await week(service, token);
+    assert.ok(after.tokens > 0, "before the fix the caller paid 0");
+    assert.equal(after.tokens, 3 * promptTokens);
+    const rows = allRows(service).filter((row) => row.status === "no_usage");
+    assert.equal(rows.length, 3);
+    for (const row of rows) {
+      assert.equal(row.charged_tokens, promptTokens);
+      assert.ok(row.credit_usd > 0);
+    }
+    service.clock.now += 31 * 60_000;
+    assert.equal(await service.account(100).sweep(service.clock.now), 0, "the reservation was settled on cancel, nothing left to sweep");
+    assert.equal((await week(service, token)).tokens, 3 * promptTokens, "no double billing");
+  });
+
+  it("ENG-1074: provider usage that arrives before the client cancels is billed once, not also the prompt estimate", async () => {
+    const service = await createService();
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+    const encoder = new TextEncoder();
+    service.setOpenRouter(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [], usage: usage(1000, 50, 800, 0.0001) })}\n\n`));
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    const response = await chat(service, token, agentBody());
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    assert.equal((await week(service, token)).tokens, chargedTokens({ promptTokens: 1000, completionTokens: 50, cachedTokens: 800, costUsd: 0.0001 }, WEIGHT));
+    assert.equal(allRows(service).length, 1);
+    assert.equal(allRows(service)[0]!.charged_tokens, 266);
+    service.clock.now += 31 * 60_000;
+    assert.equal(await service.account(100).sweep(service.clock.now), 0);
+    assert.equal((await week(service, token)).tokens, 266);
   });
 
   it("charges nothing when the upstream fails before any output", async () => {

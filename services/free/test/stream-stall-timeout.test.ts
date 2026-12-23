@@ -34,7 +34,7 @@ const chat = (service: Service, token: string, body: Record<string, unknown> = {
 function rows(service: Service): Array<Record<string, any>> {
   service.directory();
   const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
-  return db.prepare("SELECT upstream, status, upstream_error, upstream_outcome, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
+  return db.prepare("SELECT upstream, status, upstream_error, upstream_outcome, prompt_tokens, completion_tokens, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
 }
 
 /** Captures `console.error` lines while `run` runs. */
@@ -140,7 +140,9 @@ describe("stream stall timeouts (ENG-896)", () => {
     assert.equal(service.calls.luminal.length, 0, "no retry after 200");
     const [row] = rows(service);
     assert.deepEqual([row!.upstream, row!.status, row!.upstream_error, row!.upstream_outcome], ["openrelay", "upstream_timeout", 1, "timeout"]);
-    assert.ok(row!.charged_tokens > 0, "an idle cut bills what was streamed");
+    assert.ok(row!.charged_tokens > 0, `an idle cut bills what was streamed; charged_tokens was ${row!.charged_tokens}`);
+    assert.ok(row!.prompt_tokens > 0, `an idle cut after output still bills the prompt; prompt_tokens was ${row!.prompt_tokens}`);
+    assert.ok(row!.completion_tokens > 0, `an idle cut after output bills the streamed output; completion_tokens was ${row!.completion_tokens}`);
   });
 
   it("does not cut a reasoning stream that reaches content within the head wait, even with a short visible timeout", async () => {

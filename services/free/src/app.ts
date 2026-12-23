@@ -8056,7 +8056,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     reservationId: string,
     usage: Usage | undefined,
     status: string,
-    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null; attempt?: AttemptTiming; streamEndAtMs?: number | null } = {},
+    options: { chargeNothing?: boolean; host?: string; failure?: HostFailure; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null; attempt?: AttemptTiming; streamEndAtMs?: number | null; billPrompt?: boolean } = {},
     stopLoss?: { id: string },
   ) => {
     const { chargeNothing = false, host, failure } = options;
@@ -8066,7 +8066,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const rawTokens = chargeNothing ? 0 : usage ? usage.promptTokens + usage.completionTokens : undefined;
     // Without usage the person is charged an estimate (AccountObject.settle): nothing when no
     // output was streamed, else a realistic prompt plus the output streamed, at the model's prices.
-    const noUsage = charged === undefined ? { outputTokens: options.outputTokens ?? 0, prices: model.prices, cachedTokenWeight: gate.config.cachedTokenWeight } : undefined;
+    // With billPrompt (a client cancel after headers) the prompt estimate is charged even with no output.
+    const noUsage = charged === undefined ? { outputTokens: options.outputTokens ?? 0, prices: model.prices, cachedTokenWeight: gate.config.cachedTokenWeight, ...(options.billPrompt ? { billPrompt: true } : {}) } : undefined;
     // ENG-895: a chargeNothing settle still records the provider's side of the attempt in the
     // provider_attempts ledger: the usage the provider reported, or (with no usage) the prompt
     // estimate plus any output streamed. The person is charged 0 and the meters record 0 charged.
@@ -9081,12 +9082,13 @@ async function openRouterChat(
   if (clientStream && response.body && contentType.includes("text/event-stream")) {
     const metered = meterStream(
       response.body,
-      async ({ usage, errored, upstreamFailed, host, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, cancelled, host, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
         if (input.attempt) {
           input.attempt.firstContentMs = firstContentAt;
           input.attempt.lastContentMs = lastContentAt;
           input.attempt.endMs = endedAt ?? c.now();
         }
+        // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
@@ -9096,6 +9098,7 @@ async function openRouterChat(
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
+          ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
           ...(host ? { host } : {}),
           ...(upstreamFailed ? { failure: { kind: "stream", upstreamStatus: null } as HostFailure } : {}),
         });
@@ -9249,7 +9252,7 @@ export interface AttemptTiming {
 type Settle = (
   usage: Usage | undefined,
   status: string,
-  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null; attempt?: AttemptTiming; streamEndAtMs?: number | null },
+  options?: { chargeNothing?: boolean; ttfbMs?: number; ttftMs?: number; upstreamError?: boolean; outcome?: UpstreamOutcome; creditUsd?: number; outputTokens?: number; refusal?: { status: number; reason?: string }; visibleError?: boolean; upstreamId?: string | null; upstreamStatus?: number | null; attempt?: AttemptTiming; streamEndAtMs?: number | null; billPrompt?: boolean },
 ) => Promise<Allowance>;
 
 /** One more place to send a request that failed before any bytes: the model as `provider` serves it, and whether it is another model (the fallback). */
@@ -9708,7 +9711,7 @@ async function compatibleChat(
     const head = guarded.stream;
     const metered = meterStream(
       target.toolNames ? restoreToolNamesInStream(head, target.toolNames) : head,
-      async ({ usage, errored, upstreamFailed, firstContentAt, lastContentAt, endedAt, chargeUsd, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, cancelled, firstContentAt, lastContentAt, endedAt, chargeUsd, outputTokens }) => {
         if (input.attempt) {
           input.attempt.firstContentMs = firstContentAt;
           input.attempt.lastContentMs = lastContentAt;
@@ -9748,6 +9751,7 @@ async function compatibleChat(
           });
           return;
         }
+        // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
@@ -9757,6 +9761,7 @@ async function compatibleChat(
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
+          ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
           ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
         });
       },
@@ -9999,12 +10004,13 @@ async function openaiChat(
   if (clientStream && response.body && contentType.includes("text/event-stream")) {
     const metered = meterStream(
       toChatStream(response.body),
-      async ({ usage, errored, upstreamFailed, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
+      async ({ usage, errored, upstreamFailed, cancelled, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
         if (input.attempt) {
           input.attempt.firstContentMs = firstContentAt;
           input.attempt.lastContentMs = lastContentAt;
           input.attempt.endMs = endedAt ?? c.now();
         }
+        // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
         await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
@@ -10014,6 +10020,7 @@ async function openaiChat(
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
           ...(errored ? { visibleError: true } : {}),
+          ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
         });
       },
       c.now,

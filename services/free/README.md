@@ -2133,7 +2133,7 @@ reservation. When it reports none, the reservation is **never** charged. Instead
 | --- | --- | --- |
 | Failed before any response (429, 5xx, timeout, network error, refused key); the next upstream tries | nothing | nothing |
 | Stream failed or sent an error before any output | nothing | nothing |
-| Client cancelled before any output arrived | nothing | the realistic prompt below, no output (OpenAI bills input on a cancelled stream; Luminal doesn't say; Open Relay: nothing) |
+| Client cancelled before any output arrived | the realistic prompt at the person's cached share, uncached until their share is known, no output (the same estimate the provider credit records; ENG-1074) | the same realistic prompt at the person's cached share, no output (OpenAI bills input on a cancelled stream; Luminal doesn't say; Open Relay: nothing) |
 | Non-streamed answer that is an error body without usage | nothing | nothing |
 | Stream that sent output, then was cut off (client abort, reset, no last chunk) | a realistic prompt, fully fresh (the cache split is unknown), plus the output streamed, at the model's prices | the same estimate at the provider's prices (Open Relay: nothing) |
 | Reservation the request never settled (the alarm sweeps it after 30 minutes) | nothing | the realistic prompt, no output |
@@ -2161,7 +2161,7 @@ reservation. When it reports none, the reservation is **never** charged. Instead
 Example, a typical DeepSeek agent turn (~400 KB request, ~100k prompt tokens, 96% cached) cut
 off after 400 output tokens: before, the whole reservation (~265k tokens, ~$0.27 at $1/M); now
 about 100,400 tokens and $0.0036, the prompt fully fresh since the cache split is unknown.
-Cancelled before output: before the same ~$0.27, now nothing.
+Cancelled after the provider's headers but before any output: the realistic prompt at the person's cached share (a warm 96% cache is about 6,000 counted tokens per 100k prompt; an account whose share isn't known yet is billed uncached), since the provider read the prompt; a request that failed before any output is still charged nothing.
 
 `GET /admin/metrics` has, per day in `daily`, `noUsageRequests`, `noUsagePeople`,
 `noUsageChargedTokens` and `noUsageCostUsd`: requests settled without usage (status `no_usage`

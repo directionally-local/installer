@@ -143,6 +143,45 @@ describe("stream metering", () => {
     const { outcome } = await run(`data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}`);
     assert.equal(outcome.usage?.completionTokens, 1);
   });
+
+  it("marks the outcome cancelled when the response body is cancelled before the upstream finishes", async () => {
+    const encoder = new TextEncoder();
+    let upstreamCancelReason: unknown;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":"partial"}}]}\n\n`));
+      },
+      cancel(reason) {
+        upstreamCancelReason = reason;
+      },
+    });
+    let outcome!: StreamOutcome;
+    const reader = meterStream(body, async (result) => void (outcome = result)).getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false, "the content chunk reached the client before the cancel");
+    await reader.cancel("client-gone");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(outcome.cancelled, true, "a response body cancel before the upstream finished must set cancelled");
+    assert.equal(outcome.errored, true, "a client cancel is an errored stream");
+    assert.equal(upstreamCancelReason, "client-gone", "the upstream reader is cancelled with the client's reason");
+  });
+
+  it("does not mark a normally ended stream, an error chunk, or a failed upstream read as cancelled", async () => {
+    const ended = await run(`data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n`);
+    assert.equal(ended.outcome.cancelled, false, "a stream ending with [DONE] is not a client cancel");
+    const chunkError = await run(`data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: {"error":{"message":"upstream overloaded"}}\n\ndata: [DONE]\n\n`);
+    assert.equal(chunkError.outcome.cancelled, false, "an upstream error chunk is not a client cancel");
+    assert.equal(chunkError.outcome.upstreamFailed, true, "an upstream error chunk marks upstreamFailed");
+    let outcome!: StreamOutcome;
+    const broken = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new Error("connection reset");
+      },
+    });
+    await assert.rejects(new Response(meterStream(broken, async (result) => void (outcome = result))).text(), /connection reset/);
+    assert.equal(outcome.cancelled, false, "a failed upstream read is not a client cancel");
+    assert.equal(outcome.upstreamFailed, true, "a failed upstream read marks upstreamFailed");
+  });
 });
 
 describe("events", () => {

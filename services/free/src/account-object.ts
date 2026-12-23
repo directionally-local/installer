@@ -1637,10 +1637,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /**
    * Replaces a reservation with what was really used. `charged` undefined means the provider
    * reported no usage: the request is charged an estimate (`noUsage`), never the reservation.
-   * With no output streamed (cancelled, or failed before any output), that is nothing; with
-   * output, a realistic prompt billed fully fresh (the cache split is unknown) plus the output
-   * streamed, at the model's list prices (quota.ts estimatedUsage). A reservation the alarm already
-   * settled is not charged twice.
+   * With no output streamed, nothing is charged unless the client cancelled after the provider's
+   * headers (`billPrompt`), which charges the same realistic prompt at the person's cached share
+   * as the provider credit (estimate.prompt); a request that failed before any output is still
+   * charged nothing. With output, the existing fully-fresh estimatedUsage applies: a realistic
+   * prompt billed fully fresh plus the output streamed, at the model's list prices (quota.ts
+   * estimatedUsage). The provider credit keeps the realistic prompt at the person's share. A
+   * reservation the alarm already settled is not charged twice.
    */
   async settle(input: {
     reservationId: string;
@@ -1658,8 +1661,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
     providerUsage?: Usage;
     /** Whether `providerUsage` is an estimate (the provider reported no usage). */
     providerUsageEstimated?: boolean;
-    /** With `charged` undefined: what was streamed, the serving model's prices (undefined: none known) and the cached-token weight. */
-    noUsage?: { outputTokens: number; prices: TokenPrices | undefined; cachedTokenWeight: number };
+    /**
+     * With `charged` undefined: what was streamed, the serving model's prices (undefined: none
+     * known) and the cached-token weight. `billPrompt` (ENG-1074): the client cancelled after the
+     * provider's headers, so with no output the realistic prompt at the person's cached share is
+     * charged (estimate.prompt), the same estimate the provider credit records.
+     */
+    noUsage?: { outputTokens: number; prices: TokenPrices | undefined; cachedTokenWeight: number; billPrompt?: boolean };
     /**
      * For the per-model meters (plan-meter.ts): the client, whether a backup or fallback served,
      * whether the GPT-6 bonus paid, whether a free trial paid it, and (ENG-872) the Free lapse
@@ -1710,7 +1718,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     let estimate: NoUsageEstimate | undefined;
     if (charged === undefined) {
       const prices = input.noUsage ? input.noUsage.prices : modelById(reservation.model ?? "")?.prices;
-      estimate = this.#estimate(row, reservation.prompt_estimate ?? 0, input.noUsage?.outputTokens ?? 0);
+      estimate = this.#estimate(row, reservation.prompt_estimate ?? 0, input.noUsage?.outputTokens ?? 0, input.noUsage?.billPrompt === true);
       charged = estimate.usage ? chargedTokens(estimate.usage, input.noUsage?.cachedTokenWeight ?? 0) : 0;
       costUsd = estimate.usage ? costAtPricesOrFallback(estimate.usage, prices) : 0;
       rawTokens = estimate.usage ? estimate.usage.promptTokens + estimate.usage.completionTokens : 0;
@@ -1985,15 +1993,21 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
   }
 
   /**
-   * A request without usage: the estimate charged (undefined with no output), its prompt fully
-   * fresh because the cache split is unknown, and the realistic prompt alone, for the provider's
-   * credit on a request that never answered (cancelled, abandoned): at the person's known share,
-   * uncached until it is known, since the provider's books are better over than under.
+   * A request without usage: the estimate charged, and the realistic prompt alone, for the
+   * provider's credit on a request that never answered (cancelled, abandoned). With no output
+   * streamed nothing is charged unless the client cancelled after the provider's headers
+   * (`billPrompt`), which charges the same realistic prompt at the person's cached share as the
+   * provider credit (estimate.prompt); a request that failed before any output is still charged
+   * nothing. With output, the existing fully-fresh estimatedUsage applies. The prompt is at the
+   * person's known share, uncached until it is known, since the provider's books are better over
+   * than under.
    */
-  #estimate(row: { github_id: number }, promptEstimate: number, outputTokens: number): NoUsageEstimate {
+  #estimate(row: { github_id: number }, promptEstimate: number, outputTokens: number, billPrompt = false): NoUsageEstimate {
     const creditShare = this.#cachedShareOrUndefined(row.github_id) ?? 0;
     const promptTokens = realisticPromptTokens(promptEstimate);
-    return { usage: estimatedUsage(promptEstimate, outputTokens, 0), prompt: { promptTokens, completionTokens: 0, cachedTokens: Math.floor(promptTokens * creditShare), costUsd: undefined } };
+    const prompt: Usage = { promptTokens, completionTokens: 0, cachedTokens: Math.floor(promptTokens * creditShare), costUsd: undefined };
+    const usage = outputTokens > 0 ? estimatedUsage(promptEstimate, outputTokens, 0) : billPrompt ? prompt : undefined;
+    return { usage, prompt };
   }
 
   /** Replaces a reservation with its charge: to the week's counters, or to top-ups, earliest expiry first. */
