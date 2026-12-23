@@ -180,7 +180,7 @@ describe("Open Relay: routing", () => {
     for (const status of [429, 502, 503]) {
       service.setOpenRelay(() => Response.json({ error: { type: "rate_limit_error" } }, { status, headers: { "retry-after": "7" } }));
       const response = await chat(service, token, GLM_FLASH);
-      assert.equal(response.status, status === 429 ? 429 : 503);
+      assert.equal(response.status, 503);
       const error = await errorOf(response);
       assert.equal(error.retryable, true);
       assert.equal(error.upstream, "openrelay");
@@ -299,15 +299,17 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal(served.headers.get("x-dl-notice"), "GLM 5.3 Flash is unavailable right now; DeepSeek V4.1 Flash 1214 serves until it's back.");
   });
 
-  it("a pause is not a fallback: another agent gets the 402 too", async () => {
+  it("a pause is not a fallback: another agent gets a transient 503", async () => {
     const { service, token, admin } = await member(ON);
     const key = await opencodeKey(service, token);
     // ENG-588: here Open Relay is GLM 5.3 Flash's last upstream, so the pause is refused without
     // `force`; this test is about the refusal that follows a pause, so it forces it.
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerStatus.openrelay": "paused", force: true } })).status, 200);
     const refused = await chat(service, key, GLM_FLASH);
-    assert.equal(refused.status, 402);
-    assert.equal((await errorOf(refused)).reason, "paused");
+    assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get("retry-after"), "30");
+    const error = await errorOf(refused);
+    assert.deepEqual(error, { code: "upstream_unavailable", message: "This model is temporarily unavailable. Try again in a moment.", reason: "no_upstream", retryable: true, retryAfter: 30, model: GLM_FLASH });
     assert.equal(service.calls.luminal.length, 0);
   });
 });

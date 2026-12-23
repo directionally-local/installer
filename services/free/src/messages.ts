@@ -17,10 +17,11 @@
  *   service_paused                the owner paused the free tier (reason "paused")
  *   global_weekly_budget_reached  this week's global USD cap is used up (resetsAt: when it resumes)
  *   global_total_budget_reached   the total USD cap is used up (resetsAt: null; resumes only if the owner raises it)
- *   upstream_credit_exhausted     the model provider's prepaid credit is used up (503; free and Pro usage pause until it is topped up)
- *   upstream_busy                 the model provider answered 429 (HTTP 429, Retry-After): transient; this wording is the final answer when no retry is left
+ *   upstream_credit_exhausted     retired (ENG-1047): credit exhaustion is now a retryable 503 upstream_unavailable; refusal stats keep the reason "credit_exhausted"
+ *   upstream_busy                 the model provider answered 429 (HTTP 503, Retry-After): transient; this wording is the final answer when no retry is left
  *   upstream_unavailable          the model provider answered 5xx or couldn't be reached (HTTP 503, Retry-After): transient; the final answer when no retry is left
  *   upstream_timeout              the model provider sent nothing before the first-byte timeout (HTTP 503, Retry-After): transient; the final answer when no retry is left
+ *   temporarily_unavailable       the message for provider-side failures (TEMPORARILY_UNAVAILABLE_MESSAGE): no provider name, no limit or billing wording
  *   trial_ended                   a new account (admitted at or after the trial cutoff) used its one-time trial
  *                                 (HTTP 402, with `trial` and `offers`): Pro or a top-up from here
  *
@@ -172,8 +173,7 @@ export function gptLimitMessage(plan: "free" | "pro" = "free", proOffered = true
 export const QUEUED_SIGNED_IN =
   "Free tokens are busy this week, so you're in line for them; your terminal shows your place. Your own key and paid plans work now.";
 
-export const CREDIT_EXHAUSTED_MESSAGE = "dl is paused while we top up. Your own key still works.";
-export const UPSTREAM_BUSY_MESSAGE = "Our model provider is busy right now. Try again in a moment.";
+export const TEMPORARILY_UNAVAILABLE_MESSAGE = "This model is temporarily unavailable. Try again in a moment.";
 export const UPSTREAM_UNAVAILABLE_MESSAGE = "Our model provider is having trouble right now. Try again in a moment.";
 export const UPSTREAM_TIMEOUT_MESSAGE = "Our model provider didn't answer in time. Try again in a moment.";
 

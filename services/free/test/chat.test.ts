@@ -435,7 +435,8 @@ describe("upstream availability", () => {
     const body = (await refused.json()) as { error: { code: string; message: string; reason: string } };
     assert.equal(body.error.code, "upstream_unavailable");
     assert.equal(body.error.reason, "no_upstream");
-    assert.equal(body.error.message, "Our model provider isn't available right now. Try again later, or use your own key: /provider.");
-    assert.doesNotMatch(JSON.stringify(body), /free tier|free tokens/i);
+    assert.equal(body.error.message, "This model is temporarily unavailable. Try again in a moment.");
+    assert.equal(refused.headers.get("retry-after"), "30");
+    assert.doesNotMatch(JSON.stringify(body), /free tier|free tokens|limit|credit|paused|billing/i);
   });
 });

@@ -120,7 +120,7 @@ describe("Autoloops: routing", () => {
     const { service, token } = await member(ENABLED);
     service.setLuminal(() => rateLimited());
     const response = await chat(service, token, MODEL);
-    assert.equal(response.status, 429);
+    assert.equal(response.status, 503);
     assert.equal(service.calls.autoloops.length, 0);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["luminal", "upstream_busy"]]);
   });

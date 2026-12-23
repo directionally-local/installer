@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import { completion, createInvite, createService, luminalUsage, MODEL, type Service } from "./harness.js";
 
 /**
- * ENG-898: when no provider can serve a request, the 503 names the real cause (weekly caps,
- * paused providers) instead of claiming "dl is paused while we top up" whenever the Luminal
- * credit is used up.
+ * ENG-898 / ENG-1047: when no provider can serve a request, the answer is a retryable 503
+ * `upstream_unavailable` with a generic message - no provider names, no limit or billing wording.
  */
 
 let ips = 0;
@@ -37,8 +36,8 @@ async function errorOf(response: Response): Promise<Record<string, any>> {
 const creditAlerts = (service: Service) =>
   service.calls.webhooks.map((hook) => String(hook.body.text)).filter((text) => text.includes("credit used up") || text.includes("upstream_credit_exhausted"));
 
-describe("ENG-898: a no-route 503 names the real reason", () => {
-  it("S10b: first-choice providers at their weekly caps with Luminal credit used up is a weekly limit, not a top-up pause", async () => {
+describe("ENG-898 / ENG-1047: a no-route 503 is a retryable upstream_unavailable", () => {
+  it("S10b: first-choice providers at their weekly caps with Luminal credit used up: no top-up pause alert, generic 503", async () => {
     const { service, token } = await member({
       OPENRELAY_STATUS: "on",
       OPENRELAY_CREDIT_USD: "1000",
@@ -53,14 +52,17 @@ describe("ENG-898: a no-route 503 names the real reason", () => {
     assert.equal((await chat(service, token)).status, 200);
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get("retry-after"), "30");
     const error = await errorOf(refused);
     assert.equal(error.code, "upstream_unavailable");
     assert.equal(error.reason, "no_upstream");
-    assert.equal(error.message, "No provider can serve DeepSeek V4.1 Flash 1214 right now: the providers are at their weekly limit, paused or out of service. Try again later.");
+    assert.equal(error.message, "This model is temporarily unavailable. Try again in a moment.");
+    assert.equal(error.retryable, true);
+    assert.equal(error.retryAfter, 30);
     assert.deepEqual(creditAlerts(service), [], "no top-up pause alert");
   });
 
-  it("S2f: paused providers with Luminal credit used up say paused, not a top-up pause", async () => {
+  it("S2f: paused providers with Luminal credit used up: generic 503, not a top-up pause", async () => {
     const { service, token } = await member({
       OPENRELAY_STATUS: "paused",
       DEEPINFRA_STATUS: "paused",
@@ -69,9 +71,13 @@ describe("ENG-898: a no-route 503 names the real reason", () => {
     assert.equal((await chat(service, token)).status, 200);
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get("retry-after"), "30");
     const error = await errorOf(refused);
     assert.equal(error.code, "upstream_unavailable");
-    assert.equal(error.message, "No provider can serve DeepSeek V4.1 Flash 1214 right now: the providers are paused or out of service. Try again later.");
+    assert.equal(error.reason, "no_upstream");
+    assert.equal(error.message, "This model is temporarily unavailable. Try again in a moment.");
+    assert.equal(error.retryable, true);
+    assert.equal(error.retryAfter, 30);
     assert.deepEqual(creditAlerts(service), []);
   });
 });

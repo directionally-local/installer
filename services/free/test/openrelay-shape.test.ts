@@ -551,11 +551,11 @@ describe("Open Relay rules on the service", () => {
     ]);
   });
 
-  it("with no upstream behind it, a cooling-down Open Relay still serves, and its 429 says how long to wait", async () => {
+  it("with no upstream behind it, a cooling-down Open Relay still serves, and its busy 503 says how long to wait", async () => {
     const { service, token } = await member({ LUMINAL_API_KEY: "", OPENROUTER_API_KEY: "" });
     service.setOpenRelay(() => Response.json({ error: { code: "rate_limit_error", message: "tokens rate limit exceeded; retry after 12s", type: "rate_limit_error" } }, { status: 429 }));
     const busy = await chat(service, token, {});
-    assert.equal(busy.status, 429);
+    assert.equal(busy.status, 503);
     assert.equal(busy.headers.get("retry-after"), "12");
     service.setOpenRelay(() => toolCallAnswer("x"));
     assert.equal((await chat(service, token, {})).status, 200);

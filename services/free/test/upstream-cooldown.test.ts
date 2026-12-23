@@ -140,7 +140,7 @@ describe("ENG-618: a 429 cools the upstream for that model only", () => {
     const { service, token } = await world({ FIREWORKS_API_KEY: "", LUMINAL_API_KEY: "" });
     let limit = true;
     service.setDeepInfra(() => (limit ? rateLimited("60")() : completion(luminalUsage(100, 10))));
-    assert.equal((await chat(service, token, HY4)).status, 429);
+    assert.equal((await chat(service, token, HY4)).status, 503);
     assert.deepEqual(cooldowns(service), [`deepinfra:${HY4}`]);
 
     limit = false;
@@ -174,11 +174,11 @@ describe("ENG-618: the OpenRouter branch remembers its 429 too", () => {
     const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
     service.setOpenRouter(rateLimited("30"));
     const first = await chat(service, token, MODEL);
-    assert.equal(first.status, 429);
+    assert.equal(first.status, 503);
     assert.deepEqual(cooldowns(service), [`openrouter:${MODEL}`]);
 
     const second = await chat(service, token, MODEL);
-    assert.equal(second.status, 429);
+    assert.equal(second.status, 503);
     assert.equal(service.calls.openRouter.length, 2, "openrouter is the only upstream: it still serves");
   });
 });

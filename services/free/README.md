@@ -74,7 +74,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
 - **Legacy providers, unchanged.** OpenAI and Luminal keep their settings (`openaiCreditUsd`,
   `luminalCreditUsd` and the weekly ones; `providerCredit.openai`, `providerWeeklyCredit.luminal`
   and so on are aliases that change the same values) and their behaviour when credit runs out
-  (OpenAI falls back to DeepSeek; Luminal answers 503 `upstream_credit_exhausted`).
+  (OpenAI falls back to DeepSeek; Luminal answers a retryable 503 `upstream_unavailable`).
 - **Registry providers** (Open Relay, DeepInfra, Relace, Fireworks and Autoloops) have the generic runtime settings, per provider:
 
   | setting | Open Relay default | DeepInfra default | |
@@ -1099,7 +1099,7 @@ dl free tier: free tokens paused for everyone by <login> (kill switch).
 dl free tier: the queue started ($200 of the $250 weekly cap used). New sign-ups wait in line for free tokens until Monday's admission.
 dl free tier: OpenRouter host <slug> failed 9 of 40 requests in the last hour (23%). New requests avoid it while it keeps failing.
 dl free tier: $1,600 of the $2,000 Luminal credit used (80%).
-dl free tier: requests are refused with upstream_credit_exhausted: $2,000.12 of the $2,000 Luminal credit is used. Top up and raise luminalCreditUsd (POST /admin/config), or switch primaryUpstream to "openrouter".
+dl free tier: Luminal-served requests are refused with 503 upstream_unavailable (Luminal credit used up): $2,000.12 of the $2,000 Luminal credit is used. Top up and raise luminalCreditUsd (POST /admin/config), or switch primaryUpstream to "openrouter".
 dl free tier: a session by @<login> (GitHub id <id>) was labelled high risk. (with the description, category and a link to block; once per person per UTC day; only with moderation off or over its daily cap)
 dl free tier: auto-blocked @<login> (0.92)   (subject; automated moderation blocked them: verdict, reason, the label, how to unblock)
 dl free tier: review @<login>: watch (0.60)   (subject; a review that didn't block; once per person per UTC day)
@@ -1576,8 +1576,7 @@ use the same sentence, so a client that doesn't know a code can show the message
 | `basic_limit`, `starter_limit` | chat (402) | `reason: "tokens" \| "spend"`, `family: "gpt6" \| "deepseek"`, `resetsAt`, `request`, `offers`, `referralLink` |
 | `below_bar` | chat (403); `/anthropic/v1/messages` (402) | `contact`, `request` |
 | `free_tier_queued` | chat (402) | `position`, `etaAt`, `offers`, `referralLink` |
-| `upstream_credit_exhausted` | chat (503) | `reason: "credit_exhausted"`, `pausedForEveryone: true`, `resetsAt: null` |
-| `upstream_busy` | chat (429, `Retry-After`) | `retryAfter`, `retryable: true`, `upstream: "luminal"` |
+| `upstream_busy` | chat (503, `Retry-After`) | `retryAfter`, `retryable: true`, `upstream` |
 | `upstream_unavailable` | chat (503, `Retry-After`) | `retryAfter`, `retryable: true`, `upstream: "luminal"` |
 | `upstream_timeout` | chat (503, `Retry-After`) | `retryAfter`, `retryable: true`, `upstream: "luminal"` |
 | `dl_only` | chat (403); `/anthropic/v1/messages` (402) | none |
@@ -2193,7 +2192,7 @@ same model. With no other upstream left, the client gets a transient error and r
 
 | Luminal | the client gets when no backup is left |
 |---|---|
-| 429 | 429 `upstream_busy`, "The free tier is busy right now; retrying…", Luminal's `Retry-After` (default 5 s) |
+| 429 | 503 `upstream_busy`, "This model is temporarily unavailable. Try again in a moment.", `Retry-After` (the upstream's, default 5 s) |
 | 5xx, or unreachable | 503 `upstream_unavailable`, `Retry-After` |
 | no response headers within `luminalFirstByteTimeoutSeconds` (12) | 503 `upstream_timeout`, `Retry-After: 5`; the Luminal request is aborted |
 | a stream failing part way | passed through as it is (the stream ends with an error) |
@@ -2230,8 +2229,8 @@ credit = (uncached prompt × input + cached prompt × cached + completion × out
 A stream that ends without usage is charged its reservation at the fallback price, like
 OpenRouter's. Credit used is the sum over every Luminal request (free, Pro and admin). When it
 reaches `luminalCreditUsd` ($2,000; raise it after a top-up with `POST /admin/config`), every
-chat request is refused with 503 `upstream_credit_exhausted` ("Free tokens are paused while we
-top up. Your own key still works.") and Luminal isn't called. Nothing switches to OpenRouter;
+chat request is refused with a retryable 503 `upstream_unavailable` ("This model is temporarily
+unavailable. Try again in a moment.") and Luminal isn't called. Nothing switches to OpenRouter;
 the owner can do that by hand.
 
 **What the caps count.**
