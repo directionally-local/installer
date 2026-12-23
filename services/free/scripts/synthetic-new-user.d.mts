@@ -5,6 +5,9 @@ export const DEFAULT_STATE_FILE: string;
 export const DEFAULT_LOG_FILE: string;
 export const DEFAULT_TIMEOUT_MS: number;
 export const CHAT_MODEL: string;
+export const ADMIN_TOKEN_REFRESH_MARGIN_MS: number;
+export function readAdminTokenCache(cacheFile: string, now?: number): string;
+export function writeAdminTokenCache(cacheFile: string, accessToken: string, expiresIn: unknown, now?: number): void;
 
 export type ParsedArgs = {
   apiBase?: string;
@@ -59,6 +62,7 @@ export function runOnce(options: {
   siteUrl: string;
   adminToken?: string;
   adminRefreshToken?: string;
+  adminTokenCacheFile?: string;
   email?: string;
   emailDomain?: string;
   existingEmail?: string;
@@ -91,6 +95,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Pars
   timeoutMs: number;
   adminToken: string;
   adminRefreshToken: string;
+  adminTokenCacheFile: string;
   dryRun: boolean;
   json: boolean;
 };
