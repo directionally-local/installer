@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createService, errorCode, type Service } from "./harness.js";
+import { createService, errorCode, finishGitHub, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
 
 /**
@@ -11,6 +11,16 @@ import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE
 const COOKIE = "__Host-dl_session";
 const CLEAR = "__Host-dl_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
 const ORIGIN = "https://dl.new";
+/** ENG-1073: the readable hint cookie the dl.new pages check, set and cleared with the session cookie. */
+const HINT = "dl_signedin=1; Domain=dl.new; Path=/; Max-Age=604800; Secure; SameSite=Lax";
+const CLEAR_HINT = "dl_signedin=; Domain=dl.new; Path=/; Max-Age=0; Secure; SameSite=Lax";
+/** /web/session issues a 1-hour session, so its hint carries that TTL. */
+const HINT_1H = "dl_signedin=1; Domain=dl.new; Path=/; Max-Age=3600; Secure; SameSite=Lax";
+
+/** The Set-Cookie headers of a response as separate values. */
+function setCookies(response: Response): string[] {
+  return response.headers.getSetCookie();
+}
 
 async function world(): Promise<{ service: Service; stripe: FakeStripe }> {
   const service = await createService({ ...PAID_VARS }, { userEmail: true });
@@ -31,7 +41,9 @@ describe("ENG-1073: web session cookie", () => {
   it("email sign-in sets __Host-dl_session to the body token and keeps token in the body", async () => {
     const { service, stripe } = await world();
     const { response, body } = await emailSignUp(service, stripe, "cookie@example.com");
-    assert.equal(response.headers.get("set-cookie"), `${COOKIE}=${body.token}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax`);
+    assert.deepEqual(setCookies(response), [`${COOKIE}=${body.token}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax`, HINT]);
+    // The hint is only a flag: no session id or user data in it, and never HttpOnly (dl.new JS reads it).
+    assert.equal(response.headers.get("set-cookie")!.includes(`dl_signedin=${body.token}`), false);
     assert.equal(typeof body.token, "string");
     assert.ok(body.token.length > 0);
     assert.equal(body.expiresIn, 604800);
@@ -77,7 +89,7 @@ describe("ENG-1073: web session cookie", () => {
     const cookie = `${COOKIE}=${body.token}`;
     const out = await service.request("POST", "/web/signout", { headers: { cookie, origin: ORIGIN } });
     assert.equal(out.status, 200, await out.clone().text());
-    assert.equal(out.headers.get("set-cookie"), CLEAR);
+    assert.deepEqual(setCookies(out), [CLEAR, CLEAR_HINT]);
     const after = await service.request("GET", "/web/account", { headers: { cookie, origin: ORIGIN } });
     assert.equal(after.status, 401);
   });
@@ -88,7 +100,7 @@ describe("ENG-1073: web session cookie", () => {
     const cookie = `${COOKIE}=${first.body.token}`;
     const revoked = await service.request("POST", "/web/account/sessions/revoke", { headers: { cookie, origin: ORIGIN }, body: { keepCurrent: false } });
     assert.equal(revoked.status, 200, await revoked.clone().text());
-    assert.equal(revoked.headers.get("set-cookie"), CLEAR);
+    assert.deepEqual(setCookies(revoked), [CLEAR, CLEAR_HINT]);
 
     const second = await emailSignUp(service, stripe, "revoke-keep@example.com");
     const keepCookie = `${COOKIE}=${second.body.token}`;
@@ -108,6 +120,45 @@ describe("ENG-1073: web session cookie", () => {
     assert.equal(preflight.headers.get("vary"), "origin");
   });
 
+  it("every web sign-in sets the dl_signedin hint with the cookie: email, /web/session, GitHub, Google (ENG-1073)", async () => {
+    const { service, stripe } = await world();
+    const { response: email } = await emailSignUp(service, stripe, "hint-email@example.com");
+    assert.ok(setCookies(email).includes(HINT), "email sign-in sets dl_signedin");
+
+    // /web/session: the GitHub page flow's one-time code.
+    const STATE = "hint-page-state-0123456789";
+    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent("https://dl.new/start")}&state=${STATE}`);
+    assert.equal(start.status, 302, await start.clone().text());
+    const location = new URL(start.headers.get("location")!);
+    const startCookie = start.headers.get("set-cookie")!.split(";")[0]!;
+    const done = await finishGitHub(service.request, { id: 9104, login: "hintpage", email: "hint-page@example.com" }, location.searchParams.get("state")!, startCookie);
+    const ticket = /name="ticket" value="([^"]+)"/.exec(done.page)![1]!;
+    const details = await service.request("POST", "/device/details", { form: { ticket, email: "hint-page@example.com" } });
+    assert.equal(details.status, 303, await details.clone().text());
+    const back = details.headers.get("location")!;
+    const page = await service.request("POST", "/web/session", { body: { code: back.split("#signin=")[1]!, state: STATE }, headers: { origin: ORIGIN } });
+    assert.equal(page.status, 200, await page.clone().text());
+    assert.ok(setCookies(page).includes(HINT_1H), "/web/session sets dl_signedin");
+
+    const session = await buy(service, stripe, "plus", "hint-gh@example.com");
+    const fragment = await githubRoundTrip(service, { id: 9102, login: "hintgh", email: "hint-gh@example.com" });
+    const gh = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    assert.equal(gh.status, 200, await gh.clone().text());
+    assert.ok(setCookies(gh).includes(HINT), "GitHub sign-in sets dl_signedin");
+  });
+
+  it("the hint cookie is never accepted as a session and revoke-all with keepCurrent leaves it alone (ENG-1073)", async () => {
+    const { service, stripe } = await world();
+    const { body } = await emailSignUp(service, stripe, "hint-only@example.com");
+    const onlyHint = await service.request("GET", "/web/account", { headers: { cookie: "dl_signedin=1", origin: ORIGIN } });
+    assert.equal(onlyHint.status, 401);
+    // keepCurrent: the session stays, so the hint stays with it.
+    const cookie = `${COOKIE}=${body.token}; dl_signedin=1`;
+    const kept = await service.request("POST", "/web/account/sessions/revoke", { headers: { cookie, origin: ORIGIN }, body: { keepCurrent: true } });
+    assert.equal(kept.status, 200, await kept.clone().text());
+    assert.equal(kept.headers.get("set-cookie"), null);
+  });
+
   it("the cookie alone does not authenticate /v1/me", async () => {
     const { service, stripe } = await world();
     const { body } = await emailSignUp(service, stripe, "v1@example.com");
@@ -125,6 +176,6 @@ describe("ENG-1073: web session cookie", () => {
     });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
-    assert.equal(response.headers.get("set-cookie"), `${COOKIE}=${body.token}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax`);
+    assert.deepEqual(setCookies(response), [`${COOKIE}=${body.token}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax`, HINT]);
   });
 });

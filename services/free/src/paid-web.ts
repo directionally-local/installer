@@ -90,12 +90,38 @@ import { policyOf } from "./queue.js";
 export const PAID_WEB_SESSION_TTL_S = 7 * 86_400;
 /** The dl.new web session cookie: HttpOnly, Secure, SameSite=Lax; its value is the web session JWT. */
 export const SESSION_COOKIE = "__Host-dl_session";
+/**
+ * ENG-1073: the non-HttpOnly hint the dl.new pages read to tell a signed-in visitor from a
+ * signed-out one (a host-only cookie on api.dl.new is not readable from dl.new's JavaScript).
+ * Its value is only "1": never a session id or any user data, and never accepted for auth
+ * (a 401 still sends the page to /signin). Set on the dl.new domain from the Worker's response
+ * on api.dl.new, and cleared with the session cookie on sign-out.
+ */
+export const SIGNEDIN_HINT_COOKIE = "dl_signedin";
 /** Set-Cookie value for a web session (the JWT, for maxAge seconds). */
 export function sessionCookie(token: string, maxAge: number): string {
   return `${SESSION_COOKIE}=${token}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 }
+/** The dl_signedin hint Set-Cookie, for maxAge seconds. */
+export function signedInHintCookie(maxAge: number): string {
+  return `${SIGNEDIN_HINT_COOKIE}=1; Domain=dl.new; Path=/; Max-Age=${maxAge}; Secure; SameSite=Lax`;
+}
+/** The dl_signedin hint cleared (Max-Age=0). */
+export const CLEAR_SIGNEDIN_HINT_COOKIE = `${SIGNEDIN_HINT_COOKIE}=; Domain=dl.new; Path=/; Max-Age=0; Secure; SameSite=Lax`;
 /** Set-Cookie value that clears the web session cookie. */
 export const CLEAR_SESSION_COOKIE = `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+/** Adds the session cookie and its readable dl_signedin hint to a signing-in response (two Set-Cookie headers). */
+export function withSessionCookies(response: Response, token: string, maxAge: number): Response {
+  response.headers.append("set-cookie", sessionCookie(token, maxAge));
+  response.headers.append("set-cookie", signedInHintCookie(maxAge));
+  return response;
+}
+/** Clears the session cookie and the hint on a signing-out response. */
+export function clearSessionCookies(response: Response): Response {
+  response.headers.append("set-cookie", CLEAR_SESSION_COOKIE);
+  response.headers.append("set-cookie", CLEAR_SIGNEDIN_HINT_COOKIE);
+  return response;
+}
 const ACCOUNT_OAUTH_COOKIE = "__Host-dl_account_oauth";
 /** The pages a dl.new GitHub sign-in may return to (paths on WEB_SIGNUP_URL's origin). */
 export const GITHUB_RETURN_PATHS = ["/account", "/signin", "/cli-login", "/trial", "/pilot"] as const;
@@ -1162,7 +1188,7 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
     claimed = result;
   }
   const session = await issueWebSession(c, accountNumber, person.login);
-  return json({ ...session, account: await accountView(c, accountNumber), created, claimed }, 200, { "set-cookie": sessionCookie(session.token, session.expiresIn) });
+  return withSessionCookies(json({ ...session, account: await accountView(c, accountNumber), created, claimed }), session.token, session.expiresIn);
 }
 
 /**
@@ -1470,7 +1496,7 @@ async function githubSession(c: Ctx): Promise<Response> {
       return blockedError();
     }
     const session = await issueWebSession(c, started.account, person.login);
-    return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, freePlanStarted: started.created }, 200, { "set-cookie": sessionCookie(session.token, session.expiresIn) });
+    return withSessionCookies(json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, freePlanStarted: started.created }), session.token, session.expiresIn);
   }
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
   if (body.trial === true && !body.sessionId && !hasBought) {
@@ -1483,7 +1509,7 @@ async function githubSession(c: Ctx): Promise<Response> {
       return blockedError();
     }
     const session = await issueWebSession(c, started.account, person.login);
-    return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created }, 200, { "set-cookie": sessionCookie(session.token, session.expiresIn) });
+    return withSessionCookies(json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created }), session.token, session.expiresIn);
   }
   // ENG-695 (and ENG-99): a paid Checkout claimed by a new GitHub account carries the invite code it arrived on.
   return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches, handoff.referralCode ?? undefined, visitor);
@@ -1562,7 +1588,7 @@ async function signOut(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
   if (caller.sid) await account(c, caller.account).revokeSessions({ sids: [caller.sid], until: caller.exp * 1000, now: c.now() });
-  return json({ signedOut: true }, 200, { "set-cookie": CLEAR_SESSION_COOKIE });
+  return clearSessionCookies(json({ signedOut: true }));
 }
 
 /**
@@ -1588,7 +1614,8 @@ async function revokeSessionsEverywhere(c: Ctx): Promise<Response> {
   else if (caller.sid !== undefined) sids.add(caller.sid);
   const list = [...sids];
   await person.revokeSessions({ sids: list, until: now + PAID_WEB_SESSION_TTL_S * 1000, notBefore: Math.floor(now / 1000), now });
-  return json({ revoked: true, sessions: list.length, keptCurrent: keep !== undefined }, 200, keep === undefined ? { "set-cookie": CLEAR_SESSION_COOKIE } : {});
+  const response = json({ revoked: true, sessions: list.length, keptCurrent: keep !== undefined });
+  return keep === undefined ? clearSessionCookies(response) : response;
 }
 
 /** POST /web/account/keys/revoke-all: deletes every API key of the account (dl keys, tool keys, harness and Autopilot keys). */

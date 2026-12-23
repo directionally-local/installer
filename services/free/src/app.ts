@@ -22,7 +22,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, M
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, withSessionCookies, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -13089,7 +13089,7 @@ async function webSession(c: Ctx): Promise<Response> {
   if ((await directory(c).getPerson(identity.githubId))?.status === "blocked") return blockedError();
   const iat = Math.floor(c.now() / 1000);
   const token = await signJwt({ iss: ISSUER, typ: "web", sub: String(identity.githubId), login: identity.login, iat, exp: iat + WEB_SESSION_TTL_S, jti: crypto.randomUUID() }, await signingKey(c.config));
-  return json({ token, expires_in: WEB_SESSION_TTL_S, login: identity.login }, 200, { "set-cookie": sessionCookie(token, WEB_SESSION_TTL_S) });
+  return withSessionCookies(json({ token, expires_in: WEB_SESSION_TTL_S, login: identity.login }), token, WEB_SESSION_TTL_S);
 }
 
 /** GET /web/me: what the web page shows: who, the contact email, the plan, the trial, the offers and the invite link. */
