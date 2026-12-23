@@ -7606,6 +7606,9 @@ export class DirectoryObject extends DurableObject {
             record.model,
             record.at,
           );
+          // ENG-1031: a successful attempt clears the timeout streak, so timeouts separated by
+          // healthy traffic do not add up to a cooldown.
+          this.ctx.storage.sql.exec("DELETE FROM settings WHERE key = ?", `${TIMEOUT_STREAK_PREFIX}${upstream}:${record.model}`);
         }
       }
       if (!admin) {

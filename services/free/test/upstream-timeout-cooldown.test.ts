@@ -118,6 +118,27 @@ describe("ENG-1031: first-byte timeouts cool an upstream only after a streak", (
     assert.deepEqual(cooldowns(service), [], "the streak expired before the second timeout");
   });
 
+  it("a successful serve clears the timeout streak", async () => {
+    const { service, token } = await member();
+    let stall = true;
+    service.setOpenRelay(() => (stall ? stalled() : answered()));
+    service.setLuminal(answered);
+
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(cooldowns(service), [], "one timeout is not enough to cool the upstream");
+
+    service.clock.now += 30_000;
+    stall = false;
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual({ ...rows(service).at(-1) }, { model: MODEL, upstream: "openrelay", status: "ok" });
+
+    service.clock.now += 60_000;
+    stall = true;
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(rows(service).slice(-2).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
+    assert.deepEqual(cooldowns(service), [], "the success reset the streak, so the second timeout within 120s does not cool");
+  });
+
   it("leaves Open Relay serving the other models", async () => {
     const { service, token } = await member();
     service.setOpenRelay((body) => (body.model === "openrelay/deepseek-v4.1-flash" ? stalled() : answered()));
