@@ -7993,13 +7993,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const failover = model.id !== asked.id || provider !== serving!.provider;
     // ENG-815 cache-aware routing: a successful, non-failover serve records the conversation's
     // provider. A failover or a cooldown substitution serves the backup for this request only
-    // (home stays), so the next request returns to the held provider. Home moves only on
-    // below-floor, a home genuinely not ready, or the free-tier cash exclusion.
+    // (home stays), so the next request returns to the held provider. A new conversation served
+    // by a cooldown substitution keeps no home (ENG-1035). Home moves only on below-floor, a home genuinely
+    // not ready, or the free-tier cash exclusion.
     let conversationServe: ConversationServe | undefined;
     if (conversation && conversationModelId === model.id && !chargeNothing && (status === "ok" || status === "no_usage")) {
       const home = conversation.home;
       // The planned provider was skipped because it is in error cooldown (withoutCooledDown).
-      const cooledHome = home !== undefined && home !== provider && serving?.cooledFrom === home;
+      const cooledFrom = serving?.cooledFrom;
+      const cooledSwap = cooledFrom !== undefined && cooledFrom !== provider;
+      const cooledHome = home !== undefined && home !== provider && cooledFrom === home;
       let reason: ConversationServe["reason"] = "not_ready";
       if (home !== undefined && home !== provider) {
         const homeBelow = gate.tiered?.states?.[tierStateKey(model.id, speedTier, home)]?.below === true;
@@ -8007,8 +8010,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         else if (cooledHome) reason = "cooldown";
         else if (speedTier === "free" && tieredSpeedRules(gate.config).excludeFromFirstFree.includes(home)) reason = "rank";
         else reason = "not_ready";
-      }
-      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome, reason };
+      } else if (cooledSwap) reason = "cooldown";
+      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome && !(home === undefined && cooledSwap), reason };
     }
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}), ...(freeMeter?.lapseStart !== undefined && freeMeter.lapseStart !== null ? { lapseStart: freeMeter.lapseStart } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
