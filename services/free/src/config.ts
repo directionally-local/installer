@@ -603,6 +603,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   /** Real tokens the last hour must reach for the burn alert's baseline rule (BURN_ALERT_MIN_HOUR_TOKENS, default 10000000); also the floor for the budget rule. */
   burnAlertMinHourTokens: number;
   /**
+   * ENG-1023: post the key-safety "new network" alert to #product-eng (KEY_SAFETY_ALERTS, default
+   * off since 23 Dec: the posts spammed the channel). Off, the alert is still detected and its
+   * daily dedupe row claimed, only the Slack post is skipped. Also a runtime setting.
+   */
+  keySafetyAlerts: boolean;
+  /**
    * The anti-abuse rules (detection-rules.ts): the DETECTION_RULES secret's over the public
    * defaults. Its thresholds are already folded into the settings above.
    */
@@ -744,6 +750,7 @@ export const DEFAULTS = {
   burnAlertMinHourWeekShare: 0.5,
   burnAlertBaselineMultiple: 3,
   burnAlertMinHourTokens: 10_000_000,
+  keySafetyAlerts: false,
   useDescriptions: true,
   useDescriptionDailyCap: 2000,
   rawLogKeepDays: 35,
@@ -1105,6 +1112,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     burnAlertMinHourWeekShare: share(env.BURN_ALERT_MIN_HOUR_WEEK_SHARE, DEFAULTS.burnAlertMinHourWeekShare, "BURN_ALERT_MIN_HOUR_WEEK_SHARE"),
     burnAlertBaselineMultiple: whole(env.BURN_ALERT_BASELINE_MULTIPLE, DEFAULTS.burnAlertBaselineMultiple, "BURN_ALERT_BASELINE_MULTIPLE"),
     burnAlertMinHourTokens: whole(env.BURN_ALERT_MIN_HOUR_TOKENS, DEFAULTS.burnAlertMinHourTokens, "BURN_ALERT_MIN_HOUR_TOKENS"),
+    keySafetyAlerts: flag(env.KEY_SAFETY_ALERTS, DEFAULTS.keySafetyAlerts, "KEY_SAFETY_ALERTS"),
     useDescriptions: flag(env.USE_DESCRIPTIONS, DEFAULTS.useDescriptions, "USE_DESCRIPTIONS"),
     useDescriptionDailyCap: whole(env.USE_DESCRIPTION_DAILY_CAP, DEFAULTS.useDescriptionDailyCap, "USE_DESCRIPTION_DAILY_CAP"),
     rawLogKeepDays: keepDays(env.RAW_LOG_KEEP_DAYS),

@@ -97,8 +97,9 @@ describe("ENG-883 key-safety: new network (pure)", () => {
 });
 
 describe("ENG-883 key-safety: through the service", () => {
+  // ENG-1023: the #product-eng post is off by default; these tests turn it on to exercise it.
   async function world(vars: Record<string, string> = {}) {
-    const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum-test", OPENAI_API_KEY: "sk-openai-test", ALERT_WEBHOOK_URL: "https://alerts.test/hook", ...vars }, { email: true });
+    const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum-test", OPENAI_API_KEY: "sk-openai-test", ALERT_WEBHOOK_URL: "https://alerts.test/hook", KEY_SAFETY_ALERTS: "on", ...vars }, { email: true });
     const admin = await adminCookie(service);
     const alice = await service.signIn({ id: 100, login: "alice" });
     await service.request("POST", "/admin/people/100/level", { headers: { cookie: admin }, body: { level: "full" } });
@@ -231,6 +232,18 @@ describe("ENG-883 key-safety: through the service", () => {
     }
     await service.settle();
     assert.equal(safetyWebhooks(service).length, 0);
+  });
+
+  it("ENG-1023: with keySafetyAlerts off (the default) a network change records state and claims the day row but posts nothing", async () => {
+    const { service, key, keyId } = await world({ KEY_SAFETY_ALERTS: "off", PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/product-eng" });
+    service.setLuminal(() => completion(luminalUsage(100, 10)));
+    assert.equal((await chat(service, key, "203.0.113.7")).status, 200);
+    assert.equal((await chat(service, key, "198.51.100.9")).status, 200);
+    await service.settle();
+    assert.equal(safetyWebhooks(service).length, 0, "no #product-eng post while keySafetyAlerts is off");
+    const sql = (service.account(100) as any).ctx.storage.sql;
+    assert.equal(sql.exec("SELECT COUNT(*) AS n FROM key_safety_alerts WHERE alert_key LIKE ?", `key-alert:${keyId}:%`).toArray()[0]!.n, 1, "the day's dedupe row is still claimed");
+    assert.equal(service.calls.emails.filter((mail) => /dl key safety|new network|No automatic block was applied/i.test(mail.raw)).length, 0, "still no owner email");
   });
 });
 
