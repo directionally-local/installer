@@ -314,6 +314,9 @@ const perMinute = (n: number): Limit => ({ capacity: n, perHour: n * 60 });
 // and invite attempts stay tight.
 const LIMITS = {
   apiPerson: perMinute(60),
+  // ENG-1050: account-wide ceiling across all of an admin's sessions, so one busy script
+  // cannot exhaust the per-session buckets for the monitors.
+  adminAccount: perMinute(600),
   // An internal service account (internal-accounts.ts) is one account for many machine callers
   // (every team.dl.new team plus Aaron): its own per-person limit, and no per-key limit.
   apiInternal: perMinute(600),
@@ -10220,7 +10223,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const session = await adminSession(c);
   if (!session) return apiError(401, "invalid_token", "Admins only: sign in at /admin.");
   const identity: Identity = session;
-  const retry = await limited(c, `admin:gh:${identity.githubId}`, LIMITS.apiPerson);
+  // ENG-1050: key the admin limiter per admin session so one busy admin script (all scripts
+  // share one admin GitHub account) cannot 429 the monitors. Keep an account-wide ceiling as a
+  // safety net; check the per-session bucket first.
+  const retry = (await limited(c, `admin:sid:${session.sid}`, LIMITS.apiPerson)) ?? (await limited(c, `admin:gh:${identity.githubId}`, LIMITS.adminAccount));
   if (retry !== undefined) return rateLimited(retry);
   const now = c.now();
   const { config, paused } = await runtime(c);

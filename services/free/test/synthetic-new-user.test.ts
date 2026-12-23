@@ -41,6 +41,8 @@ interface FakeOptions {
   plansStatus?: number;
   plansBody?: any;
   loginStatus?: number;
+  loginResponses?: Array<{ status: number; body?: any; headers?: Record<string, string> }>;
+  loginRateLimitedForever?: boolean;
   verifyStatus?: number;
   verifyBody?: any;
   keyStatus?: number;
@@ -67,8 +69,8 @@ function fakeApi(overrides: FakeOptions = {}) {
     for (const [k, v] of Object.entries(init.headers ?? {})) headers[k.toLowerCase()] = String(v);
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ url: url.pathname + url.search, method: init.method ?? "GET", headers, body });
-    const json = (data: unknown, status = 200) =>
-      new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    const json = (data: unknown, status = 200, extraHeaders: Record<string, string> = {}) =>
+      new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...extraHeaders } });
 
     if (url.pathname === "/web/plans") {
       if (overrides.plansStatus !== undefined) return json(overrides.plansBody ?? {}, overrides.plansStatus);
@@ -77,6 +79,11 @@ function fakeApi(overrides: FakeOptions = {}) {
     }
     if (url.pathname === "/admin/e2e/login-code") {
       if (headers.authorization !== `Bearer ${ADMIN}`) return json({ error: { code: "unauthorized", message: "bad admin" } }, 401);
+      if (overrides.loginRateLimitedForever) return json({ error: { code: "rate_limited", message: "Too many requests." } }, 429, { "retry-after": "1" });
+      if (overrides.loginResponses && overrides.loginResponses.length > 0) {
+        const next = overrides.loginResponses.shift()!;
+        return json(next.body ?? {}, next.status, next.headers);
+      }
       if (overrides.loginStatus !== undefined) return json({ error: { code: "login_failed", message: "nope" } }, overrides.loginStatus);
       return json({ code });
     }
@@ -290,6 +297,47 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     const verifyFail = await runCheck(baseOptions(fakeApi({ verifyStatus: 400, verifyBody: { error: { code: "invalid_code", message: "bad" } } })));
     assert.equal(verifyFail.ok, false);
     assert.match(verifyFail.detail, /email\/verify 400/);
+  });
+
+  it("retries admin 429 rate_limited with Retry-After-aware backoff, then succeeds", async () => {
+    const sleeps: number[] = [];
+    const fake = fakeApi({
+      loginResponses: [
+        { status: 429, body: { error: { code: "rate_limited", message: "Too many requests." } }, headers: { "retry-after": "5" } },
+        { status: 429, body: { error: { code: "rate_limited", message: "Too many requests." } }, headers: { "retry-after": "1" } },
+      ],
+    });
+    const result = await runCheck(baseOptions(fake, { sleep: async (ms: number) => { sleeps.push(ms); } }));
+    assert.equal(result.ok, true);
+    assert.deepEqual(sleeps, [5000, 4000]);
+    assert.equal(fake.calls.filter((c) => c.url === "/admin/e2e/login-code").length, 3);
+  });
+
+  it("fails with the last 429 detail after the 90s retry budget when rate_limited never clears", async () => {
+    const sleeps: number[] = [];
+    const fake = fakeApi({ loginRateLimitedForever: true });
+    const result = await runCheck(baseOptions(fake, { sleep: async (ms: number) => { sleeps.push(ms); } }));
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /429/);
+    assert.match(result.detail, /rate_limited/);
+    assert.deepEqual(sleeps, [2000, 4000, 8000, 16000, 30000, 30000]);
+    assert.ok(sleeps.reduce((a, b) => a + b, 0) <= 90_000);
+    assert.equal(fake.calls.filter((c) => c.url === "/admin/e2e/login-code").length, 7);
+  });
+
+  it("does not retry 429 resend_too_soon", async () => {
+    const sleeps: number[] = [];
+    const fake = fakeApi({
+      loginResponses: [
+        { status: 429, body: { error: { code: "resend_too_soon", message: "Wait 30 seconds before asking for another code." } }, headers: { "retry-after": "30" } },
+      ],
+    });
+    const result = await runCheck(baseOptions(fake, { sleep: async (ms: number) => { sleeps.push(ms); } }));
+    assert.equal(result.ok, false);
+    assert.deepEqual(sleeps, []);
+    assert.match(result.detail, /429/);
+    assert.match(result.detail, /resend_too_soon/);
+    assert.equal(fake.calls.filter((c) => c.url === "/admin/e2e/login-code").length, 1);
   });
 
   it("internal-flag 500 does not fail the run and logs a warning", async () => {
