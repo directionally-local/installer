@@ -239,9 +239,14 @@ describe("Inferact: routing and wire contract", () => {
         service.setInferact(() => new Response("busy", { status }));
         const response = await entry(service, token);
         assert.equal(response.status, 200);
-        assert.deepEqual(rows(service).map((r) => [r.upstream, r.status]), [["inferact", status === 429 ? "upstream_busy" : "upstream_error"], ["luminal", "ok"]]);
-        assert.equal(rows(service)[0]!.credit_usd, 0);
-        assert.equal(rows(service)[0]!.cost_usd, 0);
+        const expected = status === 429
+          ? [["inferact", "upstream_busy"], ["inferact", "upstream_busy"], ["luminal", "ok"]]
+          : [["inferact", "upstream_error"], ["luminal", "ok"]];
+        assert.deepEqual(rows(service).map((r) => [r.upstream, r.status]), expected);
+        for (const row of rows(service).filter((r) => r.upstream === "inferact")) {
+          assert.equal(row.credit_usd, 0);
+          assert.equal(row.cost_usd, 0);
+        }
       });
     }
     it(`${entry === chat ? "OpenAI" : "Anthropic"}: falls back on first-byte timeout`, async () => {

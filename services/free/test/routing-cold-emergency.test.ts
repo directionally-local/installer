@@ -116,7 +116,7 @@ async function coolPrimaries(service: Service): Promise<void> {
 }
 
 describe("ENG-1031: paid cold emergency backup is blocked for non-stream and large prompts", () => {
-  it("three first-byte timeouts on three primaries leave them out of cooldown; the retry stays on the warm primary and never reaches OpenRelay", async () => {
+  it("two first-byte timeouts on two paid primaries leave them out of cooldown; the retry stays on the warm primary and never reaches OpenRelay", async () => {
     const { service, token } = await warmed();
     const inferactBefore = service.calls.inferact.length;
     let openrelayCalls = 0;
@@ -145,21 +145,21 @@ describe("ENG-1031: paid cold emergency backup is blocked for non-stream and lar
     assert.equal(response.status, 503);
     const error = (await response.json()) as any;
     assert.equal(error.error.code, "upstream_timeout");
-    assert.equal(error.error.reason, "failover_budget");
     assert.deepEqual(requestRows(service).slice(rowsBefore).map((row) => [row.upstream, row.status]), [
       ["inferact", "upstream_timeout"],
       ["relace", "upstream_timeout"],
-      ["deepinfra", "upstream_timeout"],
     ]);
-    assert.deepEqual(cooldownRows(service), [], "no timeout cooled a primary");
+    assert.deepEqual(cooldownRows(service), [], "single timeouts do not cool");
     assert.equal(openrelayCalls, 0, "OpenRelay was never called");
-    assert.ok(service.clock.now - clockBefore <= 45_000, "the chain stopped at the failover budget");
+    assert.equal(service.calls.deepinfra.length, 0, "DeepInfra was never called");
+    assert.ok(service.clock.now - clockBefore <= 45_000, "the chain stopped after two providers");
 
     service.setInferact(answered);
+    service.setRelace(answered);
     service.clock.now += 2_500;
     const retry = await chat(service, token, body);
     assert.equal(retry.status, 200);
-    assert.equal(service.calls.inferact.length, inferactBefore + 2, "the retry went back to the warm primary");
+    assert.equal(service.calls.inferact.length, inferactBefore + 2, "the retry stays on the warm primary");
     assert.equal(openrelayCalls, 0, "OpenRelay is still never called");
   });
 

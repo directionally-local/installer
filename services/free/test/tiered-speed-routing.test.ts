@@ -251,6 +251,66 @@ describe("Tiered speed routing: ordering", () => {
     assert.equal(paid.status.deepinfra, "emergency");
   });
 
+  it("ENG-1038: paid backups are ordered by first-token p90, not only tok/s; other tiers unchanged", () => {
+    const rules = tieredSpeedRules({});
+    const ready: ProviderId[] = ["inferact", "relace", "deepinfra", "openrelay"];
+    const measures = {
+      [measureKey(MODEL, "inferact", "luminal")]: speed(395, { ttftP90Ms: 1200 }),
+      [measureKey(MODEL, "relace", "luminal")]: speed(320, { ttftP90Ms: 2800 }),
+      [measureKey(MODEL, "deepinfra", "luminal")]: speed(160, { ttftP90Ms: 700 }),
+      [measureKey(MODEL, "openrelay", "luminal")]: speed(75, { ttftP90Ms: 1500 }),
+    };
+    const paid = tierOrder({
+      modelId: MODEL,
+      ownProvider: "luminal",
+      tier: "paid",
+      rules,
+      ready,
+      measures,
+      states: statesOf("paid", { inferact: { below: false }, relace: { below: false }, deepinfra: { below: false }, openrelay: { below: false } }),
+    });
+    assert.equal(paid.first, "inferact");
+    assert.deepEqual(paid.backups, ["deepinfra", "openrelay", "relace"]);
+
+    // Qualifying backups stay before emergency (below-floor) ones: Relace stays first even though
+    // DeepInfra's p90 is lower; the emergency measured ones keep their p90 order.
+    const below = tierOrder({
+      modelId: MODEL,
+      ownProvider: "luminal",
+      tier: "paid",
+      rules,
+      ready,
+      measures,
+      states: statesOf("paid", { inferact: { below: false }, relace: { below: false }, deepinfra: { below: true }, openrelay: { below: true } }),
+    });
+    assert.equal(below.first, "inferact");
+    assert.deepEqual(below.backups, ["relace", "deepinfra", "openrelay"]);
+
+    const internal = tierOrder({
+      modelId: MODEL,
+      ownProvider: "luminal",
+      tier: "internal",
+      rules,
+      ready,
+      measures,
+      states: statesOf("internal", { inferact: { below: false }, relace: { below: false }, deepinfra: { below: false }, openrelay: { below: false } }),
+    });
+    assert.equal(internal.first, "inferact");
+    assert.deepEqual(internal.backups, ["relace", "deepinfra", "openrelay"]);
+
+    // A candidate without ttftP90Ms sorts after ones with it.
+    const noP90 = tierOrder({
+      modelId: MODEL,
+      ownProvider: "luminal",
+      tier: "paid",
+      rules,
+      ready,
+      measures: { ...measures, [measureKey(MODEL, "relace", "luminal")]: speed(320, {}) },
+      states: statesOf("paid", { inferact: { below: false }, relace: { below: false }, deepinfra: { below: false }, openrelay: { below: false } }),
+    });
+    assert.deepEqual(noP90.backups, ["deepinfra", "openrelay", "relace"]);
+  });
+
   it("free: picks Open Relay over faster cash providers, DeepInfra second, and never spends cash while a prepaid provider qualifies", () => {
     const states = statesOf("free", { inferact: { below: false }, relace: { below: false }, deepinfra: { below: false }, openrelay: { below: false } });
     // Cash providers are faster (395, 260) but excluded for free: Open Relay (prepaid, priority 0) first.
@@ -482,6 +542,29 @@ describe("Tiered speed routing: recent measures", () => {
     assert.equal(measure.tokensPerSecond, 37.5);
     assert.equal(measure.ttftMs, 200);
     assert.equal(measure.windowMs, 45 * 60_000);
+  });
+
+  it("ENG-1038: computes first-token p90 from recent traffic and probes", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    insertRequest(
+      db,
+      // latency 2000 keeps every row completed (latency > ttft) so the traffic branch applies.
+      Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "deepinfra", completion: 30, latency: 2000, ttft: (i + 1) * 100 })),
+    );
+    const traffic = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "deepinfra", "luminal"))!;
+    assert.equal(traffic.ttftMs, 550);
+    assert.equal(traffic.ttftP90Ms, 900);
+
+    db.prepare("DELETE FROM requests").run();
+    const insertProbe = db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)");
+    for (const [ttft, tps] of [[300, 100], [400, 140], [500, 160]] as const) insertProbe.run(now - 5 * 60_000, "deepinfra", MODEL, 1, ttft, tps, 40);
+    const probes = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "deepinfra", "luminal"))!;
+    assert.equal(probes.source, "probes");
+    assert.equal(probes.ttftP90Ms, 500);
   });
 
   it("falls back to 3+ probes when traffic is thin, first in the window, then in the last 24h; no measure with neither", async () => {

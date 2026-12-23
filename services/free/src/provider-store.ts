@@ -175,6 +175,7 @@ export const PROVIDER_SCHEMA = [
      model            TEXT NOT NULL,
      tier             TEXT NOT NULL,
      provider         TEXT NOT NULL,
+     cache_share      REAL,
      updated_at       INTEGER NOT NULL
    ) WITHOUT ROWID`,
   // ENG-815 cache-aware routing: one row each time a conversation moved provider, with the
@@ -594,6 +595,14 @@ export function median(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
 }
 
+/** ENG-1038: nearest-rank percentile of `values` (p in 0..1), or null when empty. */
+export function percentile(values: readonly number[], p: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.ceil(Math.min(1, Math.max(0, p)) * sorted.length);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))]!;
+}
+
 // ─── ENG-904: recent speed measures for tiered routing ───────────────────────
 
 /** ENG-904: an upstream's recent speed measure: median tok/s over a short recent window. */
@@ -620,6 +629,8 @@ export interface SpeedMeasure {
   baselineTtftMs?: number | null;
   /** ENG-966: successful traffic TTFT samples in the 24h baseline window. */
   baselineTtftSamples?: number;
+  /** ENG-1038: p90 time to first token (ms) over the same TTFT samples; lower is better when picking the next provider. */
+  ttftP90Ms?: number | null;
 }
 
 /** ENG-904: completed real-traffic requests (completion ≥ 20 tokens) needed in the recent window before traffic measures speed. */
@@ -704,9 +715,11 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   const completed = traffic.filter((row) => row.upstream_error === 0 && row.ttft_ms !== null && row.latency_ms !== null && row.latency_ms > row.ttft_ms && row.completion_tokens >= SPEED_MIN_TOKENS);
   if (completed.length >= RECENT_TRAFFIC_MIN_REQUESTS) {
     const speeds = completed.map((row) => (row.completion_tokens * 1000) / (row.latency_ms! - row.ttft_ms!));
+    const trafficTtftP90Ms = trafficTtfts.length >= RECENT_TRAFFIC_MIN_TTFT_SAMPLES ? roundTo(percentile(trafficTtfts, 0.9), 0) : null;
     return {
       tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
       ttftMs: roundTo(median(trafficTtfts), 0),
+      ttftP90Ms: trafficTtftP90Ms,
       ttftSource: "traffic",
       trafficTtftSamples: trafficTtfts.length,
       baselineTtftMs,
@@ -723,9 +736,17 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
     const probeTtfts = goodProbes.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
     const useTrafficTtft = trafficTtfts.length >= RECENT_TRAFFIC_MIN_TTFT_SAMPLES;
     const ttftMs = useTrafficTtft ? roundTo(median(trafficTtfts), 0) : roundTo(median(probeTtfts), 0);
+    const ttftP90Ms = useTrafficTtft
+      ? trafficTtfts.length >= RECENT_TRAFFIC_MIN_TTFT_SAMPLES
+        ? roundTo(percentile(trafficTtfts, 0.9), 0)
+        : null
+      : probeTtfts.length >= RECENT_MIN_PROBES
+        ? roundTo(percentile(probeTtfts, 0.9), 0)
+        : null;
     return {
       tokensPerSecond: roundTo(median(speeds), 1) ?? 0,
       ttftMs,
+      ttftP90Ms,
       ttftSource: useTrafficTtft ? "traffic" : ttftMs !== null ? "probes" : null,
       trafficTtftSamples: trafficTtfts.length,
       baselineTtftMs,
@@ -751,9 +772,11 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   const staleSpeeds = goodStale.map((row) => row.tokens_per_second!);
   const staleTtfts = goodStale.map((row) => row.ttft_ms).filter((value): value is number => value !== null);
   const staleTtftMs = roundTo(median(staleTtfts), 0);
+  const staleTtftP90Ms = staleTtfts.length >= RECENT_MIN_PROBES ? roundTo(percentile(staleTtfts, 0.9), 0) : null;
   return {
     tokensPerSecond: roundTo(median(staleSpeeds), 1) ?? 0,
     ttftMs: staleTtftMs,
+    ttftP90Ms: staleTtftP90Ms,
     ttftSource: staleTtftMs !== null ? "probes" : null,
     trafficTtftSamples: 0,
     baselineTtftMs: null,
