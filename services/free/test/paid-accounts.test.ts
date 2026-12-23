@@ -330,16 +330,54 @@ describe("the account step: email", () => {
     assert.equal(await errorCode(await service.request("POST", "/web/auth/email/verify", { body: { email: "fay@example.com", code: fresh, sessionId: session.id } })), "code_expired");
   });
 
-  it("rate-limits code emails per address", async () => {
+  it("applies the sign-in caps to code emails sent with a Checkout Session id (ENG-1066)", async () => {
     const { service, stripe } = await world();
     const session = await buy(service, stripe);
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 3; i++) {
       assert.equal((await service.request("POST", "/web/auth/email/start", { body: { email: "gus@example.com", sessionId: session.id } })).status, 200);
       service.clock.now += 31_000;
     }
     const limited = await service.request("POST", "/web/auth/email/start", { body: { email: "gus@example.com", sessionId: session.id } });
     assert.equal(limited.status, 429);
     assert.equal(await errorCode(limited), "rate_limited");
+    // Per network too: 10 starts an hour whichever addresses, with or without a Checkout id.
+    service.clock.now += 3_600_000;
+    const ip = { ip: "198.51.100.44" };
+    for (let i = 0; i < 10; i++) assert.equal((await service.request("POST", "/web/auth/email/start", { body: { email: `withid${i}@example.com`, sessionId: session.id }, ...ip })).status, 200);
+    const overIp = await service.request("POST", "/web/auth/email/start", { body: { email: "withid10@example.com", sessionId: session.id }, ...ip });
+    assert.equal(overIp.status, 429);
+    assert.equal(await errorCode(overIp), "rate_limited");
+  });
+
+  it("spends the limits before looking the Checkout Session id up at Stripe (ENG-1066)", async () => {
+    const { service } = await world();
+    const ip = { ip: "198.51.100.45" };
+    for (let i = 0; i < 10; i++) {
+      const checked = await service.request("POST", "/web/auth/email/start", { body: { email: `pre${i}@example.com`, sessionId: "cs_test_madeup0000000" }, ...ip });
+      assert.equal(await errorCode(checked), "checkout_not_found", `start ${i + 1}`);
+    }
+    const stripeCalls = service.calls.stripe.length;
+    const limited = await service.request("POST", "/web/auth/email/start", { body: { email: "pre10@example.com", sessionId: "cs_test_madeup0000000" }, ...ip });
+    assert.equal(limited.status, 429);
+    assert.equal(await errorCode(limited), "rate_limited");
+    assert.equal(service.calls.stripe.length, stripeCalls, "no Stripe lookup after the limiter refused");
+  });
+
+  it("keeps the wrong-try count across a reissue of the sign-in code (ENG-1066)", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe);
+    await service.request("POST", "/web/auth/email/start", { body: { email: "fang@example.com", sessionId: session.id } });
+    const first = lastCode(service, "fang@example.com");
+    const wrong = (code: string) => (code === "000000" ? "111111" : "000000");
+    assert.equal(((await (await service.request("POST", "/web/auth/email/verify", { body: { email: "fang@example.com", code: wrong(first), sessionId: session.id } })).json()) as any).error.attemptsLeft, 4);
+    assert.equal(((await (await service.request("POST", "/web/auth/email/verify", { body: { email: "fang@example.com", code: wrong(first), sessionId: session.id } })).json()) as any).error.attemptsLeft, 3);
+    service.clock.now += 31_000;
+    assert.equal((await service.request("POST", "/web/auth/email/start", { body: { email: "fang@example.com", sessionId: session.id } })).status, 200);
+    const second = lastCode(service, "fang@example.com");
+    assert.notEqual(second, first);
+    const again = await service.request("POST", "/web/auth/email/verify", { body: { email: "fang@example.com", code: wrong(second), sessionId: session.id } });
+    assert.equal(again.status, 400);
+    assert.equal(((await again.json()) as any).error.attemptsLeft, 2, "a reissue keeps the wrong tries");
   });
 
   it("refuses a payment more than 7 days old that nobody claimed", async () => {

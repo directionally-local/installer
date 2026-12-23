@@ -110,6 +110,25 @@ describe("POST /admin/export/durable-objects", () => {
     assert.equal((await export_(target, { token: "not-the-token" })).status, 401);
   });
 
+  it("limits wrong-token requests before refusing them and logs the refusal (ENG-1066)", async () => {
+    const target = await createService(EXPORT_VARS);
+    const warned: unknown[][] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]) => void warned.push(args);
+    try {
+      for (let attempt = 0; attempt < EXPORT_RATE_LIMIT.capacity; attempt++) {
+        const response = await export_(target, { token: "not-the-token", ip: "203.0.113.9" });
+        assert.equal(response.status, 401, `attempt ${attempt + 1}`);
+      }
+      const limited = await export_(target, { token: "not-the-token", ip: "203.0.113.9" });
+      assert.equal(limited.status, 429, "the limiter is spent before the token compare");
+    } finally {
+      console.warn = warn;
+    }
+    assert.ok(warned.some((args) => String(args[0]).includes("export: refused, bad bearer token")));
+    assert.ok(warned.every((args) => !String(args.join(" ")).includes("not-the-token")), "the token is never logged");
+  });
+
   it("fails closed (401) when DL_EXPORT_TOKEN is unset", async () => {
     const target = await createService({ ...EXPORT_VARS, DL_EXPORT_TOKEN: "" });
     assert.equal((await export_(target, { token: "" })).status, 401);
