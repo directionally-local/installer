@@ -94,6 +94,39 @@ export const GOOGLE_RETURN_PATHS = ["/account", "/signin", "/cli-login", "/pilot
 const GOOGLE_OAUTH_COOKIE = "__Host-dl_google_oauth";
 const PAGE_STATE = /^[A-Za-z0-9_-]{16,128}$/;
 const HANDOFF_CODE = /^[A-Za-z0-9_-]{22,64}$/;
+/** ENG-1065: the page's S256 PKCE challenge (base64url of a SHA-256 digest: 43 chars). */
+const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
+/** ENG-1065: RFC 7636 code_verifier: base64url, 43-128 chars. */
+const PKCE_VERIFIER = /^[A-Za-z0-9_-]{43,128}$/;
+
+/**
+ * ENG-1065: flipped to true once the site sends the S256 challenge on every start (switch date in
+ * ENG-1065); a start without one is then refused. Rollout: server (compat) -> site -> this flip.
+ */
+export const WEB_PKCE_REQUIRED = false;
+
+/**
+ * ENG-1065: the page's PKCE binding from a start's query. No challenge -> compat mode (null),
+ * unless WEB_PKCE_REQUIRED is on. A challenge requires code_challenge_method to be absent or
+ * S256, and the challenge itself to be 43 base64url chars; anything else is a 400.
+ */
+function pagePkce(c: Ctx): { challenge: string | null } | Response {
+  const challenge = c.url.searchParams.get("code_challenge");
+  const method = c.url.searchParams.get("code_challenge_method");
+  if (
+    (method !== null && method !== "S256") ||
+    (challenge !== null && !PKCE_CHALLENGE.test(challenge)) ||
+    (challenge === null && WEB_PKCE_REQUIRED)
+  ) {
+    return new Response("This sign-in link isn't valid. Start again at dl.new.", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
+  return { challenge };
+}
+
+/** ENG-1065: the body's code_verifier, when it is a string (RFC 7636 shape); otherwise undefined. */
+function bodyVerifier(body: Record<string, unknown>): string | undefined {
+  return typeof body.code_verifier === "string" && PKCE_VERIFIER.test(body.code_verifier) ? body.code_verifier : undefined;
+}
 const LOGIN_ID = /^[A-Za-z0-9_-]{22,64}$/;
 const DEVICE_NAME = /^[\x20-\x7e]{1,64}$/;
 const TOOL = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -1310,11 +1343,13 @@ export async function githubStart(c: Ctx): Promise<Response> {
   const allowed = GITHUB_RETURN_PATHS.map((path) => `${site}${path}`);
   const state = c.url.searchParams.get("state") ?? "";
   if (!allowed.includes(returnUrl) || !PAGE_STATE.test(state)) return new Response("This sign-in link isn't valid. Start again at dl.new.", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
+  const pkce = pagePkce(c);
+  if (pkce instanceof Response) return pkce;
   const retry = await limited(c, `paid:github:ip:${c.ipNet}`, PAID_LIMITS.githubIp);
   if (retry !== undefined) return new Response(null, { status: 303, headers: { location: `${returnUrl}#error=rate_limited`, "cache-control": "no-store" } });
   // The invite code the page carried from a dl.new/r/<code> link (ENG-111); a code that isn't one is left out, not refused.
   const referralCode = normalizeReferralCode(c.url.searchParams.get("ref") ?? undefined) ?? null;
-  const begun = await auth(c).beginAccountOAuth({ returnUrl, pageState: state, referralCode, now: c.now() });
+  const begun = await auth(c).beginAccountOAuth({ returnUrl, pageState: state, referralCode, pkceChallenge: pkce.challenge, now: c.now() });
   return new Response(null, {
     status: 302,
     headers: {
@@ -1347,7 +1382,7 @@ export async function githubCallback(c: Ctx): Promise<Response> {
   const forTrial = new URL(claimed.returnUrl).pathname === "/trial";
   const forFree = !forTrial && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(signedIn.user.id), c.now())) === undefined;
   const details = forTrial || forFree ? JSON.stringify({ trial: true, ...(await trialAccountCheck(c, signedIn.user, signedIn.accessToken)) }) : null;
-  const handoff = await auth(c).issueAccountHandoff({ pageStateHash: claimed.pageStateHash, githubId: signedIn.user.id, login: signedIn.user.login, email, details, referralCode: claimed.referralCode, now: c.now() });
+  const handoff = await auth(c).issueAccountHandoff({ pageStateHash: claimed.pageStateHash, githubId: signedIn.user.id, login: signedIn.user.login, email, details, referralCode: claimed.referralCode, pkceChallenge: claimed.pkceChallenge, now: c.now() });
   return back(`signin=${handoff}`);
 }
 
@@ -1358,7 +1393,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const invalid = () => apiError(400, "invalid_grant", "This sign-in is invalid, used or expired. Sign in with GitHub again.");
   if (typeof body.code !== "string" || !HANDOFF_CODE.test(body.code) || typeof body.state !== "string" || !PAGE_STATE.test(body.state)) return invalid();
-  const handoff = await auth(c).claimAccountHandoff({ code: body.code, state: body.state, now: c.now() });
+  const handoff = await auth(c).claimAccountHandoff({ code: body.code, state: body.state, codeVerifier: bodyVerifier(body), now: c.now() });
   if (!handoff) return invalid();
   // ENG-477: the sign-up link's first-touch tags, sent by the page with the handoff. Plain tags
   // only; a missing or malformed campaign is simply no campaign.
@@ -1436,11 +1471,13 @@ export async function googleStart(c: Ctx): Promise<Response> {
   const allowed = GOOGLE_RETURN_PATHS.map((path) => `${site}${path}`);
   const state = c.url.searchParams.get("state") ?? "";
   if (!allowed.includes(returnUrl) || !PAGE_STATE.test(state)) return new Response("This sign-in link isn't valid. Start again at dl.new.", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
+  const page = pagePkce(c);
+  if (page instanceof Response) return page;
   const retry = await limited(c, `paid:google:ip:${c.ipNet}`, PAID_LIMITS.googleIp);
   if (retry !== undefined) return new Response(null, { status: 303, headers: { location: `${returnUrl}#error=rate_limited`, "cache-control": "no-store" } });
   const pkce = await pkcePair();
   const nonce = randomToken(16);
-  const begun = await auth(c).beginGoogleOAuth({ returnUrl, pageState: state, verifier: pkce.verifier, nonce, now: c.now() });
+  const begun = await auth(c).beginGoogleOAuth({ returnUrl, pageState: state, verifier: pkce.verifier, nonce, pkceChallenge: page.challenge, now: c.now() });
   return new Response(null, {
     status: 302,
     headers: {
@@ -1467,7 +1504,7 @@ export async function googleCallback(c: Ctx): Promise<Response> {
   const signedIn = await googleSignInFromCode(google, { code, verifier: claimed.verifier, redirectUri: `${c.base}${GOOGLE_CALLBACK_PATH}`, nonce: claimed.nonce, nowMs: c.now() }, c.fetch);
   if (signedIn === "unverified_email") return back("error=google_no_verified_email");
   if (!signedIn) return back("error=google_failed");
-  const handoff = await auth(c).issueGoogleHandoff({ pageStateHash: claimed.pageStateHash, subject: signedIn.sub, email: signedIn.email, now: c.now() });
+  const handoff = await auth(c).issueGoogleHandoff({ pageStateHash: claimed.pageStateHash, subject: signedIn.sub, email: signedIn.email, pkceChallenge: claimed.pkceChallenge, now: c.now() });
   return back(`signin=${handoff}`);
 }
 
@@ -1484,7 +1521,7 @@ async function googleSession(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const invalid = () => apiError(400, "invalid_grant", "This sign-in is invalid, used or expired. Continue with Google again.");
   if (typeof body.code !== "string" || !HANDOFF_CODE.test(body.code) || typeof body.state !== "string" || !PAGE_STATE.test(body.state)) return invalid();
-  const handoff = await auth(c).claimGoogleHandoff({ code: body.code, state: body.state, now: c.now() });
+  const handoff = await auth(c).claimGoogleHandoff({ code: body.code, state: body.state, codeVerifier: bodyVerifier(body), now: c.now() });
   if (!handoff) return invalid();
   await directory(c).resolveGoogleIdentity({ subject: handoff.subject, email: handoff.email, now: c.now() });
   // ENG-607: the page's first and last touch, sent with the handoff.

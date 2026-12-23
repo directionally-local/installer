@@ -5,7 +5,7 @@
  * is stored as its SHA-256.
  */
 
-import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
+import { base64urlEncode, randomToken, sha256, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { newUserCode } from "./codes.js";
 import type { Sql } from "./dashboard-data.js";
 
@@ -42,16 +42,18 @@ export const PAID_AUTH_SCHEMA = [
      page_state_hash TEXT NOT NULL,
      return_url      TEXT NOT NULL,
      referral_code   TEXT,
+     pkce_challenge  TEXT,
      expires_at      INTEGER NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS account_handoffs (
-     code_hash     TEXT PRIMARY KEY,
-     state_hash    TEXT NOT NULL,
-     github_id     INTEGER NOT NULL,
-     login         TEXT NOT NULL,
-     email         TEXT NOT NULL,
-     referral_code TEXT,
-     expires_at    INTEGER NOT NULL
+     code_hash      TEXT PRIMARY KEY,
+     state_hash     TEXT NOT NULL,
+     github_id      INTEGER NOT NULL,
+     login          TEXT NOT NULL,
+     email          TEXT NOT NULL,
+     referral_code  TEXT,
+     pkce_challenge TEXT,
+     expires_at     INTEGER NOT NULL
    )`,
   // "Continue with Google" (google.ts): the round trip's state, PKCE verifier and nonce, and its one-time handoff to the page.
   `CREATE TABLE IF NOT EXISTS google_oauth (
@@ -61,14 +63,16 @@ export const PAID_AUTH_SCHEMA = [
      return_url      TEXT NOT NULL,
      verifier        TEXT NOT NULL,
      nonce           TEXT NOT NULL,
+     pkce_challenge  TEXT,
      expires_at      INTEGER NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS google_handoffs (
-     code_hash  TEXT PRIMARY KEY,
-     state_hash TEXT NOT NULL,
-     subject    TEXT NOT NULL,
-     email      TEXT NOT NULL,
-     expires_at INTEGER NOT NULL
+     code_hash      TEXT PRIMARY KEY,
+     state_hash     TEXT NOT NULL,
+     subject        TEXT NOT NULL,
+     email          TEXT NOT NULL,
+     pkce_challenge TEXT,
+     expires_at     INTEGER NOT NULL
    )`,
   // Claims live separately: an old AuthObject sees a claimed login as consumed, never as
   // an unknown status that it might poll indefinitely after rollback. No raw keys are stored.
@@ -197,16 +201,17 @@ export async function verifyEmailCode(sql: Sql, input: { emailNorm: string; purp
  * `referralCode` (ENG-111): the invite code the sign-in page carried (`dl.new/r/<code>`'s cookie),
  * kept through GitHub's redirect so a new Free account can record it.
  */
-export async function beginAccountOAuth(sql: Sql, input: { returnUrl: string; pageState: string; referralCode?: string | null; now: number }): Promise<{ state: string; browser: string }> {
+export async function beginAccountOAuth(sql: Sql, input: { returnUrl: string; pageState: string; referralCode?: string | null; pkceChallenge?: string | null; now: number }): Promise<{ state: string; browser: string }> {
   const state = randomToken();
   const browser = randomToken();
   sql.exec(
-    "INSERT INTO account_oauth (state_hash, browser_hash, page_state_hash, return_url, referral_code, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO account_oauth (state_hash, browser_hash, page_state_hash, return_url, referral_code, pkce_challenge, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     await sha256Hex(state),
     await sha256Hex(browser),
     await sha256Hex(input.pageState),
     input.returnUrl,
     input.referralCode ?? null,
+    input.pkceChallenge ?? null,
     input.now + OAUTH_TTL_MS,
   );
   return { state, browser };
@@ -217,19 +222,20 @@ export async function isAccountOAuthState(sql: Sql, state: string, now: number):
 }
 
 /** Consumes the state: once, unexpired, with its browser cookie. */
-export async function claimAccountOAuth(sql: Sql, input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; referralCode: string | null } | undefined> {
+export async function claimAccountOAuth(sql: Sql, input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; referralCode: string | null; pkceChallenge: string | null } | undefined> {
   const stateHash = await sha256Hex(input.state);
-  const row = sql.exec<{ browser_hash: string; page_state_hash: string; return_url: string; referral_code: string | null; expires_at: number }>("SELECT * FROM account_oauth WHERE state_hash = ?", stateHash).toArray()[0];
+  const row = sql.exec<{ browser_hash: string; page_state_hash: string; return_url: string; referral_code: string | null; pkce_challenge: string | null; expires_at: number }>("SELECT * FROM account_oauth WHERE state_hash = ?", stateHash).toArray()[0];
   if (!row) return undefined;
   sql.exec("DELETE FROM account_oauth WHERE state_hash = ?", stateHash);
   if (row.expires_at <= input.now || !timingSafeEqual(await sha256Hex(input.browser), row.browser_hash)) return undefined;
-  return { returnUrl: row.return_url, pageStateHash: row.page_state_hash, referralCode: row.referral_code ?? null };
+  return { returnUrl: row.return_url, pageStateHash: row.page_state_hash, referralCode: row.referral_code ?? null, pkceChallenge: row.pkce_challenge ?? null };
 }
 
 /** Adds `account_oauth.referral_code` to tables made before ENG-111 (AuthObject's constructor). */
 export function migrateAccountOAuth(sql: Sql): void {
   const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('account_oauth')").toArray().map((column) => column.name);
   if (!columns.includes("referral_code")) sql.exec("ALTER TABLE account_oauth ADD COLUMN referral_code TEXT");
+  if (!columns.includes("pkce_challenge")) sql.exec("ALTER TABLE account_oauth ADD COLUMN pkce_challenge TEXT");
 }
 
 /** The one-time code that hands a finished GitHub sign-in (with its verified email) back to the page. */
@@ -238,6 +244,25 @@ export function migrateAccountHandoffs(sql: Sql): void {
   const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('account_handoffs')").toArray().map((column) => column.name);
   if (!columns.includes("details")) sql.exec("ALTER TABLE account_handoffs ADD COLUMN details TEXT");
   if (!columns.includes("referral_code")) sql.exec("ALTER TABLE account_handoffs ADD COLUMN referral_code TEXT");
+  if (!columns.includes("pkce_challenge")) sql.exec("ALTER TABLE account_handoffs ADD COLUMN pkce_challenge TEXT");
+}
+
+/** Adds `google_oauth.pkce_challenge` (the page's S256 PKCE binding) to tables made before it. */
+export function migrateGoogleOAuth(sql: Sql): void {
+  const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('google_oauth')").toArray().map((column) => column.name);
+  if (!columns.includes("pkce_challenge")) sql.exec("ALTER TABLE google_oauth ADD COLUMN pkce_challenge TEXT");
+}
+
+/** Adds `google_handoffs.pkce_challenge` (the page's S256 PKCE binding) to tables made before it. */
+export function migrateGoogleHandoffs(sql: Sql): void {
+  const columns = sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('google_handoffs')").toArray().map((column) => column.name);
+  if (!columns.includes("pkce_challenge")) sql.exec("ALTER TABLE google_handoffs ADD COLUMN pkce_challenge TEXT");
+}
+
+/** S256: base64url(SHA-256(verifier)) equals the stored challenge. */
+async function pkceMatches(verifier: string | undefined, challenge: string): Promise<boolean> {
+  if (typeof verifier !== "string" || verifier.length === 0) return false;
+  return timingSafeEqual(base64urlEncode(await sha256(verifier)), challenge);
 }
 
 /**
@@ -245,10 +270,10 @@ export function migrateAccountHandoffs(sql: Sql): void {
  * account's level from its GitHub signals), as JSON; null for every other sign-in.
  * `referralCode`: the invite code the sign-in carried (ENG-111), for a new Free account.
  */
-export async function issueAccountHandoff(sql: Sql, input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; referralCode?: string | null; now: number }): Promise<string> {
+export async function issueAccountHandoff(sql: Sql, input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; referralCode?: string | null; pkceChallenge?: string | null; now: number }): Promise<string> {
   const code = randomToken();
   sql.exec(
-    "INSERT INTO account_handoffs (code_hash, state_hash, github_id, login, email, details, referral_code, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO account_handoffs (code_hash, state_hash, github_id, login, email, details, referral_code, pkce_challenge, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     await sha256Hex(code),
     input.pageStateHash,
     input.githubId,
@@ -256,17 +281,19 @@ export async function issueAccountHandoff(sql: Sql, input: { pageStateHash: stri
     input.email,
     input.details ?? null,
     input.referralCode ?? null,
+    input.pkceChallenge ?? null,
     input.now + HANDOFF_TTL_MS,
   );
   return code;
 }
 
-export async function claimAccountHandoff(sql: Sql, input: { code: string; state: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null; referralCode: string | null } | undefined> {
+export async function claimAccountHandoff(sql: Sql, input: { code: string; state: string; codeVerifier?: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null; referralCode: string | null } | undefined> {
   const codeHash = await sha256Hex(input.code);
-  const row = sql.exec<{ state_hash: string; github_id: number; login: string; email: string; details: string | null; referral_code: string | null; expires_at: number }>("SELECT * FROM account_handoffs WHERE code_hash = ?", codeHash).toArray()[0];
+  const row = sql.exec<{ state_hash: string; github_id: number; login: string; email: string; details: string | null; referral_code: string | null; pkce_challenge: string | null; expires_at: number }>("SELECT * FROM account_handoffs WHERE code_hash = ?", codeHash).toArray()[0];
   if (!row) return undefined;
   sql.exec("DELETE FROM account_handoffs WHERE code_hash = ?", codeHash);
   if (row.expires_at <= input.now || !timingSafeEqual(await sha256Hex(input.state), row.state_hash)) return undefined;
+  if (row.pkce_challenge !== null && !(await pkceMatches(input.codeVerifier, row.pkce_challenge))) return undefined;
   return { githubId: row.github_id, login: row.login, email: row.email, details: row.details ?? null, referralCode: row.referral_code ?? null };
 }
 
@@ -276,17 +303,18 @@ export async function claimAccountHandoff(sql: Sql, input: { code: string; state
  * Starts the Google round trip: the URL's `state`, the browser cookie that binds it, and the
  * PKCE verifier and nonce kept here until the callback (they never reach the page).
  */
-export async function beginGoogleOAuth(sql: Sql, input: { returnUrl: string; pageState: string; verifier: string; nonce: string; now: number }): Promise<{ state: string; browser: string }> {
+export async function beginGoogleOAuth(sql: Sql, input: { returnUrl: string; pageState: string; verifier: string; nonce: string; pkceChallenge?: string | null; now: number }): Promise<{ state: string; browser: string }> {
   const state = randomToken();
   const browser = randomToken();
   sql.exec(
-    "INSERT INTO google_oauth (state_hash, browser_hash, page_state_hash, return_url, verifier, nonce, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO google_oauth (state_hash, browser_hash, page_state_hash, return_url, verifier, nonce, pkce_challenge, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     await sha256Hex(state),
     await sha256Hex(browser),
     await sha256Hex(input.pageState),
     input.returnUrl,
     input.verifier,
     input.nonce,
+    input.pkceChallenge ?? null,
     input.now + OAUTH_TTL_MS,
   );
   return { state, browser };
@@ -296,37 +324,39 @@ export async function beginGoogleOAuth(sql: Sql, input: { returnUrl: string; pag
 export async function claimGoogleOAuth(
   sql: Sql,
   input: { state: string; browser: string; now: number },
-): Promise<{ returnUrl: string; pageStateHash: string; verifier: string; nonce: string } | undefined> {
+): Promise<{ returnUrl: string; pageStateHash: string; verifier: string; nonce: string; pkceChallenge: string | null } | undefined> {
   const stateHash = await sha256Hex(input.state);
   const row = sql
-    .exec<{ browser_hash: string; page_state_hash: string; return_url: string; verifier: string; nonce: string; expires_at: number }>("SELECT * FROM google_oauth WHERE state_hash = ?", stateHash)
+    .exec<{ browser_hash: string; page_state_hash: string; return_url: string; verifier: string; nonce: string; pkce_challenge: string | null; expires_at: number }>("SELECT * FROM google_oauth WHERE state_hash = ?", stateHash)
     .toArray()[0];
   if (!row) return undefined;
   sql.exec("DELETE FROM google_oauth WHERE state_hash = ?", stateHash);
   if (row.expires_at <= input.now || !timingSafeEqual(await sha256Hex(input.browser), row.browser_hash)) return undefined;
-  return { returnUrl: row.return_url, pageStateHash: row.page_state_hash, verifier: row.verifier, nonce: row.nonce };
+  return { returnUrl: row.return_url, pageStateHash: row.page_state_hash, verifier: row.verifier, nonce: row.nonce, pkceChallenge: row.pkce_challenge ?? null };
 }
 
 /** The one-time code that hands a verified Google sign-in back to the page (as GitHub's). */
-export async function issueGoogleHandoff(sql: Sql, input: { pageStateHash: string; subject: string; email: string; now: number }): Promise<string> {
+export async function issueGoogleHandoff(sql: Sql, input: { pageStateHash: string; subject: string; email: string; pkceChallenge?: string | null; now: number }): Promise<string> {
   const code = randomToken();
   sql.exec(
-    "INSERT INTO google_handoffs (code_hash, state_hash, subject, email, expires_at) VALUES (?, ?, ?, ?, ?)",
+    "INSERT INTO google_handoffs (code_hash, state_hash, subject, email, pkce_challenge, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
     await sha256Hex(code),
     input.pageStateHash,
     input.subject,
     input.email,
+    input.pkceChallenge ?? null,
     input.now + HANDOFF_TTL_MS,
   );
   return code;
 }
 
-export async function claimGoogleHandoff(sql: Sql, input: { code: string; state: string; now: number }): Promise<{ subject: string; email: string } | undefined> {
+export async function claimGoogleHandoff(sql: Sql, input: { code: string; state: string; codeVerifier?: string; now: number }): Promise<{ subject: string; email: string } | undefined> {
   const codeHash = await sha256Hex(input.code);
-  const row = sql.exec<{ state_hash: string; subject: string; email: string; expires_at: number }>("SELECT * FROM google_handoffs WHERE code_hash = ?", codeHash).toArray()[0];
+  const row = sql.exec<{ state_hash: string; subject: string; email: string; pkce_challenge: string | null; expires_at: number }>("SELECT * FROM google_handoffs WHERE code_hash = ?", codeHash).toArray()[0];
   if (!row) return undefined;
   sql.exec("DELETE FROM google_handoffs WHERE code_hash = ?", codeHash);
   if (row.expires_at <= input.now || !timingSafeEqual(await sha256Hex(input.state), row.state_hash)) return undefined;
+  if (row.pkce_challenge !== null && !(await pkceMatches(input.codeVerifier, row.pkce_challenge))) return undefined;
   return { subject: row.subject, email: row.email };
 }
 

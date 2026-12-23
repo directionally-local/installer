@@ -22,7 +22,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, M
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -12801,6 +12801,10 @@ async function webSignIn(c: Ctx): Promise<Response> {
   if (!signupUrl) return webSignInProblem(c, "Sign-in link not valid", "This sign-in link isn't valid.", 400);
   const state = c.url.searchParams.get("state") ?? "";
   if (!WEB_STATE.test(state)) return webSignInProblem(c, "Sign-in link not valid", "This sign-in link isn't valid.", 400);
+  // ENG-1065: the page's S256 PKCE binding. No challenge -> compat mode (old page, no verifier stored), unless WEB_PKCE_REQUIRED.
+  const challenge = c.url.searchParams.get("code_challenge");
+  const method = c.url.searchParams.get("code_challenge_method");
+  if ((method !== null && method !== "S256") || (challenge !== null && !/^[A-Za-z0-9_-]{43}$/.test(challenge)) || (challenge === null && WEB_PKCE_REQUIRED)) return webSignInProblem(c, "Sign-in link not valid", "This sign-in link isn't valid.", 400);
   if (await isPaused(c)) return donePage("Paused", PAUSED_MESSAGE, 503);
   const retry = await limited(c, `device:ip:${c.ipNet}`, LIMITS.deviceCodeIp);
   if (retry !== undefined) return webSignInProblem(c, "Too many sign-ins", `Too many sign-ins from this network. Try again in ${Math.ceil(retry / 60)} minutes.`, 429);
@@ -12809,7 +12813,7 @@ async function webSignIn(c: Ctx): Promise<Response> {
   const campaign = campaignFromParams(c.url.searchParams);
   // ENG-988: the page's first-party visitor id (dl_vid), sent as ?vid=, kept on the device code and the account.
   const visitorId = cleanVisitorId(c.url.searchParams.get("vid")) ?? undefined;
-  const issued = await auth(c).issueDeviceCode({ clientDeviceId: null, referralCode: ref, now: c.now(), web: { returnUrl: signupUrl, state, ...(campaign ? { campaign } : {}), ...(visitorId ? { visitorId } : {}) } });
+  const issued = await auth(c).issueDeviceCode({ clientDeviceId: null, referralCode: ref, now: c.now(), web: { returnUrl: signupUrl, state, ...(campaign ? { campaign } : {}), ...(visitorId ? { visitorId } : {}), ...(challenge !== null ? { pkceChallenge: challenge } : {}) } });
   // No confirm page here (this service issued the code itself), so no grant: see beginOAuthFromServer.
   const begun = await auth(c).beginOAuthFromServer(issued.userCode, c.now());
   if (!begun) return webSignInProblem(c, "Sign-in didn't start", "Something went wrong starting the sign-in.", 500);
@@ -12926,7 +12930,9 @@ async function webSession(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const invalid = () => apiError(400, "invalid_grant", "This sign-in is invalid, used or expired. Sign in with GitHub again.");
   if (typeof body.code !== "string" || !ONE_TIME_CODE.test(body.code) || typeof body.state !== "string" || !WEB_STATE.test(body.state)) return invalid();
-  const identity = await auth(c).claimWebHandoff(body.code, body.state, c.now());
+  // ENG-1065: the page's PKCE verifier, when it sent one (RFC 7636 shape); a start with no challenge ignores it.
+  const codeVerifier = typeof body.code_verifier === "string" && /^[A-Za-z0-9_-]{43,128}$/.test(body.code_verifier) ? body.code_verifier : undefined;
+  const identity = await auth(c).claimWebHandoff(body.code, body.state, c.now(), codeVerifier);
   if (!identity) return invalid();
   if ((await directory(c).getPerson(identity.githubId))?.status === "blocked") return blockedError();
   const iat = Math.floor(c.now() / 1000);

@@ -1,6 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { buildExportChunk, exportTables, tableNames, type ExportChunk, type ExportChunkCursor, type ExportPageLimits, type TableDump } from "../../shared/src/do-export.js";
-import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
+import { base64urlEncode, randomToken, sha256, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { newUserCode } from "./codes.js";
 import { cleanVisitorId } from "./funnel-events.js";
 import { parseCampaign, type Campaign } from "./web-signup.js";
@@ -26,6 +26,8 @@ import {
   migrateAccountHandoffs,
   migrateAccountOAuth,
   migrateCliLoginTryKey,
+  migrateGoogleHandoffs,
+  migrateGoogleOAuth,
   cliLoginVisitorId,
   PAID_AUTH_SCHEMA,
   pendingPaidAuth,
@@ -115,6 +117,8 @@ interface DeviceRow {
   web_state_hash: string | null;
   /** A web sign-up's link campaign (web-signup.ts Campaign) as JSON, or null. Tags only. */
   web_campaign: string | null;
+  /** ENG-1065: the page's S256 PKCE challenge for a web sign-up, or null (compat mode). */
+  web_pkce_challenge: string | null;
   /** ENG-889: the install script's id the terminal sent with the device code; null when none. */
   install_id: string | null;
 }
@@ -183,11 +187,12 @@ const SCHEMA = [
   // dl.new's web sign-up (web-signup.ts): the one-time code that hands a finished GitHub sign-in
   // back to the dl.new page, bound to the page's own random state.
   `CREATE TABLE IF NOT EXISTS web_handoffs (
-     code_hash  TEXT PRIMARY KEY,
-     state_hash TEXT NOT NULL,
-     github_id  INTEGER NOT NULL,
-     login      TEXT NOT NULL,
-     expires_at INTEGER NOT NULL
+     code_hash      TEXT PRIMARY KEY,
+     state_hash     TEXT NOT NULL,
+     github_id      INTEGER NOT NULL,
+     login          TEXT NOT NULL,
+     pkce_challenge TEXT,
+     expires_at     INTEGER NOT NULL
    )`,
   // ENG-736: the one-time code that hands a finished admin sign-in from the free-host OAuth
   // callback to admin.directionallylocal.com, where the admin session cookie is minted.
@@ -226,6 +231,8 @@ export class AuthObject extends DurableObject {
       this.#migrateAdminTarget();
       migrateAccountOAuth(this.ctx.storage.sql);
       migrateAccountHandoffs(this.ctx.storage.sql);
+      migrateGoogleOAuth(this.ctx.storage.sql);
+      migrateGoogleHandoffs(this.ctx.storage.sql);
       migrateCliLoginTryKey(this.ctx.storage.sql);
     });
   }
@@ -249,7 +256,7 @@ export class AuthObject extends DurableObject {
    * `web`: a dl.new web sign-up (web-signup.ts) instead of the CLI's: the same code, GitHub round
    * trip, details and invite steps and admission, then `finishWebSignIn` hands it back to `web.returnUrl`.
    */
-  async issueDeviceCode(input: { clientDeviceId: string | null; referralCode?: string | null; installId?: string | null; visitorId?: string | null; now: number; web?: { returnUrl: string; state: string; campaign?: Campaign; visitorId?: string } }): Promise<{ deviceCode: string; userCode: string; expiresAt: number; interval: number }> {
+  async issueDeviceCode(input: { clientDeviceId: string | null; referralCode?: string | null; installId?: string | null; visitorId?: string | null; now: number; web?: { returnUrl: string; state: string; campaign?: Campaign; visitorId?: string; pkceChallenge?: string | null } }): Promise<{ deviceCode: string; userCode: string; expiresAt: number; interval: number }> {
     const deviceCode = randomToken();
     const deviceHash = await sha256Hex(deviceCode);
     const expiresAt = input.now + DEVICE_CODE_TTL_MS;
@@ -262,8 +269,8 @@ export class AuthObject extends DurableObject {
         continue;
       }
       this.ctx.storage.sql.exec(
-        `INSERT INTO device_codes (device_hash, user_code, status, created_at, expires_at, interval_s, client_device_id, referral_code, web_return, web_state_hash, web_campaign, web_visitor, install_id)
-         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO device_codes (device_hash, user_code, status, created_at, expires_at, interval_s, client_device_id, referral_code, web_return, web_state_hash, web_campaign, web_visitor, web_pkce_challenge, install_id)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         deviceHash,
         userCode,
         input.now,
@@ -275,6 +282,7 @@ export class AuthObject extends DurableObject {
         input.web ? await sha256Hex(input.web.state) : null,
         input.web?.campaign ? JSON.stringify(input.web.campaign) : null,
         input.web?.visitorId ?? input.visitorId ?? null,
+        input.web?.pkceChallenge ?? null,
         input.installId ?? null,
       );
       await this.#scheduleCleanup(input.now);
@@ -698,11 +706,12 @@ export class AuthObject extends DurableObject {
       this.ctx.storage.sql.exec("DELETE FROM web_handoffs WHERE expires_at <= ?", now);
     });
     this.ctx.storage.sql.exec(
-      "INSERT INTO web_handoffs (code_hash, state_hash, github_id, login, expires_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO web_handoffs (code_hash, state_hash, github_id, login, pkce_challenge, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
       await sha256Hex(code),
       row.web_state_hash,
       identity.githubId,
       identity.login,
+      row.web_pkce_challenge ?? null,
       now + WEB_HANDOFF_TTL_MS,
     );
     await this.#scheduleCleanup(now);
@@ -715,16 +724,24 @@ export class AuthObject extends DurableObject {
     return (this.#byHash(deviceRef)?.web_return ?? null) !== null;
   }
 
-  /** Consumes a web handoff code: once, unexpired, and only with the state the page started with. */
-  async claimWebHandoff(code: string, state: string, now: number): Promise<Identity | undefined> {
+  /**
+   * Consumes a web handoff code: once, unexpired, and only with the state the page started with.
+   * When the start carried a PKCE challenge, the body's code_verifier must hash to it (S256);
+   * with no challenge stored, any verifier is ignored.
+   */
+  async claimWebHandoff(code: string, state: string, now: number, codeVerifier?: string): Promise<Identity | undefined> {
     const codeHash = await sha256Hex(code);
     const row = this.ctx.storage.sql
-      .exec<{ state_hash: string; github_id: number; login: string; expires_at: number }>("SELECT * FROM web_handoffs WHERE code_hash = ?", codeHash)
+      .exec<{ state_hash: string; github_id: number; login: string; pkce_challenge: string | null; expires_at: number }>("SELECT * FROM web_handoffs WHERE code_hash = ?", codeHash)
       .toArray()[0];
     if (!row) return undefined;
     this.ctx.storage.sql.exec("DELETE FROM web_handoffs WHERE code_hash = ?", codeHash);
     if (row.expires_at <= now) return undefined;
     if (!timingSafeEqual(await sha256Hex(state), row.state_hash)) return undefined;
+    if (row.pkce_challenge !== null) {
+      if (typeof codeVerifier !== "string" || codeVerifier.length === 0) return undefined;
+      if (!timingSafeEqual(base64urlEncode(await sha256(codeVerifier)), row.pkce_challenge)) return undefined;
+    }
     return { githubId: row.github_id, login: row.login };
   }
 
@@ -807,39 +824,39 @@ export class AuthObject extends DurableObject {
     return latestSigninEmailCapture(this.ctx.storage.sql, input);
   }
 
-  async beginAccountOAuth(input: { returnUrl: string; pageState: string; referralCode?: string | null; now: number }): Promise<{ state: string; browser: string }> {
+  async beginAccountOAuth(input: { returnUrl: string; pageState: string; referralCode?: string | null; pkceChallenge?: string | null; now: number }): Promise<{ state: string; browser: string }> {
     const begun = await beginAccountOAuth(this.ctx.storage.sql, input);
     await this.#scheduleCleanup(input.now);
     return begun;
   }
 
-  async claimAccountOAuth(input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; referralCode: string | null } | undefined> {
+  async claimAccountOAuth(input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; referralCode: string | null; pkceChallenge: string | null } | undefined> {
     return claimAccountOAuth(this.ctx.storage.sql, input);
   }
 
-  async issueAccountHandoff(input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; referralCode?: string | null; now: number }): Promise<string> {
+  async issueAccountHandoff(input: { pageStateHash: string; githubId: number; login: string; email: string; details?: string | null; referralCode?: string | null; pkceChallenge?: string | null; now: number }): Promise<string> {
     return issueAccountHandoff(this.ctx.storage.sql, input);
   }
 
-  async claimAccountHandoff(input: { code: string; state: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null; referralCode: string | null } | undefined> {
+  async claimAccountHandoff(input: { code: string; state: string; codeVerifier?: string; now: number }): Promise<{ githubId: number; login: string; email: string; details: string | null; referralCode: string | null } | undefined> {
     return claimAccountHandoff(this.ctx.storage.sql, input);
   }
 
-  async beginGoogleOAuth(input: { returnUrl: string; pageState: string; verifier: string; nonce: string; now: number }): Promise<{ state: string; browser: string }> {
+  async beginGoogleOAuth(input: { returnUrl: string; pageState: string; verifier: string; nonce: string; pkceChallenge?: string | null; now: number }): Promise<{ state: string; browser: string }> {
     const begun = await beginGoogleOAuth(this.ctx.storage.sql, input);
     await this.#scheduleCleanup(input.now);
     return begun;
   }
 
-  async claimGoogleOAuth(input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; verifier: string; nonce: string } | undefined> {
+  async claimGoogleOAuth(input: { state: string; browser: string; now: number }): Promise<{ returnUrl: string; pageStateHash: string; verifier: string; nonce: string; pkceChallenge: string | null } | undefined> {
     return claimGoogleOAuth(this.ctx.storage.sql, input);
   }
 
-  async issueGoogleHandoff(input: { pageStateHash: string; subject: string; email: string; now: number }): Promise<string> {
+  async issueGoogleHandoff(input: { pageStateHash: string; subject: string; email: string; pkceChallenge?: string | null; now: number }): Promise<string> {
     return issueGoogleHandoff(this.ctx.storage.sql, input);
   }
 
-  async claimGoogleHandoff(input: { code: string; state: string; now: number }): Promise<{ subject: string; email: string } | undefined> {
+  async claimGoogleHandoff(input: { code: string; state: string; codeVerifier?: string; now: number }): Promise<{ subject: string; email: string } | undefined> {
     return claimGoogleHandoff(this.ctx.storage.sql, input);
   }
 
@@ -965,13 +982,16 @@ export class AuthObject extends DurableObject {
     if (!columns.some((column) => column.name === "details_json")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN details_json TEXT");
   }
 
-  /** Adds `device_codes.web_return`, `web_state_hash` and `web_campaign` (dl.new's web sign-up) to databases created before them. */
+  /** Adds `device_codes.web_return`, `web_state_hash`, `web_campaign`, `web_visitor` and `web_pkce_challenge` (dl.new's web sign-up) to databases created before them. */
   #migrateWeb(): void {
     const columns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('device_codes')").toArray();
     if (!columns.some((column) => column.name === "web_return")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_return TEXT");
     if (!columns.some((column) => column.name === "web_state_hash")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_state_hash TEXT");
     if (!columns.some((column) => column.name === "web_campaign")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_campaign TEXT");
     if (!columns.some((column) => column.name === "web_visitor")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_visitor TEXT");
+    if (!columns.some((column) => column.name === "web_pkce_challenge")) this.ctx.storage.sql.exec("ALTER TABLE device_codes ADD COLUMN web_pkce_challenge TEXT");
+    const handoffColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('web_handoffs')").toArray();
+    if (!handoffColumns.some((column) => column.name === "pkce_challenge")) this.ctx.storage.sql.exec("ALTER TABLE web_handoffs ADD COLUMN pkce_challenge TEXT");
   }
 
   /** Adds `oauth_states.target_origin` to databases created before it existed (ENG-736). */
