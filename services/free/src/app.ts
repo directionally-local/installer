@@ -1469,6 +1469,8 @@ export interface Runtime {
   personProviderWeekUsd?: Partial<Record<string, number>>;
   /** Providers skipped for now after asking for a wait (Open Relay's 429 "retry after Ns"). */
   cooledDown?: string[];
+  /** ENG-1031: the active cooldown rows' end times (ms), keyed like `cooledDown`. */
+  cooledUntil?: Record<string, number>;
   /** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap). */
   recentlyOk?: ProvidersRecentlyOk;
   /** ENG-781: measures and active first choices when `performanceRouting` is on. */
@@ -1506,6 +1508,7 @@ export function runtime(c: Ctx): Promise<Runtime> {
           providerSpend: gate.providerSpend,
           ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
           ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
+          ...(gate.cooledUntil ? { cooledUntil: gate.cooledUntil } : {}),
           ...(gate.recentlyOk ? { recentlyOk: gate.recentlyOk } : {}),
           ...(gate.performance ? { performance: gate.performance } : {}),
           ...(gate.tiered ? { tiered: gate.tiered } : {}),
@@ -1543,7 +1546,7 @@ export function queueKeySafetySlack(c: Ctx, alerts: readonly Alert[]): void {
 }
 
 /** What the provider checks read from the request's runtime view. */
-type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; recentlyOk?: ProvidersRecentlyOk; performance?: PerformanceRoutingView; tiered?: TieredRoutingView };
+type ProviderGate = { creditUsedUsd: number; openaiCreditUsedUsd: number; providerSpend?: ProviderSpend; cooledDown?: readonly string[]; cooledUntil?: Readonly<Record<string, number>>; recentlyOk?: ProvidersRecentlyOk; performance?: PerformanceRoutingView; tiered?: TieredRoutingView };
 
 /**
  * Open Relay asked for a wait (a 429 "retry after Ns"): requests skip it for that long (at most
@@ -1568,6 +1571,13 @@ const MAX_UPSTREAM_COOLDOWN_S = 300;
  * prompt with 200 (72 s cold), so a timeout is weaker evidence than a 429.
  */
 const TIMEOUT_UPSTREAM_COOLDOWN_S = 30;
+
+/** ENG-1031: how many first-byte timeouts on one (provider, model) within the window cool it down. */
+export const TIMEOUT_COOLDOWN_STREAK = 2;
+/** ENG-1031: the window in which first-byte timeouts count toward the same streak. */
+export const TIMEOUT_STREAK_WINDOW_MS = 120_000;
+/** ENG-1031: a paid non-streaming or at-least-this-large prompt is not sent to a cold below-floor backup. */
+export const EMERGENCY_COLD_MAX_PROMPT_TOKENS = 50_000;
 
 /**
  * The floor for how long one request may keep starting new upstream hops after a failure
@@ -1632,6 +1642,19 @@ async function coolDownUpstream(c: Ctx, provider: Upstream, modelId: string, sec
     await directory(c).coolDownProvider(provider, c.now() + Math.ceil(seconds) * 1000, modelId);
   } catch {
     // The wait is a courtesy: without it the next request tries the rate-limited upstream and falls back again.
+  }
+}
+
+/**
+ * ENG-1031: one first-byte timeout counts toward a streak per (provider, model); only
+ * TIMEOUT_COOLDOWN_STREAK timeouts within TIMEOUT_STREAK_WINDOW_MS cool it down for
+ * TIMEOUT_UPSTREAM_COOLDOWN_S (a 429 still cools immediately). A failed write never fails the request.
+ */
+async function noteUpstreamTimeout(c: Ctx, provider: Upstream, modelId: string): Promise<void> {
+  try {
+    await directory(c).coolDownProvider(provider, c.now() + TIMEOUT_UPSTREAM_COOLDOWN_S * 1000, modelId, { count: TIMEOUT_COOLDOWN_STREAK, windowMs: TIMEOUT_STREAK_WINDOW_MS, now: c.now() });
+  } catch {
+    // The wait is a courtesy: without it the next request tries the stalled upstream and falls back again.
   }
 }
 
@@ -1784,6 +1807,8 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
   return provider === "openai" ? config.openaiCreditUsd : config.luminalCreditUsd;
 }
 
+type RoutedServing = { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; cooledFrom?: Upstream; emergency?: readonly Upstream[] };
+
 /**
  * The model and provider that serve: the requested model on its own provider when that has a
  * key and credit, else its fallback (any OpenAI model → DeepSeek on Luminal). DeepSeek can also
@@ -1799,6 +1824,36 @@ function providerCredit(provider: Upstream, config: FreeConfig): number {
  * `team` (ENG-189): the account holds a team seat, so DeepSeek is served by Luminal then
  * Autoloops whatever the global split or the owner's `primaryUpstream` pin says.
  */
+function routeRequest(
+  requested: FreeModel,
+  gate: ProviderGate,
+  config: FreeConfig,
+  personId?: number,
+  fast = false,
+  team = false,
+  promptTokens?: number,
+  tier?: SpeedTier,
+  affinity?: string | null,
+): RoutedServing | undefined {
+  // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
+  const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
+}
+
+/**
+ * ENG-1031: a paid request that routeServing would send to a below-floor/unmeasured emergency
+ * backup only because its primary is in cooldown, and that is non-streaming or a large prompt
+ * (>= EMERGENCY_COLD_MAX_PROMPT_TOKENS), is not sent to the cold backup: the caller gets a fast
+ * retryable 503 instead of a 60-80s cold call. Small streaming prompts may still use it. Only
+ * with tieredSpeedRouting on; free, internal, Fast and team routing are unchanged.
+ */
+function coldEmergencyBlocked(routed: RoutedServing | undefined, config: FreeConfig, tier: SpeedTier | undefined, promptTokens: number | undefined, stream: boolean): boolean {
+  if (!routed || config.tieredSpeedRouting !== true || tier !== "paid" || routed.cooledFrom === undefined) return false;
+  if (!routed.emergency?.includes(routed.provider)) return false;
+  return stream === false || (promptTokens ?? 0) >= EMERGENCY_COLD_MAX_PROMPT_TOKENS;
+}
+
+/** The request's route (routeRequest), undefined when the paid cold-emergency block applies (ENG-1031). */
 function servingModel(
   requested: FreeModel,
   gate: ProviderGate,
@@ -1809,10 +1864,27 @@ function servingModel(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
-): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; cooledFrom?: Upstream } | undefined {
-  // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
-  const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
+  stream = true,
+): RoutedServing | undefined {
+  const routed = routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
+  return coldEmergencyBlocked(routed, config, tier, promptTokens, stream) ? undefined : routed;
+}
+
+/** ENG-1031: the cooling primary when servingModel refused the route as a cold below-floor emergency; else undefined. */
+export function coldEmergencyCoolingFrom(
+  requested: FreeModel,
+  gate: ProviderGate,
+  config: FreeConfig,
+  personId?: number,
+  fast = false,
+  team = false,
+  promptTokens?: number,
+  tier?: SpeedTier,
+  affinity?: string | null,
+  stream = true,
+): Upstream | undefined {
+  const routed = routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
+  return coldEmergencyBlocked(routed, config, tier, promptTokens, stream) ? routed?.cooledFrom : undefined;
 }
 
 /**
@@ -1846,7 +1918,7 @@ export function routeServing(
       upstreamBlock(config, requested, "openrouter", gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }) !== undefined) return serving;
   if (serving?.provider === "openrouter") return serving;
   if (!serving) return { model: onUpstream(requested, "openrouter"), provider: "openrouter", fallback: false };
-  return { ...serving, backups: [...(serving.backups ?? []).filter((provider) => provider !== "openrouter"), "openrouter"] };
+  return { ...serving, backups: [...(serving.backups ?? []).filter((provider) => provider !== "openrouter"), "openrouter"], emergency: [...(serving.emergency ?? []), "openrouter"] };
 }
 
 /** servingModel before cooling-down upstreams are skipped or the last resort is appended. */
@@ -1861,7 +1933,7 @@ function routeServingCore(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
-): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
+): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; emergency?: Upstream[] } | undefined {
   // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
   // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
   // Luminal first, then Autoloops; the other first-choice upstreams stay real backups, never the
@@ -1920,7 +1992,9 @@ function routeServingCore(
         const first = plan.first as ProviderId;
         const backups: Upstream[] = plan.backups.filter((provider) => provider !== first);
         if (same && same.provider !== first && !backups.includes(same.provider)) backups.push(same.provider);
-        return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
+        const qualifying = new Set<string>(plan.qualifying);
+        const emergency = backups.filter((provider) => !qualifying.has(provider));
+        return { model: onUpstream(requested, first), provider: first, fallback: false, backups, emergency };
       }
       if (same) return ready.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...ready] } : same;
       const [nextFirst, ...afterFirst] = ready;
@@ -7523,8 +7597,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
   if (!serving) {
+    const coolingFrom = coldEmergencyCoolingFrom(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
+    if (coolingFrom !== undefined) {
+      const until = Math.max(gate.cooledUntil?.[coolingFrom] ?? 0, gate.cooledUntil?.[`${coolingFrom}:${effective.id}`] ?? 0);
+      const retryAfter = Math.max(1, Math.ceil((until - c.now()) / 1000));
+      await countLimitHit("primary_cooling");
+      return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "primary_cooling", retryAfter }, { ...(await headers()), "retry-after": String(retryAfter) });
+    }
     // ENG-898: say why no provider can serve instead of blaming a top-up whenever the credit
     // pool is at 0. The credit pause is only the answer when every configured provider is out of
     // credit (or off) and the model's own credit pool is the one exhausted; weekly caps and
@@ -7736,8 +7817,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       conversation = await conversationFor(nextModel.id);
       conversationModelId = nextModel.id;
     }
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
-    if (!nextServing) return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
+    if (!nextServing) {
+      const coolingFrom = coldEmergencyCoolingFrom(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
+      if (coolingFrom !== undefined) {
+        const until = Math.max(gate.cooledUntil?.[coolingFrom] ?? 0, gate.cooledUntil?.[`${coolingFrom}:${nextModel.id}`] ?? 0);
+        const retryAfter = Math.max(1, Math.ceil((until - c.now()) / 1000));
+        return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "primary_cooling", retryAfter }, { ...quotaHeaders(reservation.allowance), "retry-after": String(retryAfter) });
+      }
+      return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
+    }
     planServe = next;
     requested = nextModel;
     effective = nextModel;
@@ -9286,10 +9375,11 @@ async function compatibleChat(
     return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, null, { status: "upstream_unreachable", outcome: "error" });
   }
   if (response === "timeout") {
-    // ENG-662: the upstream sent nothing before its first-byte budget. Skip it for this model
-    // for a short window, through the same store the 429 path uses, so the next requests start
-    // on a backup instead of each paying the same wait. A failed write never fails the request.
-    await coolDownUpstream(c, target.upstream, input.model.id, TIMEOUT_UPSTREAM_COOLDOWN_S);
+    // ENG-1031: the upstream sent nothing before its first-byte budget. One timeout is weak
+    // evidence (a cold, very long prompt looks the same as a stall), so it only counts toward a
+    // per-(provider, model) streak; TIMEOUT_COOLDOWN_STREAK timeouts within the window cool it
+    // down for TIMEOUT_UPSTREAM_COOLDOWN_S. A failed write never fails the request.
+    await noteUpstreamTimeout(c, target.upstream, input.model.id);
     return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
   }
   const headersAt = c.now();

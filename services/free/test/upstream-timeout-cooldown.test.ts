@@ -4,10 +4,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, luminalUsage, MODEL, servedRecently, type Service } from "./harness.js";
 
 /**
- * ENG-662: a first-byte timeout is remembered per (provider, model), so the next request for that
- * model starts on a backup instead of paying the same wait again. A 429 already cools the upstream
- * down (ENG-618); a timeout is weaker evidence (a cold, very long prompt looks the same as a
- * stall), so its window is shorter.
+ * ENG-1031: a first-byte timeout counts toward a per-(provider, model) streak; only
+ * TIMEOUT_COOLDOWN_STREAK (2) timeouts within TIMEOUT_STREAK_WINDOW_MS (120 s) cool the upstream
+ * down for TIMEOUT_UPSTREAM_COOLDOWN_S (30 s). One timeout is weak evidence (a cold, very long
+ * prompt looks the same as a stall), so it must not bench a warm primary for every request.
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
@@ -26,7 +26,7 @@ let ips = 0;
 const ip = () => `10.41.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string }> {
-  const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum_test_secret", ...FIRST, ...vars });
+  const service = await createService({ OPEN_ADMISSION: "true", LUMINAL_API_KEY: "lum_test_dummy", ...FIRST, ...vars });
   const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
   // ENG-385: a share above 10 routes as written only once the upstream has served in the last 24h.
   servedRecently(service, "openrelay");
@@ -57,8 +57,8 @@ function cooldowns(service: Service): string[] {
   return (db(service).prepare("SELECT key FROM settings WHERE key LIKE 'cooldown:%' ORDER BY key").all() as Array<{ key: string }>).map((row) => row.key.replace("cooldown:", ""));
 }
 
-describe("ENG-662: a first-byte timeout cools the upstream for that model", () => {
-  it("skips Open Relay for DeepSeek after it stalls, so the next request starts on Luminal", async () => {
+describe("ENG-1031: first-byte timeouts cool an upstream only after a streak", () => {
+  it("a single timeout does not write a cooldown row and does not bench the upstream", async () => {
     const { service, token } = await member();
     service.setOpenRelay(stalled);
     service.setLuminal(answered);
@@ -68,7 +68,7 @@ describe("ENG-662: a first-byte timeout cools the upstream for that model", () =
     assert.equal(service.calls.openrelay.length, 1);
     assert.equal(service.calls.luminal.length, 1);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
-    assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`]);
+    assert.deepEqual(cooldowns(service), [], "one timeout is not enough to cool the upstream");
 
     const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
     assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 1, providerFailures: 0 }]);
@@ -80,9 +80,42 @@ describe("ENG-662: a first-byte timeout cools the upstream for that model", () =
 
     const second = await chat(service, token);
     assert.equal(second.status, 200);
-    assert.equal(service.calls.openrelay.length, 1, "Open Relay is not tried while cooled");
+    assert.equal(service.calls.openrelay.length, 2, "Open Relay is tried first again");
     assert.equal(service.calls.luminal.length, 2);
-    assert.deepEqual(rows(service).slice(2).map((row) => [row.upstream, row.status]), [["luminal", "ok"]]);
+    assert.deepEqual(rows(service).slice(2).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
+  });
+
+  it("two timeouts on the same (provider, model) within the window cool it for 30s", async () => {
+    const { service, token } = await member();
+    let stall = true;
+    service.setOpenRelay(() => (stall ? stalled() : answered()));
+    service.setLuminal(answered);
+
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(cooldowns(service), []);
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`], "the second timeout cools it");
+
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal(service.calls.openrelay.length, 2, "still cooled");
+    assert.equal(service.calls.luminal.length, 3);
+
+    stall = false;
+    service.clock.now += 31_000;
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal(service.calls.openrelay.length, 3, "the wait is over: Open Relay is tried first again");
+    assert.deepEqual({ ...rows(service).at(-1) }, { model: MODEL, upstream: "openrelay", status: "ok" });
+  });
+
+  it("two timeouts further apart than the streak window do not cool", async () => {
+    const { service, token } = await member();
+    service.setOpenRelay(stalled);
+    service.setLuminal(answered);
+
+    assert.equal((await chat(service, token)).status, 200);
+    service.clock.now += 121_000;
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(cooldowns(service), [], "the streak expired before the second timeout");
   });
 
   it("leaves Open Relay serving the other models", async () => {
@@ -90,34 +123,18 @@ describe("ENG-662: a first-byte timeout cools the upstream for that model", () =
     service.setOpenRelay((body) => (body.model === "openrelay/deepseek-v4.1-flash" ? stalled() : answered()));
     service.setLuminal(answered);
 
-    assert.equal((await chat(service, token, MODEL)).status, 200);
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal((await chat(service, token)).status, 200);
     assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`], "no provider-wide wait");
 
     // Kimi is a dl Pro perk: an admin reaches it without a plan (openrelay-first.test.ts).
     const admin = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
     const kimi = await chat(service, admin, KIMI);
     assert.equal(kimi.status, 200);
-    assert.equal(service.calls.openrelay.length, 2, "Kimi still tries Open Relay first");
-    assert.equal(service.calls.openrelay[1]!.body.model, "openrelay/kimi-k3.1-pro");
+    assert.equal(service.calls.openrelay.length, 3, "Kimi still tries Open Relay first");
+    assert.equal(service.calls.openrelay[2]!.body.model, "openrelay/kimi-k3.1-pro");
     assert.deepEqual({ ...rows(service).at(-1) }, { model: KIMI, upstream: "openrelay", status: "ok" });
     assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`], "never a bare openrelay");
-  });
-
-  it("tries Open Relay first again once the window ends", async () => {
-    const { service, token } = await member();
-    let stall = true;
-    service.setOpenRelay(() => (stall ? stalled() : answered()));
-    service.setLuminal(answered);
-
-    assert.equal((await chat(service, token)).status, 200);
-    assert.equal((await chat(service, token)).status, 200);
-    assert.equal(service.calls.openrelay.length, 1, "still cooled");
-
-    stall = false;
-    service.clock.now += 31_000;
-    assert.equal((await chat(service, token)).status, 200);
-    assert.equal(service.calls.openrelay.length, 2, "the wait is over: Open Relay is tried first again");
-    assert.deepEqual({ ...rows(service).at(-1) }, { model: MODEL, upstream: "openrelay", status: "ok" });
   });
 
   it("still serves from a cooled upstream when it is the model's only one", async () => {
@@ -127,12 +144,14 @@ describe("ENG-662: a first-byte timeout cools the upstream for that model", () =
     service.setOpenRelay(() => (stall ? stalled() : answered()));
 
     assert.equal((await chat(service, token)).status, 503);
+    assert.deepEqual(cooldowns(service), []);
+    assert.equal((await chat(service, token)).status, 503);
     assert.deepEqual(cooldowns(service), [`openrelay:${MODEL}`]);
 
     stall = false;
     const served = await chat(service, token);
     assert.equal(served.status, 200, "a cooled upstream with no other is still tried, never refused");
-    assert.equal(service.calls.openrelay.length, 2);
+    assert.equal(service.calls.openrelay.length, 3);
   });
 
   it("a failed cooldown write never fails the request", async () => {
