@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createInvite, createService, errorCode, MODEL, openaiResponse, responsesUsage, sse, usage, type Service } from "./harness.js";
-import { chargedTokens, estimatedUsage } from "../src/quota.js";
+import { chargedTokens, estimatedUsage, realisticPromptTokens } from "../src/quota.js";
 import { adminCookie } from "./admin-web.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
@@ -183,10 +183,13 @@ describe("chat completions", () => {
   it("settles a stream the client abandons", async () => {
     const { service, token } = await member();
     service.setOpenRouter(() => sse([JSON.stringify({ choices: [{ delta: { content: "hi" } }] })]));
-    const response = await chat(service, token, { stream: true, max_tokens: 300 });
+    const body = { model: MODEL, messages: [{ role: "user", content: "hello" }], stream: true, max_tokens: 300 };
+    const response = await chat(service, token, body);
     await response.body!.cancel();
     const allowance = await me(service, token);
-    assert.equal(allowance.usedThisWeek, 0, "nothing reached the client, so nothing is charged");
+    const bodyBytes = new TextEncoder().encode(JSON.stringify(body)).length;
+    const promptTokens = realisticPromptTokens(Math.ceil(bodyBytes / 2));
+    assert.equal(allowance.usedThisWeek, promptTokens, "the provider read the prompt before the client hung up");
     const held = await service.account(100).allowance(service.clock.now, { weeklyTokens: 50_000_000, weeklyUsd: undefined }, "deepseek");
     assert.equal(held.pools.deepseek.reserved, 0, "nothing left reserved");
   });
