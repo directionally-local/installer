@@ -1242,12 +1242,14 @@ function plainCodeEmail(subject: string, intro: string): CodeEmail {
  * resend. `extra` adds limits: `ip` ones before the code is made, `address` ones after (a
  * refusal drops the code), like the built-in ones.
  */
-async function sendCode(c: Ctx, email: string, norm: string, purpose: string, compose: CodeEmail, extra: { ip?: Array<[string, Limit]>; address?: Array<[string, Limit]> } = {}): Promise<Response> {
-  const ipRetry = await limited(c, `paid:email:ip:${c.ipNet}`, PAID_LIMITS.emailIp);
-  if (ipRetry !== undefined) return rateLimited(ipRetry);
-  for (const [key, limit] of extra.ip ?? []) {
-    const retry = await limited(c, key, limit);
-    if (retry !== undefined) return rateLimited(retry);
+async function sendCode(c: Ctx, email: string, norm: string, purpose: string, compose: CodeEmail, extra: { ip?: Array<[string, Limit]>; address?: Array<[string, Limit]> } = {}, ipChecked = false): Promise<Response> {
+  if (!ipChecked) {
+    const ipRetry = await limited(c, `paid:email:ip:${c.ipNet}`, PAID_LIMITS.emailIp);
+    if (ipRetry !== undefined) return rateLimited(ipRetry);
+    for (const [key, limit] of extra.ip ?? []) {
+      const retry = await limited(c, key, limit);
+      if (retry !== undefined) return rateLimited(retry);
+    }
   }
   const { config } = await runtime(c);
   const capture = config.signinEmailCapture;
@@ -1296,27 +1298,32 @@ async function emailStart(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const checked = await checkedEmail(c, body.email);
   if (checked instanceof Response) return checked;
+  // ENG-1066 (INS-4): the sign-in caps apply on every start, with or without a Checkout Session id.
+  const signinIpKey = `paid:signin:ip:${c.ipNet}`;
+  const signinLimits = {
+    ip: [[signinIpKey, PAID_LIMITS.signinIp] as [string, Limit]],
+    address: [
+      [`paid:signin:addr:${checked.norm}`, PAID_LIMITS.signinAddress] as [string, Limit],
+      [`paid:signin:addr-day:${checked.norm}`, PAID_LIMITS.signinAddressDay] as [string, Limit],
+    ],
+  };
   const sessionId = body.sessionId;
   if (sessionId !== undefined && sessionId !== null && sessionId !== "") {
+    // ENG-1066 (F2): spend the IP limiters before any Stripe lookup for the Checkout id.
+    const retry = (await limited(c, `paid:email:ip:${c.ipNet}`, PAID_LIMITS.emailIp)) ?? (await limited(c, signinIpKey, PAID_LIMITS.signinIp));
+    if (retry !== undefined) return rateLimited(retry);
     // A code for a sign-up goes out only for a real payment (no codes to strangers on a made-up id).
     const recorded = typeof sessionId === "string" ? await directory(c).paidCheckout(sessionId) : undefined;
     if (!recorded) {
       const verified = await verifyCheckout(c, sessionId);
       if (verified instanceof Response) return verified;
     }
-  } else {
-    const known = (await directory(c).resolveIdentity("email", checked.norm, c.now())) !== undefined;
-    const waiting = !known && (await directory(c).unclaimedCheckoutsForEmail(checked.email, c.now(), CLAIM_DAYS)).length > 0;
-    const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
-    return sendCode(c, checked.email, checked.norm, "signin", compose, {
-      ip: [[`paid:signin:ip:${c.ipNet}`, PAID_LIMITS.signinIp]],
-      address: [
-        [`paid:signin:addr:${checked.norm}`, PAID_LIMITS.signinAddress],
-        [`paid:signin:addr-day:${checked.norm}`, PAID_LIMITS.signinAddressDay],
-      ],
-    });
+    return sendCode(c, checked.email, checked.norm, "signin", plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:"), signinLimits, true);
   }
-  return sendCode(c, checked.email, checked.norm, "signin", plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:"));
+  const known = (await directory(c).resolveIdentity("email", checked.norm, c.now())) !== undefined;
+  const waiting = !known && (await directory(c).unclaimedCheckoutsForEmail(checked.email, c.now(), CLAIM_DAYS)).length > 0;
+  const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
+  return sendCode(c, checked.email, checked.norm, "signin", compose, signinLimits);
 }
 
 function codeRefusal(check: { reason: "invalid"; attemptsLeft: number } | { reason: "expired" }): Response {

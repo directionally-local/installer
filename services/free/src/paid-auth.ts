@@ -155,9 +155,11 @@ export async function issueEmailCode(sql: Sql, input: { emailNorm: string; purpo
   if (last && input.now - last.sent_at < EMAIL_CODE_RESEND_MS) return { ok: false, retryAfter: Math.ceil((EMAIL_CODE_RESEND_MS - (input.now - last.sent_at)) / 1000) };
   const code = newEmailCode();
   const expiresAt = input.now + EMAIL_CODE_TTL_MS;
+  // ENG-1066 (INS-4): a reissue keeps the wrong-try count for the address, so asking for another
+  // code never resets the attempts.
   sql.exec(
     `INSERT INTO email_codes (email_norm, purpose, code_hash, attempts, sent_at, expires_at) VALUES (?, ?, ?, 0, ?, ?)
-     ON CONFLICT(email_norm, purpose) DO UPDATE SET code_hash = excluded.code_hash, attempts = 0, sent_at = excluded.sent_at, expires_at = excluded.expires_at`,
+     ON CONFLICT(email_norm, purpose) DO UPDATE SET code_hash = excluded.code_hash, sent_at = excluded.sent_at, expires_at = excluded.expires_at`,
     input.emailNorm,
     input.purpose,
     await codeHash(input.emailNorm, input.purpose, code),

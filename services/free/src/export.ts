@@ -21,16 +21,27 @@ export const EXPORT_PATH = "/admin/export/durable-objects";
 export const EXPORT_RATE_LIMIT = { capacity: 60, perHour: 1200 };
 
 export async function exportDurableObjects(c: Ctx): Promise<Response> {
-  const token = c.env.DL_EXPORT_TOKEN;
-  if (typeof token !== "string" || token.length === 0) return refusal(401, "unauthorized", { "www-authenticate": "Bearer" });
-  const header = c.request.headers.get("authorization") ?? "";
-  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
-  if (!match || !timingSafeEqual(match[1]!, token)) return refusal(401, "unauthorized", { "www-authenticate": "Bearer" });
-  if (c.request.method !== "POST") return refusal(405, "method_not_allowed", { allow: "POST" });
-
+  // ENG-1066 (INS-6): the per-IP limiter runs before the token compare, so wrong-token floods are
+  // charged and every refusal is logged (the key carries only the hashed network, never a token).
   const key = "export:ip:h" + (await sha256Hex(c.ipNet)).slice(0, 32);
   const outcome = await c.env.RATE_LIMITER.getByName(key).spend(key, EXPORT_RATE_LIMIT, 1, c.now());
-  if (!outcome.allowed) return refusal(429, "rate_limited", { "retry-after": String(outcome.retryAfterSeconds) });
+  if (!outcome.allowed) {
+    console.warn("export: rate limited", key);
+    return refusal(429, "rate_limited", { "retry-after": String(outcome.retryAfterSeconds) });
+  }
+
+  const token = c.env.DL_EXPORT_TOKEN;
+  if (typeof token !== "string" || token.length === 0) {
+    console.warn("export: refused, DL_EXPORT_TOKEN is not set", key);
+    return refusal(401, "unauthorized", { "www-authenticate": "Bearer" });
+  }
+  const header = c.request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
+  if (!match || !timingSafeEqual(match[1]!, token)) {
+    console.warn("export: refused, bad bearer token", key);
+    return refusal(401, "unauthorized", { "www-authenticate": "Bearer" });
+  }
+  if (c.request.method !== "POST") return refusal(405, "method_not_allowed", { allow: "POST" });
 
   const directory = c.env.DIRECTORY.getByName("directory");
   let ids: number[];
