@@ -229,4 +229,37 @@ describe("ENG-1036: always stream upstream", () => {
     assert.match(text, /"content":"hi"/);
     assert.match(text, /data: \[DONE\]/);
   });
+  it("non-stream client: a reasoning stream longer than the first-content limit is not cut (reasoning counts as progress)", async () => {
+    const { service, token } = await member({
+      ALWAYS_STREAM_UPSTREAM: "true",
+      OPENRELAY_FIRST_BYTE_TIMEOUT_SECONDS: "0.05",
+    });
+    const encoder = new TextEncoder();
+    service.setOpenRelay(() => new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (chunk: Record<string, unknown>) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+        send({ id: "or_1", model: "openrelay/glm-5.3-flash", created: 100, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "Thinking" }, finish_reason: null }] });
+        for (let i = 0; i < 12; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          send({ choices: [{ index: 0, delta: { reasoning_content: ` step ${i};` }, finish_reason: null }] });
+        }
+        send({ choices: [{ index: 0, delta: { content: " hi" }, finish_reason: null }] });
+        send({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+        send({ choices: [], usage: openRelayUsage(100, 10), openrelay: { cost_nano_usd: 23_355, priced_at: "online" } });
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    service.setLuminal(() => completion(luminalUsage(100, 10)));
+
+    const response = await chat(service, token);
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = await response.json() as { choices: Array<{ message: { content: string; reasoning_content?: string }; finish_reason: string }> };
+    assert.equal(body.choices[0]!.message.content, " hi");
+    assert.match(body.choices[0]!.message.reasoning_content ?? "", /^Thinking step 0;.*step 11;$/);
+    assert.equal(body.choices[0]!.finish_reason, "stop");
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 0, "no failover: the reasoning stream made progress");
+    assert.equal(rows(service)[0]!.status, "ok");
+  });
 });

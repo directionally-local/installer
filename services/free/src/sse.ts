@@ -239,7 +239,6 @@ export async function collectChatStream(
   let errored = false;
   let done = false;
   let sawFinish = false;
-  let visibleContent = false;
   let firstContentAt: number | undefined;
   let lastContentAt: number | undefined;
   let chunks = 0;
@@ -302,12 +301,11 @@ export async function collectChatStream(
           const d = c.delta && typeof c.delta === "object" ? (c.delta as Record<string, unknown>) : undefined;
           if (!d) continue;
           if (typeof d.role === "string") state.role = d.role;
-          if (typeof d.content === "string" && d.content.length > 0) { state.content += d.content; visibleContent = true; }
+          if (typeof d.content === "string" && d.content.length > 0) state.content += d.content;
           if (typeof d.reasoning_content === "string" && d.reasoning_content.length > 0) state.reasoningContent += d.reasoning_content;
           if (typeof d.reasoning === "string" && d.reasoning.length > 0) state.reasoning += d.reasoning;
           if (typeof d.refusal === "string" && d.refusal.length > 0) state.refusal += d.refusal;
           if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) {
-            visibleContent = true;
             for (const item of d.tool_calls) {
               if (!item || typeof item !== "object") continue;
               const call = item as Record<string, unknown>;
@@ -333,7 +331,9 @@ export async function collectChatStream(
       let reason: "first-content" | "idle" | undefined;
       let timeout: Promise<"timeout"> | undefined;
       const deadlines: Array<{ at: number; reason: "first-content" | "idle" }> = [];
-      if (options.firstContentMs !== undefined && !visibleContent) deadlines.push({ at: startedAt + options.firstContentMs, reason: "first-content" });
+      // ENG-1036: the first-content limit bounds a stream that has produced nothing at all yet;
+      // reasoning deltas count as progress (hasContent), as the streaming guard lets them through.
+      if (options.firstContentMs !== undefined && firstContentAt === undefined) deadlines.push({ at: startedAt + options.firstContentMs, reason: "first-content" });
       if (options.idleMs !== undefined) deadlines.push({ at: lastProgressAt + options.idleMs, reason: "idle" });
       if (deadlines.length > 0) {
         deadlines.sort((a, b) => a.at - b.at);
