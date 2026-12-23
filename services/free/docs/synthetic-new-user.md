@@ -29,7 +29,9 @@ The synthetic new-user check walks the real Free-plan new-user journey on dl.new
    while under its own weekly cap). It is never flagged internal.
 
 This catches capacity, admission, key, auth and routing refusals within 15 minutes instead of
-waiting for a user report.
+waiting for a user report. Admin calls (`POST /admin/session`, `POST /admin/e2e/login-code`,
+`POST /admin/people/{id}/internal`) retry HTTP 429 `rate_limited` responses with backoff
+(honouring `Retry-After`) within a 90-second budget before the run is declared failed.
 
 ## Scheduling, state and alerting
 

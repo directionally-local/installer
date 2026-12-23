@@ -178,6 +178,31 @@ async function fetchJson(fetchImpl, url, init, timeoutMs) {
   return { response, text, body };
 }
 
+// ENG-1050: admin calls share one admin GitHub account, so a busy script can get a 429
+// rate_limited. Retry those with backoff (honouring Retry-After) within a 90 s budget.
+const ADMIN_RETRY_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
+const ADMIN_RETRY_BUDGET_MS = 90_000;
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function retryAfterMs(response) {
+  const raw = response.headers?.get?.("retry-after");
+  const seconds = Number(raw);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+async function fetchAdminJson(fetchImpl, url, init, timeoutMs, { sleep = defaultSleep } = {}) {
+  let waited = 0;
+  for (let attempt = 0; ; attempt++) {
+    const result = await fetchJson(fetchImpl, url, init, timeoutMs);
+    if (result.response.status !== 429 || result.body?.error?.code !== "rate_limited") return result;
+    const backoff = ADMIN_RETRY_BACKOFF_MS[Math.min(attempt, ADMIN_RETRY_BACKOFF_MS.length - 1)];
+    const wait = Math.max(retryAfterMs(result.response), backoff);
+    if (waited + wait > ADMIN_RETRY_BUDGET_MS) return result;
+    waited += wait;
+    await sleep(wait);
+  }
+}
+
 function failureDetail(error, timeoutMs) {
   if (error?.name === "TimeoutError") return `timed out after ${timeoutMs}ms`;
   return safeDetail(error?.message || String(error));
@@ -198,6 +223,7 @@ export async function runCheck(options) {
     fetchImpl = fetch,
     now = Date.now(),
     log = () => {},
+    sleep = defaultSleep,
   } = options;
   const jsonHeaders = { "content-type": "application/json" };
 
@@ -218,11 +244,12 @@ export async function runCheck(options) {
     }
     let login;
     try {
-      login = await fetchJson(
+      login = await fetchAdminJson(
         fetchImpl,
         joinUrl(apiBase, "/admin/e2e/login-code"),
         { method: "POST", headers: { authorization: `Bearer ${adminToken}`, ...jsonHeaders }, body: JSON.stringify({ email: address }) },
         timeoutMs,
+        { sleep },
       );
     } catch (error) {
       return { ok: false, detail: `POST /admin/e2e/login-code failed: ${failureDetail(error, timeoutMs)}` };
@@ -330,7 +357,7 @@ export async function runCheck(options) {
             // not the acct_ public id.
             const internalId = accountNumberFromToken(token) ?? accountId;
             try {
-              const internal = await fetchJson(
+              const internal = await fetchAdminJson(
                 fetchImpl,
                 joinUrl(apiBase, `/admin/people/${encodeURIComponent(internalId)}/internal`),
                 {
@@ -339,6 +366,7 @@ export async function runCheck(options) {
                   body: JSON.stringify({ name: `synthetic-new-user-${Math.floor(now).toString(36)}` }),
                 },
                 timeoutMs,
+                { sleep },
               );
               if (internal.response.status < 200 || internal.response.status >= 300) {
                 log(`warning: POST /admin/people/:id/internal ${internal.response.status}; account not flagged internal`);
@@ -476,6 +504,7 @@ export async function runOnce(options) {
     logFile,
     webhookUrl = "",
     log = (message) => console.error(message),
+    sleep = defaultSleep,
   } = options;
   const started = Date.now();
   const prev = loadState(stateFile, now);
@@ -484,11 +513,12 @@ export async function runOnce(options) {
   let result;
   if (!token && adminRefreshToken) {
     try {
-      const session = await fetchJson(
+      const session = await fetchAdminJson(
         fetchImpl,
         joinUrl(apiBase, "/admin/session"),
         { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ refresh_token: adminRefreshToken }) },
         timeoutMs,
+        { sleep },
       );
       if (session.response.status === 200 && typeof session.body?.access_token === "string" && session.body.access_token) {
         token = session.body.access_token;
@@ -501,7 +531,7 @@ export async function runOnce(options) {
   }
   if (!result) {
     const address = email || generateEmail(now, undefined, emailDomain);
-    result = await runCheck({ apiBase, siteUrl, adminToken: token, email: address, existingEmail, timeoutMs, fetchImpl, now, log });
+    result = await runCheck({ apiBase, siteUrl, adminToken: token, email: address, existingEmail, timeoutMs, fetchImpl, now, log, sleep });
   }
 
   const transition = nextState(prev, result, now);
@@ -643,6 +673,7 @@ export async function runCli(argv, env = process.env, io = {}, deps = {}) {
       logFile: config.logFile,
       webhookUrl: config.webhookUrl,
       log,
+      sleep: deps.sleep,
     });
     if (config.json) {
       stdout(JSON.stringify({

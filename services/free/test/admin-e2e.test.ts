@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { adminSignIn, createService, errorCode, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, errorCode, type Service } from "./harness.js";
 import { DL, PAID_VARS, lastCode } from "./paid-fixtures.js";
 
 /**
@@ -17,6 +17,22 @@ async function world(vars: Record<string, string>): Promise<{ service: Service; 
   const cookie = await adminSignIn(service.request);
   const bearer = { authorization: `Bearer ${cookie.slice(cookie.indexOf("=") + 1)}` };
   return { service, bearer };
+}
+
+/** A fresh admin dashboard session for the same admin GitHub id, as a bearer, from its own network. */
+async function freshAdminBearer(service: Service, ip: string): Promise<Record<string, string>> {
+  const start = await service.request("GET", "/admin/signin", { ip });
+  assert.equal(start.status, 302);
+  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+  const oauthCookie = start.headers.get("set-cookie")!.split(";")[0]!;
+  const callback = await service.request(
+    "GET",
+    `/device/callback?code=${encodeURIComponent(JSON.stringify({ id: ADMIN_ID, login: "owner" }))}&state=${encodeURIComponent(state)}`,
+    { headers: { cookie: oauthCookie, origin: "null", "sec-fetch-site": "same-origin" }, ip },
+  );
+  const cookie = callback.headers.getSetCookie().find((value) => value.startsWith("__Host-dl_admin="))?.split(";")[0];
+  assert.ok(cookie, `admin signin: no admin cookie (${callback.status})`);
+  return { authorization: `Bearer ${cookie.slice(cookie.indexOf("=") + 1)}` };
 }
 
 /** A Free account for TEST_EMAIL through the pilot sign-up: a code at /web/auth/email/start, then verify. */
@@ -94,6 +110,23 @@ describe("admin /admin/e2e (the end-to-end test's shortcuts)", () => {
     const before = await acct.billing();
     assert.equal(before.tier, "starter", JSON.stringify({ before, accountNumber}));
     assert.equal(await acct.paidPlan(service.clock.now), "starter");
+  });
+
+  it("ENG-1050: rate-limits per admin session, so one exhausted session does not 429 another", async () => {
+    const { service } = await world(ALLOWED);
+    const sessionA = await freshAdminBearer(service, "10.250.0.2");
+    const sessionB = await freshAdminBearer(service, "10.250.0.3");
+    const call = (headers: Record<string, string>) =>
+      service.request("POST", "/admin/e2e/login-code", { headers, body: { email: TEST_EMAIL } });
+    for (let i = 0; i < 60; i++) {
+      const ok = await call(sessionA);
+      assert.equal(ok.status, 200, `request ${i + 1}: ${await ok.clone().text()}`);
+    }
+    const limited = await call(sessionA);
+    assert.equal(limited.status, 429);
+    assert.equal(await errorCode(limited), "rate_limited");
+    const other = await call(sessionB);
+    assert.equal(other.status, 200, await other.clone().text());
   });
 
   it("sets a plan only for a listed address, a known plan and an account that exists", async () => {
