@@ -596,6 +596,8 @@ export interface Gate {
   personProviderWeekUsd?: Partial<Record<string, number>>;
   /** Providers skipped for now after naming a wait (Open Relay's 429 "retry after Ns"); absent when none. */
   cooledDown?: string[];
+  /** ENG-1031: the active cooldown rows' end times (ms), keyed like `cooledDown` ("provider" or "provider:model"); absent when none. */
+  cooledUntil?: Record<string, number>;
   /** Upstreams that served a model successfully in the last 24h (ENG-385's canary cap); absent when none. */
   recentlyOk?: Array<{ upstream: string; model: string }>;
   /** ENG-781: when `performanceRouting` is on, the 24h measures and the active first choice per model; absent when off. */
@@ -5769,8 +5771,41 @@ export class DirectoryObject extends DurableObject {
    * Skips `provider` until `until` (ms): it asked for a wait (Open Relay's 429 "retry after
    * Ns"). The wait is provider-wide (no `model`) or for that provider on one `model`. A later
    * wait than the one held extends it; an earlier one doesn't shorten it.
+   *
+   * ENG-1031: with `streak`, this is a first-byte timeout instead: it only counts toward the
+   * (provider, model) streak within `streak.windowMs`, and the cooldown is written only when the
+   * count reaches `streak.count` (the streak resets then).
    */
-  async coolDownProvider(provider: string, until: number, model?: string): Promise<void> {
+  async coolDownProvider(provider: string, until: number, model?: string, streak?: { count: number; windowMs: number; now: number }): Promise<void> {
+    if (streak !== undefined) {
+      // ENG-1031: a first-byte timeout counts toward a streak per (provider, model); only the
+      // `streak.count`-th timeout within `streak.windowMs` writes the cooldown row.
+      const streakKey = `${TIMEOUT_STREAK_PREFIX}${provider}${model === undefined ? "" : `:${model}`}`;
+      const row = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", streakKey).toArray()[0];
+      let count = 1;
+      let firstAt = streak.now;
+      if (row) {
+        try {
+          const parsed = JSON.parse(row.value) as { count?: unknown; firstAt?: unknown };
+          if (typeof parsed.count === "number" && Number.isInteger(parsed.count) && parsed.count >= 1 && typeof parsed.firstAt === "number" && streak.now >= parsed.firstAt && streak.now - parsed.firstAt <= streak.windowMs) {
+            count = parsed.count + 1;
+            firstAt = parsed.firstAt;
+          }
+        } catch {
+          // A corrupt row starts a fresh streak.
+        }
+      }
+      if (count < streak.count) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          streakKey,
+          JSON.stringify({ count, firstAt }),
+        );
+        return;
+      }
+      this.ctx.storage.sql.exec("DELETE FROM settings WHERE key = ?", streakKey);
+    }
     const key = model === undefined ? `${COOLDOWN_PREFIX}${provider}` : `${COOLDOWN_PREFIX}${provider}:${model}`;
     this.ctx.storage.sql.exec(
       `INSERT INTO settings (key, value) VALUES (?, ?)
@@ -10817,10 +10852,15 @@ function round(value: number, places = 6): number {
 }
 
 const COOLDOWN_PREFIX = "cooldown:";
+const TIMEOUT_STREAK_PREFIX = "timeout_streak:";
 
-/** The providers still cooling down at `now` (coolDownProvider), as `{ cooledDown }`, or nothing when none are. */
-function cooledDownProviders(sql: Sql, now: number): { cooledDown?: string[] } {
+/** The providers still cooling down at `now` (coolDownProvider), as `{ cooledDown, cooledUntil }`, or nothing when none are. */
+function cooledDownProviders(sql: Sql, now: number): { cooledDown?: string[]; cooledUntil?: Record<string, number> } {
   const rows = sql.exec<{ key: string; value: string }>("SELECT key, value FROM settings WHERE key LIKE 'cooldown:%'").toArray();
-  const cooled = rows.filter((row) => Number(row.value) > now).map((row) => row.key.slice(COOLDOWN_PREFIX.length));
-  return cooled.length > 0 ? { cooledDown: cooled } : {};
+  const active = rows.filter((row) => Number(row.value) > now);
+  const cooled = active.map((row) => row.key.slice(COOLDOWN_PREFIX.length));
+  if (cooled.length === 0) return {};
+  const cooledUntil: Record<string, number> = {};
+  for (const row of active) cooledUntil[row.key.slice(COOLDOWN_PREFIX.length)] = Number(row.value);
+  return { cooledDown: cooled, cooledUntil };
 }
