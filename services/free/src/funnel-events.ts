@@ -770,6 +770,7 @@ export interface FunnelTerminalReport {
  * left out, as everywhere in the funnel. `firstRequest` stays the first recorded attempt; `firstOk` is the accounts whose first successful (status ok) request (`first_ok_request`) is also after the install.
  */
 function terminalReport(sql: Sql, window: { since: number; until: number }): FunnelTerminalReport {
+  const skipInternal = hasTable(sql, "internal_accounts");
   const distinct = (event: string): number =>
     sql.exec<{ n: number }>("SELECT COUNT(DISTINCT install) AS n FROM funnel_events WHERE event = ? AND install IS NOT NULL AND at >= ? AND at <= ?", event, window.since, window.until).toArray()[0]?.n ?? 0;
   const installs = distinct("install_finished");
@@ -779,7 +780,7 @@ function terminalReport(sql: Sql, window: { since: number; until: number }): Fun
       .exec<{ n: number }>(
         `SELECT COUNT(DISTINCT f.install) AS n FROM funnel_events f
           WHERE f.install IS NOT NULL AND f.account IS NOT NULL AND f.at >= ? AND f.at <= ?
-            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = f.account)`,
+            ${skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = f.account)" : ""}`,
         window.since,
         window.until,
       )
@@ -790,7 +791,7 @@ function terminalReport(sql: Sql, window: { since: number; until: number }): Fun
          SELECT f.account, MIN(f.at) FROM funnel_events f
           WHERE f.event = 'install_finished' AND f.install IS NOT NULL AND f.account IS NOT NULL
             AND f.at >= ? AND f.at <= ?
-            AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = f.account)
+            ${skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = f.account)" : ""}
           GROUP BY f.account
        ),
        cohort(account, installed_at) AS (
@@ -832,7 +833,7 @@ function terminalReport(sql: Sql, window: { since: number; until: number }): Fun
 export interface FunnelJoinsLimitHit {
   /** Distinct accounts with a limit_hit row in [since, until]. */
   accounts: number;
-  /** Of those, how many also have a first_request / first_ok_request row at or before their last limit_hit in the window. */
+  /** Of those, how many also have a first_request / first_ok_request row at or before their earliest limit_hit in the window. */
   hadRequestBefore: number;
   /** Of those, how many had a checkout_started row after one of their limit_hit rows (at >= a limit_hit at, up to until). */
   checkoutAfter: number;
@@ -842,7 +843,7 @@ export interface FunnelJoinsLimitHit {
 export interface FunnelJoinsRefusal {
   /** Distinct accounts with a free_refused row in [since, until]. */
   accounts: number;
-  /** Of those, how many also have an account_created row in the window (they came back and signed up). */
+  /** Of those, how many also have an account_created row at or after their earliest free_refused row in the window (up to until) — they came back and signed up. */
   signedUp: number;
   /** Of those, how many had a checkout_started row after one of their free_refused rows (at >= a free_refused at, up to until). */
   checkoutAfter: number;
@@ -852,7 +853,7 @@ export interface FunnelJoinsRefusal {
 export interface FunnelJoinsEmailKind {
   /** Accounts sent this email kind (row at in [since, until]). */
   sent: number;
-  /** Of those, accounts with a non-error request within 48h after the send: a requests row (is_admin = 0 AND status = 'ok', at >= sent at AND at <= sent at + 48h) OR a person_daily row (is_admin = 0 AND requests > errors) on a UTC day whose range [day*86400000, day*86400000+86400000) overlaps [sent at, sent at + 48h]. `requests` rows are pruned by the store, so person_daily is the durable fallback. Missing tables are skipped (hasTable). */
+  /** Of those, accounts with a non-error request within 48h after the send. `requests` rows (is_admin = 0 AND status = 'ok', at >= sent at AND at <= sent at + 48h) are primary; person_daily (is_admin = 0 AND requests > errors) is a conservative fallback that counts only a UTC day wholly inside the 48h window (it never counts a request before the send and can undercount partial days). `requests` rows are pruned by the store, so person_daily is the durable fallback. Missing tables are skipped (hasTable). */
   requestWithin48h: number;
   /** requestWithin48h / sent (0 when sent is 0), rounded to 4 decimals. */
   share: number;
@@ -867,10 +868,11 @@ export interface FunnelJoinsReport {
  * ENG-997: the accounts with event `earlier` in the window, and how many of them also have one of
  * the `later` events at/after (or at/before) one of their earlier rows.
  *
- * The per-account aggregate times are computed in a CTE first: a bare `f.at` outside an aggregate
- * in a GROUP BY query is an arbitrary row of the group in SQLite, so the join is against MIN(at)
- * for "after" (a later row at in [min_at, until]) and MAX(at) for "before" (a later row at in
- * [0, max_at]). `later` may be several events: they are one union, not a max of separate counts.
+ * The per-account aggregate time is computed in a CTE first: a bare `f.at` outside an aggregate
+ * in a GROUP BY query is an arbitrary row of the group in SQLite, so the join is against MIN(at),
+ * the earliest `earlier` row in the window, for both directions: "after" is a later row at in
+ * [min_at, until], "before" is a later row at in [0, min_at] (at or before the earliest
+ * `earlier` row). `later` may be several events: they are one union, not a max of separate counts.
  */
 function joinAccounts(
   sql: Sql,
@@ -886,8 +888,8 @@ function joinAccounts(
   const internal = skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account)" : "";
   const rows = sql
     .exec<{ account: number; n: number }>(
-      `WITH earlier(account, min_at, max_at) AS (
-         SELECT account, MIN(at) AS min_at, MAX(at) AS max_at
+      `WITH earlier(account, min_at) AS (
+         SELECT account, MIN(at) AS min_at
            FROM funnel_events
           WHERE event = ? AND account IS NOT NULL AND at >= ? AND at <= ? ${internal}
           GROUP BY account
@@ -895,7 +897,7 @@ function joinAccounts(
        SELECT e.account AS account,
               EXISTS (SELECT 1 FROM funnel_events g
                        WHERE g.event IN (${placeholders}) AND g.account = e.account
-                         AND g.at ${direction === "after" ? ">= e.min_at AND g.at <= ?" : "<= e.max_at AND g.at >= 0"}) AS n
+                         AND g.at ${direction === "after" ? ">= e.min_at AND g.at <= ?" : "<= e.min_at AND g.at >= 0"}) AS n
          FROM earlier e`,
       earlier,
       window.since,
@@ -976,10 +978,10 @@ export function funnelJoins(sql: Sql, window: { since: number; until: number; ex
         if (hasPersonDaily) {
           const hit = sql
             .exec<{ n: number }>(
-              "SELECT COUNT(*) AS n FROM person_daily WHERE github_id = ? AND is_admin = 0 AND requests > errors AND day * 86400000 < ? AND day * 86400000 + 86400000 > ?",
+              "SELECT COUNT(*) AS n FROM person_daily WHERE github_id = ? AND is_admin = 0 AND requests > errors AND day * 86400000 >= ? AND day * 86400000 + 86400000 <= ?",
               account,
-              end,
               at,
+              end,
             )
             .toArray()[0]?.n ?? 0;
           if (hit > 0) {
@@ -1040,7 +1042,9 @@ function prop(props: string | null, key: FunnelPropKey): string | null {
  */
 export function funnelReport(sql: Sql, window: { since: number; until: number; excludeAccounts?: readonly number[]; excludeLogins?: readonly string[] }): FunnelReport {
   const events = Object.fromEntries(FUNNEL_EVENTS.map((event) => [event, { count: 0, accounts: 0 }])) as Record<FunnelEvent, FunnelEventCount>;
-  for (const row of sql.exec<{ event: string; n: number; accounts: number }>("SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account) GROUP BY event", window.since, window.until).toArray()) {
+  const skipInternal = hasTable(sql, "internal_accounts");
+  const internal = skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account)" : "";
+  for (const row of sql.exec<{ event: string; n: number; accounts: number }>(`SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? ${internal} GROUP BY event`, window.since, window.until).toArray()) {
     if (row.event in events) events[row.event as FunnelEvent] = { count: row.n, accounts: row.accounts };
   }
   // Step-to-step conversion over distinct accounts: the first step (and a step after one that no
@@ -1066,7 +1070,7 @@ export function funnelReport(sql: Sql, window: { since: number; until: number; e
               (SELECT f.install FROM funnel_events f WHERE f.account = c.account AND f.install IS NOT NULL ORDER BY f.at, f.id LIMIT 1) AS install
          FROM funnel_events c
         WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = c.account)
+          ${skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = c.account)" : ""}
         ORDER BY c.at, c.account`,
       window.since,
       window.until,
