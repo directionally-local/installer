@@ -809,7 +809,11 @@ export function createHandler(options: HandlerOptions = {}): {
       // other paths are dl.new's key page), so links made from a request there use the service's own address.
       const base = config.publicUrl ?? (url.origin === new URL(config.webApiUrl).origin ? DEFAULT_PUBLIC_URL : url.origin);
       const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(background ? { background } : {}) };
-      return route(ctx);
+      const response = await route(ctx);
+      // ENG-1076: every response carries HSTS unless the route set its own.
+      const headers = new Headers(response.headers);
+      if (!headers.has("strict-transport-security")) headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     },
   };
 }
