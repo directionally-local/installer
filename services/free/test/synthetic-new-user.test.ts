@@ -77,6 +77,10 @@ function fakeApi(overrides: FakeOptions = {}) {
       if (overrides.plansBody !== undefined) return json(overrides.plansBody, 200);
       return json({ freePlan: { available: overrides.available ?? true, capacityFull: overrides.capacityFull ?? false } });
     }
+    if (url.pathname === "/admin/session") {
+      if (body?.refresh_token !== "refresh-dummy") return json({ error: { code: "invalid_grant", message: "bad refresh" } }, 401);
+      return json({ access_token: ADMIN, token_type: "Bearer", expires_in: 3600 });
+    }
     if (url.pathname === "/admin/e2e/login-code") {
       if (headers.authorization !== `Bearer ${ADMIN}`) return json({ error: { code: "unauthorized", message: "bad admin" } }, 401);
       if (overrides.loginRateLimitedForever) return json({ error: { code: "rate_limited", message: "Too many requests." } }, 429, { "retry-after": "1" });
@@ -412,6 +416,53 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     assert.equal(result.existingAccount, "ok");
     assert.equal(calls.filter((c) => c.url === "/v1/chat/completions").length, 2);
     assert.equal(calls.filter((c) => c.url.endsWith("/internal")).length, 1);
+  });
+});
+
+describe("ENG-1064 synthetic new-user: admin token cache", () => {
+  it("exchanges once, reuses the cached admin token across runs, and re-exchanges near expiry", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "synthetic-new-user-cache-"));
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const cacheFile = join(dir, "admin-session.json");
+      const fake = fakeApi();
+      const exchanges = () => fake.calls.filter((c) => c.url === "/admin/session").length;
+      const run = (now: number) =>
+        runOnce({
+          apiBase: API,
+          siteUrl: SITE,
+          adminRefreshToken: "refresh-dummy",
+          adminTokenCacheFile: cacheFile,
+          email: generateEmail(now, "abcdef", "synthetic.dl.new"),
+          timeoutMs: 5000,
+          fetchImpl: fake.fetchImpl,
+          now,
+          stateFile,
+          logFile,
+          webhookUrl: "",
+          log: () => {},
+        });
+
+      const r1 = await run(NOW);
+      assert.equal(r1.result.ok, true);
+      assert.equal(exchanges(), 1);
+      const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
+      assert.equal(cached.accessToken, ADMIN);
+      assert.equal(cached.expiresAt, NOW + 3600_000);
+
+      // 15 minutes later the cached token is reused: no second POST /admin/session.
+      const r2 = await run(NOW + 15 * 60_000);
+      assert.equal(r2.result.ok, true);
+      assert.equal(exchanges(), 1);
+
+      // Inside the 120 s refresh margin the monitor exchanges again.
+      const r3 = await run(NOW + 3600_000 - 60_000);
+      assert.equal(r3.result.ok, true);
+      assert.equal(exchanges(), 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

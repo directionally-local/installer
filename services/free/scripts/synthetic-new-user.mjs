@@ -13,7 +13,7 @@
 
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 // Production routes /web/* and /admin/* on free.directionallylocal.com (api.dl.new only proxies /v1/* and /anthropic/*).
 export const DEFAULT_API_BASE = "https://free.directionallylocal.com";
@@ -23,6 +23,9 @@ export const DEFAULT_STATE_FILE = "/var/lib/dl-synthetic-new-user/state.json";
 export const DEFAULT_LOG_FILE = "/var/lib/dl-synthetic-new-user/runs.jsonl";
 export const DEFAULT_TIMEOUT_MS = 30_000;
 export const CHAT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
+// ENG-1064: POST /admin/session is limited to 10/h per IP, so the monitor caches its 1-hour admin
+// access token between timer runs and exchanges only when it is within 120 s of expiry.
+export const ADMIN_TOKEN_REFRESH_MARGIN_MS = 120_000;
 
 const USAGE = "Usage: node services/free/scripts/synthetic-new-user.mjs [--api-base=URL] [--site-url=URL] [--email-domain=DOMAIN] [--existing-email=ADDR] [--state-file=PATH] [--log-file=PATH] [--webhook-file=PATH] [--dry-run] [--json]";
 
@@ -480,6 +483,37 @@ function appendLog(logFile, entry) {
   appendFileSync(logFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
 }
 
+/** A cached admin access token that is still valid (more than 120 s left), or "". Never logs it. */
+export function readAdminTokenCache(cacheFile, now = Date.now()) {
+  if (!cacheFile) return "";
+  try {
+    const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
+    if (
+      typeof cached?.accessToken === "string" &&
+      cached.accessToken &&
+      Number.isFinite(cached.expiresAt) &&
+      cached.expiresAt > now + ADMIN_TOKEN_REFRESH_MARGIN_MS
+    ) {
+      return cached.accessToken;
+    }
+  } catch {}
+  return "";
+}
+
+/** Save an admin access token with its expiry (now + expires_in), mode 0600. Never logs it. */
+export function writeAdminTokenCache(cacheFile, accessToken, expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  if (!cacheFile || typeof accessToken !== "string" || !accessToken) return;
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  try {
+    mkdirSync(dirname(cacheFile), { recursive: true });
+    const tmp = `${cacheFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ accessToken, expiresAt: now + seconds * 1000 })}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, cacheFile);
+  } catch {}
+}
+
 const warnedNoWebhook = new Set();
 
 /**
@@ -493,6 +527,7 @@ export async function runOnce(options) {
     siteUrl,
     adminToken = "",
     adminRefreshToken = "",
+    adminTokenCacheFile = "",
     email,
     emailDomain = DEFAULT_EMAIL_DOMAIN,
     existingEmail = "",
@@ -511,6 +546,7 @@ export async function runOnce(options) {
 
   let token = adminToken;
   let result;
+  if (!token && adminRefreshToken) token = readAdminTokenCache(adminTokenCacheFile, now);
   if (!token && adminRefreshToken) {
     try {
       const session = await fetchAdminJson(
@@ -522,6 +558,7 @@ export async function runOnce(options) {
       );
       if (session.response.status === 200 && typeof session.body?.access_token === "string" && session.body.access_token) {
         token = session.body.access_token;
+        writeAdminTokenCache(adminTokenCacheFile, token, session.body.expires_in, now);
       } else {
         result = { ok: false, detail: `POST /admin/session ${session.response.status} ${errorSummary(session.body, session.text)}`.trim(), poolFull: false, existingAccount: "skipped" };
       }
@@ -609,18 +646,20 @@ function readWebhook(env, args) {
 /** The synthetic-new-user configuration from env + argv. */
 export function readConfig(env = process.env, args = parseArgs([])) {
   const timeout = Number(env.SYNTHETIC_TIMEOUT_MS);
+  const stateFile = args.stateFile || String(env.SYNTHETIC_STATE_FILE ?? "").trim() || DEFAULT_STATE_FILE;
   return {
     apiBase: args.apiBase || String(env.SYNTHETIC_API_BASE ?? "").trim() || DEFAULT_API_BASE,
     siteUrl: args.siteUrl || String(env.SYNTHETIC_SITE_URL ?? "").trim() || DEFAULT_SITE_URL,
     emailDomain: args.emailDomain || String(env.SYNTHETIC_EMAIL_DOMAIN ?? "").trim() || DEFAULT_EMAIL_DOMAIN,
     existingEmail: args.existingEmail || String(env.SYNTHETIC_EXISTING_EMAIL ?? "").trim(),
-    stateFile: args.stateFile || String(env.SYNTHETIC_STATE_FILE ?? "").trim() || DEFAULT_STATE_FILE,
+    stateFile,
     logFile: args.logFile || String(env.SYNTHETIC_LOG_FILE ?? "").trim() || DEFAULT_LOG_FILE,
     webhookFile: args.webhookFile || String(env.SYNTHETIC_SLACK_WEBHOOK_FILE ?? "").trim(),
     webhookUrl: readWebhook(env, args),
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS,
     adminToken: credential(env, "SYNTHETIC_ADMIN_TOKEN") || credential(env, "SMOKE_ADMIN_TOKEN"),
     adminRefreshToken: credential(env, "SYNTHETIC_ADMIN_REFRESH_TOKEN"),
+    adminTokenCacheFile: String(env.SYNTHETIC_ADMIN_TOKEN_CACHE_FILE ?? "").trim() || join(dirname(stateFile), "admin-session.json"),
     dryRun: args.dryRun,
     json: args.json,
   };
@@ -663,6 +702,7 @@ export async function runCli(argv, env = process.env, io = {}, deps = {}) {
       siteUrl: config.siteUrl,
       adminToken: config.adminToken,
       adminRefreshToken: config.adminRefreshToken,
+      adminTokenCacheFile: config.adminTokenCacheFile,
       email: generateEmail(now, undefined, config.emailDomain),
       emailDomain: config.emailDomain,
       existingEmail: config.existingEmail,
