@@ -26,9 +26,9 @@ export const HOOK_MATCHER = "rate_limit";
 /** What Claude Code runs; how dl recognises its own entry. */
 export const HOOK_COMMAND = "dl claude-code hook notify";
 /** The line the hook shows. */
-export const LIMIT_LINE = "Claude Code hit its limit. Continue in dl: dl --from-claude-code";
+export const LIMIT_LINE = "Claude Code hit its limit. Continue in dl: dl claude --continue";
 /** Shown when Claude Code's hook input isn't the shape this hook was written for. */
-export const UNKNOWN_FORMAT_LINE = "Claude Code stopped, and dl couldn't read why (its hook format may have changed). To continue in dl: dl --from-claude-code";
+export const UNKNOWN_FORMAT_LINE = "Claude Code stopped, and dl couldn't read why (its hook format may have changed). To continue in dl: dl claude --continue";
 
 interface HookCommand {
   type: "command";
