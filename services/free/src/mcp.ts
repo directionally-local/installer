@@ -6,7 +6,7 @@
  * inference. Tool handlers reuse the same key code as /web/api-keys (makeApiKey -> createKey).
  */
 
-import { account, blockedError, VERSION, type Ctx } from "./app.js";
+import { account, apiKeyModelIds, blockedError, VERSION, type Ctx } from "./app.js";
 import { parseManagementKey } from "./accounts.js";
 import { makeApiKey } from "./paid-web.js";
 import { apiError, json } from "./errors.js";
@@ -19,7 +19,7 @@ const KEY_ID = /^[a-z0-9]{12}$/;
 const TOOLS = [
   {
     name: "create_key",
-    description: "Create a dl.new API key (dl_sk_) for this account. The key secret is returned only in this response.",
+    description: "Create a dl.new API key (dl_sk_) for this account. The key secret is returned only in this response, with everything a client tool needs to use it: openaiBaseUrl (or anthropicBaseUrl for Anthropic-style tools) and models, the model ids the key may use.",
     inputSchema: {
       type: "object",
       properties: {
@@ -105,7 +105,22 @@ async function createKeyTool(c: Ctx, accountNumber: number, args: Record<string,
   const response = await makeApiKey(c, accountNumber, name, "with the management key", weeklyLimit);
   if (response.status === 201) {
     const made = (await response.json()) as Record<string, unknown> & { id: string; name: string; key: string; weeklyLimit: number | null; createdAt: string };
-    return toolResult({ id: made.id, name: made.name, key: made.key, weeklyLimit: made.weeklyLimit, createdAt: made.createdAt });
+    const apiBase = new URL(c.config.webApiUrl).origin;
+    // The key exists now and is shown only here: a model list that can't be read never loses it.
+    const models = await apiKeyModelIds(c, accountNumber).catch((error: unknown) => {
+      console.error("mcp: model list failed", error instanceof Error ? error.name : "error");
+      return undefined;
+    });
+    return toolResult({
+      id: made.id,
+      name: made.name,
+      key: made.key,
+      openaiBaseUrl: `${apiBase}/v1`,
+      anthropicBaseUrl: `${apiBase}/anthropic`,
+      ...(models ? { models } : {}),
+      weeklyLimit: made.weeklyLimit,
+      createdAt: made.createdAt,
+    });
   }
   const body = (await response.json().catch(() => undefined)) as { error?: { code?: string; message?: string } } | undefined;
   return toolError(body?.error?.code ?? "error", body?.error?.message ?? "Could not create the key.");

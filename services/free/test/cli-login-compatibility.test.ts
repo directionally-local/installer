@@ -139,14 +139,14 @@ describe("CLI login mixed-version compatibility", () => {
 
   it("old Worker cap refusal on new Auth consumes once, never leaves a claim stuck", async () => {
     const { service, token, person, auth } = await world();
-    for (let index = 0; index < 10; index++) assert.ok((await person.createKey({ name: `cap-${index}`, now: service.clock.now, kind: "tool", max: 10 })).ok);
+    for (let index = 0; index < 100; index++) assert.ok((await person.createKey({ name: `cap-${index}`, now: service.clock.now, kind: "tool", max: 100 })).ok);
     const start = await approve(service, token);
     const response = await legacyWorkerPoll(service, auth, token, start);
     assert.equal(await errorCode(response), "key_limit_reached");
     assert.equal(count(auth, "cli_logins"), 0);
     assert.equal(count(auth, "cli_login_issuance"), 0);
     assert.equal((await auth.pollCliLogin({ loginId: start.loginId, now: service.clock.now })).status, "expired");
-    assert.equal(await person.keyCount("tool"), 10);
+    assert.equal(await person.keyCount("tool"), 100);
   });
 
   it("legacy Auth reads a persisted new claim as expired after rollback, never pending or approved", async () => {

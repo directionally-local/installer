@@ -3236,8 +3236,20 @@ async function revoke(c: Ctx): Promise<Response> {
 // ─── Server keys ────────────────────────────────────────────────────────────
 
 const KEY_NAME = /^[\x20-\x7e]{1,64}$/;
-/** API keys (dl_sk_) an account on a dl.new plan may hold: one per tool and machine (cli-login makes one each). */
-export const PAID_KEYS_MAX = 10;
+/** API keys (dl_sk_) an account on the Free plan or a trial may hold: one per tool and machine (cli-login makes one each). */
+export const UNPAID_KEYS_MAX = 10;
+/**
+ * The same for an account on a paid plan: room for one key per client workspace as well. Every key
+ * draws on the account's one budget, so more keys never means more usage.
+ */
+export const PAID_KEYS_MAX = 100;
+
+/** How many API keys (dl_sk_) the account may hold now, or null when it has no plan or trial. */
+export async function planKeysMax(c: Ctx, accountNumber: number, config: Pick<FreeConfig, "toolKeysMax">): Promise<number | null> {
+  const person = account(c, accountNumber);
+  if ((await person.paidPlan(c.now())) !== null) return Math.max(config.toolKeysMax, PAID_KEYS_MAX);
+  return (await person.trialAccess(c.now())) ? Math.max(config.toolKeysMax, UNPAID_KEYS_MAX) : null;
+}
 
 export function keyView(key: ServerKeyView) {
   return {
@@ -3360,10 +3372,11 @@ export async function createKey(c: Ctx, githubId: number, rawName: unknown, kind
     // A dl.new plan's keys (dl_sk_) aren't held to the free tier's tool key switch and checks.
     // ... nor are an open no-card trial's (trials.ts). Management keys (ENG-970) follow the same
     // eligibility as dl_sk_ tool keys.
-    const paid = (format === "dl_sk" || kind === "management") && ((await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now())));
+    const planMax = format === "dl_sk" || kind === "management" ? await planKeysMax(c, githubId, config) : null;
+    const paid = planMax !== null;
     if (!paid && !config.toolKeys) return apiError(403, "tool_keys_off", TOOL_KEYS_OFF_MESSAGE);
     if (!paid && stored?.status === "active" && !(await toolKeysAllowed(c, githubId, stored))) return apiError(403, "tool_keys_unavailable", TOOL_KEYS_UNAVAILABLE_MESSAGE);
-    max = kind === "management" ? MAX_MANAGEMENT_KEYS : paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax;
+    max = kind === "management" ? MAX_MANAGEMENT_KEYS : (planMax ?? config.toolKeysMax);
   } else if (stored?.status === "active" && !(await serverKeysAllowed(c, githubId, stored))) {
     return serverKeysUnavailable();
   }
@@ -5905,6 +5918,14 @@ async function modelList(c: Ctx, identity: Caller): Promise<Response | { config:
   const listed = await planModels(c, config, identity.githubId, isAdmin, offered);
   const weekUsd = listed.some((model) => capped(config, model)) ? await directory(c).personProviderWeek(identity.githubId, c.now()) : undefined;
   return { config, listed, weekUsd };
+}
+
+/** The model ids an account's API key (dl_sk_) may use now: what GET /v1/models lists for that key. */
+export async function apiKeyModelIds(c: Ctx, accountNumber: number): Promise<string[]> {
+  const { config, person } = await runtime(c);
+  const isAdmin = c.config.adminGithubIds.has(accountNumber);
+  const offered = (await modelsFor(c, config, accountNumber, person)).filter((model) => !heldFromClient(model, config.gpt6Clients, "tool", isAdmin));
+  return (await planModels(c, config, accountNumber, isAdmin, offered)).map((model) => model.id);
 }
 
 /** One model as the lists show it (the Anthropic list adds `type: "model"`). */

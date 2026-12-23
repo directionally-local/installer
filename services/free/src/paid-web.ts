@@ -30,7 +30,7 @@ import {
   keyView,
   grantLaunchBonus,
   limited,
-  PAID_KEYS_MAX,
+  planKeysMax,
   planAccountFor,
   planCatalogFor,
   planUsageFor,
@@ -1876,8 +1876,8 @@ async function listApiKeys(c: Ctx): Promise<Response> {
   const person = account(c, caller.account);
   const keys = (await person.listKeys()).filter((key) => key.kind === "tool");
   const usage = await person.keyUsageThisWeek(c.now());
-  const paid = (await person.paidPlan(c.now())) !== null || (await person.trialAccess(c.now()));
-  return json({ keys: keys.map((key) => apiKeyView(key, usage[key.id]?.real ?? 0)), max: paid ? Math.max(config.toolKeysMax, PAID_KEYS_MAX) : config.toolKeysMax });
+  const max = (await planKeysMax(c, caller.account, config)) ?? config.toolKeysMax;
+  return json({ keys: keys.map((key) => apiKeyView(key, usage[key.id]?.real ?? 0)), max });
 }
 
 /** Makes a dl_sk_ key with app.ts's checks; a missing name becomes "key N". */

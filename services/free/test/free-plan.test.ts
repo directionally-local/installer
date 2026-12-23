@@ -87,6 +87,16 @@ function emailsTo(service: Service, to: string): Array<{ subject: string; text: 
 }
 
 describe("the Free plan: settings, math and copy", () => {
+  it("holds 10 API keys on the Free plan (100 is for paid plans)", async () => {
+    const service = await world({ FREE_PLAN: "on" });
+    const { token } = await freeAccount(service, { id: 7100, login: "tenkeys", email: "tenkeys@example.com" });
+    for (let n = 2; n <= 10; n++) assert.equal((await service.request("POST", "/web/api-keys", { token, body: { name: `k${n}` }, headers: DL })).status, 201, `k${n}`);
+    const over = await service.request("POST", "/web/api-keys", { token, body: { name: "k11" }, headers: DL });
+    assert.equal(over.status, 409);
+    assert.equal(((await over.json()) as any).error.code, "key_limit_reached");
+    assert.equal(((await (await service.request("GET", "/web/api-keys", { token })).json()) as any).max, 10);
+  });
+
   it("is off by default, with a 10M real-token week, a $150 global cap and a 90-day GitHub age minimum", () => {
     assert.deepEqual(FREE_PLAN_DEFAULTS, {
       freePlan: "off",

@@ -49,7 +49,7 @@ describe("dl_sk_ keys", () => {
     assert.equal(key.name, "key 1");
     assert.equal(key.hint, `dl_sk_…${key.key.slice(-4)}`);
     const listed = (await (await service.request("GET", "/web/api-keys", { token })).json()) as { keys: Array<Record<string, unknown>>; max: number };
-    assert.equal(listed.max, 10);
+    assert.equal(listed.max, 100);
     assert.equal(listed.keys.length, 1);
     assert.equal(listed.keys[0]!.key, undefined);
     assert.equal(listed.keys[0]!.hint, key.hint);

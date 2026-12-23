@@ -11,6 +11,9 @@ import { browserSignIn, dlKeyOrSignIn, forgetDlKey, readDlKey } from "../../../s
 type Started = { loginId: string; userCode: string };
 type Issued = { key: string; keyId: string };
 
+/** An account on a paid plan holds this many API keys (app.ts PAID_KEYS_MAX). */
+const PAID_KEYS_MAX = 100;
+
 async function world() {
   const service = await createService(PAID_VARS, { userEmail: true, email: true });
   const stripe = new FakeStripe(service);
@@ -133,7 +136,7 @@ describe("CLI login issuance", () => {
 
   it("preserves approval on a real cap refusal, so retry after revocation works", async () => {
     const { service, token, person } = await world();
-    for (let index = 0; index < 10; index++) {
+    for (let index = 0; index < PAID_KEYS_MAX; index++) {
       const response = await service.request("POST", "/web/api-keys", { token, body: { name: `existing-${index}` } });
       assert.equal(response.status, 201);
     }
@@ -141,12 +144,12 @@ describe("CLI login issuance", () => {
     const refused = await poll(service, start);
     assert.equal(refused.status, 409);
     assert.equal(await errorCode(refused), "key_limit_reached");
-    assert.equal(await person.keyCount("tool"), 10);
+    assert.equal(await person.keyCount("tool"), PAID_KEYS_MAX);
     assert.equal(await errorCode(await service.request("POST", `/web/cli-login/${start.userCode}/approve`, { token })), "cli_login_decided");
     const [old] = await person.listKeys();
     await person.revokeKey(old.id, "tool");
     await issued(service, start);
-    assert.equal(await person.keyCount("tool"), 10);
+    assert.equal(await person.keyCount("tool"), PAID_KEYS_MAX);
     assert.equal(await errorCode(await poll(service, start)), "expired_token");
   });
 

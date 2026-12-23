@@ -173,7 +173,14 @@ describe("management keys and MCP (ENG-970)", () => {
     assert.equal(created.payload.weeklyLimit, 1000);
     assert.match(created.payload.createdAt, /^\d{4}-\d{2}-\d{2}T/);
     assert.equal(typeof created.payload.id, "string");
-    assert.deepEqual(Object.keys(created.payload).sort(), ["createdAt", "id", "key", "name", "weeklyLimit"]);
+    assert.deepEqual(Object.keys(created.payload).sort(), ["anthropicBaseUrl", "createdAt", "id", "key", "models", "name", "openaiBaseUrl", "weeklyLimit"]);
+    // Everything a client tool needs, so nobody goes back to dl.new for the rest.
+    assert.equal(created.payload.openaiBaseUrl, "https://api.dl.new/v1");
+    assert.equal(created.payload.anthropicBaseUrl, "https://api.dl.new/anthropic");
+    const usable = await service.request("GET", "/v1/models", { token: clientKey });
+    assert.equal(usable.status, 200, await usable.clone().text());
+    assert.ok(created.payload.models.includes(MODEL), JSON.stringify(created.payload.models));
+    assert.deepEqual(created.payload.models, ((await usable.json()) as { data: Array<{ id: string }> }).data.map((model) => model.id), "the same models the new key lists");
     // The key the tool returned is the only place the secret appears.
     assert.equal(created.text.includes(clientKey), true);
 
@@ -197,6 +204,22 @@ describe("management keys and MCP (ENG-970)", () => {
     const mgmtRow = keys.keys.find((entry) => entry.id === made.id)!;
     assert.match(mgmtRow.lastUsedAt, /^\d{4}-\d{2}-\d{2}T/);
     assert.equal(JSON.stringify(keys).includes(managementKey.slice(-43)), false);
+  });
+
+  it("a paid account holds 100 API keys, one per client, and the 101st is refused", async () => {
+    const { service, stripe } = await world();
+    const { token } = await paidAccount(service, stripe);
+    const { body: made } = await createManagementKey(service, token);
+    for (let n = 1; n <= 100; n++) {
+      const created = await callTool(service, made.key, "create_key", { name: `client-${n}` });
+      assert.equal(created.isError, false, `client-${n}: ${created.text}`);
+    }
+    const over = await callTool(service, made.key, "create_key", { name: "client-101" });
+    assert.equal(over.isError, true);
+    assert.equal(over.payload.error.code, "key_limit_reached");
+    const web = (await (await service.request("GET", "/web/api-keys", { token })).json()) as { keys: unknown[]; max: number };
+    assert.equal(web.max, 100, "dl.new/keys shows the same limit");
+    assert.equal(web.keys.length, 100);
   });
 
   it("enforces weeklyLimit on that key only, and update_key_limit sets and clears it", async () => {
