@@ -1236,6 +1236,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     ultraTargetTps: whole(env.ULTRA_TARGET_TPS, d.ultraTargetTps, "ULTRA_TARGET_TPS"),
     ultraFloorTps: whole(env.ULTRA_FLOOR_TPS, d.ultraFloorTps, "ULTRA_FLOOR_TPS"),
     adaptiveSelectorShadow: flag(env.ADAPTIVE_SELECTOR_SHADOW, d.adaptiveSelectorShadow, "ADAPTIVE_SELECTOR_SHADOW"),
+    alwaysStreamUpstream: flag(env.ALWAYS_STREAM_UPSTREAM, d.alwaysStreamUpstream, "ALWAYS_STREAM_UPSTREAM"),
     selectorUsePerAttempt: flag(env.SELECTOR_USE_PER_ATTEMPT, d.selectorUsePerAttempt, "SELECTOR_USE_PER_ATTEMPT"),
     selectorRecentWindowMs: whole(env.SELECTOR_RECENT_WINDOW_MS, d.selectorRecentWindowMs, "SELECTOR_RECENT_WINDOW_MS"),
     selectorBaselineWindowMs: whole(env.SELECTOR_BASELINE_WINDOW_MS, d.selectorBaselineWindowMs, "SELECTOR_BASELINE_WINDOW_MS"),

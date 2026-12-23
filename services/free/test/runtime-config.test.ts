@@ -131,6 +131,7 @@ describe("runtime settings (units)", () => {
       ultraTargetTps: 1200,
       ultraFloorTps: 800,
       adaptiveSelectorShadow: false,
+      alwaysStreamUpstream: false,
       selectorUsePerAttempt: false,
       selectorRecentWindowMs: 300_000,
       selectorBaselineWindowMs: 1_800_000,
