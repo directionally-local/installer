@@ -189,7 +189,7 @@ describe("dl claude-code hook notify (what Claude Code runs)", () => {
   it("reads Claude Code's input from stdin and prints the JSON", async () => {
     const io = capture();
     assert.equal(await claudeCodeCommand(["hook", "notify"], { io: io.io, stdin: Readable.from([payload({})]) }), 0);
-    assert.match(JSON.parse(io.out()).terminalSequence, /Continue in dl: dl --from-claude-code/);
+    assert.match(JSON.parse(io.out()).terminalSequence, /Continue in dl: dl claude --continue/);
   });
 });
 
@@ -226,10 +226,10 @@ describe("dl's first run: the one-time offer of the hook", () => {
     assert.equal(o.asked.length, 1);
   });
 
-  it("y installs too; the hook's line stays dl --from-claude-code", async () => {
+  it("y installs too; the hook's line stays dl claude --continue", async () => {
     assert.equal(await offer("y").run(), "installed");
     assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { hooks: { StopFailure: [hookEntry()] } });
-    assert.match(LIMIT_LINE, /Continue in dl: dl --from-claude-code$/);
+    assert.match(LIMIT_LINE, /Continue in dl: dl claude --continue$/);
   });
 
   it("no: nothing changes, the no is kept, and it isn't asked again", async () => {
