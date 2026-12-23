@@ -60,6 +60,8 @@ export class FakeState {
   readonly db = new DatabaseSync(":memory:");
   alarm: number | null = null;
   readonly storage;
+  /** Promises passed to blockConcurrencyWhile, so tests can await constructor migrations. */
+  readonly pending = new Set<Promise<unknown>>();
 
   constructor(readonly name: string) {
     const db = this.db;
@@ -96,7 +98,20 @@ export class FakeState {
   }
 
   async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
-    return callback();
+    const promise = callback();
+    this.pending.add(promise);
+    // Keep an unawaited rejection from surfacing as unhandled before settle() awaits it.
+    promise.catch(() => {});
+    try {
+      return await promise;
+    } finally {
+      this.pending.delete(promise);
+    }
+  }
+
+  /** Await every blockConcurrencyWhile callback started so far (constructor migrations). */
+  async settle(): Promise<void> {
+    while (this.pending.size > 0) await Promise.all([...this.pending]);
   }
 }
 

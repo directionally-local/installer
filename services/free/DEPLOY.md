@@ -41,6 +41,9 @@ hand `wrangler deploy` for this service. Emergency rollback is the exception.
 ## What gates promotion
 
 - Worker-secret preflight; staging settings-seed freshness and smoke.
+- A plain staging deploy records the live version in `$RUNNER_TEMP/staging-rollback.json`
+  before deploying; if the staging job fails, the cleanup step rolls staging back to that
+  version automatically (ENG-999).
 - Every 30 seconds, requests pinned to the candidate using
   `Cloudflare-Workers-Version-Overrides`: Worker `/health`, `/v1/plans`, a
   1-token completion on each listed model id, and an Anthropic-route request.
