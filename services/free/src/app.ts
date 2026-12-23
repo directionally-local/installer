@@ -3214,7 +3214,7 @@ async function refresh(c: Ctx): Promise<Response> {
   // A blocked account's refresh token stays unused (no rotation), so an unblock lets it work again.
   const family = await auth(c).familyOf(token);
   if (family && (await directory(c).getPerson(family.githubId))?.status === "blocked") return blockedError();
-  const rotated = await auth(c).rotate(token, c.now());
+  const rotated = await auth(c).rotate(token, c.now(), { reportReuse: true });
   if (!rotated) return invalid();
   if ("reused" in rotated) {
     // ENG-1064: a rotated token presented again is a replay; rotate() deleted the family, and the

@@ -586,17 +586,18 @@ export class AuthObject extends DurableObject {
   /**
    * Rotates a refresh token: the old one stops working and a new one is returned. Presenting
    * an already-rotated token after the grace window revokes the whole family, since one copy
-   * of it is in the wrong hands; it returns `{ reused: true }` so the caller can end the
-   * family's live sessions too (ENG-1064).
+   * of it is in the wrong hands. On that replay it returns `undefined` by default (old Workers
+   * running against a newer DO); with `{ reportReuse: true }` it returns `{ reused: true,
+   * family, githubId }` so the caller can end the family's live sessions too (ENG-1064).
    */
-  async rotate(refreshToken: string, now: number): Promise<(Identity & { refreshToken: string; family: string }) | { reused: true; family: string; githubId: number } | undefined> {
+  async rotate(refreshToken: string, now: number, opts: { reportReuse?: boolean } = {}): Promise<(Identity & { refreshToken: string; family: string }) | { reused: true; family: string; githubId: number } | undefined> {
     const tokenHash = await sha256Hex(refreshToken);
     const row = this.ctx.storage.sql.exec<RefreshRow>("SELECT * FROM refresh_tokens WHERE token_hash = ?", tokenHash).toArray()[0];
     if (!row) return undefined;
     if (row.used_at !== null) {
       if (now - row.used_at > REFRESH_REUSE_GRACE_MS) {
         this.ctx.storage.sql.exec("DELETE FROM refresh_tokens WHERE family = ?", row.family);
-        return { reused: true, family: row.family, githubId: row.github_id };
+        return opts.reportReuse ? { reused: true, family: row.family, githubId: row.github_id } : undefined;
       }
       // Another session of this sign-in rotated it moments ago: give this one its own new token.
       if (row.expires_at <= now) return undefined;

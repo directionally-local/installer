@@ -44,6 +44,48 @@ describe("tokens", () => {
     assert.equal((await service.request("GET", "/v1/me", { token: second.access_token })).status, 401, "the family's live access tokens end too (ENG-1064)");
   });
 
+  it("AuthObject.rotate only reports a reuse when the caller opts in (old Workers get undefined)", async () => {
+    const service = await createService();
+    const { REFRESH_REUSE_GRACE_MS } = await import("../src/auth-object.js");
+    const auth = service.namespaces.AUTH!.getByName("auth") as {
+      issueSession(identity: { githubId: number; login: string }, now: number): Promise<{ refreshToken: string; family: string }>;
+      familyOf(token: string, now?: number): Promise<{ family: string; githubId: number; usedAt: number | null } | undefined>;
+      rotate(token: string, now: number, opts?: { reportReuse?: boolean }): Promise<{ reused?: true; family: string; githubId: number; refreshToken?: string } | undefined>;
+    };
+    const now = service.clock.now;
+    const pastGrace = now + REFRESH_REUSE_GRACE_MS + 60_000;
+
+    // Normal path is unchanged: a new token in the same family.
+    const first = await auth.issueSession({ githubId: ADMIN_ID, login: "owner" }, now);
+    const normal = await auth.rotate(first.refreshToken, now);
+    assert.equal(normal?.family, first.family);
+    assert.ok(normal?.refreshToken && normal.refreshToken !== first.refreshToken, "normal path returns a new token");
+    assert.equal(normal?.reused, undefined);
+
+    // Default call and opts without reportReuse: the family is deleted, the caller gets undefined.
+    for (const opts of [undefined, {}, { reportReuse: false }]) {
+      const session = await auth.issueSession({ githubId: ADMIN_ID, login: "owner" }, now);
+      await auth.rotate(session.refreshToken, now);
+      assert.equal(await auth.rotate(session.refreshToken, pastGrace, opts), undefined, `replay with ${JSON.stringify(opts)}`);
+      assert.equal(await auth.familyOf(session.refreshToken), undefined, "the family is still deleted");
+    }
+
+    // reportReuse: true returns the reuse object with the deleted family and its githubId.
+    const session = await auth.issueSession({ githubId: ADMIN_ID, login: "owner" }, now);
+    await auth.rotate(session.refreshToken, now);
+    const reused = await auth.rotate(session.refreshToken, pastGrace, { reportReuse: true });
+    assert.deepEqual(reused, { reused: true, family: session.family, githubId: ADMIN_ID });
+    assert.equal(await auth.familyOf(session.refreshToken), undefined, "the family is deleted");
+
+    // Inside the grace window, a replay gives a new token on the same family, opts or not.
+    const grace = await auth.issueSession({ githubId: ADMIN_ID, login: "owner" }, now);
+    await auth.rotate(grace.refreshToken, now);
+    const withinGrace = await auth.rotate(grace.refreshToken, now + 60_000, { reportReuse: true });
+    assert.equal(withinGrace?.family, grace.family);
+    assert.ok(withinGrace?.refreshToken && withinGrace.refreshToken !== grace.refreshToken);
+    assert.equal(withinGrace?.reused, undefined);
+  });
+
   it("expires refresh tokens after 30 days and access tokens after an hour", async () => {
     const service = await createService();
     const tokens = await service.signIn({ id: ADMIN_ID, login: "owner" });
