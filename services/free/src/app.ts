@@ -1853,7 +1853,7 @@ function coldEmergencyBlocked(routed: RoutedServing | undefined, config: FreeCon
   return stream === false || (promptTokens ?? 0) >= EMERGENCY_COLD_MAX_PROMPT_TOKENS;
 }
 
-/** The request's route (routeRequest), undefined when the paid cold-emergency block applies (ENG-1031). */
+/** The request's route (routeRequest). */
 function servingModel(
   requested: FreeModel,
   gate: ProviderGate,
@@ -1864,27 +1864,8 @@ function servingModel(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
-  stream = true,
 ): RoutedServing | undefined {
-  const routed = routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
-  return coldEmergencyBlocked(routed, config, tier, promptTokens, stream) ? undefined : routed;
-}
-
-/** ENG-1031: the cooling primary when servingModel refused the route as a cold below-floor emergency; else undefined. */
-export function coldEmergencyCoolingFrom(
-  requested: FreeModel,
-  gate: ProviderGate,
-  config: FreeConfig,
-  personId?: number,
-  fast = false,
-  team = false,
-  promptTokens?: number,
-  tier?: SpeedTier,
-  affinity?: string | null,
-  stream = true,
-): Upstream | undefined {
-  const routed = routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
-  return coldEmergencyBlocked(routed, config, tier, promptTokens, stream) ? routed?.cooledFrom : undefined;
+  return routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
 }
 
 /**
@@ -7597,15 +7578,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
   if (!serving) {
-    const coolingFrom = coldEmergencyCoolingFrom(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
-    if (coolingFrom !== undefined) {
-      const until = Math.max(gate.cooledUntil?.[coolingFrom] ?? 0, gate.cooledUntil?.[`${coolingFrom}:${effective.id}`] ?? 0);
-      const retryAfter = Math.max(1, Math.ceil((until - c.now()) / 1000));
-      await countLimitHit("primary_cooling");
-      return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "primary_cooling", retryAfter }, { ...(await headers()), "retry-after": String(retryAfter) });
-    }
     // ENG-898: say why no provider can serve instead of blaming a top-up whenever the credit
     // pool is at 0. The credit pause is only the answer when every configured provider is out of
     // credit (or off) and the model's own credit pool is the one exhausted; weekly caps and
@@ -7817,14 +7791,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       conversation = await conversationFor(nextModel.id);
       conversationModelId = nextModel.id;
     }
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
     if (!nextServing) {
-      const coolingFrom = coldEmergencyCoolingFrom(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, body.stream === true);
-      if (coolingFrom !== undefined) {
-        const until = Math.max(gate.cooledUntil?.[coolingFrom] ?? 0, gate.cooledUntil?.[`${coolingFrom}:${nextModel.id}`] ?? 0);
-        const retryAfter = Math.max(1, Math.ceil((until - c.now()) / 1000));
-        return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "primary_cooling", retryAfter }, { ...quotaHeaders(reservation.allowance), "retry-after": String(retryAfter) });
-      }
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     }
     planServe = next;
@@ -7949,6 +7917,17 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const stream = body.stream === true;
   // Every provider payload built by spreading `body` forwards a real boolean.
   body.stream = stream;
+  if (coldEmergencyBlocked(serving, gate.config, speedTier, promptTokens, stream)) {
+    const coolingFrom = serving.cooledFrom!;
+    const until = Math.max(gate.cooledUntil?.[coolingFrom] ?? 0, gate.cooledUntil?.[`${coolingFrom}:${serving.model.id}`] ?? 0);
+    const retryAfter = Math.max(1, Math.ceil((until - c.now()) / 1000));
+    // Release the allowance hold without recording a request: no upstream was called.
+    await person.settle({ reservationId: reservation.reservationId, charged: 0, costUsd: 0, rawTokens: 0, limits, now: c.now() });
+    const stopLoss = "stopLoss" in reservation ? reservation.stopLoss : undefined;
+    if (stopLoss !== undefined) await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
+    await countLimitHit("primary_cooling");
+    return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "primary_cooling", retryAfter }, { ...quotaHeaders(reservation.allowance), "retry-after": String(retryAfter) });
+  }
   const user = await safetyIdentifier(identity.githubId);
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];

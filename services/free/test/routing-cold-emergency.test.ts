@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { createService, luminalUsage, MODEL, sse, type Service } from "./harness.js";
+import { adminCookie } from "./admin-web.js";
 import { estimatePromptTokens, realisticPromptTokens } from "../src/quota.js";
 
 /**
@@ -206,6 +207,19 @@ describe("ENG-1031: paid cold emergency backup is blocked for non-stream and lar
     assert.equal(response.status, 200);
     assert.equal(deepinfraCalls, 1);
     assert.equal(openrelayCalls, 0);
+  });
+
+  it("a paid account out of plan tokens during a cooldown window gets its 402, not primary_cooling", async () => {
+    const { service, token } = await warmed();
+    const admin = await adminCookie(service);
+    const set = await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { "planTokens.plus.deepseek": 1000 } });
+    assert.equal(set.status, 200);
+    await coolPrimaries(service);
+
+    const response = await chat(service, token, { model: MODEL, messages: [{ role: "user", content: "hello" }] });
+    assert.equal(response.status, 402);
+    const body = (await response.json()) as any;
+    assert.equal(body.error.code, "plan_limit");
   });
 
   it("a large streaming prompt is blocked too", async () => {
