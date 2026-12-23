@@ -6,7 +6,7 @@ import { DEFAULT_DETECTION_RULES } from "../src/detection-rules.js";
 import { SYNTHETIC_RULES_JSON } from "./detection-fixture.js";
 import { allowlisted, moderationAction, parseModeration, stripQuotes, REVIEW_FAILED } from "../src/moderation.js";
 import { flaggedUseAlert, moderationAlert } from "../src/alerts.js";
-import { PAID_ACCOUNT_BASE } from "../src/accounts.js";
+import { accountIdOf, PAID_ACCOUNT_BASE } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 import { readFreeConfig } from "../src/config.js";
 import { DEEPSEEK_MODEL, modelById, onUpstream, upstreamsOf } from "../src/models.js";
@@ -79,6 +79,8 @@ const status = async (service: Service, githubId: number) => ((await service.dir
 const subjects = (service: Service) => service.calls.emails.map((email) => /^Subject: (.*)$/m.exec(email.raw)?.[1] ?? "");
 /** The owner's emails about one person's use: moderation reviews, auto-blocks and the plain high-risk alert. */
 const useEmails = (service: Service, login = "alice") => subjects(service).filter((subject) => [`BLOCKED @${login}`, `your call on @${login}`, `@${login} not blocked`, `high-risk use by @${login}`].some((part) => subject.includes(part)));
+const FEEDBACK_HOOK = "https://hooks.slack.com/services/feedback";
+const feedbackPosts = (service: Service) => service.calls.webhooks.filter((call) => call.url === FEEDBACK_HOOK);
 
 describe("moderation decides and acts", () => {
   it("blocks at high confidence in enforce mode, revokes tokens, stores the decision and emails the owner", async () => {
@@ -136,6 +138,73 @@ describe("moderation decides and acts", () => {
     assert.match(text, /Reason: /);
     const listed = (await (await service.request("GET", "/v1/admin/moderation", { headers: { cookie: await adminCookie(service) } })).json()) as { decisions: Array<{ action: string }> };
     assert.equal(listed.decisions[0]!.action, "paid_review");
+  });
+
+  it("posts one #dl-feedback Slack alert for a paid_review decision, naming the account and tagging Nicole", async () => {
+    const { service, token } = await setup({ ...PAID_VARS, PAID_PLANS: "true", SLACK_FEEDBACK_WEBHOOK_URL: FEEDBACK_HOOK }, () => answer(VERDICT("block", 0.92)));
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier: "plus" });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(await status(service, 100), "active");
+    assert.equal(decisions(service)[0]!.action, "paid_review");
+    const subject = subjects(service).find((line) => line.includes("@alice") && line.includes("block"))!;
+    assert.match(subject, /paying|paid/i);
+    assert.match(subject, /NOT blocked|not blocked/i);
+    const mail = service.calls.emails.find((email) => email.raw.includes(subject))!;
+    assert.match(emailText(mail.raw), /paying account/i);
+    assert.match(emailText(mail.raw), /Not blocked/i);
+    assert.equal(feedbackPosts(service).length, 1);
+    const text = String(feedbackPosts(service)[0]!.body.text);
+    assert.match(text.split("\n")[0]!, /Paid account NOT blocked or deleted/i);
+    assert.ok(text.includes("@alice"));
+    assert.ok(text.includes(`account id ${accountIdOf(100)}`));
+    assert.match(text, /0\.92/);
+    assert.match(text, /malware/);
+    assert.match(text, /Repeated requests to build credential-stealing malware/);
+    assert.ok(text.includes("<@U0CLY28MG0P>"));
+    assert.ok(!text.includes("&lt;@U0CLY28MG0P&gt;"));
+    assert.match(text, /Flagged in paid_review: 1 time in the last 30 days/);
+  });
+
+  it("counts repeat paid_review flags on the same account in the alert (1 then 2)", async () => {
+    const { service, token } = await setup({ ...PAID_VARS, PAID_PLANS: "true", SLACK_FEEDBACK_WEBHOOK_URL: FEEDBACK_HOOK }, () => answer(VERDICT("block", 0.92)));
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier: "plus" });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    await chat(service, token, PHISHING, "s-2");
+    await service.settle();
+    assert.equal(decisions(service).filter((row) => row.action === "paid_review").length, 2);
+    assert.equal(feedbackPosts(service).length, 2);
+    const first = String(feedbackPosts(service)[0]!.body.text);
+    const second = String(feedbackPosts(service)[1]!.body.text);
+    assert.match(first, /Flagged in paid_review: 1 time in the last 30 days/);
+    assert.match(second, /Flagged in paid_review: 2 times in the last 30 days/);
+    assert.equal(await status(service, 100), "active");
+  });
+
+  it("does not post the #dl-feedback alert for a free account auto-block", async () => {
+    const { service, token } = await setup({ SLACK_FEEDBACK_WEBHOOK_URL: FEEDBACK_HOOK }, () => answer(VERDICT("block", 0.92)));
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(await status(service, 100), "blocked");
+    assert.equal(feedbackPosts(service).length, 0);
+  });
+
+  it("paid_review still sends the owner email and does not throw when SLACK_FEEDBACK_WEBHOOK_URL is missing", async () => {
+    const { service, token } = await setup({ ...PAID_VARS, PAID_PLANS: "true" }, () => answer(VERDICT("block", 0.92)));
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1, tier: "plus" });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    await chat(service, token, KEYLOGGER, "s-1");
+    await service.settle();
+    assert.equal(await status(service, 100), "active");
+    assert.equal(decisions(service)[0]!.action, "paid_review");
+    const subject = subjects(service).find((line) => line.includes("@alice") && line.includes("block"))!;
+    assert.match(subject, /paying|paid/i);
+    assert.match(subject, /NOT blocked|not blocked/i);
+    assert.equal(service.calls.webhooks.filter((call) => call.url === FEEDBACK_HOOK).length, 0);
+    assert.equal(service.calls.webhooks.length, 0);
   });
 
   it("stores paid_review for a paying account even in shadow mode", async () => {

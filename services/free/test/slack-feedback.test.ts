@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { createService, NOW, type Service } from "./harness.js";
 import {
   escapeSlackText,
+  NICOLE_SLACK_MENTION,
+  PAID_REVIEW_WINDOW_DAYS,
+  paidReviewSlackText,
   postSlackMessage,
   SLACK_FEEDBACK_DAILY_CAP,
   SLACK_TEXT_MAX_CHARS,
@@ -95,6 +98,25 @@ describe("Slack message text", () => {
   it("escapes the login in the display text and link", () => {
     const text = slackMessage({ ...feedbackItem, sender: { login: "a&b" } });
     assert.match(text, /From: @a&amp;b \(https:\/\/github\.com\/a%26b\)/);
+  });
+
+  it("formats a paid_review alert with Nicole's real mention, repeat count and escaped text", () => {
+    const text = paidReviewSlackText({ login: "alice", accountId: "acct_abc123", confidence: 0.92, category: "malware", reason: "Repeated <requests> & credential theft", flagged: 1 });
+    assert.match(text.split("\n")[0]!, /Paid account NOT blocked or deleted/i);
+    assert.ok(text.includes("@alice"));
+    assert.ok(text.includes("account id acct_abc123"));
+    assert.match(text, /0\.92/);
+    assert.match(text, /malware/);
+    assert.ok(text.includes("Reason: Repeated &lt;requests&gt; &amp; credential theft"));
+    assert.equal(NICOLE_SLACK_MENTION, "<@U0CLY28MG0P>");
+    assert.ok(text.includes("<@U0CLY28MG0P>"));
+    assert.ok(!text.includes("&lt;@U0CLY28MG0P&gt;"));
+    assert.match(text, /Flagged in paid_review: 1 time in the last 30 days/);
+    assert.equal(PAID_REVIEW_WINDOW_DAYS, 30);
+    const twice = paidReviewSlackText({ login: "alice", accountId: "acct_abc123", confidence: 0.92, category: "malware", reason: "x", flagged: 2 });
+    assert.match(twice, /Flagged in paid_review: 2 times in the last 30 days/);
+    const escaped = paidReviewSlackText({ login: "a&b", accountId: "acct_abc123", confidence: 0.92, category: "malware", reason: "x", flagged: 1 });
+    assert.ok(escaped.includes("@a&amp;b"));
   });
 });
 
