@@ -69,10 +69,9 @@ import {
   SERVER_KEYS_UNAVAILABLE_MESSAGE,
   INVALID_INVITE_MESSAGE,
   isSignInRefusal,
-  CREDIT_EXHAUSTED_MESSAGE,
   PAUSED_MESSAGE,
   QUEUED_SIGNED_IN,
-  UPSTREAM_BUSY_MESSAGE,
+  TEMPORARILY_UNAVAILABLE_MESSAGE,
   UPSTREAM_TIMEOUT_MESSAGE,
   UPSTREAM_UNAVAILABLE_MESSAGE,
   queuedMessage,
@@ -1814,16 +1813,6 @@ function noRouteBlocks(
   // A legacy model's fallback (GPT-6 -> DeepSeek) is served by the fallback's own provider only
   // (usualServing's providerReady), never by its first-choice upstreams.
   return fallback !== undefined && fallback.id !== model.id ? [...own, { provider: fallback.provider, role: "own", block: blockOf(fallback.provider) }] : own;
-}
-
-/** ENG-898: the 503 message when no provider can serve `name`, naming the reasons it can't. */
-function noRouteMessage(name: string, reasons: ReadonlySet<ProviderBlock>): string {
-  const parts: string[] = [];
-  if (reasons.has("weekly_budget")) parts.push("at their weekly limit");
-  if (reasons.has("paused")) parts.push("paused");
-  if (reasons.has("out_of_credit")) parts.push("out of service");
-  const why = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} or ${parts.at(-1)}` : (parts[0] ?? "unavailable");
-  return `No provider can serve ${name} right now: the providers are ${why}. Try again later.`;
 }
 
 /**
@@ -6963,7 +6952,7 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
   }
   const requested = modelById(DEEPSEEK_MODEL)!;
   const serving = servingModel(requested, gate, config, undefined, false, false, undefined, "free");
-  if (!serving) return apiError(503, "upstream_unavailable", "Our model provider isn't available right now. Try again later, or use your own key: /provider.", { reason: "no_upstream" }, quota());
+  if (!serving) return apiError(503, "upstream_unavailable", TEMPORARILY_UNAVAILABLE_MESSAGE, { reason: "no_upstream", retryable: true, retryAfter: 30 }, { ...quota(), "retry-after": "30" });
   const stream = body.stream === true;
   const alwaysStream = config.alwaysStreamUpstream;
   const upstreamStream = stream || alwaysStream;
@@ -7571,6 +7560,12 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
   }
   if (block && effective === requested) {
+    // Provider-side blocks (our spend caps, pauses or missing keys) are not the user's limit:
+    // another coding agent or tool gets a transient 503 with no provider name. Autopilot keeps
+    // the 402 provider_limit below because its client switches to DeepSeek on that code.
+    if (agent && (block === "paused" || block === "out_of_credit" || block === "weekly_budget" || block === "no_key")) {
+      return apiError(503, "upstream_unavailable", TEMPORARILY_UNAVAILABLE_MESSAGE, { reason: "no_upstream", retryable: true, retryAfter: 30, model: requested.id }, { ...(await headers()), "retry-after": "30" });
+    }
     const spec = providerSpec(route.blockProvider ?? (requested.provider as RegistryProviderId));
     const plans = modelPlans(gate.config, requested);
     const cap = personCapUsd(gate.config, requested);
@@ -7714,11 +7709,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // The credit is used up: free and Pro usage pause (admins too) until it is topped up.
       const paused = await directory(c).creditPausedAlert(providerCredit(effective.provider, gate.config), c.now(), effective.provider === "openai" ? "openai" : "luminal");
       if (paused) await alert(c, [paused]);
-      return apiError(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, { reason: "credit_exhausted", pausedForEveryone: true, resetsAt: null }, await headers());
+      await countRefusal(c, "credit_exhausted", identity.githubId, identity.keyKind === "tool" ? toolClient(c.request.headers) : requestClient(otherAgent(identity), "credit_exhausted"));
+      return apiError(503, "upstream_unavailable", TEMPORARILY_UNAVAILABLE_MESSAGE, { reason: "no_upstream", retryable: true, retryAfter: 30 }, { ...(await headers()), "retry-after": "30" });
     }
-    const reasons = new Set(configured.map((entry) => entry.block).filter((block): block is ProviderBlock => block !== undefined));
-    if (reasons.size > 0) return apiError(503, "upstream_unavailable", noRouteMessage(planDisplayName(effective), reasons), { reason: "no_upstream" }, await headers());
-    return apiError(503, "upstream_unavailable", "Our model provider isn't available right now. Try again later, or use your own key: /provider.", { reason: "no_upstream" }, await headers());
+    return apiError(503, "upstream_unavailable", TEMPORARILY_UNAVAILABLE_MESSAGE, { reason: "no_upstream", retryable: true, retryAfter: 30 }, { ...(await headers()), "retry-after": "30" });
   }
   // Why free tokens are unavailable to a free-plan person right now, if they are: queued, or a
   // global cap reached. Pro and top-ups still work; the reservation decides which applies.
@@ -9084,9 +9078,10 @@ async function openRouterChat(
     if (response.status === 429) {
       const retryAfter = Math.max(1, Number(response.headers.get("retry-after")) || 10);
       await coolDownUpstream(c, "openrouter", model.id, upstreamCooldownSeconds(response.headers.get("retry-after")));
-      return rateLimited(retryAfter, quota);
+      // ENG-1047: the provider rate-limited us, not the user: a transient 503, no limit wording.
+      return apiError(503, "upstream_busy", TEMPORARILY_UNAVAILABLE_MESSAGE, { retryAfter, retryable: true }, { ...quota, "retry-after": String(retryAfter) });
     }
-    if (response.status === 402) return apiError(503, "service_paused", "The model provider paused the service's account. Try again later.", { upstreamStatus: response.status }, quota);
+    if (response.status === 402) return apiError(503, "upstream_unavailable", TEMPORARILY_UNAVAILABLE_MESSAGE, { retryAfter: 30, retryable: true }, { ...quota, "retry-after": "30" });
     return apiError(response.status >= 500 ? 502 : 400, "upstream_error", refusal.message, upstreamDetails(response.status, text), quota);
   }
 
@@ -9604,12 +9599,12 @@ async function compatibleChat(
       // Retry-After header): the next upstream serves now, and Open Relay is skipped until then.
       const seconds = openRelayRetryAfterSeconds(text, retryAfter);
       if (seconds !== undefined) await coolDownOpenRelay(c, seconds);
-      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter ?? (seconds !== undefined ? String(seconds) : null), { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
+      return transient(503, "upstream_busy", TEMPORARILY_UNAVAILABLE_MESSAGE, retryAfter ?? (seconds !== undefined ? String(seconds) : null), { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }
     if (response.status === 429) {
       if (target.upstream === "inferact" && input.warmRetry) {
         const warm = input.warmRetry;
-        return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus }, async () => {
+        return transient(503, "upstream_busy", TEMPORARILY_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus }, async () => {
           const warmed = await warm();
           if (warmed) return warmed;
           await coolDownUpstream(c, target.upstream, input.model.id, upstreamCooldownSeconds(retryAfter));
@@ -9617,7 +9612,7 @@ async function compatibleChat(
         });
       }
       await coolDownUpstream(c, target.upstream, input.model.id, upstreamCooldownSeconds(retryAfter));
-      return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
+      return transient(503, "upstream_busy", TEMPORARILY_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }
     if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // Open Relay first for a model with a longer context elsewhere (DeepSeek: 384K there, 1M on
@@ -9955,7 +9950,7 @@ async function openaiChat(
   const clientStream = input.clientStream ?? stream;
   const payload = toResponsesRequest(body, { model: input.model.upstreamModel, maxTokens: input.maxTokens, user: input.user, stream });
 
-  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number; upstreamId?: string | null; httpStatus?: number | null }) => {
+  const transient = async (status: 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number; upstreamId?: string | null; httpStatus?: number | null }) => {
     // ENG-571: with no retry left this failure reaches the client, so it counts as user-visible.
     // ENG-894: decide once before settling, so the row and the response agree on visibleError.
     const canRetry = retryAvailable(input.retry);
@@ -9992,10 +9987,10 @@ async function openaiChat(
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     const retryAfter = response.headers.get("retry-after");
-    if (response.status === 429) return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
+    if (response.status === 429) return transient(503, "upstream_busy", TEMPORARILY_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     if (response.status >= 500) return transient(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // 402 is OpenAI's "out of credit": the fallback is the whole point of it.
-    if (response.status === 402) return transient(503, "upstream_credit_exhausted", CREDIT_EXHAUSTED_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
+    if (response.status === 402) return transient(503, "upstream_unavailable", TEMPORARILY_UNAVAILABLE_MESSAGE, retryAfter, { status: "upstream_error", outcome: "error", ttfbMs, upstreamId, httpStatus });
     // ENG-978: a request refusal from OpenAI (400, 422, ...) may be this provider's validator
     // refusing what the fallback model accepts: it goes on to the next step when one is left.
     const refusal = upstreamRefusal(text);

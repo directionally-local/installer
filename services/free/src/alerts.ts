@@ -341,7 +341,7 @@ export function creditPausedAlert(usedUsd: number, balanceUsd: number, provider 
   const setting = provider === "OpenAI" ? "openaiCreditUsd" : "luminalCreditUsd";
   return {
     subject: `dl free tier: ${provider} credit used up`,
-    text: `dl free tier: ${provider}-served requests are refused with upstream_credit_exhausted: ${dollars(usedUsd)} of the ${dollars(balanceUsd)} ${provider} credit is used. Top up and raise ${setting} (POST /admin/config).`,
+    text: `dl free tier: ${provider}-served requests are refused with 503 upstream_unavailable (${provider} credit used up): ${dollars(usedUsd)} of the ${dollars(balanceUsd)} ${provider} credit is used. Top up and raise ${setting} (POST /admin/config).`,
   };
 }
 

@@ -68,7 +68,7 @@ describe("Luminal slowing people down", () => {
   it("counts a Luminal 429 as rate_limited, apart from errors and timeouts", async () => {
     const { service, people } = await setup();
     script(service, [busy, down, hang, ok]);
-    assert.equal((await chat(service, people[0]!)).status, 429);
+    assert.equal((await chat(service, people[0]!)).status, 503);
     assert.equal((await chat(service, people[0]!)).status, 503);
     assert.equal((await chat(service, people[0]!)).status, 503);
     assert.equal((await chat(service, people[0]!)).status, 200);
