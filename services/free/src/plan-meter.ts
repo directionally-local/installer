@@ -528,20 +528,23 @@ export function costGuardCounts(sql: MeterSql, now: number): Array<{ weekStart: 
 }
 
 /**
- * Requests in flight on one model and what they are expected to count: each reservation's
- * realistic prompt at the person's cached share (`cachedShare`, or the plan mix's when unknown),
- * fresh input in full and cached input at `cachedTokenWeight`. Output isn't known yet; the
- * one-request overshoot this leaves is the same as the dollar caps'.
+ * Requests in flight on one model and what they hold: each reservation holds its prompt at the
+ * person's cached share (`cachedShare`, or the plan mix's when unknown: fresh prompt tokens in
+ * full, cached prompt tokens at `cachedTokenWeight`) plus its full reserved output maxTokens
+ * (the reservation's `amount` less the prompt estimate), so a cache-miss burst overshoots by at
+ * most one request per in-flight slot and settle corrects it.
  */
 export function inFlightOn(sql: MeterSql, model: string, cachedShare: number | undefined, cachedTokenWeight: number, lapseStart: number | null = null): { count: number; counted: number; usd: number } {
   // ENG-872: a lapse request is held to the lapse counter alone, a paid/Free request to the plan
   // week alone, so each counts only its own reservations in flight (`lapse_start IS ?`).
-  const rows = sql.exec<{ prompt_estimate: number | null; cost_estimate: number | null }>("SELECT prompt_estimate, cost_estimate FROM reservations WHERE model = ? AND lapse_start IS ?", model, lapseStart).toArray();
+  const rows = sql.exec<{ prompt_estimate: number | null; amount: number; cost_estimate: number | null }>("SELECT prompt_estimate, amount, cost_estimate FROM reservations WHERE model = ? AND lapse_start IS ?", model, lapseStart).toArray();
   const share = cachedShare ?? PLAN_CACHED_SHARE;
   let counted = 0;
   let usd = 0;
   for (const row of rows) {
-    counted += expectedCounted(row.prompt_estimate ?? 0, share, cachedTokenWeight);
+    const promptHold = expectedCounted(row.prompt_estimate ?? 0, share, cachedTokenWeight);
+    const maxTokens = Math.max(0, row.amount - Math.max(0, row.prompt_estimate ?? 0));
+    counted += promptHold + maxTokens;
     usd += row.cost_estimate ?? 0;
   }
   return { count: rows.length, counted, usd };
