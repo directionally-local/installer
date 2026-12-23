@@ -754,16 +754,24 @@ export function freePlanWeek(sql: FreePlanSql, now: number, config: Pick<FreePla
 /**
  * ENG-984: the committed USD after admitting one more Free seat (max of the week's actual spend
  * and the seats' reserved worst-case with that seat added). A new sign-in fits while this is
- * under freePlanWeeklyUsdCap; callers pass it to capacityFull.
+ * under freePlanWeeklyUsdCap (see freePlanNoSeat).
  */
 export function freePlanNextSeatUsd(week: Pick<ReturnType<typeof freePlanWeek>, "usd" | "accounts">, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): number {
   return Math.max(week.usd, (week.accounts + 1) * freePlanSeatReserveUsd(config));
 }
 
 /**
- * Whether the week's global cap is reached. Callers pass committed USD: the max of the week's
- * actual spend and the seats' reserved worst-case (freePlanWeek's committedUsd), or
- * freePlanNextSeatUsd for "would one more sign-in fit".
+ * ENG-984: the single seat predicate — whether a new Free sign-in has no seat left in the week's
+ * pool (freePlanNextSeatUsd strictly above the cap; a seat that lands exactly on the cap fits).
+ * Used by the sign-in early checks, /web/plans capacityFull and the Directory transaction.
+ */
+export function freePlanNoSeat(week: Pick<ReturnType<typeof freePlanWeek>, "usd" | "accounts">, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">): boolean {
+  return freePlanNextSeatUsd(week, config) > config.freePlanWeeklyUsdCap;
+}
+
+/**
+ * Whether the week's global cap is reached (ENG-980 pool view and alerts): at or past the cap.
+ * Seat admission uses freePlanNoSeat; both refuse at the cap.
  */
 export function capacityFull(spentUsd: number, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap">): boolean {
   return spentUsd >= config.freePlanWeeklyUsdCap;

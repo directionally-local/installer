@@ -7226,8 +7226,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     await countLimitHit("free_ended");
     return apiError(402, FREE_ENDED_CODE, FREE_ENDED_MESSAGE, { reason: "free_ended", plansUrl: "https://dl.new" }, await headers());
   }
-  // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week), then
-  // its global weekly dollar cap (every Free account together).
+  // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week). The
+  // global weekly dollar pool is reserved at sign-in (ENG-984), never checked on a request.
   const freeRefusal = async (extraHeaders: Record<string, string>, counted: number, limit: number) => {
     await countLimitHit("free_plan_limit");
     // ENG-490: one message for the 402 and free_100, so the tool and the email cannot disagree at

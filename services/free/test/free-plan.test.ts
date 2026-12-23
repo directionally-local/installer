@@ -6,7 +6,7 @@ import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { weekStart } from "../src/week.js";
-import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, FREE_SPEED_LINE, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanPoolView, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
+import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freePlanNoSeat, freePlanSeatReserveUsd, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, FREE_SPEED_LINE, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanPoolView, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
 import { freePlanPoolAlert, PRODUCT_ENG_OWNER_MENTION, type Alert } from "../src/alerts.js";
 import { policyOf } from "../src/queue.js";
 import { renderUserEmail } from "../src/user-emails.js";
@@ -362,6 +362,12 @@ describe("the Free plan: settings, math and copy", () => {
     assert.equal(oldEnough(89, config), false);
     assert.equal(oldEnough(undefined, config), false);
     assert.equal(oldEnough(10, { freePlanMinAccountAgeDays: 7 }), true);
+    // ENG-984: the seat predicate at the boundary (one seat per Free account, worst eligible upstream).
+    const seat = freePlanSeatReserveUsd(config);
+    assert.equal(freePlanNoSeat({ usd: 149.99, accounts: 0 }, config), false);
+    assert.equal(freePlanNoSeat({ usd: 0, accounts: Math.floor(150 / seat) - 1 }, config), false);
+    assert.equal(freePlanNoSeat({ usd: 0, accounts: Math.floor(150 / seat) }, config), true);
+    // ENG-980: capacityFull (the pool view and alerts) at the same cap: at or past the cap is full.
     assert.equal(capacityFull(149.99, config), false);
     assert.equal(capacityFull(150, config), true);
   });

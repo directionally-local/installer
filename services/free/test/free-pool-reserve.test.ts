@@ -5,7 +5,7 @@ import { DL, githubRoundTrip, PAID_VARS, PAGE_STATE } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { creditPrices, DEEPSEEK_MODEL, modelById, upstreamsOf } from "../src/models.js";
 import { PLAN_MIX, usdPerMillionReal } from "../src/plans.js";
-import { FREE_PLAN_DEFAULTS, FREE_PLAN_RESERVE_USD_PER_M, freePlanCapBelowReserve, freePlanSeatReserveUsd, freePlanWeek } from "../src/free-plan.js";
+import { FREE_PLAN_DEFAULTS, FREE_PLAN_RESERVE_USD_PER_M, freePlanCapBelowReserve, freePlanNoSeat, freePlanSeatReserveUsd, freePlanWeek } from "../src/free-plan.js";
 import { readFreeConfig } from "../src/config.js";
 import { weekStart } from "../src/week.js";
 
@@ -81,7 +81,12 @@ describe("ENG-984: Free pool reserved at issuance (free-plan.ts)", () => {
     assert.equal(freePlanCapBelowReserve(FREE_PLAN_DEFAULTS), null);
     const tiny = { freePlanWeeklyUsdCap: 0.0000001, freePlanWeeklyRealTokens: FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens };
     assert.match(freePlanCapBelowReserve(tiny) ?? "", /below one Free seat/);
-    assert.equal(freePlanCapBelowReserve({ freePlanWeeklyUsdCap: freePlanSeatReserveUsd(FREE_PLAN_DEFAULTS), freePlanWeeklyRealTokens: 10_000_000 }), null, "exactly one seat is allowed");
+    const oneSeatCap = { freePlanWeeklyUsdCap: freePlanSeatReserveUsd(FREE_PLAN_DEFAULTS), freePlanWeeklyRealTokens: 10_000_000 };
+    assert.equal(freePlanCapBelowReserve(oneSeatCap), null, "exactly one seat is allowed");
+    // The single seat predicate: a seat that lands exactly on the cap fits; the next one does not.
+    assert.equal(freePlanNoSeat({ usd: 0, accounts: 0 }, oneSeatCap), false, "the first seat at exact equality fits");
+    assert.equal(freePlanNoSeat({ usd: 0, accounts: 1 }, oneSeatCap), true, "the second seat is over");
+    assert.equal(freePlanNoSeat({ usd: oneSeatCap.freePlanWeeklyUsdCap, accounts: 0 }, oneSeatCap), false, "committed exactly on the cap fits");
     // Config load: on with a cap below one seat fails; off with any cap loads.
     const base = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
     assert.throws(() => readFreeConfig({ ...base, FREE_PLAN: "on", FREE_PLAN_WEEKLY_USD_CAP: "0.01" }), /below one Free seat/);
@@ -147,19 +152,21 @@ describe("ENG-984: the request path never refuses an existing Free account for p
 });
 
 describe("ENG-984: sign-in gate at the pool edge (Directory transaction)", () => {
-  it("admits while a seat fits and refuses the next with the ENG-983 copy, writing no rows", async () => {
-    // SMALL seat: ~$0.0000876. A cap of 2.5 seats fits 2 seats, not 3.
+  it("admits while a seat fits (exact cap equality) and refuses the next with the ENG-983 copy, writing no rows", async () => {
+    // SMALL seat: ~$0.0000876. A cap of exactly 2 seats fits 2 sign-ins and not the third.
     const seat = freePlanSeatReserveUsd({ freePlanWeeklyRealTokens: 5_000 });
-    const cap = String(seat * 2.5);
+    const cap = String(seat * 2);
     const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: cap, ...SMALL });
     const on = await setConfig(service, { freePlan: "on" });
     assert.equal(on.status, 200, await on.clone().text());
+    assert.equal((await plans(service)).freePlan.capacityFull, false, "two empty seats fit");
     const dir = service.directory().ctx.storage.sql;
     const count = (table: string) => (dir.exec(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0] as { n: number }).n;
-    for (const id of [9201, 9202]) {
-      const ok = await github(service, { id, login: `seat${id}`, email: `seat${id}@example.com` }, "/trial");
-      assert.equal(ok.status, 200, await ok.clone().text());
-    }
+    const first = await github(service, { id: 9201, login: "seat9201", email: "seat9201@example.com" }, "/trial");
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal((await plans(service)).freePlan.capacityFull, false, "the second seat at exact equality still fits");
+    const second = await github(service, { id: 9202, login: "seat9202", email: "seat9202@example.com" }, "/trial");
+    assert.equal(second.status, 200, await second.clone().text());
     const peopleBefore = count("people");
     const freeBefore = count("free_plans");
     const plansNow = await plans(service);

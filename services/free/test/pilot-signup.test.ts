@@ -160,6 +160,24 @@ describe("pilot sign-up", () => {
     assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, before, "no new Free account");
   });
 
+  it("signs an existing pilot account in with a new listed identity even when no seat fits (ENG-984)", async () => {
+    // One seat exactly: after the email sign-up the pool is full for NEW accounts.
+    const oneSeat = String(freePlanSeatReserveUsd(FREE_PLAN_DEFAULTS) * 1.5);
+    const { service, google } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "ana@example.com", FREE_PLAN: "on", FREE_PLAN_WEEKLY_USD_CAP: oneSeat });
+    const first = await emailSignIn(service, "ana@example.com");
+    assert.equal(first.created, true);
+    const account = accountNumber(first);
+    // The same person signs in with Google: a new listed identity whose email already maps to
+    // their account -> linked, never 403 capacity_full for a seat they already hold.
+    const second = await session(service, await googleRoundTrip(service, google, ANA));
+    assert.equal(second.status, 200, await second.clone().text());
+    const body = (await second.json()) as SessionResponse;
+    assert.equal(body.created, false);
+    assert.equal(accountNumber(body), account);
+    assert.ok((await service.directory().identities(account)).some((row: any) => row.kind === "google"));
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
+  });
+
   it("refuses a blocked address even when it is listed, creating no account", async () => {
     const { service, google } = await world({ ...PILOT, BLOCKED_EMAILS: "ana@example.com" });
     const response = await session(service, await googleRoundTrip(service, google, ANA));

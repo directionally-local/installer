@@ -109,7 +109,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_DEFAULTS, FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanNextSeatUsd, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool, type FreePlanSettingsConfig } from "./free-plan.js";
+import { FREE_PLAN_DEFAULTS, FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanNoSeat, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool, type FreePlanSettingsConfig } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -4945,7 +4945,7 @@ export class DirectoryObject extends DurableObject {
       // ENG-984: the seat check and the free_plans insert are one transaction, so concurrent
       // sign-ins never oversell the week's pool. No row is created when no seat fits.
       const week = freePlanWeek(sql, input.now, input.config);
-      if (freePlanNextSeatUsd(week, input.config) > input.config.freePlanWeeklyUsdCap) return { created: false as const, refused: "capacity_full" as const };
+      if (freePlanNoSeat(week, input.config)) return { created: false as const, refused: "capacity_full" as const };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       if (input.signals) {
         sql.exec(
@@ -4998,7 +4998,7 @@ export class DirectoryObject extends DurableObject {
       // ENG-984: the seat check and the free_plans insert are one transaction, so concurrent
       // sign-ins never oversell the week's pool. No row is created when no seat fits.
       const week = freePlanWeek(sql, input.now, input.config);
-      if (freePlanNextSeatUsd(week, input.config) > input.config.freePlanWeeklyUsdCap) return { created: false as const, refused: "capacity_full" as const };
+      if (freePlanNoSeat(week, input.config)) return { created: false as const, refused: "capacity_full" as const };
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);

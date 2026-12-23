@@ -33,7 +33,7 @@ import {
 import type { TrialEmailValues } from "./user-emails.js";
 import type { Campaign, Touch } from "./web-signup.js";
 import { DAY_MS, isoDay } from "./week.js";
-import { capacityFull, freeCapacityFullMessage, freePlanNextSeatUsd, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
+import { freeCapacityFullMessage, freePlanNoSeat, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
 import { allowlisted } from "./moderation.js";
 import type { RefusalReason } from "./refusals.js";
 
@@ -463,7 +463,7 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   // No funnel free_refused row (that row counts per-GitHub-id gates); the refusal counts under its
   // own refusal reason and is logged with gate=capacity_full.
   const week = await dir.freePlanWeek(c.now(), config);
-  if (capacityFull(freePlanNextSeatUsd(week, config), config)) {
+  if (freePlanNoSeat(week, config)) {
     console.log(`free plan: refused gate=capacity_full level=${check?.level ?? "none"} ageDays=${check?.accountAgeDays ?? "unknown"} batch=${check?.batchFlagged === true} network=${check?.networkLimited === true}`);
     await countRefusal(c, "free_capacity_signin", input.githubId, "web");
     return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: FREE_PLAN_URL });

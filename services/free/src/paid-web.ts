@@ -64,7 +64,7 @@ import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from ".
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
-import { capacityFull, freeCapacityFullMessage, freePlanNextSeatUsd, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
+import { freeCapacityFullMessage, freePlanNoSeat, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
@@ -307,7 +307,7 @@ async function webPlans(c: Ctx): Promise<Response> {
     // ENG-932: pages must not offer a free month while the runtime switch is off.
     referralMonths: { available: config.referralMonthsMax > 0 },
     // dl.new's Free plan (free-plan.ts), only while its switch is on: the plan step's one no-card option.
-    ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, capacityFull(freePlanNextSeatUsd(await directory(c).freePlanWeek(c.now(), config), config), config)) } : {}),
+    ...(freePlanOn(config) ? { freePlan: freePlanOffer(config, freePlanNoSeat(await directory(c).freePlanWeek(c.now(), config), config)) } : {}),
     // Which optional sign-ins are on: the pages show "Continue with Google" only when `google` is true.
     signIn: { google: c.config.google !== undefined },
     // ENG-940: the typical tok/s per plan tier, from observed traffic (the same as GET /v1/speed).
@@ -1091,9 +1091,6 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
       if (!state || !pilotAllowed(state.config, identity.email)) return noAccount(c, identity);
       const config = state.config;
       const norm = normalizeEmail(identity.email);
-      // ENG-983/ENG-984: the pilot sign-up makes a Free account, so it respects the Free plan's weekly
-      // pool too: no seat fits, refused with the same copy, no account or key.
-      if (capacityFull(freePlanNextSeatUsd(await dir.freePlanWeek(c.now(), config), config), config)) return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: "https://dl.new" });
       // The Free plan's email checks (free-plan.ts): a blocked or disposable address is refused.
       if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return noAccount(c, identity);
       // The address may already have an account from a verified email identity (an email-code
@@ -1114,6 +1111,11 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
         }
         created = false;
       } else {
+        // ENG-983/ENG-984: a NEW pilot account needs a seat in the Free plan's weekly pool; an
+        // existing account signing in with a new listed identity already holds its seat (so this
+        // check runs here, after the byEmail link, never before it). Refused with the same copy,
+        // no account or key; the Directory transaction is the real gate.
+        if (freePlanNoSeat(await dir.freePlanWeek(c.now(), config), config)) return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: "https://dl.new" });
         const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(visitor ? { visitorId: visitor } : {}), config, now: c.now() });
         // ENG-984: lost the race between the check above and the Directory transaction: the same
         // 403 as the early refusal, no account or key made.
