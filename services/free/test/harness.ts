@@ -645,6 +645,12 @@ export async function createService(vars: Record<string, string> = {}, options: 
     const headers = new Headers(options.headers);
     headers.set("cf-connecting-ip", options.ip ?? "203.0.113.7");
     if (options.token) headers.set("authorization", `Bearer ${options.token}`);
+    // ENG-1066: a dashboard request that carries the admin cookie and names no origin is
+    // same-origin by default (as the dashboard's own page sends it). Cross-origin tests set
+    // `origin` or `sec-fetch-site` explicitly.
+    if ((path.startsWith("/admin/") || path.startsWith("/v1/admin/")) && headers.get("cookie") !== null && !headers.has("origin") && !headers.has("sec-fetch-site")) {
+      headers.set("origin", new URL(options.origin ?? "https://free.test").origin);
+    }
     let body: string | undefined;
     if (options.form) {
       headers.set("content-type", "application/x-www-form-urlencoded");

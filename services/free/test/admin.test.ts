@@ -409,3 +409,33 @@ describe("metrics", () => {
     assert.equal(defaults.daily.length, 28);
   });
 });
+
+describe("admin cookie writes are same-origin only (ENG-1066)", () => {
+  it("refuses a cookie-authenticated admin write from a sibling origin, cross-site, or with no same-origin signal", async () => {
+    const { service, adminCookie } = await setup();
+    // PoC A3: a sibling Origin with the admin cookie used to create invites and pause the service.
+    const sibling = await service.request("POST", "/admin/invites", { headers: { cookie: adminCookie, origin: "https://admin.directionallylocal.com.evil.example" }, body: { count: 1 } });
+    assert.equal(sibling.status, 403);
+    assert.equal(await errorCode(sibling), "forbidden_origin");
+    const paused = await service.request("POST", "/admin/pause", { headers: { cookie: adminCookie, origin: "https://evil.example" }, body: {} });
+    assert.equal(paused.status, 403);
+    assert.equal(await errorCode(paused), "forbidden_origin");
+    const crossSite = await service.request("POST", "/admin/invites", { headers: { cookie: adminCookie, origin: "null", "sec-fetch-site": "cross-site" }, body: { count: 1 } });
+    assert.equal(crossSite.status, 403);
+    const noSignal = await service.request("POST", "/admin/invites", { headers: { cookie: adminCookie, origin: "" }, body: { count: 1 } });
+    assert.equal(noSignal.status, 403);
+    // Nothing was created or paused by the refused calls.
+    const listed = (await (await service.request("GET", "/admin/invites", { headers: { cookie: adminCookie } })).json()) as { invites: unknown[] };
+    assert.equal(listed.invites.length, 1, "only the setup invite exists");
+    assert.equal(((await (await service.request("GET", "/admin/spend", { headers: { cookie: adminCookie } })).json()) as { paused: boolean }).paused, false);
+    // Reads with the cookie still work from anywhere, and a same-origin write goes through.
+    assert.equal((await service.request("GET", "/admin/people", { headers: { cookie: adminCookie, origin: "https://evil.example" } })).status, 200);
+    const same = await service.request("POST", "/admin/invites", { headers: { cookie: adminCookie, origin: "https://free.test" }, body: { count: 1 } });
+    assert.equal(same.status, 201, await same.clone().text());
+    // A script's bearer token (POST /admin/session) has no Origin and is not a cookie request.
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const { access_token } = (await (await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } })).json()) as { access_token: string };
+    const bearer = await service.request("POST", "/admin/invites", { token: access_token, body: { count: 1 } });
+    assert.equal(bearer.status, 201, await bearer.clone().text());
+  });
+});

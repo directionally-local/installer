@@ -962,9 +962,33 @@ export function rateLimited(retryAfter: number, headers: Record<string, string> 
   return apiError(429, "rate_limited", `Too many requests. Try again in ${retryAfter} seconds.`, { retryAfter, retryable: true }, { "retry-after": String(retryAfter), ...headers });
 }
 
+/**
+ * ENG-1066 (F6): JSON bodies on the non-model routes are capped at 1 MiB, whether the length is
+ * declared or arrives in chunks. An oversized body is refused like a malformed one.
+ */
+export const MAX_JSON_BYTES = 1024 * 1024;
 export async function readJson(c: Ctx): Promise<Record<string, unknown> | undefined> {
   try {
-    const value = (await c.request.json()) as unknown;
+    const declared = c.request.headers.get("content-length");
+    if (declared !== null && Number(declared) > MAX_JSON_BYTES) return undefined;
+    let raw = "";
+    let total = 0;
+    const reader = c.request.body?.getReader();
+    if (reader) {
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_JSON_BYTES) {
+          await reader.cancel();
+          return undefined;
+        }
+        raw += decoder.decode(value, { stream: true });
+      }
+      raw += decoder.decode();
+    }
+    const value = JSON.parse(raw) as unknown;
     return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
   } catch {
     return undefined;
@@ -10271,6 +10295,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // (or any bearer) is never an admin credential.
   const session = await adminSession(c);
   if (!session) return apiError(401, "invalid_token", "Admins only: sign in at /admin.");
+  // ENG-1066 (INS-2): a cookie-authenticated admin change must come from the dashboard's own page
+  // (same-origin Origin or Sec-Fetch-Site). Bearer tokens from scripts carry no Origin and are exempt.
+  if (session.via === "cookie" && method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && !sameOrigin(c)) {
+    return apiError(403, "forbidden_origin", "Admin changes only from the dashboard itself.");
+  }
   const identity: Identity = session;
   // ENG-1050: key the admin limiter per admin session so one busy admin script (all scripts
   // share one admin GitHub account) cannot 429 the monitors. Keep an account-wide ceiling as a
@@ -12047,6 +12076,8 @@ const CLEAR_ADMIN_SHARED_OAUTH = `${ADMIN_SHARED_OAUTH_COOKIE}=; Domain=${ADMIN_
 interface AdminSession extends Identity {
   sid: string;
   exp: number;
+  /** Whether the request authenticated with the dashboard cookie or a bearer token (POST /admin/session). */
+  via: "cookie" | "bearer";
 }
 
 /** The admin behind the session cookie or an admin bearer token, or undefined (none, bad, expired, signed out, or no longer an admin). */
@@ -12055,14 +12086,15 @@ async function adminSession(c: Ctx): Promise<AdminSession | undefined> {
   // a bearer. Both must be a typ-"admin" JWT for a current admin with a live session; an access,
   // web or key token is never one.
   const bearer = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "")?.[1];
-  const token = readCookie(c.request, ADMIN_COOKIE) ?? bearer;
+  const cookie = readCookie(c.request, ADMIN_COOKIE);
+  const token = cookie ?? bearer;
   if (!token) return undefined;
   const claims = await verifyJwt(token, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000), 0);
   if (!claims || claims.typ !== "admin" || claims.iss !== ISSUER || typeof claims.login !== "string" || typeof claims.sid !== "string") return undefined;
   const githubId = Number(claims.sub);
   if (!Number.isSafeInteger(githubId) || !c.config.adminGithubIds.has(githubId)) return undefined;
   if (!(await account(c, githubId).sessionAllowed(claims.sid, claims.iat))) return undefined;
-  return { githubId, login: claims.login, sid: claims.sid, exp: claims.exp };
+  return { githubId, login: claims.login, sid: claims.sid, exp: claims.exp, via: cookie ? "cookie" : "bearer" };
 }
 
 /** Whether a state-changing browser request came from this site's own page. */
