@@ -118,6 +118,110 @@ describe("dl acp", () => {
     assert.equal(withKeyCalled, false);
     assert.equal(calls[1]!.env.AUTOPILOT_DL_FREE_TOKEN, undefined);
   });
+
+  it("non-TTY with no saved key starts Autopilot unsigned so initialize offers authMethods", async () => {
+    const calls: Array<{ env: Record<string, string | undefined> }> = [];
+    let withKeyCalled = false;
+    const t = io();
+    const code = await acpCommand([], t.io, {
+      autopilot: async () => autopilot,
+      supportsAcp: async () => true,
+      terminal: false,
+      readKey: async () => undefined,
+      provider: async () => undefined,
+      version: async () => "3.37.4",
+      fetch: async () => assert.fail("no dl network without a saved key"),
+      signIn: async () => assert.fail("a non-terminal start never signs in"),
+      withKey: async (_key, _version, _env, run) => ((withKeyCalled = true), await run()),
+      run: async (_command, _args, env) => (calls.push({ env }), 7),
+      env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+    });
+    assert.equal(code, 7);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.env.AUTOPILOT_DL_FREE_TOKEN, undefined);
+    assert.equal(calls[0]!.env.AUTOPILOT_PROVIDER, undefined);
+    assert.equal(withKeyCalled, false);
+    assert.deepEqual(t.out, [], "nothing on stdout: it belongs to the protocol");
+    assert.deepEqual(t.err, [], "nothing on stderr either: the editor drives sign-in");
+  });
+
+  it("non-TTY with a revoked (401) saved key still starts Autopilot unsigned", async () => {
+    const calls: Array<{ env: Record<string, string | undefined> }> = [];
+    let withKeyCalled = false;
+    let checks = 0;
+    const t = io();
+    const code = await acpCommand([], t.io, {
+      autopilot: async () => autopilot,
+      supportsAcp: async () => true,
+      terminal: false,
+      readKey: async () => ({ key: "dl_sk_revoked", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      provider: async () => undefined,
+      version: async () => "3.37.4",
+      fetch: async () => (checks++, new Response(null, { status: 401 })),
+      signIn: async () => assert.fail("a non-terminal start never signs in"),
+      withKey: async (_key, _version, _env, run) => ((withKeyCalled = true), await run()),
+      run: async (_command, _args, env) => (calls.push({ env }), 5),
+      env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+    });
+    assert.equal(code, 5);
+    assert.equal(checks, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.env.AUTOPILOT_DL_FREE_TOKEN, undefined);
+    assert.equal(calls[0]!.env.AUTOPILOT_PROVIDER, undefined);
+    assert.equal(withKeyCalled, false);
+    assert.deepEqual(t.out, []);
+  });
+
+  it("non-TTY hands over a saved key when the /v1/me check is unavailable (503 or offline)", async () => {
+    for (const fetchImpl of [async () => new Response(null, { status: 503 }), async () => { throw new Error("offline"); }]) {
+      const calls: Array<{ env: Record<string, string | undefined> }> = [];
+      const keys: Array<{ key?: string; version?: string }> = [];
+      const t = io();
+      const code = await acpCommand([], t.io, {
+        autopilot: async () => autopilot,
+        supportsAcp: async () => true,
+        terminal: false,
+        readKey: async () => ({ key: "dl_sk_saved", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+        provider: async () => undefined,
+        version: async () => "3.37.4",
+        fetch: fetchImpl,
+        signIn: async () => assert.fail("a non-terminal start never signs in"),
+        withKey: async (key, version, env, run) => (keys.push({ key: key.key, version }), await run()),
+        run: async (_command, _args, env) => (calls.push({ env }), 0),
+        env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+      });
+      assert.equal(code, 0);
+      assert.deepEqual(keys, [{ key: "dl_sk_saved", version: "3.37.4" }]);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.env.AUTOPILOT_DL_FREE_TOKEN, "dl_sk_saved");
+      assert.equal(calls[0]!.env.AUTOPILOT_PROVIDER, "directionally-local");
+      assert.deepEqual(t.out, []);
+    }
+  });
+
+  it("TTY with no saved key still signs in and resumes", async () => {
+    const calls: Array<{ env: Record<string, string | undefined> }> = [];
+    let logins = 0;
+    const t = io();
+    const code = await acpCommand([], t.io, {
+      autopilot: async () => autopilot,
+      supportsAcp: async () => true,
+      terminal: true,
+      readKey: async () => undefined,
+      provider: async () => undefined,
+      version: async () => "3.37.4",
+      fetch: async () => assert.fail("no saved key to check"),
+      signIn: async () => (logins++, { key: "dl_sk_fresh", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" }),
+      withKey: async (_key, _version, _env, run) => await run(),
+      run: async (_command, _args, env) => (calls.push({ env }), 7),
+      env: { PATH: "/usr/bin", HOME: "/nonexistent-home" },
+    });
+    assert.equal(code, 7);
+    assert.equal(logins, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.env.AUTOPILOT_DL_FREE_TOKEN, "dl_sk_fresh");
+    assert.deepEqual(t.out, []);
+  });
 });
 
 describe("zedSettingsPath", () => {

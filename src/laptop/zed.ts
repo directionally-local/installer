@@ -10,8 +10,7 @@ import { ensureAutopilot } from "./autopilot-install.js";
 import { withAutopilotKey } from "./autopilot-key.js";
 import { readInstallId, withInstallId } from "./install-id.js";
 import { telemetryOff } from "./telemetry.js";
-import { freeTierAccessToken } from "./free-tier-token.js";
-import { launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
+import { checkDlKey, launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
 import { readDlKey, type DlKey } from "./dl-key.js";
 import { autopilotConfigFile } from "./free-tier.js";
 import { autopilotKeyEnv, autopilotProvider } from "./router.js";
@@ -32,7 +31,9 @@ import type { LaptopIO } from "./commands.js";
  * dl itself prints only to stderr. It is Autopilot itself, with the person's own Autopilot config
  * and provider: on the free tier its requests are Autopilot's own (the full allowance), not
  * another agent's; on a dl plan its model picker is the plan's models (Autopilot reads them from
- * the key's GET /v1/models), which only works when the key is there.
+ * the key's GET /v1/models), which only works when the key is there. A non-terminal (editor)
+ * start never stops to sign in: without a usable saved dl key Autopilot starts unsigned so
+ * `initialize` offers its authMethods and the editor drives sign-in itself.
  *
  * `dl zed` adds dl to Zed as an external agent: one entry under `agent_servers` in Zed's
  * settings.json, after a backup, leaving every other setting, comment and the formatting as they
@@ -137,7 +138,16 @@ export async function acpCommand(args: string[], io: LaptopIO, deps: AcpDeps = {
     return run();
   }
   const terminal = deps.terminal ?? (process.stdin.isTTY === true && process.stderr.isTTY === true);
-  if (!saved && !terminal && (await freeTierAccessToken({ env })).ok) return run();
+  if (!terminal) {
+    // An editor starts dl acp over stdio pipes: never stop to sign in. Without a usable saved dl
+    // key Autopilot starts unsigned, so initialize offers its authMethods and the editor drives
+    // sign-in itself. A saved key is still handed over when present (and not revoked).
+    if (saved && (await checkDlKey(saved, deps)) !== "invalid") {
+      Object.assign(env, autopilotKeyEnv(saved, own));
+      return await (deps.withKey ?? withAutopilotKey)(saved, await autopilotVersion(deps), env, run);
+    }
+    return await run();
+  }
   // ACP owns stdout; even interactive browser instructions must go to stderr.
   const key = await launchDlKey(saved, { out: io.err, err: io.err }, { ...deps, env });
   if (!key) return 1;
