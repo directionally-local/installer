@@ -117,7 +117,7 @@ describe("ENG-514: the provider-attempt ledger", () => {
     await subscribe(service, "plus");
     service.setLuminal(rateLimited);
     const response = await chat(service, token);
-    assert.equal(response.status, 429);
+    assert.equal(response.status, 503);
     await service.settle();
 
     const rows = ledger(service);

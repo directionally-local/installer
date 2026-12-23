@@ -129,14 +129,14 @@ describe("upstream selection", () => {
 });
 
 describe("Luminal errors (no automatic fallback)", () => {
-  it("answers a Luminal 429 with 429 upstream_busy and its Retry-After, charging nothing", async () => {
+  it("answers a Luminal 429 with 503 upstream_busy and its Retry-After, charging nothing", async () => {
     const { service, token } = await member();
     const before = rows(service).length;
     service.setLuminal(() => new Response(JSON.stringify({ error: { message: "rate limit" } }), { status: 429, headers: { "retry-after": "7" } }));
     const response = await chat(service, token);
-    assert.equal(response.status, 429);
+    assert.equal(response.status, 503);
     assert.equal(response.headers.get("retry-after"), "7");
-    assert.deepEqual(await errorOf(response), { code: "upstream_busy", message: "Our model provider is busy right now. Try again in a moment.", retryAfter: 7, retryable: true, upstream: "luminal" });
+    assert.deepEqual(await errorOf(response), { code: "upstream_busy", message: "This model is temporarily unavailable. Try again in a moment.", retryAfter: 7, retryable: true, upstream: "luminal" });
     assert.equal(service.calls.openRouter.length, 0, "no switch to OpenRouter");
     const row = rows(service).at(-1)!;
     assert.equal(rows(service).length, before + 1);
@@ -171,7 +171,7 @@ describe("Luminal errors (no automatic fallback)", () => {
 
     service.setLuminal(() => new Response(JSON.stringify({ error: { message: "rate limit" } }), { status: 429, headers: { "retry-after": "1" } }));
     const busy = await errorOf(await chat(service, token));
-    assert.equal(busy.message, "Our model provider is busy right now. Try again in a moment.");
+    assert.equal(busy.message, "This model is temporarily unavailable. Try again in a moment.");
 
     service.setLuminal(() => new Response("bad gateway", { status: 502 }));
     const paid = await errorOf(await chat(service, token));
@@ -285,7 +285,7 @@ describe("Luminal credit", () => {
     assert.equal(config.luminalWeeklyCreditUsd, 250);
   });
 
-  it("pauses free, Pro and admin usage with upstream_credit_exhausted once the credit is used, and resumes when it is raised", async () => {
+  it("pauses free, Pro and admin usage with a transient 503 once the credit is used, and resumes when it is raised", async () => {
     const { service, token, adminToken } = await member({ LUMINAL_CREDIT_USD: "0.3" });
     service.setLuminal(() => completion(luminalUsage(BIG.prompt, BIG.completion, BIG.cached)));
     assert.equal((await chat(service, token)).status, 200); // 0.17 of 0.30
@@ -294,19 +294,20 @@ describe("Luminal credit", () => {
 
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get("retry-after"), "30");
     const error = await errorOf(refused);
     assert.deepEqual(error, {
-      code: "upstream_credit_exhausted",
-      message: "dl is paused while we top up. Your own key still works.",
-      reason: "credit_exhausted",
-      pausedForEveryone: true,
-      resetsAt: null,
+      code: "upstream_unavailable",
+      message: "This model is temporarily unavailable. Try again in a moment.",
+      reason: "no_upstream",
+      retryable: true,
+      retryAfter: 30,
     });
     assert.doesNotMatch(JSON.stringify(error), /free tier|free tokens/i, "paying users never read free-tier wording");
     assert.equal((await chat(service, adminToken)).status, 503);
     // Pro usage pauses too.
     await service.account(100).applySubscription({ subscriptionId: "sub_1", state: "active", periodEnd: Date.now() + 30 * 86_400_000, eventAt: 1 });
-    assert.equal((await errorOf(await chat(service, token))).code, "upstream_credit_exhausted");
+    assert.equal((await errorOf(await chat(service, token))).code, "upstream_unavailable");
     assert.equal(service.calls.luminal.length, calls, "Luminal isn't called");
     assert.equal(service.calls.openRouter.length, 0, "no switch to OpenRouter");
 

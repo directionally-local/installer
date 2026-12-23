@@ -7,10 +7,11 @@
  * apart (directory-object.ts). OpenAI and Luminal came first and keep their own settings
  * (`openaiCreditUsd`, `luminalCreditUsd` and the weekly ones; `providerCredit.openai` and the like
  * are aliases) and their own behaviour when the credit runs out: OpenAI falls back to DeepSeek,
- * Luminal pauses with `upstream_credit_exhausted`. Every later provider is "registry" style: its
- * settings are `provider<Setting>.<id>`, and when it can't serve (paused, out of credit, its
- * weekly budget used, or a person's opt-in cap reached) its models leave /v1/models and a
- * request for one gets a 402 `provider_limit` naming DeepSeek as the alternative.
+ * Luminal pauses with a retryable 503 `upstream_unavailable`. Every later provider is "registry"
+ * style: its settings are `provider<Setting>.<id>`, and when it can't serve (paused, out of
+ * credit, its weekly budget used, or a person's opt-in cap reached) its models leave /v1/models;
+ * a request for one from Autopilot gets the 402 `provider_limit` naming DeepSeek as the
+ * alternative, and from another coding agent a retryable 503 `upstream_unavailable` (ENG-1047).
  *
  * A model can have more than one upstream (models.ts `backups`: GLM 5.3 Flash on Open Relay).
  * `registryRoute` says which of them can serve it now, in order; the model is

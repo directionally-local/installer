@@ -155,7 +155,7 @@ describe("Fast plans: routing", () => {
     const { service, token } = await world({ ...PAID_VARS, FIREWORKS_API_KEY: "fw_test" });
     await subscribe(service, "fast20");
     service.setFireworks(() => new Response(JSON.stringify({ error: { message: "slow down" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } }));
-    assert.equal((await chat(service, token, MODEL)).status, 429);
+    assert.equal((await chat(service, token, MODEL)).status, 503);
     assert.equal(service.calls.fireworks.length, 1);
     assert.equal(service.calls.luminal.length, 0);
   });
