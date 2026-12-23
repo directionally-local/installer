@@ -3558,6 +3558,19 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
     }
     await linkDeviceInstall(c, target.deviceRef, started.account);
     await auth(c).decide(target.deviceRef, "approved", identity, c.now());
+    // A dl.new web sign-in: back to the page with a one-time code instead of "return to your terminal".
+    const web = await auth(c).finishWebSignIn(target.deviceRef, identity, c.now());
+    if (web) {
+      await countWebStep(c, "signed_in");
+      if (web.campaign) {
+        await countCampaignStep(c, web.campaign, "signed_in");
+        if (started.created) await countCampaignStep(c, web.campaign, "signed_up");
+      }
+      return new Response(null, {
+        status: 303,
+        headers: { location: `${web.returnUrl}#signin=${web.code}`, "cache-control": "no-store", "referrer-policy": "no-referrer" },
+      });
+    }
     return signedInDonePage(`Signed in as ${identity.login}. Return to your terminal; you can close this tab.`);
   }
   // The details step: the contact email, asked once, and the level's line with an invite field

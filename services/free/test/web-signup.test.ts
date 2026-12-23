@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, authorize, consentTicket, createService, errorCode, finishGitHub, ghCallbackQuery, NOW, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
 import { CAMPAIGN_KEYS_PER_DAY, campaignTotals, funnelTotals, parseCampaign, webFunnelCsv } from "../src/web-signup.js";
 import { adminCookie } from "./admin-web.js";
+import { PAID_VARS } from "./paid-fixtures.js";
 
 /**
  * dl.new's web sign-up (web-signup.ts): the CLI's own browser sign-in, returned to dl.new with a
@@ -14,6 +15,7 @@ const PAGE = "https://dl.new/start";
 const ORIGIN = "https://dl.new";
 const STATE = "page-state-0123456789abcdef";
 const OPEN = { OPEN_ADMISSION: "true" };
+const KEYS = { OPENAI_API_KEY: "sk_test_dummy", OPENRELAY_API_KEY: "sk_test_dummy", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
 const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_TOPUP: "price_topup123" };
 
 /** /web/signin → GitHub → the callback (and the details step when asked): the last response. */
@@ -396,6 +398,28 @@ describe("the web sign-up funnel", () => {
     assert.equal(download.status, 200);
     assert.equal((await download.text()).split("\n")[1], "2026-11-04,1,1,1,0,0,1,1,1");
     assert.equal(NOW, service.clock.now);
+  });
+
+  it("ENG-445: a Free-plan web sign-in hands off to the page with a one-time code", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true" }, { userEmail: true, email: true });
+    service.clock.now = NOW;
+    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`);
+    assert.equal(start.status, 302);
+    const location = new URL(start.headers.get("location")!);
+    const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
+    const user = { id: 550, login: "freeweb", email: "freeweb@example.com", createdAt: new Date(NOW - 400 * 86_400_000).toISOString() };
+    const callback = await service.request("GET", `/device/callback?${ghCallbackQuery(user, location.searchParams.get("state")!)}`, { headers: { cookie } });
+    const code = handoffCode(callback);
+    assert.equal(callback.headers.get("referrer-policy"), "no-referrer");
+    const account = await service.directory().resolveIdentity("github", "550", service.clock.now);
+    assert.notEqual(account, undefined, "the Free account exists");
+    const person = await service.directory().getPerson(account!);
+    assert.equal(person.status, "active");
+    const free = service.directory().ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM free_plans WHERE account = ?", account).toArray()[0] as { n: number };
+    assert.equal(free.n, 1, "created on the Free plan");
+    const session = await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() });
+    assert.equal(session.status, 200, await session.clone().text());
+    assert.equal(typeof ((await session.json()) as { token?: string }).token, "string");
   });
 
   it("keeps the CLI device flow's pages unchanged for terminals", async () => {
