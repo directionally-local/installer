@@ -420,6 +420,25 @@ describe("Cache-aware routing: conversation affinity and margin (integration)", 
     assert.deepEqual(rows.map((row) => row.provider), ["inferact"]);
   });
 
+  it("a new conversation served by a cooldown substitution stores no home", async () => {
+    const { service } = await world({ TIER_PRIORITY_PAID: "none" });
+    setProbes(service, { inferact: 395, relace: 260 });
+    const directory = service.directory() as unknown as { coolDownProvider?: (provider: string, until: number, model?: string) => Promise<void> };
+    await directory.coolDownProvider!("inferact", service.clock.now + 120_000);
+    const first = await chat(service, 100, "alice", "conversation new during cooldown");
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(lastUpstream(service), "relace");
+    assert.equal((dbOf(service).prepare("SELECT COUNT(*) AS n FROM conversation_provider").get() as { n: number }).n, 0);
+    // The cooldown ends: the same conversation routes to the tier first choice and sets home.
+    service.clock.now += 180_000;
+    setProbes(service, { inferact: 395, relace: 260 });
+    const second = await chat(service, 100, "alice", "conversation new during cooldown");
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.equal(lastUpstream(service), "inferact");
+    const rows = dbOf(service).prepare("SELECT provider FROM conversation_provider").all() as Array<{ provider: string }>;
+    assert.deepEqual(rows.map((row) => row.provider), ["inferact"]);
+  });
+
   it("routeServing prefers the conversation's provider while it qualifies", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...PAID_ENV });
     const view: TieredRoutingView = {
