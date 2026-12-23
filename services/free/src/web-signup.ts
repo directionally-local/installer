@@ -90,6 +90,7 @@ export function webCors(origin: string | null, allowed: readonly string[]): Reco
   if (origin === null || !allowed.includes(origin)) return { vary: "origin" };
   return {
     "access-control-allow-origin": origin,
+    "access-control-allow-credentials": "true",
     "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
     "access-control-allow-headers": "authorization, content-type",
     "access-control-max-age": "600",

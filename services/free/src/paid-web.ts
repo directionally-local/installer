@@ -44,6 +44,7 @@ import {
   userEmail,
   userEmailVia,
   webOrigin,
+  webOrigins,
   type Ctx,
 } from "./app.js";
 import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, MANAGEMENT_KEY_PREFIX, parseAccountId, type IdentityKind } from "./accounts.js";
@@ -87,6 +88,14 @@ import { policyOf } from "./queue.js";
 
 /** A dl.new web session lives this long (the old GitHub one: an hour). */
 export const PAID_WEB_SESSION_TTL_S = 7 * 86_400;
+/** The dl.new web session cookie: HttpOnly, Secure, SameSite=Lax; its value is the web session JWT. */
+export const SESSION_COOKIE = "__Host-dl_session";
+/** Set-Cookie value for a web session (the JWT, for maxAge seconds). */
+export function sessionCookie(token: string, maxAge: number): string {
+  return `${SESSION_COOKIE}=${token}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+/** Set-Cookie value that clears the web session cookie. */
+export const CLEAR_SESSION_COOKIE = `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 const ACCOUNT_OAUTH_COOKIE = "__Host-dl_account_oauth";
 /** The pages a dl.new GitHub sign-in may return to (paths on WEB_SIGNUP_URL's origin). */
 export const GITHUB_RETURN_PATHS = ["/account", "/signin", "/cli-login", "/trial", "/pilot"] as const;
@@ -185,10 +194,19 @@ interface PaidCaller {
 
 /** The account behind a web session (any: a dl.new one or an older GitHub one), or the 401/403. */
 export async function paidCaller(c: Ctx): Promise<PaidCaller | Response> {
-  const match = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "");
   const invalid = () => apiError(401, "invalid_token", "Your dl.new sign-in expired. Sign in again.");
-  if (!match) return invalid();
-  const claims = await verifyJwt(match[1]!, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000));
+  const authorization = c.request.headers.get("authorization");
+  let token: string | undefined;
+  if (authorization !== null) {
+    const match = /^Bearer\s+(\S+)$/i.exec(authorization);
+    if (!match) return invalid();
+    token = match[1];
+  } else {
+    const origin = c.request.headers.get("origin");
+    if (origin !== null && webOrigins(c).includes(origin)) token = readCookie(c.request, SESSION_COOKIE);
+  }
+  if (!token) return invalid();
+  const claims = await verifyJwt(token, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000));
   if (!claims || claims.typ !== "web" || claims.iss !== ISSUER || typeof claims.login !== "string") return invalid();
   const accountNumber = Number(claims.sub);
   if (!Number.isSafeInteger(accountNumber) || accountNumber <= 0) return invalid();
@@ -1144,7 +1162,7 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
     claimed = result;
   }
   const session = await issueWebSession(c, accountNumber, person.login);
-  return json({ ...session, account: await accountView(c, accountNumber), created, claimed });
+  return json({ ...session, account: await accountView(c, accountNumber), created, claimed }, 200, { "set-cookie": sessionCookie(session.token, session.expiresIn) });
 }
 
 /**
@@ -1452,7 +1470,7 @@ async function githubSession(c: Ctx): Promise<Response> {
       return blockedError();
     }
     const session = await issueWebSession(c, started.account, person.login);
-    return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, freePlanStarted: started.created });
+    return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, freePlanStarted: started.created }, 200, { "set-cookie": sessionCookie(session.token, session.expiresIn) });
   }
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
   if (body.trial === true && !body.sessionId && !hasBought) {
@@ -1465,7 +1483,7 @@ async function githubSession(c: Ctx): Promise<Response> {
       return blockedError();
     }
     const session = await issueWebSession(c, started.account, person.login);
-    return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created });
+    return json({ ...session, account: await accountView(c, started.account), created: started.created, claimed: null, trialStarted: started.created }, 200, { "set-cookie": sessionCookie(session.token, session.expiresIn) });
   }
   // ENG-695 (and ENG-99): a paid Checkout claimed by a new GitHub account carries the invite code it arrived on.
   return signIn(c, { kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email }, body.sessionId, touches, handoff.referralCode ?? undefined, visitor);
@@ -1544,7 +1562,7 @@ async function signOut(c: Ctx): Promise<Response> {
   const caller = await paidCaller(c);
   if (caller instanceof Response) return caller;
   if (caller.sid) await account(c, caller.account).revokeSessions({ sids: [caller.sid], until: caller.exp * 1000, now: c.now() });
-  return json({ signedOut: true });
+  return json({ signedOut: true }, 200, { "set-cookie": CLEAR_SESSION_COOKIE });
 }
 
 /**
@@ -1570,7 +1588,7 @@ async function revokeSessionsEverywhere(c: Ctx): Promise<Response> {
   else if (caller.sid !== undefined) sids.add(caller.sid);
   const list = [...sids];
   await person.revokeSessions({ sids: list, until: now + PAID_WEB_SESSION_TTL_S * 1000, notBefore: Math.floor(now / 1000), now });
-  return json({ revoked: true, sessions: list.length, keptCurrent: keep !== undefined });
+  return json({ revoked: true, sessions: list.length, keptCurrent: keep !== undefined }, 200, keep === undefined ? { "set-cookie": CLEAR_SESSION_COOKIE } : {});
 }
 
 /** POST /web/account/keys/revoke-all: deletes every API key of the account (dl keys, tool keys, harness and Autopilot keys). */

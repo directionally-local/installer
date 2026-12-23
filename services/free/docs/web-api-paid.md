@@ -20,6 +20,12 @@ free cutoff) fills the fields marked **[B]**. Open questions are at the end; add
   keeps it in `localStorage` and sends it on every `/web/*` call that needs an account. 401
   `invalid_token` means "sign in again" (expired, signed out, or the account was blocked).
   Old GitHub web sessions (1 hour, from `/web/session`) keep working on the old endpoints.
+  Every sign-in response also sets the `__Host-dl_session` cookie (the same JWT; `Path=/;
+  Max-Age=604800; HttpOnly; Secure; SameSite=Lax`; the legacy `/web/session` uses its 1 hour).
+  During the compat window the JSON body still carries `token` and `expiresIn`, and `/web/*`
+  accepts either `Authorization: Bearer <token>` or the cookie — the cookie is read only when the
+  request has an `Origin` of dl.new or `WEB_API_URL` (a missing or foreign Origin ignores it).
+  Sign-out and revoking every session (without `keepCurrent`) clear the cookie.
 - **Ids**: `accountId` is `acct_<base36>`, opaque to the page. Accounts made before the paid
   launch keep working; their GitHub sign-in is now one *identity* of the account.
 - **Times** are ISO 8601 UTC strings. **Money** is USD with cents (`7`, `20`, `60`).

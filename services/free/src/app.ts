@@ -22,7 +22,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, M
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -12924,7 +12924,7 @@ export function webOrigin(c: Ctx): string {
 }
 
 /** The web pages' origins (dl.new's, and WEB_API_URL's, api.dl.new): the only ones /web/* answers CORS for. */
-function webOrigins(c: Ctx): string[] {
+export function webOrigins(c: Ctx): string[] {
   return [webOrigin(c), new URL(c.config.webApiUrl).origin];
 }
 
@@ -12965,10 +12965,19 @@ async function webSignIn(c: Ctx): Promise<Response> {
 
 /** The person behind a web session (a JWT of type "web"), or a 401. */
 async function webCaller(c: Ctx): Promise<Identity | Response> {
-  const match = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "");
   const invalid = () => apiError(401, "invalid_token", "Your dl.new sign-in expired. Sign in with GitHub again.");
-  if (!match) return invalid();
-  const claims = await verifyJwt(match[1]!, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000));
+  const authorization = c.request.headers.get("authorization");
+  let token: string | undefined;
+  if (authorization !== null) {
+    const match = /^Bearer\s+(\S+)$/i.exec(authorization);
+    if (!match) return invalid();
+    token = match[1];
+  } else {
+    const origin = c.request.headers.get("origin");
+    if (origin !== null && webOrigins(c).includes(origin)) token = readCookie(c.request, SESSION_COOKIE);
+  }
+  if (!token) return invalid();
+  const claims = await verifyJwt(token, await jwtVerifyKeys(c.config), Math.floor(c.now() / 1000));
   if (!claims || claims.typ !== "web" || claims.iss !== ISSUER || typeof claims.login !== "string") return invalid();
   const githubId = Number(claims.sub);
   if (!Number.isSafeInteger(githubId) || githubId <= 0) return invalid();
@@ -13080,7 +13089,7 @@ async function webSession(c: Ctx): Promise<Response> {
   if ((await directory(c).getPerson(identity.githubId))?.status === "blocked") return blockedError();
   const iat = Math.floor(c.now() / 1000);
   const token = await signJwt({ iss: ISSUER, typ: "web", sub: String(identity.githubId), login: identity.login, iat, exp: iat + WEB_SESSION_TTL_S, jti: crypto.randomUUID() }, await signingKey(c.config));
-  return json({ token, expires_in: WEB_SESSION_TTL_S, login: identity.login });
+  return json({ token, expires_in: WEB_SESSION_TTL_S, login: identity.login }, 200, { "set-cookie": sessionCookie(token, WEB_SESSION_TTL_S) });
 }
 
 /** GET /web/me: what the web page shows: who, the contact email, the plan, the trial, the offers and the invite link. */
