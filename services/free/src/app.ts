@@ -9176,7 +9176,7 @@ async function openRouterChat(
       const allowance = await settle(collected.usage, timedOut ? "upstream_timeout" : "upstream_error", {
         chargeNothing: true,
         upstreamError: true,
-        outcome: timedOut ? "timeout" : "error",
+        outcome: collected.timedOut === "idle" ? "timeout" : "error", // ENG-1103: first-content cut after headers is a provider failure; idle stays a content timeout
         visibleError: !canRetry,
         ttfbMs,
         upstreamId,
@@ -9737,7 +9737,8 @@ async function compatibleChat(
       const allowance = await settle(undefined, timedOut ? "upstream_timeout" : "upstream_empty", {
         chargeNothing: true,
         upstreamError: true,
-        ...(timedOut ? { outcome: "timeout" as const } : { outcome: "error" as const }),
+        // ENG-1103: a head-guard first-content cut after headers is a provider failure, not a content timeout; status and 503 upstream_timeout stay.
+        outcome: "error",
         visibleError: !canRetry,
         ttfbMs,
         upstreamId,
@@ -9843,7 +9844,7 @@ async function compatibleChat(
       const allowance = await settle(collected.usage, timedOut ? "upstream_timeout" : "upstream_error", {
         chargeNothing: true,
         upstreamError: true,
-        outcome: timedOut ? "timeout" : "error",
+        outcome: collected.timedOut === "idle" ? "timeout" : "error", // ENG-1103: first-content cut after headers is a provider failure; idle stays a content timeout
         visibleError: !canRetry,
         ttfbMs,
         upstreamId,
@@ -10098,7 +10099,7 @@ async function openaiChat(
       const allowance = await settle(collected.usage, timedOut ? "upstream_timeout" : "upstream_error", {
         chargeNothing: true,
         upstreamError: true,
-        outcome: timedOut ? "timeout" : "error",
+        outcome: collected.timedOut === "idle" ? "timeout" : "error", // ENG-1103: first-content cut after headers is a provider failure; idle stays a content timeout
         visibleError: !canRetry,
         ttfbMs,
         upstreamId,
