@@ -1,5 +1,5 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
-import { weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
+import { paidOffListAlert, weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
 import { adminCampaigns } from "./campaign-readout.js";
@@ -629,6 +629,11 @@ export function createHandler(options: HandlerOptions = {}): {
           await runInternalAlerts(env, fetcher, now);
         } catch (error) {
           console.error("internal routing alerts: run failed", error instanceof Error ? error.name : "error");
+        }
+        try {
+          await runPaidOffListAlert(env, fetcher, now);
+        } catch (error) {
+          console.error("paid off-list alert: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-604: the Fireworks balance, at most one post an hour while it stays under its
         // low-balance threshold (Hy4's second upstream and the Fast plans both draw on it).
@@ -4842,6 +4847,27 @@ export async function runInternalAlerts(env: Env, fetcher: Fetch, now: () => num
   }
 }
 
+/** ENG-1033: alerts when more than 2% of paid DeepSeek Standard traffic in a UTC hour is served off the paid list. */
+export async function runPaidOffListAlert(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
+  if (!env.DIRECTORY) return;
+  const at = now();
+  const stub = env.DIRECTORY.getByName("directory");
+  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await stub.overrides());
+  if (config.tieredSpeedRouting !== true) return;
+  const paidList = tieredSpeedRules(config).priority.paid;
+  if (paidList.length === 0) return;
+  // Method absence during a rolling deploy is harmless: the alert starts after the Directory updates.
+  if (typeof stub.paidRequestsByUpstream !== "function") return;
+  const hourEnd = Math.floor(at / 3_600_000) * 3_600_000;
+  const hourStart = hourEnd - 3_600_000;
+  const rows = await stub.paidRequestsByUpstream(hourStart, hourEnd, DEEPSEEK_MODEL);
+  const alert = paidOffListAlert(hourStart, hourEnd, paidList, rows);
+  if (!alert) return;
+  if (!(await stub.claimGuardAlert(`paid-off-list:${hourStart}`, at, 23 * 3_600_000))) return;
+  const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
+  if (slack) await postSlackText(slack, `${PRODUCT_ENG_OWNER_MENTION} ${alert.subject}\n${alert.text}`, fetcher, 5000, "paid off-list");
+}
+
 /** The speed probes' cron run (probes.ts): one probe per model that can serve, recorded in the Directory. */
 /** Pruning steps (DirectoryObject.pruneRawLogs, PRUNE_BATCH_ROWS rows of each raw table) at most per 10-minute tick. */
 export const PRUNE_STEPS_PER_RUN = 10;
@@ -7988,13 +8014,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const failover = model.id !== asked.id || provider !== serving!.provider;
     // ENG-815 cache-aware routing: a successful, non-failover serve records the conversation's
     // provider. A failover or a cooldown substitution serves the backup for this request only
-    // (home stays), so the next request returns to the held provider. Home moves only on
-    // below-floor, a home genuinely not ready, or the free-tier cash exclusion.
+    // (home stays), so the next request returns to the held provider. A new conversation served
+    // by a cooldown substitution keeps no home. Home moves only on below-floor, a home genuinely
+    // not ready, or the free-tier cash exclusion.
     let conversationServe: ConversationServe | undefined;
     if (conversation && conversationModelId === model.id && !chargeNothing && (status === "ok" || status === "no_usage")) {
       const home = conversation.home;
       // The planned provider was skipped because it is in error cooldown (withoutCooledDown).
-      const cooledHome = home !== undefined && home !== provider && serving?.cooledFrom === home;
+      const cooledFrom = serving?.cooledFrom;
+      const cooledSwap = cooledFrom !== undefined && cooledFrom !== provider;
+      const cooledHome = home !== undefined && home !== provider && cooledFrom === home;
       let reason: ConversationServe["reason"] = "not_ready";
       if (home !== undefined && home !== provider) {
         const homeBelow = gate.tiered?.states?.[tierStateKey(model.id, speedTier, home)]?.below === true;
@@ -8002,8 +8031,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         else if (cooledHome) reason = "cooldown";
         else if (speedTier === "free" && tieredSpeedRules(gate.config).excludeFromFirstFree.includes(home)) reason = "rank";
         else reason = "not_ready";
-      }
-      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome, reason };
+      } else if (cooledSwap) reason = "cooldown";
+      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome && !(home === undefined && cooledSwap), reason };
     }
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}), ...(freeMeter?.lapseStart !== undefined && freeMeter.lapseStart !== null ? { lapseStart: freeMeter.lapseStart } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
