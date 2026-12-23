@@ -721,7 +721,7 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("user emails (c1_low_cache): tick failed", error instanceof Error ? error.name : "error");
         }
-        // ENG-1003: the renewal downgrade email (renewal_downgrade_soon) on day 2 before a past_due
+        // ENG-1003: the day-2 renewal downgrade notice (renewal_downgrade_soon) before a past_due
         // plan moves to Free; flag-gated inside (renewalEmails, off by default).
         try {
           await scheduledRenewalDowngradeEmails(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
