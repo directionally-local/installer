@@ -1,5 +1,5 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
-import { weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
+import { paidOffListAlert, weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
 import { adminCampaigns } from "./campaign-readout.js";
@@ -629,6 +629,11 @@ export function createHandler(options: HandlerOptions = {}): {
           await runInternalAlerts(env, fetcher, now);
         } catch (error) {
           console.error("internal routing alerts: run failed", error instanceof Error ? error.name : "error");
+        }
+        try {
+          await runPaidOffListAlert(env, fetcher, now);
+        } catch (error) {
+          console.error("paid off-list alert: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-604: the Fireworks balance, at most one post an hour while it stays under its
         // low-balance threshold (Hy4's second upstream and the Fast plans both draw on it).
@@ -4840,6 +4845,27 @@ export async function runInternalAlerts(env: Env, fetcher: Fetch, now: () => num
       await postSlackText(env.PRODUCT_ENG_WEBHOOK_URL, PRODUCT_ENG_OWNER_MENTION + " " + alert.subject + "\n" + alert.text, fetcher, 5000, "internal routing alerts");
     }
   }
+}
+
+/** ENG-1035: alerts when more than 2% of paid DeepSeek Standard traffic in a UTC hour is served off the paid list. */
+export async function runPaidOffListAlert(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
+  if (!env.DIRECTORY) return;
+  const at = now();
+  const stub = env.DIRECTORY.getByName("directory");
+  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await stub.overrides());
+  if (config.tieredSpeedRouting !== true) return;
+  const paidList = tieredSpeedRules(config).priority.paid;
+  if (paidList.length === 0) return;
+  // Method absence during a rolling deploy is harmless: the alert starts after the Directory updates.
+  if (typeof stub.paidRequestsByUpstream !== "function") return;
+  const hourEnd = Math.floor(at / 3_600_000) * 3_600_000;
+  const hourStart = hourEnd - 3_600_000;
+  const rows = await stub.paidRequestsByUpstream(hourStart, hourEnd, DEEPSEEK_MODEL);
+  const alert = paidOffListAlert(hourStart, hourEnd, paidList, rows);
+  if (!alert) return;
+  if (!(await stub.claimGuardAlert(`paid-off-list:${hourStart}`, at, 23 * 3_600_000))) return;
+  const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
+  if (slack) await postSlackText(slack, `${PRODUCT_ENG_OWNER_MENTION} ${alert.subject}\n${alert.text}`, fetcher, 5000, "paid off-list");
 }
 
 /** The speed probes' cron run (probes.ts): one probe per model that can serve, recorded in the Directory. */
