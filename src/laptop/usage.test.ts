@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { usageCommand, usageText, usageView, type UsageDeps } from "./usage.js";
+import { boostEndText, usageCommand, usageText, usageView, type UsageDeps } from "./usage.js";
 
 /** A fake service: answers by "METHOD path?query", recording each call's authorization header. */
 function fakeFetch(answers: Record<string, { status: number; body: unknown }>, calls: Array<{ url: string; auth: string | null }> = []) {
@@ -45,7 +45,7 @@ describe("dl usage", () => {
     assert.match(result.out, /@sina · Free/);
     assert.match(result.out, /DeepSeek {4}3\.2M of 10M used · 6\.8M left this week/);
     assert.match(result.out, /resets /);
-    assert.equal(fake.calls.length, 2);
+    assert.equal(fake.calls.length, 3);
     assert.ok(fake.calls.every((call) => call.auth === "Bearer dl_sk_test"), "the key is sent to the service");
     assert.ok(!result.out.includes("dl_sk_test"), "the key is never printed");
   });
@@ -648,6 +648,90 @@ describe("dl usage", () => {
     // a Free account's /v1/usage is never given a guard row, even when a guard object is present
     const freeWithGuard = await run([], { fetch: fakeFetch({ "GET /v1/me": { status: 200, body: freeMe }, "GET /v1/usage": { status: 200, body: { ...freeUsage, costGuard: { limitRealTokens: 25_000_000, usedRealTokens: 1_000_000, cacheShare: 0.9 } } } }).fetch });
     assert.doesNotMatch(freeWithGuard.out, /deepseek real|ceiling/);
+  });
+
+  it("ENG-1046: formats the holiday boost end in America/Los_Angeles, exclusive", () => {
+    assert.equal(boostEndText(Date.parse("2027-01-01T16:00:00Z")), "Jan 1 7:59am PST");
+    assert.equal(boostEndText(Date.parse("2027-07-01T07:00:00Z")), "Jun 30 11:59pm PDT");
+  });
+
+  it("ENG-1046: ignores a malformed holidayBoost and a free/none tier", () => {
+    const paid = { plan: "plus", models: [] };
+    assert.equal(usageView({ login: "sina" }, paid, { holidayBoost: { multiplier: 1, endsAt: "2027-01-01T16:00:00.000Z" } }).holidayBoost, undefined);
+    assert.equal(usageView({ login: "sina" }, paid, { holidayBoost: { multiplier: "2", endsAt: "2027-01-01T16:00:00.000Z" } }).holidayBoost, undefined);
+    assert.equal(usageView({ login: "sina" }, paid, { holidayBoost: { multiplier: 2, endsAt: "not-a-date" } }).holidayBoost, undefined);
+    assert.equal(usageView({ login: "sina" }, { plan: "none", models: [] }, { holidayBoost: { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" } }).holidayBoost, undefined);
+    assert.deepEqual(usageView({ login: "sina" }, paid, { holidayBoost: { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" } }).holidayBoost, { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" });
+  });
+
+  it("ENG-1046: shows the holiday boost under the header for a paid account while active", async () => {
+    const usage = { plan: "plus", models: [{ name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 1_000_000 }], resetsAt: RESET };
+    const plans = { holidayBoost: { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" } };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch, now: Date.parse("2026-12-20T00:00:00.000Z") });
+    assert.equal(result.code, 0, result.err);
+    assert.ok(result.out.startsWith("  @sina · Plus\n  2x holiday boost · ends Jan 1 7:59am PST\n"), result.out);
+    assert.match(result.out, /2x holiday boost · ends Jan 1 7:59am PST/);
+    // endsAt is exclusive: at and after it the line is gone
+    const atEnd = await run([], { fetch: fake.fetch, now: Date.parse("2027-01-01T16:00:00.000Z") });
+    assert.equal(atEnd.code, 0, atEnd.err);
+    assert.doesNotMatch(atEnd.out, /holiday boost/);
+    const afterEnd = await run([], { fetch: fake.fetch, now: Date.parse("2027-01-01T16:00:00.001Z") });
+    assert.equal(afterEnd.code, 0, afterEnd.err);
+    assert.doesNotMatch(afterEnd.out, /holiday boost/);
+  });
+
+  it("ENG-1046: leaves the holiday boost out for a Free account", async () => {
+    const plans = { holidayBoost: { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" } };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: freeMe },
+      "GET /v1/usage": { status: 200, body: freeUsage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch, now: Date.parse("2026-12-20T00:00:00.000Z") });
+    assert.equal(result.code, 0, result.err);
+    assert.doesNotMatch(result.out, /holiday boost/);
+    assert.equal(usageView(freeMe, freeUsage, plans).holidayBoost, undefined);
+  });
+
+  it("ENG-1046: a failing /v1/plans never fails usage", async () => {
+    const usage = { plan: "plus", models: [{ name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 1_000_000 }], resetsAt: RESET };
+    const answers = {
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 500, body: {} },
+    };
+    const failed = await run([], { fetch: fakeFetch(answers).fetch, now: Date.parse("2026-12-20T00:00:00.000Z") });
+    assert.equal(failed.code, 0, failed.err);
+    assert.match(failed.out, /1M of 300M used/);
+    assert.doesNotMatch(failed.out, /holiday boost/);
+    const base = fakeFetch(answers);
+    const throwing = async (url: string, init: RequestInit) => {
+      if (new URL(url).pathname === "/v1/plans") throw new Error("network down");
+      return base.fetch(url, init);
+    };
+    const thrown = await run([], { fetch: throwing, now: Date.parse("2026-12-20T00:00:00.000Z") });
+    assert.equal(thrown.code, 0, thrown.err);
+    assert.match(thrown.out, /1M of 300M used/);
+    assert.doesNotMatch(thrown.out, /holiday boost/);
+  });
+
+  it("ENG-1046: --json includes holidayBoost for a paid account", async () => {
+    const usage = { plan: "plus", models: [{ name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 1_000_000 }], resetsAt: RESET };
+    const plans = { holidayBoost: { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" } };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "free" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run(["--json"], { fetch: fake.fetch, now: Date.parse("2026-12-20T00:00:00.000Z") });
+    assert.equal(result.code, 0, result.err);
+    const view = JSON.parse(result.out);
+    assert.deepEqual(view.holidayBoost, { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" });
   });
 
 });

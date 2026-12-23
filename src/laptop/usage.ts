@@ -111,6 +111,8 @@ export interface UsageView {
   costGuard?: UsageCostGuard;
   /** ENG-993: the plan mix's cached share (0..1, /v1/usage `mix.cached`), when the service sends it. */
   mixCached?: number;
+  /** ENG-1046: the server's holiday boost, from /v1/plans while it is active (paid plans only). */
+  holidayBoost?: { multiplier: number; endsAt: string };
 }
 
 /**
@@ -301,7 +303,12 @@ export async function usageCommand(args: string[], io: { out: (text: string) => 
       signal: AbortSignal.timeout(deps.timeoutMs ?? REQUEST_TIMEOUT_MS),
     });
   // /v1/usage is optional: an older service doesn't send it, and /v1/me alone still answers.
-  const [meAnswer, usageAnswer] = await Promise.all([get("/v1/me?week=1").then((response) => ({ response }), (error: unknown) => ({ error })), get("/v1/usage").then((response) => ({ response }), () => undefined)]);
+  // /v1/plans is optional too: it carries the holiday boost only while one is active.
+  const [meAnswer, usageAnswer, plansAnswer] = await Promise.all([
+    get("/v1/me?week=1").then((response) => ({ response }), (error: unknown) => ({ error })),
+    get("/v1/usage").then((response) => ({ response }), () => undefined),
+    get("/v1/plans").then((response) => ({ response }), () => undefined),
+  ]);
   if ("error" in meAnswer) {
     io.err("  Could not reach dl.new to read your usage. Check your connection and try again.\n");
     return 1;
@@ -319,7 +326,8 @@ export async function usageCommand(args: string[], io: { out: (text: string) => 
     refused = { status: meResponse.status, code: errorCode(await meResponse.json().catch(() => undefined)) };
   }
   const usage = usageAnswer && usageAnswer.response.ok ? rec(await usageAnswer.response.json().catch(() => undefined)) : {};
-  const view = usageView(me, usage);
+  const plans = plansAnswer && plansAnswer.response.ok ? rec(await plansAnswer.response.json().catch(() => undefined)) : {};
+  const view = usageView(me, usage, plans);
   if (refused) {
     // A paid account can have no Free-tier row (403 not_invited) and still have /v1/usage: when
     // the service did send figures, show them rather than the refusal.
@@ -337,8 +345,8 @@ export async function usageCommand(args: string[], io: { out: (text: string) => 
   return 0;
 }
 
-/** The view from the service's two answers; every field optional, nothing thrown, nothing derived. */
-export function usageView(me: Rec, usage: Rec): UsageView {
+/** The view from the service's answers; every field optional, nothing thrown, nothing derived. */
+export function usageView(me: Rec, usage: Rec, plans: Rec = {}): UsageView {
   const login = str(me.login) ?? "your account";
   const tier = str(usage.plan) ?? str(me.plan);
   const plan = planLabel(usage.plan) ?? planLabel(me.plan) ?? "your account";
@@ -419,13 +427,19 @@ export function usageView(me: Rec, usage: Rec): UsageView {
   const notice = str(rec(usage.deepseekCapState).notice);
 
   // ENG-985: the plans held and the pro-rata upgrade extra, only when the service lists them.
-  const plans = plansOf(usage);
+  const heldPlans = plansOf(usage);
   const planExtra = planExtraOf(usage);
   // ENG-993: the weekly real-token guard (ENG-317) as /v1/usage sends it (top-level `costGuard`,
   // or the same object on the DeepSeek row of an older service), and the plan mix it assumes.
   const costGuard = costGuardOf(usage, freePlan);
   const mixCachedRaw = num(rec(usage.mix).cached);
   const mixCached = mixCachedRaw !== undefined && mixCachedRaw > 0 && mixCachedRaw <= 1 ? mixCachedRaw : undefined;
+  // ENG-1046: the holiday boost from /v1/plans, only while the service sends a usable one and
+  // only for paid plans (the boost doubles paid plans only).
+  const boostBody = rec(plans.holidayBoost);
+  const boostMultiplier = typeof boostBody.multiplier === "number" && Number.isFinite(boostBody.multiplier) && boostBody.multiplier > 1 ? boostBody.multiplier : undefined;
+  const boostEndsAt = typeof boostBody.endsAt === "string" && Number.isFinite(Date.parse(boostBody.endsAt)) ? boostBody.endsAt : undefined;
+  const holidayBoost = !freePlan && boostMultiplier !== undefined && boostEndsAt !== undefined ? { multiplier: boostMultiplier, endsAt: boostEndsAt } : undefined;
 
   // The shared Free pool is full: the service says so with a queue place, or by reporting nothing
   // left in any of the shared pools while their own week still has room. A pool used up on its
@@ -461,10 +475,11 @@ export function usageView(me: Rec, usage: Rec): UsageView {
     ...(notice ? { notice } : {}),
     ...(budget ? { budget } : {}),
     ...(rates ? { rates } : {}),
-    ...(plans ? { plans } : {}),
+    ...(heldPlans ? { plans: heldPlans } : {}),
     ...(planExtra ? { planExtra } : {}),
     ...(costGuard ? { costGuard } : {}),
     ...(mixCached !== undefined ? { mixCached } : {}),
+    ...(holidayBoost ? { holidayBoost } : {}),
   };
 }
 
@@ -691,6 +706,21 @@ function resetsAtOf(usage: Rec, me: Rec): string | undefined {
   return undefined;
 }
 
+/** ENG-1046: when the holiday boost ends, in America/Los_Angeles ("Jan 1 7:59am PST"). */
+export function boostEndText(endsAtMs: number): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+    timeZoneName: "short",
+  }).formatToParts(new Date(endsAtMs - 1));
+  const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? "";
+  return `${part("month")} ${part("day")} ${part("hour")}:${part("minute")}${part("dayPeriod").toLowerCase()} ${part("timeZoneName")}`;
+}
+
 /**
  * What `dl usage` prints (ENG-985: with the shared weekly budget `/v1/usage` sends, the rows'
  * per-model ceilings are parts of it, Kimi its own allowance, and the plan's copies when it has
@@ -723,6 +753,11 @@ function resetsAtOf(usage: Rec, me: Rec): string | undefined {
 export function usageText(view: UsageView, options: { now?: number; timeZone?: string; color?: ReturnType<typeof palette> } = {}): string {
   const color = options.color;
   const lines = [`  ${color ? color.bold(`@${view.login} · ${view.plan}`) : `@${view.login} · ${view.plan}`}`, ""];
+  // ENG-1046: the holiday boost sits right under the header while it is active (endsAt is exclusive).
+  const now = options.now ?? Date.now();
+  if (view.holidayBoost && now < Date.parse(view.holidayBoost.endsAt)) {
+    lines.splice(1, 0, `  ${view.holidayBoost.multiplier}x holiday boost · ends ${boostEndText(Date.parse(view.holidayBoost.endsAt))}`);
+  }
   if (view.notice) lines.push(`  ${view.notice}`);
   // One label column, wide enough for "GPT-6 bonus"; a longer model name ("DeepSeek V4.1 Flash 1214")
   // runs on with a single space rather than pushing its numbers out of line.
