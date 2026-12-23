@@ -7,7 +7,7 @@ import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { weekStart } from "../src/week.js";
 import { belowPlanMix, cacheCostMultiple, capacityFull, countedPerReal, freeCacheTipText, freeCapacityFullMessage, freeTipDue, freeTipEmailValues, FREE_PLAN_DEFAULTS, FREE_PLAN_GUIDE_URL, FREE_SPEED_LINE, freeEmailCacheLine, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanLine, freePlanPoolView, freePlanView, freePlanWarning, oldEnough, realCeilingAtShare, realWorkAtShare, starterLine } from "../src/free-plan.js";
-import { freePlanPoolAlert, type Alert } from "../src/alerts.js";
+import { freePlanPoolAlert, PRODUCT_ENG_OWNER_MENTION, type Alert } from "../src/alerts.js";
 import { policyOf } from "../src/queue.js";
 import { renderUserEmail } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
@@ -1199,12 +1199,17 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
   });
 
   it("formats the 80% and full owner alerts", () => {
-    const at80 = freePlanPoolAlert(120, 150, 0.8);
+    // 80% with a fill-time forecast: at this rate the pool fills Sun 20 Dec 21:00 UTC.
+    const at80 = freePlanPoolAlert(120, 150, 0.8, "2026-12-20T21:00:00.000Z");
     assert.equal(at80.subject, "dl free tier: 80% of the $150 Free plan weekly pool used");
-    assert.equal(at80.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). It fills at the cap: Free requests then get 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    assert.equal(at80.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). At this rate the pool fills Sun 20 Dec 21:00 UTC. New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget. Resets Mon 00:00 UTC.");
+    // 80% with no forecast (burn 0 or the projection lands after the reset).
+    const noFill = freePlanPoolAlert(120, 150, 0.8, null);
+    assert.equal(noFill.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). Not projected to fill before the Mon 00:00 UTC reset. New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget.");
+    // Full: the decision point, no forecast.
     const atFull = freePlanPoolAlert(151, 150, 1);
     assert.equal(atFull.subject, "dl free tier: 100% of the $150 Free plan weekly pool used");
-    assert.equal(atFull.text, "dl free tier: the Free plan's weekly pool is at $151 of the $150 cap (100%). Free requests are refused with 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    assert.equal(atFull.text, "dl free tier: the Free plan's weekly pool is at $151 of the $150 cap (100%). The pool is full: new Free sign-ups stop at sign-in; decide whether to raise the budget. Resets Mon 00:00 UTC.");
   });
 
   /** One Free-plan request's spend as recordRequest writes it (a direct Directory call, no chat). */
@@ -1251,14 +1256,14 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     const at80 = poolAlerts(await recordPoolSpend(service, 46));
     assert.equal(at80.length, 1);
     assert.equal(at80[0]!.subject, "dl free tier: 80% of the $150 Free plan weekly pool used");
-    assert.equal(at80[0]!.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). It fills at the cap: Free requests then get 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    assert.equal(at80[0]!.text, "dl free tier: the Free plan's weekly pool is at $120 of the $150 cap (80%). At this rate the pool fills Thu 26 Nov 15:00 UTC. New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget. Resets Mon 00:00 UTC.");
     // Past 80% but not full: no repeat.
     assert.deepEqual(poolAlerts(await recordPoolSpend(service, 5)), []);
     // $25 more is $150 = 100%: the full alert, once.
     const full = poolAlerts(await recordPoolSpend(service, 25));
     assert.equal(full.length, 1);
     assert.equal(full[0]!.subject, "dl free tier: 100% of the $150 Free plan weekly pool used");
-    assert.equal(full[0]!.text, "dl free tier: the Free plan's weekly pool is at $150 of the $150 cap (100%). Free requests are refused with 402 free_capacity_full until the reset. Resets Mon 00:00 UTC.");
+    assert.equal(full[0]!.text, "dl free tier: the Free plan's weekly pool is at $150 of the $150 cap (100%). The pool is full: new Free sign-ups stop at sign-in; decide whether to raise the budget. Resets Mon 00:00 UTC.");
     // Over the cap: no repeat.
     assert.deepEqual(poolAlerts(await recordPoolSpend(service, 10)), []);
     // Keys are the week's start and the threshold, like the other spend alerts.
@@ -1285,7 +1290,7 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     // and ~180% after the second; a third is refused. The pool alerts come through recordRequest's
     // return on settle, delivered by the chat path like the spend alerts. (The dollar figures
     // in the alert text round to cents, so with a sub-cent cap they read "$0"; the test checks
-    // the threshold and the free_capacity_full wording instead.)
+    // the threshold, the forecast and the decision-point wording instead.)
     const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.00005", ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
     await setConfig(service, { freePlan: "on" });
     const { key } = await freeAccount(service, { id: 8091, login: "poolhook", email: "poolhook@example.com" });
@@ -1295,17 +1300,76 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     await service.settle();
     let emails = sent();
     assert.equal(emails.length, 1, emails.join("\n"));
-    assert.match(emails[0]!, /^dl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(80%\)\. It fills at the cap: Free requests then get 402 free_capacity_full until the reset\. Resets Mon 00:00 UTC\.$/);
+    assert.match(emails[0]!, /^dl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(80%\)\. At this rate the pool fills [A-Z][a-z]{2} \d{1,2} [A-Z][a-z]{2} \d{2}:\d{2} UTC\. New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget\. Resets Mon 00:00 UTC\.$/);
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
     emails = sent();
     assert.equal(emails.length, 2, emails.join("\n"));
-    assert.match(emails[1]!, /^dl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(100%\)\. Free requests are refused with 402 free_capacity_full until the reset\. Resets Mon 00:00 UTC\.$/);
+    assert.match(emails[1]!, /^dl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(100%\)\. The pool is full: new Free sign-ups stop at sign-in; decide whether to raise the budget\. Resets Mon 00:00 UTC\.$/);
     // Full: the next Free request is refused 402 free_capacity_full and the pool sends nothing more.
     const refused = await chat(service, key);
     assert.equal(refused.status, 402);
     assert.equal(((await refused.json()) as any).error.code, "free_capacity_full");
     assert.equal(sent().length, 2, sent().join("\n"));
+  });
+
+  it("also posts each pool alert to #product-eng with Ash's mention, once per threshold per week", async () => {
+    const PRODUCT = "https://hooks.slack.com/services/product-eng";
+    const ALERTS = "https://alerts.test/hook";
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.00005", PRODUCT_ENG_WEBHOOK_URL: PRODUCT, ALERT_WEBHOOK_URL: ALERTS });
+    await setConfig(service, { freePlan: "on" });
+    const { key } = await freeAccount(service, { id: 8092, login: "pooleng", email: "pooleng@example.com" });
+    const texts = (url: string) => service.calls.webhooks.filter((hook) => hook.url === url).map((hook) => String(hook.body.text));
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const first = texts(PRODUCT);
+    assert.equal(first.length, 1, first.join("\n"));
+    assert.ok(first[0]!.startsWith(`${PRODUCT_ENG_OWNER_MENTION} dl free tier: 80% of the $0 Free plan weekly pool used\n`));
+    assert.match(first[0]!, /New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget\./);
+    // The owner alert channel still gets the same alert (minus the mention). The deliver() post
+    // lands right after the response's background task, so wait for it; the #product-eng post
+    // carries the same text underneath the mention.
+    let owner: string[] = [];
+    for (let i = 0; i < 50 && owner.length === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      owner = texts(ALERTS);
+    }
+    assert.equal(owner.length, 1, "owner alert webhook still gets it");
+    // deliver() posts the alert text alone to ALERT_WEBHOOK_URL; #product-eng gets the mention,
+    // the subject and the same text underneath.
+    assert.equal(owner[0], first[0]!.split("\n").slice(1).join("\n"));
+    // The next request fills the pool: one more #product-eng post for 100%, then nothing more.
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    const second = texts(PRODUCT);
+    assert.equal(second.length, 2, second.join("\n"));
+    assert.match(second[1]!, /^<@U0CM8BFKG85> dl free tier: 100% of the \$0 Free plan weekly pool used\ndl free tier: the Free plan's weekly pool is at \$[\d.]+ of the \$[\d.]+ cap \(100%\)\. The pool is full: new Free sign-ups stop at sign-in; decide whether to raise the budget\./);
+    // The third request is refused 402 and posts nothing more.
+    assert.equal((await chat(service, key)).status, 402);
+    await service.settle();
+    assert.equal(texts(PRODUCT).length, 2, texts(PRODUCT).join("\n"));
+  });
+
+  it("clips the 24h burn at the Monday week start: Monday 00:30 UTC ignores Sunday's buckets", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "150" });
+    await setConfig(service, { freePlan: "on" });
+    // Monday 21 Dec 2026 00:30 UTC: the week started 30 minutes ago.
+    const monday = Date.UTC(2026, 11, 21, 0, 30);
+    service.clock.now = monday;
+    await recordPoolSpend(service, 40, Date.UTC(2026, 11, 20, 23, 0), 1000); // Sun 23:00 UTC, last week
+    await recordPoolSpend(service, 10, Date.UTC(2026, 11, 21, 0, 10), 1000); // Mon 00:10 UTC, this week
+    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { spentUsd: number; burn24hUsd: number; projectedFullAt: string | null } }).freePlanPool;
+    let view = await pool();
+    assert.equal(view.spentUsd, 10);
+    assert.equal(view.burn24hUsd, 10, "Sunday's $40 from the previous week does not count in Monday's burn");
+    // $140 left at $10/day fills in 14 days, after the Monday reset: no projection.
+    assert.equal(view.projectedFullAt, null);
+    // Crossing 80% ($130): the alert's forecast uses the clipped burn ($130/day), not $170/day.
+    const at80 = poolAlerts(await recordPoolSpend(service, 120, monday, 1000));
+    assert.equal(at80.length, 1);
+    assert.equal(at80[0]!.text, "dl free tier: the Free plan's weekly pool is at $130 of the $150 cap (80%). At this rate the pool fills Mon 21 Dec 04:11 UTC. New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget. Resets Mon 00:00 UTC.");
+    view = await pool();
+    assert.equal(view.burn24hUsd, 130);
   });
 
   it("counts free_capacity_full refusals by day on GET /admin/funnel/free-capacity-full", async () => {

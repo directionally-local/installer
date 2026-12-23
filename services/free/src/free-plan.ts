@@ -814,9 +814,14 @@ export function freePlanPoolView(input: {
   };
 }
 
-/** ENG-980: Free-plan spend in the 24 hours before `now`, USD, from the hourly buckets. */
+/**
+ * ENG-980: Free-plan spend in the 24 hours before `now`, USD, from the hourly buckets. Clipped
+ * at the week's start: on Monday 00:xx UTC the hours before the reset are last week's spend and
+ * must not inflate this week's burn (or pull the projected fill time forward).
+ */
 export function freePlanBurn24h(sql: FreePlanSql, now: number): number {
   const hour = Math.floor(now / HOUR_MS);
-  const row = sql.exec<{ usd: number | null }>("SELECT SUM(usd) AS usd FROM free_plan_spend_hourly WHERE hour >= ? AND hour <= ?", hour - FREE_PLAN_BURN_HOURS + 1, hour).toArray()[0];
+  const first = Math.max(hour - FREE_PLAN_BURN_HOURS + 1, Math.floor(weekStart(now) / HOUR_MS));
+  const row = sql.exec<{ usd: number | null }>("SELECT SUM(usd) AS usd FROM free_plan_spend_hourly WHERE hour >= ? AND hour <= ?", first, hour).toArray()[0];
   return row?.usd ?? 0;
 }

@@ -7981,12 +7981,26 @@ export class DirectoryObject extends DurableObject {
   #freePoolAlerts(now: number, policy: Policy): Alert[] {
     const cap = policy.freePlanWeeklyUsdCap;
     if (cap === undefined || cap <= 0) return [];
-    const spent = freePlanWeek(this.ctx.storage.sql, now).usd;
+    const week = freePlanWeek(this.ctx.storage.sql, now);
+    const spent = week.usd;
     const prefix = freePlanPoolAlertPrefix(now);
     const hit = crossed(spent / cap, this.#sentThresholds(prefix), FREE_PLAN_POOL_ALERT_THRESHOLDS);
     if (!hit) return [];
     for (const threshold of hit.mark) this.#markAlert(`${prefix}${threshold}`, now);
-    return [freePlanPoolAlert(spent, cap, hit.threshold)];
+    // The fill-time forecast rides on the alert: the same pool view as /admin/spend, from the
+    // 24h burn clipped at the week start.
+    const pool = freePlanPoolView({
+      now,
+      weekStart: weekStart(now),
+      resetsAt: weekEnd(now),
+      usd: spent,
+      capUsd: cap,
+      enabled: policy.freePlan === "on",
+      counted: week.counted,
+      requests: week.requests,
+      burn24hUsd: freePlanBurn24h(this.ctx.storage.sql, now),
+    });
+    return [freePlanPoolAlert(spent, cap, hit.threshold, pool.projectedFullAt)];
   }
 
   /**

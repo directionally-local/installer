@@ -32,7 +32,7 @@ import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type Gi
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
-import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isFreePlanPoolAlert, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
 import { policyOf, waitText, type Policy } from "./queue.js";
@@ -1587,6 +1587,28 @@ export function queueKeySafetySlack(c: Ctx, alerts: readonly Alert[]): void {
   for (const item of posts) {
     const task = postSlackText(url, PRODUCT_ENG_OWNER_MENTION + " " + item.subject + "\n" + item.text, c.fetch, 5000, "key safety alerts").catch((error) => {
       console.error("key safety alerts failed", error instanceof Error ? error.name : "error");
+    });
+    if (c.background) c.background(task);
+    else void task;
+  }
+}
+
+/**
+ * ENG-980: the Free plan weekly pool alerts (80% / full) also go to the service channel
+ * (#product-eng: PRODUCT_ENG_WEBHOOK_URL, else SLACK_ALERT_WEBHOOK_URL which posts to the same
+ * channel) with Ash's mention, besides the owner alert email deliver() sends. At most one post
+ * per threshold per week: the Directory claims the same `free-pool:` alerts_sent keys, so a
+ * retry or a repeat request never double-posts. Non-blocking when the request has a background
+ * context; a failed post never fails the request.
+ */
+export function queueFreePoolSlack(c: Pick<Ctx, "env" | "fetch"> & { background?: (task: Promise<unknown>) => void }, alerts: readonly Alert[]): void {
+  const url = c.env.PRODUCT_ENG_WEBHOOK_URL ?? c.env.SLACK_ALERT_WEBHOOK_URL;
+  if (!url) return;
+  const posts = alerts.filter(isFreePlanPoolAlert);
+  if (posts.length === 0) return;
+  for (const item of posts) {
+    const task = postSlackText(url, PRODUCT_ENG_OWNER_MENTION + " " + item.subject + "\n" + item.text, c.fetch, 5000, "free pool alerts").catch((error) => {
+      console.error("free pool alerts failed", error instanceof Error ? error.name : "error");
     });
     if (c.background) c.background(task);
     else void task;
@@ -8184,6 +8206,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // ENG-1023: off by default since 23 Dec (Sina: the new-network posts spammed #product-eng);
       // keySafetyAlerts turns the post back on. The alert is still produced and deduped.
       if (gate.config.keySafetyAlerts) queueKeySafetySlack(c, settled.alerts);
+      // ENG-980: Free plan pool alerts (80% / full) also post to #product-eng (Ash), beside the
+      // owner alert email; the Directory's alerts_sent keys prevent a double post.
+      queueFreePoolSlack(c, settled.alerts);
     }
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
     // reason is the existing identifier only; the provider's message and the request never are.
