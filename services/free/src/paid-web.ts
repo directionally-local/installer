@@ -3584,7 +3584,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           const summary = await person.subscriptionSummary();
           await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
           // ENG-1003: the renewal payment failed email, after the state is applied (flag-gated inside).
-          await renewalPaymentFailedEmail(c, owner, object, tier);
+          // A card trial whose first charge failed never gets the 3-day grace, so the copy would be wrong.
+          if (await person.pastDueGraceHolds(subscriptionId, c.now())) await renewalPaymentFailedEmail(c, owner, object, tier);
         }
         return "plan_past_due";
       }
@@ -3605,6 +3606,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           props: { ...(tier ? { plan: tier } : {}), amountCents: Math.round(amount), ...(checkout?.promo_coupon ? { promo: checkout.promo_coupon } : {}) },
         });
       }
+      const prior = (await person.listSubscriptions()).find((sub) => sub.subscriptionId === subscriptionId);
+      const wasDunning = prior !== undefined && (prior.state === "past_due" || prior.paymentFailed);
       const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(tier ? { tier } : {}) });
       // The first money taken (a trial's $0 invoice isn't a payment): it starts the refund window.
       if (amount > 0 && typeof object.id === "string") await person.noteFirstPayment({ invoiceId: object.id, at: event.created * 1000 });
@@ -3626,7 +3629,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         const summary = await person.subscriptionSummary();
         await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
         // ENG-1003: the renewal paid email, after the state is applied (flag-gated inside).
-        if (amount > 0) await renewalPaidEmail(c, owner, object, tier);
+        if (amount > 0) await renewalPaidEmail(c, owner, object, tier, wasDunning);
       }
       const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0);
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";

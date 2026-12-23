@@ -40,11 +40,14 @@ export async function renewalPaymentFailedEmail(c: Ctx, owner: number, invoice: 
 
 /**
  * renewal_paid: right after a failed renewal's payment lands and the plan is active again
- * (paid-web.ts invoice.paid). Only a renewal (billing_reason subscription_cycle) with an invoice
- * id, and only when the subscription is not still past_due: its row must exist and be active.
- * Free-trial invoices use billing_reason subscription_create, so they never match. Never throws.
+ * (paid-web.ts invoice.paid). Only sends when the subscription was dunning (past_due / payment
+ * failed) before this payment; a plain renewal or a trial conversion sends nothing. Only a
+ * renewal (billing_reason subscription_cycle) with an invoice id, and only when the subscription
+ * is not still past_due: its row must exist and be active. Free-trial invoices use billing_reason
+ * subscription_create, so they never match. Never throws.
  */
-export async function renewalPaidEmail(c: Ctx, owner: number, invoice: Record<string, any>, tier: PlanId | undefined): Promise<void> {
+export async function renewalPaidEmail(c: Ctx, owner: number, invoice: Record<string, any>, tier: PlanId | undefined, wasDunning: boolean): Promise<void> {
+  if (!wasDunning) return;
   if (invoice.billing_reason !== "subscription_cycle" || typeof invoice.id !== "string") return;
   try {
     const { config } = await runtime(c);

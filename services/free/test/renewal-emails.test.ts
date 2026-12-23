@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { buy, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { USER_EMAILS } from "../src/user-emails.js";
@@ -30,6 +30,19 @@ async function world(vars: Record<string, string> = {}) {
 async function paidAccount(service: Service, stripe: FakeStripe, plan: "starter" | "plus" | "max" = "starter", email = "pat@example.com") {
   const session = await buy(service, stripe, plan, email);
   const signedIn = await emailSignIn(service, email, session.id);
+  await service.settle();
+  const subscription = stripe.subscriptions.get(session.subscription!)!;
+  return { session, signedIn, subscription, account: parseAccountId(signedIn.account.accountId)!, token: signedIn.token };
+}
+
+/** A card trial claimed by email: $0 now, the subscription trialing. */
+async function cardTrialAccount(service: Service, stripe: FakeStripe, plan: "starter" | "plus" | "max" = "starter", email = "tess@example.com") {
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
+  assert.equal(response.status, 200, await response.clone().text());
+  const { sessionId, trial } = (await response.json()) as { sessionId: string; trial: boolean };
+  assert.equal(trial, true);
+  const session = stripe.startTrial(sessionId, email);
+  const signedIn = await emailSignIn(service, email, sessionId);
   await service.settle();
   const subscription = stripe.subscriptions.get(session.subscription!)!;
   return { session, signedIn, subscription, account: parseAccountId(signedIn.account.accountId)!, token: signedIn.token };
@@ -102,12 +115,41 @@ describe("ENG-1003: renewal emails", () => {
     assert.equal(mails(service, PAID_SUBJECT).length, 1, "redelivery sends nothing more");
   });
 
+  it("(b2) a plain renewal invoice.paid on an active subscription sends no renewal_paid email", async () => {
+    const { service, stripe } = await world();
+    const { session, subscription } = await paidAccount(service, stripe, "starter");
+    const invoice = { ...renewalInvoice(session, subscription, "in_plain_renew_1", "starter"), amount_paid: 700 };
+    assert.equal((await webhook(service, "invoice.paid", invoice, "evt_plain_renew_1")).body.outcome, "plan_active");
+    assert.equal(mails(service, PAID_SUBJECT).length, 0);
+  });
+
   it("(c) invoice.paid for a subscription_create invoice sends no renewal_paid email", async () => {
     const { service, stripe } = await world();
     const { session, subscription } = await paidAccount(service, stripe, "starter");
     const invoice = { ...renewalInvoice(session, subscription, "in_create_paid_1", "starter"), billing_reason: "subscription_create" };
     await webhook(service, "invoice.paid", invoice);
     assert.equal(mails(service, PAID_SUBJECT).length, 0);
+  });
+
+  it("(c2) a card trial's failed first charge sends no renewal_payment_failed email", async () => {
+    const { service, stripe } = await world();
+    const { session, subscription } = await cardTrialAccount(service, stripe, "starter");
+    const invoice = renewalInvoice(session, subscription, "in_card_trial_fail_1", "starter");
+    const result = await webhook(service, "invoice.payment_failed", invoice, "evt_card_trial_fail_1");
+    assert.equal(result.status, 200);
+    assert.equal(result.body.outcome, "plan_past_due");
+    assert.equal(mails(service, failedSubject).length, 0);
+  });
+
+  it("(c3) a card trial's paid first charge sends no renewal_paid email; a later failed renewal does send renewal_payment_failed", async () => {
+    const { service, stripe } = await world();
+    const { session, subscription } = await cardTrialAccount(service, stripe, "starter");
+    const firstInvoice = { ...renewalInvoice(session, subscription, "in_card_trial_paid_1", "starter"), amount_paid: 700 };
+    assert.equal((await webhook(service, "invoice.paid", firstInvoice, "evt_card_trial_paid_1")).body.outcome, "plan_active");
+    assert.equal(mails(service, PAID_SUBJECT).length, 0);
+    const failedInvoice = renewalInvoice(session, subscription, "in_card_trial_fail_2", "starter");
+    assert.equal((await webhook(service, "invoice.payment_failed", failedInvoice, "evt_card_trial_fail_2")).body.outcome, "plan_past_due");
+    assert.equal(mails(service, failedSubject).length, 1);
   });
 
   it("(d) scheduledRenewalDowngradeEmails: day 1 none, day 2 one, idempotent, day 4 still one", async () => {

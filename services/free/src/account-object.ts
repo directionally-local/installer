@@ -1187,6 +1187,13 @@ export class AccountObject extends DurableObject<AccountEnv> {
     return on && (row.period_end === null || now < row.period_end + grace);
   }
 
+  /** ENG-1003: whether a past_due subscription holds the paid plan right now (the ENG-872 grace, same rule as #rowOn): false for a card trial whose first charge failed. */
+  async pastDueGraceHolds(subscriptionId: string, now: number): Promise<boolean> {
+    const row = this.#subscriptionRows().find((r) => r.subscription_id === subscriptionId);
+    if (row === undefined) return false;
+    return this.#rowOn(row, now, this.#billing().firstPaidAt, readAccountTrial(this.ctx.storage.sql, now)?.kind);
+  }
+
   /**
    * ENG-1003: the day-2 renewal downgrade notice: when a failed renewal (a past_due row) will
    * lapse the account to Free within the next 24 hours — the last on row's grace ends — and no
