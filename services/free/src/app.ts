@@ -1654,6 +1654,7 @@ async function coolDownUpstream(c: Ctx, provider: Upstream, modelId: string, sec
  * ENG-1031: one first-byte timeout counts toward a streak per (provider, model); only
  * TIMEOUT_COOLDOWN_STREAK timeouts within TIMEOUT_STREAK_WINDOW_MS cool it down for
  * TIMEOUT_UPSTREAM_COOLDOWN_S (a 429 still cools immediately). A failed write never fails the request.
+ * ENG-1037: only streaming timeouts whose hop timeout was not clipped by the failover budget count.
  */
 async function noteUpstreamTimeout(c: Ctx, provider: Upstream, modelId: string): Promise<void> {
   try {
@@ -9387,7 +9388,13 @@ async function compatibleChat(
     // evidence (a cold, very long prompt looks the same as a stall), so it only counts toward a
     // per-(provider, model) streak; TIMEOUT_COOLDOWN_STREAK timeouts within the window cool it
     // down for TIMEOUT_UPSTREAM_COOLDOWN_S. A failed write never fails the request.
-    await noteUpstreamTimeout(c, target.upstream, input.model.id);
+    // ENG-1037: only a streaming request whose hop timeout was not clipped by the remaining
+    // failover budget counts toward the streak. A non-stream timeout is a long-prompt signal,
+    // and a clipped timeout is the budget expiring, not the upstream stalling.
+    const configuredMs = input.timeoutSeconds * 1000;
+    const effectiveMs = input.timeoutMs ?? configuredMs;
+    const clipped = effectiveMs < configuredMs;
+    if (input.stream && !clipped) await noteUpstreamTimeout(c, target.upstream, input.model.id);
     return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
   }
   const headersAt = c.now();

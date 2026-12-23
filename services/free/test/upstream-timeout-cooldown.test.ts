@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, createService, luminalUsage, MODEL, servedRecently, type Service } from "./harness.js";
+import { ADMIN_ID, createService, luminalUsage, MODEL, servedRecently, sse, type Service } from "./harness.js";
 
 /**
  * ENG-1031: a first-byte timeout counts toward a per-(provider, model) streak; only
@@ -33,11 +33,28 @@ async function member(vars: Record<string, string> = {}): Promise<{ service: Ser
   return { service, token };
 }
 
-const chat = (service: Service, token: string, model: string = MODEL) =>
-  service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model, messages: [{ role: "user", content: "hello" }] } });
+/** Consume the body so a streaming response settles before the test inspects rows. */
+async function drain(response: Response): Promise<Response> {
+  const text = await response.text();
+  return new Response(text, { status: response.status, headers: response.headers });
+}
 
-/** A completion as Luminal answers it. */
+const chat = async (service: Service, token: string, model: string = MODEL) =>
+  drain(await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model, messages: [{ role: "user", content: "hello" }], stream: true } }));
+
+/** A non-stream request (no stream field). */
+const chatNonStream = async (service: Service, token: string, model: string = MODEL) =>
+  drain(await service.request("POST", "/v1/chat/completions", { token, ip: ip(), body: { model, messages: [{ role: "user", content: "hello" }] } }));
+
+/** A streaming completion as Luminal answers it. */
 const answered = () =>
+  sse([
+    JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] }),
+    JSON.stringify({ choices: [], usage: luminalUsage(100, 10) }),
+  ]);
+
+/** A non-stream completion as Luminal answers it. */
+const answeredJson = () =>
   Response.json({ id: "x", object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "hi" } }], usage: luminalUsage(100, 10) });
 
 /** A fetcher that never sends a first byte. */
@@ -186,6 +203,35 @@ describe("ENG-1031: first-byte timeouts cool an upstream only after a streak", (
     const response = await chat(service, token);
     assert.equal(response.status, 200);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
+  });
+
+  it("non-stream timeouts never write a cooldown row", async () => {
+    const { service, token } = await member();
+    service.setOpenRelay(stalled);
+    service.setLuminal(answeredJson);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const response = await chatNonStream(service, token);
+      assert.equal(response.status, 200);
+      assert.deepEqual(cooldowns(service), [], "a non-stream timeout never counts toward the streak");
+      assert.deepEqual(rows(service).slice(-2).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"], ["luminal", "ok"]]);
+    }
+  });
+
+  it("a budget-clipped streaming hop timeout does not count toward the streak", async () => {
+    const { service, token } = await member();
+    service.setOpenRelay(() => {
+      service.clock.now += 44_970;
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(stalled);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await chat(service, token);
+      assert.equal(response.status, 503);
+      assert.deepEqual(rows(service).slice(-2).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_error"], ["luminal", "upstream_timeout"]]);
+    }
+    assert.deepEqual(cooldowns(service), [], "a timeout clipped by the failover budget is not an upstream stall");
   });
 
   it("answers 503 upstream_timeout when the only upstream stalls", async () => {
