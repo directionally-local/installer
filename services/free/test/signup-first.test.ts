@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, createService, finishGitHub, MODEL, NOW, type GitHubUserFixture, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
+import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 
 /**
  * ENG-88, the storage half: per sign-up, when the first request happened (`people.first_request_at`)
@@ -205,7 +206,7 @@ describe("ENG-721 sign-up route x first-touch source", () => {
     await admit(60, MON + 1000, { signupCampaign: campaign("producthunt", "launch") });
     await admit(61, MON + 2000);
     // One web sign-up (startFreePlan): admitted_via web, source direct.
-    await directory.startFreePlan({ githubId: 62, login: "p62", email: "p62@example.com", emailNorm: "p62@example.com", signupSource: "direct", now: MON + 3000 });
+    await directory.startFreePlan({ githubId: 62, login: "p62", email: "p62@example.com", emailNorm: "p62@example.com", signupSource: "direct", config: FREE_PLAN_DEFAULTS, now: MON + 3000 });
     // One invite sign-up: admitted_via invite:<id>.
     const [{ id, code }] = await directory.createInvites({ count: 1, note: null, createdBy: 1, now: MON + 3500 });
     await directory.admit({ githubId: 63, login: "p63", isAdmin: false, inviteCode: code, clientDeviceId: null, accountTooNew: false, openAdmission: false, inviteOnly: true, maxActive: 50, now: MON + 4000 });

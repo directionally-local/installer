@@ -874,8 +874,10 @@ allowance).
 
 One switch: `POST /admin/config {"freePlan": "on"}` (`"off"` turns it off again; default `"off"`).
 Settings: `freePlanWeeklyRealTokens` (default 10M real tokens a week, 95.5% caching applied,
-enforced as counted: cached x 0.02 + fresh + output), `freePlanWeeklyUsdCap` (default $150: every
-Free account together, a week), `freePlanMinAccountAgeDays` (default 90) and `freePlanAllowlist` (GitHub logins or ids that skip the level/age check, so a refused real person can be let in by hand; the batch, network, email and domain checks still apply).
+enforced as counted: cached x 0.02 + fresh + output), `freePlanWeeklyUsdCap` (default $150: the
+weekly pool, reserved at issuance — ENG-984: every admitted Free account holds one seat each week,
+priced at the worst eligible DeepSeek upstream at the plan mix, ~$0.1753 per 10M seat, so $150 is
+855 seats; a cap below one seat is refused when the Free plan is on), `freePlanMinAccountAgeDays` (default 90) and `freePlanAllowlist` (GitHub logins or ids that skip the level/age check, so a refused real person can be let in by hand; the batch, network, email and domain checks still apply).
 
 While on:
 
@@ -893,7 +895,10 @@ While on:
   countedUsed, percent, label, weekStart, resetsAt, line, upgrade: {url, line}}`.
 - Requests: DeepSeek V4.1 Flash only (other models fall back with "X isn't on the Free plan."), the
   80% notice and `free_80` email once a week, 402 `free_plan_limit` at the cap (and `free_100` once
-  a week), 402 `free_capacity_full` past the global cap. Every message names https://dl.new and
+  a week). An existing Free account is never refused for pool reasons (no 402 `free_capacity_full`
+  in the request path): the pool is reserved at issuance, and a new Free sign-in is refused with
+  403 `free_plan_unavailable` (`reason: "capacity_full"`) when no seat fits, before any account or
+  key exists. Every message names https://dl.new and
   "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)" (the Free plan's own line; the
   paid plans' lines are their allowances, e.g. "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5%
   caching applied)").

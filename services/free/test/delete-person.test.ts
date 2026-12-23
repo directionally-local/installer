@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { accountObjectName } from "../src/accounts.js";
+import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, MODEL, usage, type Service, type Tokens } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -136,7 +137,7 @@ describe("POST /admin/people/:githubId/delete", () => {
 
   it("deletes the dl.new account a GitHub identity points at", async () => {
     const { service, admin } = await setup();
-    const { account } = (await service.directory().startFreePlan({ githubId: 500, login: "dave", email: "dave@example.com", emailNorm: "dave@example.com", now: service.clock.now })) as { account: number };
+    const { account } = (await service.directory().startFreePlan({ githubId: 500, login: "dave", email: "dave@example.com", emailNorm: "dave@example.com", config: FREE_PLAN_DEFAULTS, now: service.clock.now })) as { account: number };
     assert.ok(account >= 2 ** 50);
     await (service.namespaces.ACCOUNT!.getByName(accountObjectName(account)) as { activate(input: unknown): Promise<void> }).activate({ githubId: account, login: "acct", isAdmin: false, now: service.clock.now });
     const response = await del(service, admin, 500, { confirmLogin: "dave" });

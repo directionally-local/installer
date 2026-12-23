@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
+import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 import { PROBE_CRON } from "../src/probes.js";
 import { userEmailRoute, userEmailRoutes } from "../src/user-email-send.js";
 import { tipsPlanLine } from "../src/user-emails.js";
@@ -28,7 +29,7 @@ async function world(vars: Record<string, string> = {}): Promise<Service> {
 
 /** A Free plan account on dl.new, made at `at` (the paid sign-up's account numbers, from 2^50). */
 async function freeAccount(s: Service, githubId: number, email: string, at: number): Promise<number> {
-  const { account } = (await s.directory().startFreePlan({ githubId, login: `gh${githubId}`, email, emailNorm: email, now: at })) as { account: number };
+  const { account } = (await s.directory().startFreePlan({ githubId, login: `gh${githubId}`, email, emailNorm: email, config: FREE_PLAN_DEFAULTS, now: at })) as { account: number };
   const person = (s.namespaces.ACCOUNT as any).getByName(accountObjectName(account));
   await person.activate({ githubId: account, login: "acct", isAdmin: false, now: at });
   await person.startFreePlan(at);

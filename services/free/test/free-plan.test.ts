@@ -875,31 +875,35 @@ describe("the Free plan: switched on", () => {
     assert.deepEqual(kinds, ["welcome"]);
   });
 
-  it("refuses new Free requests once Free accounts together reach the weekly dollar cap, and /web/plans says so", async () => {
-    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+  it("never refuses an existing Free account for pool reasons: the pool is reserved at issuance (ENG-984)", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.30", ...SMALL });
     await setConfig(service, { freePlan: "on" });
     const { key } = await freeAccount(service, { id: 8040, login: "cap", email: "cap@example.com" });
+    // Push the week's actual spend past the cap: the existing account still gets 200.
+    const sql = service.directory().ctx.storage.sql;
+    sql.exec("INSERT INTO free_plan_spend (week_start, usd, counted, requests) VALUES (?, ?, 0, 1) ON CONFLICT(week_start) DO UPDATE SET usd = excluded.usd", weekStart(NOW), 5);
+    assert.equal((await plans(service)).freePlan.capacityFull, true);
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
+    assert.equal((await chat(service, key)).status, 200);
+    await service.settle();
+    // Its own 10M week limit still applies: 402 free_plan_limit, never free_capacity_full.
     const refused = await chat(service, key);
     assert.equal(refused.status, 402);
     const error = ((await refused.json()) as any).error;
-    assert.equal(error.code, "free_capacity_full");
-    assert.match(error.message, /^Free capacity is full this week\. .*Starter \$7\/mo, ~62M tokens\/week \(95\.5% caching applied\)\.$/);
-    assert.equal((await plans(service)).freePlan.capacityFull, true);
+    assert.equal(error.code, "free_plan_limit");
     // A new week opens it again.
     service.clock.now = NOW + WEEK;
     assert.equal((await chat(service, key)).status, 200);
   });
 
-  it("refuses a new Free sign-in while the week's pool is full: no account, no key, the 402 copy (ENG-983)", async () => {
-    // A cap below one request's cost on a fresh world: the first account and its request come
-    // before the pool is full; after it, a new sign-in must make nothing.
-    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+  it("refuses a new Free sign-in when no seat fits: no account, no key, the 402 copy (ENG-983, ENG-984)", async () => {
+    const service = await world();
     await setConfig(service, { freePlan: "on" });
     const { key } = await freeAccount(service, { id: 8060, login: "poolfirst", email: "poolfirst@example.com" });
-    assert.equal((await chat(service, key)).status, 200);
-    await service.settle();
+    // A cap below one seat's worst-case week: no new Free sign-in fits. Stored as an override
+    // because the admin API and config load both refuse it while freePlan is on.
+    await service.directory().updateOverrides([{ key: "freePlanWeeklyUsdCap", value: 0.0000001 }], { githubId: ADMIN_ID, login: "owner", now: NOW });
     const refusedMessage = freeCapacityFullMessage(config);
     assert.match(refusedMessage, /^Free capacity is full this week\. /);
     // /web/plans says so before any sign-up.
@@ -912,7 +916,7 @@ describe("the Free plan: switched on", () => {
     const peopleBefore = peopleCount();
     const freeBefore = freePlanCount();
     // The GitHub sign-in on dl.new/trial: 403 free_plan_unavailable with reason capacity_full and
-    // the same copy as the 402 an existing Free key gets; no account row, no Free-plan row.
+    // the same copy as the 402; no account row, no Free-plan row.
     const refused = await github(service, { id: 8061, login: "poolfull", email: "poolfull@example.com" }, "/trial", { trial: true });
     assert.equal(refused.status, 403, await refused.clone().text());
     const error = ((await refused.json()) as any).error;
@@ -937,24 +941,26 @@ describe("the Free plan: switched on", () => {
     const again = await github(service, { id: 8060, login: "poolfirst", email: "poolfirst@example.com" });
     assert.equal(again.status, 200, await again.clone().text());
     assert.equal(((await again.json()) as any).created, false);
-    // Its existing key still gets the 402 free_capacity_full: unchanged.
-    const capped = await chat(service, key);
-    assert.equal(capped.status, 402);
-    assert.equal(((await capped.json()) as any).error.code, "free_capacity_full");
-    // A new week opens the pool again.
+    // Its existing key is never refused for pool reasons: 200, not 402 free_capacity_full.
+    assert.equal((await chat(service, key)).status, 200);
+    // Clearing the override and moving to a new week opens the pool again.
+    await service.directory().updateOverrides([{ key: "freePlanWeeklyUsdCap", value: undefined }], { githubId: ADMIN_ID, login: "owner", now: NOW });
     service.clock.now += WEEK;
     const nextWeek = await github(service, { id: 8063, login: "poolnext", email: "poolnext@example.com" }, "/trial", { trial: true });
     assert.equal(nextWeek.status, 200, await nextWeek.clone().text());
   });
 
-  it("refuses the terminal device sign-in while the pool is full too, and decides the code denied (ENG-983)", async () => {
-    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true", FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" }, { userEmail: true, email: true });
+  it("refuses the terminal device sign-in when no seat fits, and decides the code denied (ENG-983, ENG-984)", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true" }, { userEmail: true, email: true });
     service.clock.now = NOW;
     service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
     await setConfig(service, { freePlan: "on", freePlanDeviceSignIn: true });
     const { key } = await freeAccount(service, { id: 8070, login: "devfirst", email: "devfirst@example.com" });
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
+    // A cap below one seat's worst-case week: no new Free sign-in fits. Stored as an override
+    // because the admin API and config load both refuse it while freePlan is on.
+    await service.directory().updateOverrides([{ key: "freePlanWeeklyUsdCap", value: 0.0000001 }], { githubId: ADMIN_ID, login: "owner", now: NOW });
     assert.equal((await plans(service)).freePlan.capacityFull, true);
     const ip = "198.51.100.77";
     const request: Service["request"] = (method, path, options = {}) => service.request(method, path, { ...options, ip });

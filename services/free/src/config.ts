@@ -16,7 +16,7 @@ import { GPT6_BONUS_DEFAULTS, type Gpt6BonusSettingsConfig } from "./gpt6-bonus.
 import { FREE_ENDS_AT } from "./plan-limits.js";
 import { PROMO_DEFAULTS, REFUND_WINDOW_HOURS, type PromoSettingsConfig } from "./plan-prices.js";
 import { MAX_TRIAL_DAYS, TRIAL_DEFAULTS, type TrialSettingsConfig } from "./trials.js";
-import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, type FreePlanMode, type FreePlanSettingsConfig } from "./free-plan.js";
+import { FREE_PLAN_DEFAULTS, FREE_PLAN_MODES, freePlanCapBelowReserve, type FreePlanMode, type FreePlanSettingsConfig } from "./free-plan.js";
 import { BROADCAST_EMAIL_PROVIDERS, EMAIL_BUDGET_DEFAULTS, type BroadcastEmailProvider, type EmailBudgetSettingsConfig } from "./email-budget.js";
 import { isTopupPack, TOPUP_PACK_DEFAULTS, type TopupPack } from "./topup-pack.js";
 import { teamTiersFrom, type TeamTiersConfig } from "./team-plans.js";
@@ -924,7 +924,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
   const detection = detectionRulesFrom(joinedSecret(env, "DETECTION_RULES"));
   // A farm-detection threshold: its env var, else the secret's value, else the public default.
   const threshold = (key: ThresholdKey, name: string) => whole(env[name], detection.rules.thresholds[key] ?? DEFAULTS[key], name);
-  return {
+  const config: FreeConfig = {
     openRouterApiKey: text(env.OPENROUTER_API_KEY),
     githubClientId: required(env, "GITHUB_CLIENT_ID"),
     githubClientSecret: required(env, "GITHUB_CLIENT_SECRET"),
@@ -1161,6 +1161,13 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     detection: detection.rules,
     detectionStatus: detection.status,
   };
+  // ENG-984: while the Free plan is on, a weekly USD cap below one Free seat's worst-case week
+  // refuses every Free sign-in, so refuse to load. While it is off, keep the load permissive.
+  if (config.freePlan === "on") {
+    const below = freePlanCapBelowReserve(config);
+    if (below !== null) throw new ConfigError(below);
+  }
+  return config;
 }
 
 /** The paid plans' limits (plans.ts) and the GPT-6 launch bonus (gpt6-bonus.ts) from env, else their defaults. */
