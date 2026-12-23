@@ -164,6 +164,19 @@ describe("per-key weekly token limits (ENG-942)", () => {
     assert.equal(keys.find((key) => key.id === a.body.id)!.weeklyUsed, 950);
   });
 
+  it("holds in-flight requests' output allowance against the key's weekly limit", async () => {
+    const { service, stripe } = await world();
+    const { account, token } = await paidAccount(service, stripe);
+    const a = await makeKey(service, token, { name: "a", weeklyLimit: 100_000 });
+    const keyId = a.body.id;
+    const limits = { weeklyTokens: 50_000_000, weeklyUsd: 2, deepseekWeeklyUsd: 8 };
+    const first = await service.account(account).reserve({ pool: "deepseek", promptEstimate: 40_000, requestedMaxTokens: undefined, limits, now: service.clock.now, provider: "luminal", model: MODEL, keyId });
+    assert.equal(first.ok, true);
+    const second = await service.account(account).reserve({ pool: "deepseek", promptEstimate: 40_000, requestedMaxTokens: undefined, limits, now: service.clock.now, provider: "luminal", model: MODEL, keyId });
+    assert.equal(second.ok, false);
+    assert.equal(second.code, "key_limit");
+  });
+
   it("rejects an invalid weeklyLimit on POST /web/api-keys", async () => {
     const { service, stripe } = await world();
     const { token } = await paidAccount(service, stripe);

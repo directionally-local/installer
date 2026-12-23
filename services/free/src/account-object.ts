@@ -47,7 +47,7 @@ import {
   type TrialKind,
   type TrialMeter,
 } from "./trials.js";
-import { BUDGET_UNITS, budgetRate, capacityBudget, capacityLimits, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, planName, PLAN_CACHED_SHARE, STANDARD_PLANS, usdPerMillionReal, withSeats, type PaidPlan, type Plan as BillingPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
+import { BUDGET_UNITS, budgetRate, capacityBudget, capacityLimits, highestPlanOf, isFastPlan, isPaidPlan, isTeamTier, normalizeSeats, PLAN_CACHED_SHARE, planName, STANDARD_PLANS, usdPerMillionReal, withSeats, type PaidPlan, type Plan as BillingPlan, type PlanExtra, type PlanGrant, type PlanSettingsConfig, type PlanTier, type TeamTier } from "./plans.js";
 import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } from "./plan-extra.js";
 import { KEY_SAFETY_SCHEMA, claimKeySafetyAlert, keySafetyAlert, recordKeyNetwork } from "./key-safety.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
@@ -858,13 +858,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
 
   /**
    * Holds tokens for one request. The token cap is exact (the reservation covers the worst
-   * case). The dollar cap is the request's family's budget (GPT-6 or DeepSeek): it counts what
-   * that family settled plus the estimated cost of every weekly reservation of that family still
-   * in flight (`estimateCostUsd`): a request whose estimate doesn't fit next to those is
-   * refused, so parallel requests can't run past the cap together. A request with
-   * nothing else in flight still goes through while any of the cap is left, so the week ends at
-   * the cap rather than an estimate short of it: the overshoot is at most that one request.
-   * Settling or sweeping a reservation deletes it, which releases its estimate.
+   * case): the in-flight counted hold is the prompt estimated at the account's cached share (the
+   * plan mix when unknown) plus the reserved output maxTokens. The dollar cap is the request's
+   * family's budget (GPT-6 or DeepSeek): it counts what that family settled plus the estimated
+   * cost of every weekly reservation of that family still in flight (`estimateCostUsd`): a
+   * request whose estimate doesn't fit next to those is refused, so parallel requests can't run
+   * past the cap together. A request with nothing else in flight still goes through while any
+   * of the cap is left, so the week ends at the cap rather than an estimate short of it: the
+   * overshoot is at most that one request. Settling or sweeping a reservation deletes it, which
+   * releases its estimate.
    */
   async reserve(input: {
     pool?: Pool;
@@ -919,8 +921,20 @@ export class AccountObject extends DurableObject<AccountEnv> {
       if (keyRow && keyRow.weekly_limit !== null) {
         const limit = keyRow.weekly_limit;
         const used = keyUsageThisWeek(this.ctx.storage.sql, input.now)[input.keyId]?.real ?? 0;
-        const flight = this.ctx.storage.sql.exec<{ n: number; est: number }>("SELECT COUNT(*) AS n, COALESCE(SUM(prompt_estimate), 0) AS est FROM reservations WHERE key_id = ? AND expires_at > ?", input.keyId, input.now).toArray()[0]!;
-        if (used >= limit || (flight.n > 0 && used + flight.est + Math.max(0, input.promptEstimate) > limit)) {
+        // The limit is in real tokens, so each in-flight hold is its realistic prompt estimate
+        // (what a request without usage is charged, ENG-412) plus its reserved output maxTokens:
+        // parallel requests cannot slip past the key on output alone, and the prompt is not
+        // counted twice over at the 2-bytes-per-token reservation estimate.
+        const keyFlight = this.ctx.storage.sql.exec<{ prompt_estimate: number | null; amount: number }>("SELECT prompt_estimate, amount FROM reservations WHERE key_id = ? AND expires_at > ?", input.keyId, input.now).toArray();
+        const km = modelById(input.model ?? DEFAULT_MODEL);
+        const kcap = km?.family === "deepseek" ? Math.min(km.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS;
+        const kmax = Math.max(0, Math.min(kcap, input.requestedMaxTokens !== undefined && input.requestedMaxTokens > 0 ? Math.floor(input.requestedMaxTokens) : kcap));
+        const inFlightHold = keyFlight.reduce((sum, flightRow) => {
+          const maxTokens = Math.max(0, flightRow.amount - Math.max(0, flightRow.prompt_estimate ?? 0));
+          return sum + realisticPromptTokens(flightRow.prompt_estimate ?? 0) + maxTokens;
+        }, 0);
+        const own = realisticPromptTokens(input.promptEstimate) + kmax;
+        if (used >= limit || (keyFlight.length > 0 && used + inFlightHold + own > limit)) {
           return { ok: false, code: "key_limit", keyId: input.keyId, limit, used, allowance: before };
         }
       }
@@ -1002,8 +1016,10 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /**
    * A request held to a paid plan's meter. With nothing else in flight on the model it goes
    * through while any of the limit is left (the week ends at the limit, overshooting by at most
-   * that one request, like the dollar caps); with others in flight, only when their expected
-   * counts plus its own still fit. The output cap is the model's own, never clamped by a pool.
+   * that one request, like the dollar caps); with others in flight, only when their counted
+   * holds (each reservation's prompt estimated at the account's cached share, the plan mix when
+   * unknown, plus its reserved output maxTokens) plus its own still fit. The output cap is the
+   * model's own, never clamped by a pool.
    */
   async #reserveOnMeter(
     row: AccountRow,
@@ -1026,17 +1042,17 @@ export class AccountObject extends DurableObject<AccountEnv> {
       }
     }
     const model = modelById(input.model ?? meter.model);
-    const share = this.#cachedShareOrUndefined(row.github_id);
     // ENG-872: a request served under the Free lapse is held to (and recorded in) the lapse meter
     // alone; its in-flight reservations are separate from the plan week's.
     const lapseStart = meter.lapseStart ?? null;
+    const share = this.#cachedShareOrUndefined(row.github_id);
     const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight, lapseStart);
     const outputCap = model?.family === "deepseek" ? Math.min(model.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS;
     const plan = planReservation(input.promptEstimate, input.requestedMaxTokens, Number.MAX_SAFE_INTEGER, outputCap)!;
     const cost = model ? estimateCostUsd(input.promptEstimate, plan.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + plan.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
     const used = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, meter.model, input.now) : countedThisWeek(sql, meter.model, input.now);
     const inFlight = meter.kind === "bonus" ? flight.usd : flight.counted;
-    const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight);
+    const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight) + plan.maxTokens;
     // The plan's one weekly budget (ENG-281): everything this person drew this week, at each
     // model's rate, against one cap. Nothing in flight on the model: it goes through while any
     // of the budget is left (the one-request overshoot the per-model caps also allow); else only

@@ -5,6 +5,7 @@ import { adminCookie } from "./admin-web.js";
 import { readFreeConfig } from "../src/config.js";
 import { PLAN_COST_DEFAULTS, countedLimit, planBudgetMeter, planCostCeiling, planLimits, usdPerMillionReal, type Plan } from "../src/plans.js";
 import { PAID_VARS } from "./paid-fixtures.js";
+import type { ReserveMeter } from "../src/account-object.js";
 
 /**
  * ENG-317 v2: the weekly real-token guard on the standard plans. The counted-token budgets, the
@@ -68,7 +69,7 @@ function maxMeter(cfg: ReturnType<typeof config>, model = MODEL) {
   return planMeter("max", cfg, model);
 }
 
-async function reserve(account: any, service: Service, meter: ReturnType<typeof maxMeter>, prices: { input: number; cached: number; output: number }, provider: "deepinfra" | "luminal", promptEstimate = 20_000_000, model = MODEL) {
+async function reserve(account: any, service: Service, meter: ReserveMeter, prices: { input: number; cached: number; output: number }, provider: "deepinfra" | "luminal", promptEstimate = 20_000_000, model = MODEL) {
   return account.reserve({ pool: "deepseek", promptEstimate, requestedMaxTokens: 0, limits: LIMITS, now: service.clock.now, provider, model, meter, creditPrices: prices });
 }
 
@@ -213,7 +214,9 @@ describe("ENG-317: the guard through the Account object", () => {
     await subscribe(service, "max");
     const account = service.account(100);
     const cfg = config({ PLAN_COST_GUARD: "enforce" });
-    const meter = maxMeter(cfg);
+    // A non-binding counted meter and no shared budget, so the real-token cost guard is the
+    // guard that refuses: the counted meter holds each reservation's full prompt estimate.
+    const meter: ReserveMeter = { kind: "tokens", model: MODEL, limit: 10_000_000_000, cachedTokenWeight: cfg.cachedTokenWeight, cost: planCostCeiling("max", cfg) };
     // Three 300M-prompt reservations fit under 1.03B (900M); the fourth (1.2B) does not while
     // the others are in flight.
     for (let i = 0; i < 3; i++) {
