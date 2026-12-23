@@ -1209,6 +1209,55 @@ export function checkoutSessions(sql: Sql, window: { since: number; until: numbe
   return [...sessions.values()].slice(0, limit);
 }
 
+/**
+ * ENG-980: one UTC day's `free_capacity_full` refusals (limit_hit rows with
+ * props.limit = "free_capacity_full"): how many refusal rows and distinct accounts that day, so
+ * D0 and funnel effects can be split from product effects. The rows are per account, limit and
+ * day (app.ts countLimitHit), so a person counts once a day here too.
+ */
+export interface FreeCapacityFullDay {
+  /** YYYY-MM-DD (UTC). */
+  day: string;
+  /** `limit_hit` rows with limit "free_capacity_full" that day (one per refusing account). */
+  refusals: number;
+  /** Distinct accounts refused that day. */
+  accounts: number;
+}
+
+/**
+ * GET /admin/funnel/free-capacity-full?days=N: `free_capacity_full` refusals by UTC day over the
+ * last `days` days, oldest first, every day in the window present (zeros included), internal
+ * accounts left out like every funnel number. Reads the funnel_events table only: the
+ * `free_capacity_full` 402 is recorded there as limit_hit with props.limit, one row per account
+ * and UTC day (app.ts countLimitHit), from the switch-on (ENG-980, 20 Dec 2026).
+ */
+export function freeCapacityFullByDay(sql: Sql, window: { days: number; now: number }): FreeCapacityFullDay[] {
+  const dayMs = 86_400_000;
+  const today = Math.floor(window.now / dayMs);
+  const from = today - window.days + 1;
+  const counts = new Map<number, { refusals: number; accounts: number }>();
+  for (const row of sql
+    .exec<{ day: number; refusals: number; accounts: number }>(
+      `SELECT CAST(at / ${dayMs} AS INTEGER) AS day, COUNT(*) AS refusals, COUNT(DISTINCT account) AS accounts
+         FROM funnel_events
+        WHERE event = 'limit_hit' AND at >= ? AND at < ?
+          AND json_extract(props, '$.limit') = 'free_capacity_full'
+          AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account)
+        GROUP BY day`,
+      from * dayMs,
+      (today + 1) * dayMs,
+    )
+    .toArray()) {
+    counts.set(row.day, { refusals: row.refusals, accounts: row.accounts });
+  }
+  const out: FreeCapacityFullDay[] = [];
+  for (let day = from; day <= today; day++) {
+    const count = counts.get(day);
+    out.push({ day: new Date(day * dayMs).toISOString().slice(0, 10), refusals: count?.refusals ?? 0, accounts: count?.accounts ?? 0 });
+  }
+  return out;
+}
+
 export interface CopyMethodCounts {
   curl: number;
   npm: number;

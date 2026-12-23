@@ -5,7 +5,9 @@ import type { AutoPauseDecision, UserErrorDecision } from "./routing-safety.js";
 
 /**
  * Alerts to the owner's chat: free spend crossing 50%, 80% and 100% of the weekly cap (once
- * per threshold per week) and of the all-time cap (once per threshold, ever), the kill switch,
+ * per threshold per week) and of the all-time cap (once per threshold, ever), the Free plan's
+ * weekly global pool crossing 80% and 100% (freePlanPoolAlert, once per threshold per week;
+ * ENG-980), the kill switch,
  * the queue starting, an OpenRouter host failing more than 20% of its requests over the
  * last hour, credit used crossing 50%, 70%, 80% and 100% of each provider credit pool (Luminal,
  * OpenAI and every registry provider; once each per balance, so a raised balance re-arms them),
@@ -103,6 +105,45 @@ export function weeklySpendAlert(spentUsd: number, capUsd: number, threshold: nu
     subject: `dl free tier: ${percentOf(threshold)} of the ${dollars(capUsd)} weekly cap used`,
     text: `dl free tier: ${dollars(spentUsd)} of the ${dollars(capUsd)} weekly cap used (${percentOf(threshold)}). Resets Mon 00:00 UTC.`,
   };
+}
+
+const POOL_ALERT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const POOL_ALERT_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** ENG-980: "Sun 20 Dec 21:00 UTC": a projected pool fill time in the alert text. */
+export function poolFillTimeText(ms: number): string {
+  const date = new Date(ms);
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const mm = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${POOL_ALERT_WEEKDAYS[date.getUTCDay()]} ${date.getUTCDate()} ${POOL_ALERT_MONTHS[date.getUTCMonth()]} ${hh}:${mm} UTC`;
+}
+
+/**
+ * ENG-980: the Free plan's weekly global pool (free-plan.ts, `free_plan_spend` of the
+ * Directory) crossing 80% and 100% of `freePlanWeeklyUsdCap` (once per threshold per week). A
+ * separate pool from the global weekly cap above. At 80% it carries the fill-time forecast from
+ * the last 24 hours' burn (`projectedFullAt`, ISO, or null when the pool cannot fill before the
+ * Monday 00:00 UTC reset); at 100% the pool is already full. The alert is the decision point:
+ * new Free sign-ups stop at sign-in when the pool is full (ENG-983); decide whether to raise
+ * the budget.
+ */
+export function freePlanPoolAlert(spentUsd: number, capUsd: number, threshold: number, projectedFullAt: string | null = null): Alert {
+  const subject = `dl free tier: ${percentOf(threshold)} of the ${dollars(capUsd)} Free plan weekly pool used`;
+  const head = `dl free tier: the Free plan's weekly pool is at ${dollars(spentUsd)} of the ${dollars(capUsd)} cap (${percentOf(threshold)}).`;
+  if (threshold >= 1) {
+    return { subject, text: `${head} The pool is full: new Free sign-ups stop at sign-in; decide whether to raise the budget. Resets Mon 00:00 UTC.` };
+  }
+  const fillMs = projectedFullAt === null ? Number.NaN : Date.parse(projectedFullAt);
+  const forecast = Number.isFinite(fillMs)
+    ? `At this rate the pool fills ${poolFillTimeText(fillMs)}.`
+    : "Not projected to fill before the Mon 00:00 UTC reset.";
+  const reset = Number.isFinite(fillMs) ? " Resets Mon 00:00 UTC." : "";
+  return { subject, text: `${head} ${forecast} New Free sign-ups stop at sign-in if it fills; decide whether to raise the budget.${reset}` };
+}
+
+/** ENG-980: whether an alert is a Free plan weekly pool alert (app.ts also posts these to #product-eng). */
+export function isFreePlanPoolAlert(alert: Alert): boolean {
+  return alert.subject.startsWith("dl free tier: ") && alert.subject.endsWith(" Free plan weekly pool used");
 }
 
 export function totalSpendAlert(spentUsd: number, capUsd: number, threshold: number): Alert {

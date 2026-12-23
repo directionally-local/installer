@@ -32,7 +32,7 @@ import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type Gi
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
-import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
+import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isFreePlanPoolAlert, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
 import { policyOf, waitText, type Policy } from "./queue.js";
@@ -1593,6 +1593,28 @@ export function queueKeySafetySlack(c: Ctx, alerts: readonly Alert[]): void {
   for (const item of posts) {
     const task = postSlackText(url, PRODUCT_ENG_OWNER_MENTION + " " + item.subject + "\n" + item.text, c.fetch, 5000, "key safety alerts").catch((error) => {
       console.error("key safety alerts failed", error instanceof Error ? error.name : "error");
+    });
+    if (c.background) c.background(task);
+    else void task;
+  }
+}
+
+/**
+ * ENG-980: the Free plan weekly pool alerts (80% / full) also go to the service channel
+ * (#product-eng: PRODUCT_ENG_WEBHOOK_URL, else SLACK_ALERT_WEBHOOK_URL which posts to the same
+ * channel) with Ash's mention, besides the owner alert email deliver() sends. At most one post
+ * per threshold per week: the Directory claims the same `free-pool:` alerts_sent keys, so a
+ * retry or a repeat request never double-posts. Non-blocking when the request has a background
+ * context; a failed post never fails the request.
+ */
+export function queueFreePoolSlack(c: Pick<Ctx, "env" | "fetch"> & { background?: (task: Promise<unknown>) => void }, alerts: readonly Alert[]): void {
+  const url = c.env.PRODUCT_ENG_WEBHOOK_URL ?? c.env.SLACK_ALERT_WEBHOOK_URL;
+  if (!url) return;
+  const posts = alerts.filter(isFreePlanPoolAlert);
+  if (posts.length === 0) return;
+  for (const item of posts) {
+    const task = postSlackText(url, PRODUCT_ENG_OWNER_MENTION + " " + item.subject + "\n" + item.text, c.fetch, 5000, "free pool alerts").catch((error) => {
+      console.error("free pool alerts failed", error instanceof Error ? error.name : "error");
     });
     if (c.background) c.background(task);
     else void task;
@@ -8191,6 +8213,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // ENG-1023: off by default since 23 Dec (Sina: the new-network posts spammed #product-eng);
       // keySafetyAlerts turns the post back on. The alert is still produced and deduped.
       if (gate.config.keySafetyAlerts) queueKeySafetySlack(c, settled.alerts);
+      // ENG-980: Free plan pool alerts (80% / full) also post to #product-eng (Ash), beside the
+      // owner alert email; the Directory's alerts_sent keys prevent a double post.
+      queueFreePoolSlack(c, settled.alerts);
     }
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
     // reason is the existing identifier only; the provider's message and the request never are.
@@ -10451,6 +10476,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "funnel/copies") return adminFunnelCopies(c);
   if (method === "GET" && rest === "funnel/checkout") return adminFunnelCheckout(c);
   if (method === "GET" && rest === "funnel/refused") return adminFunnelRefused(c);
+  if (method === "GET" && rest === "funnel/free-capacity-full") return adminFunnelFreeCapacityFull(c);
   if (method === "GET" && rest === "no-github") {
     // "Don't have GitHub?" clicks per day and source over ?days= (1 to 366, default 30), and the answers.
     const raw = c.url.searchParams.get("days");
@@ -10719,6 +10745,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const spend = await directory(c).spend(now);
     return json({
       ...spend,
+      // ENG-980: the Free plan's weekly global pool (freePlanWeeklyUsdCap, free_plan_spend): the
+      // per-account caps above are a different thing; this is what fills and refuses Free requests.
+      freePlanPool: await directory(c).freePlanPool(now, policyOf(config)),
       weekStart: new Date(spend.weekStart).toISOString(),
       resetsAt: new Date(spend.resetsAt).toISOString(),
       paid: { usd: spend.paidUsd, tokens: spend.paidTokens, requests: spend.paidRequests },
@@ -11958,6 +11987,19 @@ async function adminFunnelCopies(c: Ctx): Promise<Response> {
   const until = untilRaw === null ? now : Number(untilRaw);
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json({ since, until, ...(await directory(c).copyMethods(since, until)) });
+}
+
+/**
+ * ENG-980: GET /admin/funnel/free-capacity-full?days=<n> (1 to 90, default 14): the 402
+ * free_capacity_full refusals by UTC day, oldest first, from the funnel's limit_hit rows
+ * (props.limit = "free_capacity_full"), so D0 / funnel effects can be split from product ones.
+ */
+async function adminFunnelFreeCapacityFull(c: Ctx): Promise<Response> {
+  const now = c.now();
+  const raw = c.url.searchParams.get("days");
+  const days = raw === null ? 14 : Number(raw);
+  if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
+  return json({ days, byDay: await directory(c).freeCapacityFullByDay(days, now) });
 }
 
 /** GET /admin/funnel/checkout?since=<ms>&until=<ms>: the page's checkout_clicked/checkout_redirected rows in the window (ENG-658). */
