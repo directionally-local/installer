@@ -20,12 +20,14 @@ import { unsubscribeKey } from "./app.js";
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
-const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const PST_DAY = new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", month: "short", day: "numeric" });
 
-/** "dec 27": the day the plan moves to Free, month-first as the copy reads, in UTC. */
+/** "27 dec": the day the plan moves to Free, day-first as the other user emails write dates, in PST (Sina's rule for user emails; UTC runs ahead of it). */
 export function downgradeDayText(at: number): string {
-  const date = new Date(at);
-  return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
+  const parts = PST_DAY.formatToParts(new Date(at));
+  const month = (parts.find((part) => part.type === "month")?.value ?? "").toLowerCase();
+  const day = parts.find((part) => part.type === "day")?.value ?? "";
+  return `${day} ${month}`;
 }
 
 /**

@@ -10,6 +10,7 @@ const { PRO_GRACE_MS } = await import("../src/account-object.js");
 const { PROBE_CRON } = await import("../src/probes.js");
 const { isEmailExempt } = await import("../src/directory-object.js");
 const { classOfKind } = await import("../src/email-budget.js");
+const { downgradeDayText } = await import("../src/renewal-emails.js");
 
 /**
  * ENG-1003: the three transactional renewal emails for dl.new plan subscriptions. A failed
@@ -68,8 +69,10 @@ const failedSubject = USER_EMAILS.renewal_payment_failed.subject;
 const downgradeSubject = USER_EMAILS.renewal_downgrade_soon.subject;
 const paidSubject = USER_EMAILS.renewal_paid.subject;
 const mails = (service: Service, subject: string | RegExp) => service.calls.userEmail.filter((mail) => (typeof subject === "string" ? mail.subject === subject : subject.test(String(mail.subject))));
-const DOWNGRADE_SUBJECT = /^your plan moves to free on [a-z]{3} \d+$/;
+const DOWNGRADE_SUBJECT = /^your plan moves to free on \d+ [a-z]{3}$/;
 const PAID_SUBJECT = "you're all set, your plan is back";
+/** The day as the renewal emails write it: "27 dec", day-first in PST. */
+const pstDay = (ms: number) => `${new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", day: "numeric" }).format(new Date(ms))} ${new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", month: "short" }).format(new Date(ms)).toLowerCase()}`;
 
 async function tick(service: Service, at: number): Promise<void> {
   service.clock.now = at;
@@ -170,10 +173,8 @@ describe("ENG-1003: renewal emails", () => {
     const sent = mails(service, DOWNGRADE_SUBJECT);
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.to, "pat@example.com");
-    // Month-first day, e.g. "dec 27", matching Joe's final copy.
-    const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-    const dt = new Date(downgradeAt);
-    const day = `${months[dt.getUTCMonth()]} ${dt.getUTCDate()}`;
+    // Day-first in PST, e.g. "27 dec", matching Joe's final copy.
+    const day = pstDay(downgradeAt);
     assert.match(String(sent[0]!.subject), new RegExp(`^your plan moves to free on ${day}$`));
     assert.match(String(sent[0]!.text), /your starter plan \(\$7\/month\)/);
     assert.match(String(sent[0]!.text), new RegExp(`on ${day} your account moves to the free plan \\(deepseek only\\)`));
@@ -186,6 +187,26 @@ describe("ENG-1003: renewal emails", () => {
     // Day 4 (after grace): still one total.
     await tick(service, downgradeAt + DAY);
     assert.equal(mails(service, DOWNGRADE_SUBJECT).length, 1, "window closed");
+  });
+
+  it("(d3) the downgrade day is PST and day-first: a downgrade just after midnight UTC is the previous day", async () => {
+    // 28 Dec 02:00 UTC is 27 Dec 18:00 PST; a UTC renderer would wrongly say "28 dec".
+    assert.equal(downgradeDayText(Date.parse("2026-12-28T02:00:00Z")), "27 dec");
+    assert.equal(downgradeDayText(Date.parse("2026-12-28T07:59:00Z")), "27 dec", "23:59 PST is still the 27th");
+    assert.equal(downgradeDayText(Date.parse("2026-12-28T08:00:00Z")), "28 dec", "00:00 PST is the 28th");
+    const { service, stripe } = await world();
+    const downgradeAt = Date.parse("2026-12-28T02:00:00Z");
+    // Buy 30 days + the 3-day grace before the downgrade so the period end lands right before it.
+    service.clock.now = downgradeAt - PRO_GRACE_MS - 30 * DAY;
+    const { session, subscription } = await paidAccount(service, stripe, "starter");
+    assert.equal(subscription.current_period_end * 1000 + PRO_GRACE_MS, downgradeAt);
+    const invoice = renewalInvoice(session, subscription, "in_renew_pst_day_1", "starter");
+    assert.equal((await webhook(service, "invoice.payment_failed", invoice)).body.outcome, "plan_past_due");
+    await tick(service, downgradeAt - 12 * 3600_000);
+    const sent = mails(service, DOWNGRADE_SUBJECT);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.subject, "your plan moves to free on 27 dec");
+    assert.match(String(sent[0]!.text), /on 27 dec your account moves to the free plan \(deepseek only\)/);
   });
 
   it("(d2) an account with a team seat sends no downgrade email", async () => {

@@ -490,7 +490,7 @@ sina`,
 
   // 7. ENG-1003: the three transactional renewal emails for dl.new plan subscriptions
   // (renewal-emails.ts). {planline} is cancelPlanLine(tier) ("your plus plan ($20/month)");
-  // {downgrade} is the day the plan moves to Free, month-first ("dec 27"). Joe's final copy
+  // {downgrade} is the day the plan moves to Free, day-first in PST ("27 dec"). Joe's final copy
   // (23 Dec), pending Sina's OK via Valerie; the renewalEmails flag stays off until then.
   renewal_payment_failed: {
     subject: "your payment didn't go through",
@@ -707,7 +707,7 @@ export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cach
 export interface RenewalEmailValues {
   /** "your plus plan ($20/month)", or "your dl.new plan" when the price isn't one of ours. */
   planline: string;
-  /** The day the plan moves to Free, month-first like "dec 27" (renewal-emails.ts); "" where the email doesn't use it. */
+  /** The day the plan moves to Free, day-first in PST like "27 dec" (renewal-emails.ts); "" where the email doesn't use it. */
   downgrade: string;
 }
 
