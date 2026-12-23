@@ -9888,6 +9888,12 @@ async function claim(c: Ctx, token: string, method: string): Promise<Response> {
   );
 }
 
+/** An admin /admin/people/:id segment: digits are the account number as before, acct_<base36> goes through parseAccountId. */
+function personIdFromSegment(segment: string): number | undefined {
+  if (/^\d+$/.test(segment)) return Number(segment);
+  return parseAccountId(segment);
+}
+
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-410: admins only through the admin dashboard's browser session; a CLI or device token
   // (or any bearer) is never an admin credential.
@@ -10557,10 +10563,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // trial-counted share), and the per-model rows the meter keeps. `?at=<ISO>` reads an earlier
   // week (this week and the four before it are kept). Paid accounts created at Checkout have no
   // GitHub id, so this is the only admin view of their meter.
-  const metersFor = /^people\/(\d+)\/meters$/.exec(rest);
+  const metersFor = /^people\/(\d+|acct_[0-9a-z]{1,11})\/meters$/.exec(rest);
   if (metersFor) {
     if (method !== "GET") return apiError(405, "method_not_allowed", "GET /admin/people/:id/meters.");
-    const githubId = Number(metersFor[1]);
+    const githubId = personIdFromSegment(metersFor[1]!);
+    if (githubId === undefined) return apiError(404, "not_found", "No such person.");
     const atParam = new URL(c.request.url).searchParams.get("at");
     const at = atParam ? Date.parse(atParam) : c.now();
     if (!Number.isFinite(at)) return apiError(400, "invalid_request", "at must be an ISO date.");
@@ -10579,10 +10586,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // Old top-ups, referral and claim rows are not grants and are never removed by this route, and
   // neither is a paid dollar top-up (the DB delete refuses any row with dollars). A grant is never
   // removed without its audit line: if that cannot be written, the row is put back.
-  const revokeGrant = /^people\/(\d+)\/grants\/(.+)$/.exec(rest);
+  const revokeGrant = /^people\/(\d+|acct_[0-9a-z]{1,11})\/grants\/(.+)$/.exec(rest);
   if (revokeGrant) {
     if (method !== "DELETE") return apiError(405, "method_not_allowed", "DELETE /admin/people/:githubId/grants/:grantId.");
-    const githubId = Number(revokeGrant[1]);
+    const githubId = personIdFromSegment(revokeGrant[1]!);
+    if (githubId === undefined) return apiError(404, "not_found", "No such person.");
     let segment: string;
     try {
       segment = decodeURIComponent(revokeGrant[2]!).trim();
@@ -10606,9 +10614,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ githubId, revoked });
   }
 
-  const match = /^people\/(\d+)(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|delete|reset|internal))?$/.exec(rest);
+  const match = /^people\/(\d+|acct_[0-9a-z]{1,11})(?:\/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|delete|reset|internal))?$/.exec(rest);
   if (match) {
-    const githubId = Number(match[1]);
+    const githubId = personIdFromSegment(match[1]!);
+    if (githubId === undefined) return apiError(404, "not_found", "No such person.");
     const action = match[2];
     if (!action && method === "GET") {
       const detail = await directory(c).personDetail(githubId, now);
