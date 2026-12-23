@@ -40,6 +40,7 @@ import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { networkOf, rateLimitNetwork } from "./network.js";
 import { feedbackEmail, MAX_FEEDBACK_BYTES, parseFeedback, publicGithubEmail, type Sender } from "./feedback.js";
 import { PAID_REVIEW_WINDOW_DAYS, paidReviewSlackText, postSlackText, queueSlackFeedback } from "./slack-feedback.js";
+import { scheduledPaidSupport } from "./slack-support.js";
 import { KEY_SAFETY_SUBJECT } from "./key-safety.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
@@ -425,6 +426,8 @@ export interface Env {
   SLACK_FEEDBACK_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #growth, posted on every real payment. Never logged. Unused when unset. */
   GROWTH_WEBHOOK_URL?: string;
+  /** A secret: a Slack Incoming Webhook for #support (ENG-1054 paid-sub lines to Nicole). Never logged. Unused when unset. */
+  SUPPORT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for the routing-safety alerts (ENG-385). Never logged. Unused when unset. */
   SLACK_ALERT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #product-eng (ENG-514 stop-loss notices). Never logged. */
@@ -716,6 +719,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await scheduledD1Nudge(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
         } catch (error) {
           console.error("user emails (nudge_d1): run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1054: at 24h after a new paid sub with no request yet, a second #support line to Nicole.
+        try {
+          await scheduledPaidSupport(env, fetcher, now());
+        } catch (error) {
+          console.error("support slack (paid follow-up): run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-676 (Sina's rule: judged soon after crossing request 30, not up to a day late): the
         // low-cache warning runs on this 10-minute tick too, not only on the 01:00 UTC daily run.
@@ -2647,7 +2656,7 @@ async function tipsPlan(env: Env, githubId: number, now: number): Promise<TipsPl
  * deliverUserEmail, so the claim in `user_emails` records who got it and when, and a failure is
  * retried on a later tick while the account is still in the window. Not held by the one-a-day
  * rule (ANY_DAY_KINDS): the day-0 welcome goes the same day. Needs `userEmails` and
- * `onboardingTips` on.
+ * `onboardingTips` on. ENG-1054: paid accounts get no tips_d0 (only Free plan accounts do): Nicole's personal 1:1 note is the week's one tip.
  */
 async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
@@ -2664,7 +2673,8 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
   const outcomes: Array<"sent" | "failed" | "skipped"> = [];
   for (const candidate of candidates.slice(0, config.userEmailsDailyMax)) {
     const plan = await tipsPlan(env, candidate.githubId, now);
-    if (plan === undefined) continue;
+    // ENG-1054: a paid account gets no tips_d0: Nicole's personal 1:1 note is the week's one tip.
+    if (plan !== "free") continue;
     const outcome = await deliverUserEmail({
       store: store as unknown as UserEmailStore,
       routes,
@@ -2760,7 +2770,7 @@ async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, n
  * counted email a UTC day, at most one automatic capped email per rolling 7 days, the day's
  * budget, and not a first-week exempt one; a failed send is retried on a later tick while the
  * account is still in the window (attempts < 2). Needs `userEmails` and `onboardingNudgeD1` on.
- * Never throws for one bad account.
+ * Never throws for one bad account. ENG-1054: accounts on a paid plan at send time are skipped (no nudge_d1, no d1_assigned).
  */
 async function scheduledD1Nudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
@@ -2775,6 +2785,10 @@ async function scheduledD1Nudge(env: Env, envConfig: FreeConfig, fetcher: Fetch,
   const outcomes: Array<"sent" | "failed" | "skipped"> = [];
   for (const candidate of candidates.slice(0, config.userEmailsDailyMax)) {
     try {
+      // ENG-1054: a paid account gets no nudge_d1; Nicole chases paid accounts with no request
+      // personally (the 24h #support follow-up), so they never enter the experiment.
+      const plan = await tipsPlan(env, candidate.githubId, now);
+      if (plan !== undefined && plan !== "free") continue;
       const variant = await d1NudgeVariant(candidate.githubId);
       await store.funnelEvent({ id: `d1_assigned:${candidate.githubId}`, at: now, event: "d1_assigned", account: candidate.githubId, props: { variant } });
       if (variant === "control") continue;

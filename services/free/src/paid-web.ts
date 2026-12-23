@@ -47,6 +47,7 @@ import {
   type Ctx,
 } from "./app.js";
 import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, MANAGEMENT_KEY_PREFIX, parseAccountId, type IdentityKind } from "./accounts.js";
+import { notifyNewPaidSub } from "./slack-support.js";
 import { MAX_MANAGEMENT_KEYS, type BillingState, type ServerKeyView, type SubscriptionState } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
@@ -969,6 +970,8 @@ async function sendPlanWelcome(c: Ctx, accountNumber: number, plan: PlanId, sess
   // The launch offer: the percent Stripe actually took off the first month (the setting's when Stripe gave no subtotal).
   const percentOff = promo ? promo.percentOff || config.promoPercentOff : null;
   await userEmail(c, config, "welcome_paid", accountNumber, sessionId, { planWelcome: welcomeValues(plan, withSeats(config, seats), granted, percentOff) });
+  // ENG-1054: one #support line to Nicole on a new paid sub (once per Checkout; no email, no name).
+  await notifyNewPaidSub(c, accountNumber, plan, sessionId);
 }
 
 /** welcome_paid's {plan}, {promo}, {limits} and {bonus} (no refund line: refunds are the owner's call, never promised). */

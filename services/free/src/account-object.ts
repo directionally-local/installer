@@ -2277,6 +2277,16 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     );
   }
 
+  /** ENG-1054: whether the #support notice for this key was sent (keys: new:<sessionId>, followup:<sessionId>). */
+  async paidNoticeSent(key: string): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM meta WHERE key = ?", `support-paid:${key}`).toArray().length > 0;
+  }
+
+  /** ENG-1054: marks the #support notice for this key sent; true the first time (once per Checkout). */
+  async markPaidNotice(key: string, now: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING RETURNING key", `support-paid:${key}`, String(now)).toArray().length > 0;
+  }
+
   async markRefunded(at: number): Promise<void> {
     this.ctx.storage.sql.exec("INSERT INTO billing (k, refunded_at) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET refunded_at = excluded.refunded_at", at);
   }
