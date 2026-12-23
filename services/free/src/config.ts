@@ -7,7 +7,7 @@
 import { ALLOCATOR_MODES, type AllocatorMode } from "./allocator.js";
 import { detectionRulesFrom, type DetectionRules, type DetectionRulesStatus, type ThresholdKey } from "./detection-rules.js";
 import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
-import { isFirstChoicePercent, isProviderId, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
+import { invalidProviderStatusMessage, isFirstChoicePercent, isProviderId, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { canonicalModelId } from "./models.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
@@ -1165,7 +1165,10 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
   const status = (name: string, fallback: ProviderStatus): ProviderStatus => {
     const raw = text(env[name])?.toLowerCase();
     if (raw === undefined) return fallback;
-    if (!(PROVIDER_STATUSES as readonly string[]).includes(raw)) throw new ConfigError(`${name} must be "on" or "paused" (got "${raw}").`);
+    if (!(PROVIDER_STATUSES as readonly string[]).includes(raw)) {
+      console.warn(invalidProviderStatusMessage(name, raw));
+      return "paused";
+    }
     return raw as ProviderStatus;
   };
   const plans = (name: string, fallback: ProviderPlans): ProviderPlans => {

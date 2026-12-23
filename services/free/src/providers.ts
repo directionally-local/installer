@@ -42,6 +42,11 @@ export type ApiStyle = "openai-chat" | "openai-responses";
 export type ProviderStatus = "on" | "paused";
 export const PROVIDER_STATUSES: readonly ProviderStatus[] = ["on", "paused"];
 
+/** ENG-383: an invalid provider status env var pauses that provider and logs this warning. */
+export function invalidProviderStatusMessage(envName: string, raw: string): string {
+  return `${envName} must be "on" or "paused" (got "${raw}"); pausing that provider.`;
+}
+
 /** Who a registry provider serves: dl Pro only (admins too, for testing), or every plan. */
 export type ProviderPlans = "pro" | "all";
 export const PROVIDER_PLANS: readonly ProviderPlans[] = ["pro", "all"];

@@ -60,6 +60,10 @@ hand `wrangler deploy` for this service. Emergency rollback is the exception.
   the failed check, version ids and run link to #product-eng. Verify the
   deployment after rollback; a notification or issued command alone is not proof.
 
+## After changing a Worker secret
+
+Worker secret writes take effect immediately and do not go through the canary. After any `wrangler secret put` or delete, run `npm run check:free-deploy` and `npm run smoke:free` with the authorized environment, and check the Worker log for `config:` lines: an invalid setting is logged there, never a failed request (ENG-383). A provider status env var that is not "on" or "paused" pauses that provider and logs `NAME must be "on" or "paused" (got ...); pausing that provider.` Do not call a secret change done without these checks.
+
 ## Emergency rollback
 
 Use the exact known-good version and command printed at the top of the canary
