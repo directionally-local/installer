@@ -40,8 +40,11 @@
 # coding agent found on this computer on dl (dl claude, dl codex…) instead of starting dl:
 # DL_START=1 starts dl at the end (at a terminal); DL_NO_START=1 prints only the line to start dl;
 # DL_NO_MODIFY_PATH=1 leaves your shell's startup file alone; DL_NO_BUNDLE=1 installs dl with
-# npm instead of the prebuilt bundle (one download from dl.new/dl/, checked
-# against its SHA-256; npm is also what's used when there's no bundle for this computer).
+# npm instead of the prebuilt bundle (one download from dl.new/dl/: its list is signed with
+# minisign and verified against an embedded public key before its lines are trusted, and the
+# tarball is checked against the signed list's SHA-256; an install falls back to npm, with a
+# warning, when the signature is missing or doesn't verify or the tarball doesn't match the
+# signed list, and npm is also what's used when there's no bundle for this computer).
 # Invite links (curl -fsSL https://dl.new/r/CODE | sh) set DL_REFERRAL=CODE, a GitHub login:
 # it's passed on to dl, which passes it to Autopilot for the free tier sign-in. On a laptop it's
 # also kept in ~/.config/directionallylocal/pending-referral until that sign-in, so signing in on
@@ -56,6 +59,10 @@ set -eu
 # DL_HOME_SET: the install goes where DL_HOME says, not into $HOME.
 DL_HOME_SET=${DL_HOME:+1}
 DL_HOME="${DL_HOME:-${HOME:-}/.directionallylocal}"
+
+# minisign public key for dl-bundles.txt (Ed25519; release workflow signs the list).
+# DL_BUNDLES_PUBKEY overrides it (tests only).
+DL_BUNDLES_PUBKEY=${DL_BUNDLES_PUBKEY:-RWTgOkd1MKGGvaFq9UKVsGk3u5JgtHEPLfdLW0rNEtXzAHEAME7rzwNn}
 
 say() { printf '%s\n' "$*"; }
 fail() { printf '\n  directionallylocal: %s\n' "$*" >&2; exit 1; }
@@ -796,6 +803,35 @@ install_bundle() {
   if [ "$os" = linux ] && ls /lib/ld-musl-* >/dev/null 2>&1; then return 1; fi
   bundles="${DL_BUNDLES:-https://dl.new/dl}"
   list=$(curl -fsSL --proto '=https' --tlsv1.2 "$bundles/${DL_VERSION:-latest}/dl-bundles.txt" 2>/dev/null) || return 1
+  # The list is signed with minisign: verify it against the embedded public key before trusting
+  # any line. Node's crypto checks Ed25519 over BLAKE2b-512 ("ED", minisign's default) or the
+  # raw file ("Ed", legacy -l), so no minisign binary is needed on this computer.
+  sig=$(curl -fsSL --proto '=https' --tlsv1.2 "$bundles/${DL_VERSION:-latest}/dl-bundles.txt.minisig" 2>/dev/null) || sig=""
+  if [ -z "$sig" ]; then
+    bundle_failed "its signature is missing"
+    return 1
+  fi
+  if ! printf '%s\n' "$list" | "$node" -e '
+const crypto=require("node:crypto"),fs=require("node:fs");
+const [pubB64,sigText]=process.argv.slice(1);
+const pub=Buffer.from(String(pubB64||"").trim(),"base64");
+if(pub.length!==42||pub.subarray(0,2).toString("latin1")!=="Ed")process.exit(2);
+const raw=pub.subarray(10,42);
+const sigLine=String(sigText||"").split(/\r?\n/).find(l=>l.trim()&&!l.startsWith("untrusted comment:"));
+const blob=Buffer.from((sigLine||"").trim(),"base64");
+if(blob.length!==74)process.exit(3);
+const alg=blob.subarray(0,2).toString("latin1");
+const sig=blob.subarray(10,74);
+const msg=fs.readFileSync(0);
+let data=msg;
+if(alg==="ED")data=crypto.createHash("blake2b512").update(msg).digest();
+else if(alg!=="Ed")process.exit(4);
+const key=crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),raw]),format:"der",type:"spki"});
+process.exit(crypto.verify(null,data,key,sig)?0:1);
+' "$DL_BUNDLES_PUBKEY" "$sig" >/dev/null 2>&1; then
+    bundle_failed "its signature didn't verify"
+    return 1
+  fi
   # Lines of PLATFORM FILE SHA256 BYTES NODE_MAJOR; a bundle's native parts are built for one
   # major version of Node.js, so it's used only with that one.
   major=$("$node" -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/')
@@ -814,7 +850,7 @@ install_bundle() {
     return 1
   fi
   if [ "$(sha256_of "$archive")" != "$sum" ]; then
-    bundle_failed "it didn't match its checksum"
+    bundle_failed "it didn't match the signed list's checksum"
     return 1
   fi
   step "Unpacking dl"
@@ -834,7 +870,7 @@ install_bundle() {
 
 # The bundle was there but didn't work: say so, once, before npm takes over.
 bundle_failed() {
-  rm -f "$archive"
+  rm -f "${archive:-}"
   hint "The prebuilt download didn't work ($1); installing with npm instead."
 }
 

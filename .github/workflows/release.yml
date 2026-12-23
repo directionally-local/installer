@@ -125,6 +125,8 @@ jobs:
     needs: [release-please, bundle]
     if: ${{ !cancelled() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    # The `npm` environment holds MINISIGN_SECRET_KEY, which signs dl-bundles.txt.
+    environment: npm
     permissions:
       contents: write
     steps:
@@ -150,13 +152,46 @@ jobs:
             grep -q "^$platform " bundles/dl-bundles.txt || echo "::warning::No bundle for $platform; the install script uses npm there."
           done
 
-      # The list goes up last, so it never names a tarball that isn't there yet.
+      # The install script verifies this signature against its embedded public key before it
+      # trusts any line of the list. The key is a secret of the `npm` environment.
+      - name: Sign dl-bundles.txt (minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set in the npm environment"
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minisign
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key")
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m bundles/dl-bundles.txt -x bundles/dl-bundles.txt.minisig -t "dl bundles $(node -p "require('./package.json').version")"
+          rm -f "$RUNNER_TEMP/minisign.key"
+
+      # The install script verifies the list against the public key embedded in install.sh, so
+      # the signature must verify with that key too: a secret key that doesn't match it would
+      # make every install fall back to npm.
+      - name: Check the signature against the public key in install.sh
+        run: |
+          KEY=$(sed -n 's/^DL_BUNDLES_PUBKEY=${DL_BUNDLES_PUBKEY:-\(.*\)}$/\1/p' install.sh)
+          if [ -z "$KEY" ]; then
+            echo "::error::No DL_BUNDLES_PUBKEY line in install.sh"
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minisign
+          printf 'untrusted comment: dl\n%s\n' "$KEY" > "$RUNNER_TEMP/dl-bundles.pub"
+          minisign -V -q -p "$RUNNER_TEMP/dl-bundles.pub" -m bundles/dl-bundles.txt -x bundles/dl-bundles.txt.minisig
+
+      # The list goes up last, so it never names a tarball that isn't there yet; its signature
+      # goes up before it.
       - name: Upload to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
           gh release upload "v$VERSION" bundles/*.tar.gz --clobber -R "$GITHUB_REPOSITORY"
+          gh release upload "v$VERSION" bundles/dl-bundles.txt.minisig --clobber -R "$GITHUB_REPOSITORY"
           gh release upload "v$VERSION" bundles/dl-bundles.txt --clobber -R "$GITHUB_REPOSITORY"
 
   # The same files in the R2 bucket the site serves /dl/ from, once it's set up: the
@@ -180,11 +215,14 @@ jobs:
           BUCKET: ${{ vars.DL_BUNDLES_BUCKET }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          gh release download "v$VERSION" -R "$GITHUB_REPOSITORY" -p 'dl-*.tar.gz' -p dl-bundles.txt -D bundles
+          gh release download "v$VERSION" -R "$GITHUB_REPOSITORY" -p 'dl-*.tar.gz' -p dl-bundles.txt -p dl-bundles.txt.minisig -D bundles
           for file in bundles/*.tar.gz; do
             npx --yes wrangler@4.168.0 r2 object put "$BUCKET/dl/$VERSION/$(basename "$file")" --file "$file" --content-type application/gzip --remote
           done
-          # The list last: at this version, then as the latest.
+          # The signature before the list, and the list last: at this version, then as the latest.
+          for key in "dl/$VERSION/dl-bundles.txt.minisig" "dl/latest/dl-bundles.txt.minisig"; do
+            npx --yes wrangler@4.168.0 r2 object put "$BUCKET/$key" --file bundles/dl-bundles.txt.minisig --content-type "text/plain; charset=utf-8" --remote
+          done
           for key in "dl/$VERSION/dl-bundles.txt" "dl/latest/dl-bundles.txt"; do
             npx --yes wrangler@4.168.0 r2 object put "$BUCKET/$key" --file bundles/dl-bundles.txt --content-type "text/plain; charset=utf-8" --remote
           done
