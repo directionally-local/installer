@@ -98,7 +98,7 @@ describe("tips_d0: the plan line", () => {
 });
 
 describe("tips_d0: who gets it and when", () => {
-  it("goes an hour in, once, with each account's own plan line, from Nicole and reply to her", async () => {
+  it("goes an hour in, once, to a free account from Nicole and reply to her; a paid account gets none", async () => {
     const s = await world();
     await freeAccount(s, 901, "free@example.com", NOW);
     await paidAccount(s, "plus@example.com", NOW, "plus");
@@ -108,13 +108,10 @@ describe("tips_d0: who gets it and when", () => {
 
     await tick(s, NOW + 2 * HOUR);
     const free = tipsTo(s, "free@example.com");
-    const plus = tipsTo(s, "plus@example.com");
     assert.equal(free.length, 1, "2 hours old: yes");
-    assert.equal(plus.length, 1, "the paid account the same day as its welcome");
+    assert.equal(tipsTo(s, "plus@example.com").length, 0, "a paid account gets no tips_d0 (ENG-1054)");
     assert.match(String(free[0]!.text), /your free plan has 10M tokens of deepseek v4\.1 flash a week \(95\.5% caching applied\), and it resets every week\./);
     assert.match(String(free[0]!.text), /^hey,\n\ni'm nicole, i look after dl users\./);
-    assert.match(String(plus[0]!.text), /your plus plan has 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1\.5M Kimi on top \(95\.5% caching applied\), and it resets every week\./);
-    assert.doesNotMatch(String(plus[0]!.text), /free plan/, "a paid account never reads the Free line");
     const sent = tipsSent(s);
     for (const call of sent) {
       assert.equal(call.body.from, "Nicole <nicole.l@directionallylocal.com>");
@@ -123,13 +120,13 @@ describe("tips_d0: who gets it and when", () => {
     assert.equal((sent[0]!.headers["idempotency-key"] as string).startsWith("dl-user-email-tips_d0-"), true);
     // The claim records who got it and when.
     const rows = tipRows(s);
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, 1);
     for (const row of rows) assert.equal(row.status, "sent");
     assert.ok(rows.every((row) => typeof row.sent_at === "number"));
 
     await tick(s, NOW + 2 * HOUR + 10 * 60_000);
     await tick(s, NOW + 5 * HOUR);
-    assert.equal(tipsSent(s).length, 2, "a second tick doesn't resend");
+    assert.equal(tipsSent(s).length, 1, "a second tick doesn't resend");
   });
 
   it("skips blocked accounts, people who pressed stop, internal service accounts and a dl.new account on no plan", async () => {
