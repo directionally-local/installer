@@ -74,6 +74,13 @@ function cooldowns(service: Service): string[] {
   return (db(service).prepare("SELECT key FROM settings WHERE key LIKE 'cooldown:%' ORDER BY key").all() as Array<{ key: string }>).map((row) => row.key.replace("cooldown:", ""));
 }
 
+/** The upstream accounting columns of the request rows, in id order. */
+function accounting(service: Service): Array<{ upstream: string; status: string; upstream_error: number; upstream_outcome: string | null; charged_tokens: number; cost_usd: number; credit_usd: number }> {
+  return (db(service)
+    .prepare("SELECT upstream, status, upstream_error, upstream_outcome, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id")
+    .all() as Array<{ upstream: string; status: string; upstream_error: number; upstream_outcome: string | null; charged_tokens: number; cost_usd: number; credit_usd: number }>).map((row) => ({ ...row }));
+}
+
 describe("ENG-1031: first-byte timeouts cool an upstream only after a streak", () => {
   it("a single timeout does not write a cooldown row and does not bench the upstream", async () => {
     const { service, token } = await member();
@@ -244,5 +251,111 @@ describe("ENG-1031: first-byte timeouts cool an upstream only after a streak", (
     assert.equal(body.error.code, "upstream_timeout");
     assert.ok(Date.now() - started < 5_000, "gave up at the first-byte timeout, not a hang");
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["openrelay", "upstream_timeout"]]);
+  });
+});
+
+describe("ENG-1103: a head-guard first-content cut after headers is a provider failure", () => {
+  /** Open Relay answers 200 with SSE headers, then never sends a first content event. */
+  const headersThenSilence = () => new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "content-type": "text/event-stream" } });
+
+  it("a streaming head-guard cut records a provider failure, not a content timeout", async () => {
+    const { service, token } = await member({ ALWAYS_STREAM_UPSTREAM: "true" });
+    service.setOpenRelay(headersThenSilence);
+    service.setLuminal(answered);
+
+    const response = await chat(service, token);
+    assert.equal(response.status, 200);
+    assert.equal(service.calls.openrelay.length, 1);
+    assert.equal(service.calls.luminal.length, 1);
+    assert.deepEqual(accounting(service)[0], {
+      upstream: "openrelay",
+      status: "upstream_timeout",
+      upstream_error: 1,
+      upstream_outcome: "error",
+      charged_tokens: 0,
+      cost_usd: 0,
+      credit_usd: 0,
+    });
+    const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
+    assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 0, providerFailures: 1 }]);
+    assert.equal("contentTimeouts" in breakdown[0]!, false, "no contentTimeouts key");
+  });
+
+  it("a streaming head-guard cut never cools the upstream", async () => {
+    const { service, token } = await member({ ALWAYS_STREAM_UPSTREAM: "true" });
+    service.setOpenRelay(headersThenSilence);
+    service.setLuminal(answered);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const response = await chat(service, token);
+      assert.equal(response.status, 200);
+      assert.equal(service.calls.openrelay.length, attempt + 1);
+      assert.equal(service.calls.luminal.length, attempt + 1);
+    }
+    assert.deepEqual(cooldowns(service), []);
+    const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
+    assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 0, providerFailures: 3 }]);
+    assert.equal("contentTimeouts" in breakdown[0]!, false, "no contentTimeouts key");
+  });
+
+  it("a buffered non-stream client sees the same provider failure and no cooldown", async () => {
+    const { service, token } = await member({ ALWAYS_STREAM_UPSTREAM: "true" });
+    service.setOpenRelay(headersThenSilence);
+    service.setLuminal(answeredJson);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const response = await chatNonStream(service, token);
+      assert.equal(response.status, 200);
+      assert.equal(service.calls.openrelay.length, attempt + 1);
+      assert.equal(service.calls.luminal.length, attempt + 1);
+      assert.deepEqual(accounting(service)[attempt * 2], {
+        upstream: "openrelay",
+        status: "upstream_timeout",
+        upstream_error: 1,
+        upstream_outcome: "error",
+        charged_tokens: 0,
+        cost_usd: 0,
+        credit_usd: 0,
+      });
+    }
+    assert.deepEqual(cooldowns(service), []);
+    const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
+    assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 0, providerFailures: 3 }]);
+    assert.equal("contentTimeouts" in breakdown[0]!, false, "no contentTimeouts key");
+  });
+
+  it("a pre-header timeout still streak-cools", async () => {
+    const { service, token } = await member({ ALWAYS_STREAM_UPSTREAM: "true" });
+    service.setOpenRelay(stalled);
+    service.setLuminal(answered);
+
+    assert.equal((await chat(service, token)).status, 200);
+    assert.equal((await chat(service, token)).status, 200);
+    assert.ok(cooldowns(service).includes(`openrelay:${MODEL}`), "two pre-header timeouts cool the upstream");
+    const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
+    assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 2, providerFailures: 0 }]);
+  });
+
+  it("a head-guard cut with no retry left answers 503 upstream_timeout", async () => {
+    const { service, token } = await member({ ALWAYS_STREAM_UPSTREAM: "true", LUMINAL_API_KEY: "", OPENROUTER_API_KEY: "" });
+    service.setOpenRelay(headersThenSilence);
+
+    const response = await chat(service, token);
+    assert.equal(response.status, 503);
+    const body = (await response.json()) as any;
+    assert.equal(body.error.code, "upstream_timeout");
+    assert.deepEqual(accounting(service), [
+      {
+        upstream: "openrelay",
+        status: "upstream_timeout",
+        upstream_error: 1,
+        upstream_outcome: "error",
+        charged_tokens: 0,
+        cost_usd: 0,
+        credit_usd: 0,
+      },
+    ]);
+    const breakdown = await service.directory().upstreamFailureBreakdown(service.clock.now);
+    assert.deepEqual(breakdown, [{ upstream: "openrelay", model: MODEL, timeouts: 0, providerFailures: 1 }]);
   });
 });
