@@ -1240,10 +1240,16 @@ export class AccountObject extends DurableObject<AccountEnv> {
    * meter is keyed by it, so a new lapse always starts its Free allowance fresh.
    */
   #lapseStart(now: number): number | null {
+    // ENG-872: the lapse is account-level. While any subscription row is on (including its own
+    // grace) or a team seat holds, the account is paid, never on the Free lapse: another
+    // subscription retrying past its grace must not turn a paying account's meters into the
+    // lapse counter.
+    if (this.#teamSeat(now) !== undefined) return null;
     const rows = this.#subscriptionRows();
     if (rows.length > 0) {
       const firstPaidAt = this.#billing().firstPaidAt;
       const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+      if (rows.some((row) => this.#rowOn(row, now, firstPaidAt, trialKind))) return null;
       let start: number | null = null;
       for (const row of rows) {
         if (this.#pastDuePhase(row, now, firstPaidAt, trialKind) !== "retrying" || row.period_end === null) continue;

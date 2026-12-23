@@ -358,4 +358,85 @@ describe("past_due access grace (ENG-872)", () => {
     const approved = await service.request("POST", `/web/cli-login/${start.userCode}/approve`, { token: web, headers: DL });
     assert.equal(approved.status, 200, await approved.clone().text());
   });
+
+  it("the lapse is account-level: an active row with a retrying second subscription stays paid and never reads the lapse meter", async () => {
+    const { service, stripe } = await world({ FREE_PLAN: "on" });
+    // First subscription: Plus, active (30 days from now).
+    const plus = await buy(service, stripe, "plus");
+    const signedIn = await emailSignIn(service, "pat@example.com", plus.id);
+    const account = parseAccountId(signedIn.account.accountId)!;
+    // Second subscription: Starter on the same account.
+    const started = await service.request("POST", "/web/checkout/plan", { token: signedIn.token, body: { plan: "starter" }, headers: DL });
+    assert.equal(started.status, 200, await started.clone().text());
+    const starter = stripe.pay(((await started.json()) as { sessionId: string }).sessionId, "pat@example.com");
+    const claim = await service.request("POST", "/web/checkout/claim", { token: signedIn.token, body: { sessionId: starter.id }, headers: DL });
+    assert.equal(claim.status, 200, await claim.clone().text());
+    const person = accountObject(service, account);
+    const starterSub = stripe.subscriptions.get(starter.subscription!)!;
+    const plusSub = stripe.subscriptions.get(plus.subscription!)!;
+
+    // The Starter renewal fails: past_due from its period end.
+    const failed = await webhook(service, "invoice.payment_failed", renewalInvoice(starter, starterSub, "in_two_rows", PRICES.starter));
+    assert.equal(failed.body.outcome, "plan_past_due");
+    // Both renewals now fall due: the Plus row is still active inside its own 3-day grace, while
+    // the Starter row is past its grace and Stripe keeps retrying it.
+    const failedEnd = starterSub.current_period_end;
+    const retryAt = (failedEnd + 4 * 86_400 + 60 * 60) * 1000;
+    for (const sub of [...stripe.subscriptions.values()]) {
+      if (sub.id === starterSub.id) {
+        sub.status = "past_due";
+        sub.current_period_end = failedEnd;
+      }
+    }
+    service.clock.now = retryAt;
+    // The Plus subscription's renewal is due: its period ends (active; inside the 3-day grace).
+    plusSub.current_period_end = failedEnd + 4 * 86_400;
+    await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(plusSub));
+    await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(starterSub));
+    const db = accountDb(service, account);
+    const week = weekStart(retryAt);
+    seedWeek(db, week, PAID_50M_COUNTED);
+    db.prepare("INSERT INTO lapse_usage (lapse_start, week_start, model, counted, requests) VALUES (?, ?, ?, ?, 1)").run((failedEnd + 3 * 86_400) * 1000, week, MODEL, 12_345);
+
+    // The account is still paying: the starter row is retrying, but the plus row is on.
+    const state = await person.planState(retryAt, [MODEL]);
+    assert.equal(state.lapseStart, null, "no lapse while another subscription row is on");
+    assert.equal(await person.lapsedFree(retryAt), false);
+    assert.equal(state.tier, "plus", "the on plan is the tier");
+    assert.equal(state.freePlan, false);
+    assert.equal(state.counted[MODEL], PAID_50M_COUNTED, "counted is the paid week's counter, never the lapse counter");
+    const meters = await person.meters(retryAt);
+    assert.equal(JSON.stringify(meters).includes("12345"), false, "the meters snapshot is not the lapse meter");
+    assert.equal(((meters as any).models ?? []).find((row: any) => row.model === MODEL)?.counted, PAID_50M_COUNTED, "meters() is the paid week's snapshot");
+
+    // Once the Plus row is past its own grace too, nothing holds the account on: it lapses.
+    service.clock.now = (failedEnd + 8 * 86_400) * 1000;
+    const later = await person.planState(service.clock.now, [MODEL]);
+    assert.ok(later.lapseStart !== null, "with every row retrying past grace the account is on the Free lapse");
+    assert.equal(later.tier, "none");
+    assert.equal(later.freePlan, true);
+    assert.equal(later.counted[MODEL], 12_345, "the lapse counter is read once lapsed");
+  });
+
+  it("a team seat keeps a retrying subscription from lapsing the account", async () => {
+    const { service, stripe } = await world({ FREE_PLAN: "on" });
+    const { session, account } = await paidAccount(service, stripe);
+    const sub = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const { periodEndMs } = await failRenewal(service, session, sub, "in_team_seat");
+
+    const at = periodEndMs + PRO_GRACE_MS + 60_000;
+    service.clock.now = at;
+    const db = accountDb(service, account);
+    seedWeek(db, weekStart(at), PAID_50M_COUNTED);
+    await person.setTeamSeat({ teamId: "team_seat_test", tier: "team" });
+    const state = await person.planState(at, [MODEL]);
+    assert.equal(state.lapseStart, null, "a team seat holds: no lapse");
+    assert.equal(await person.lapsedFree(at), false);
+    assert.equal(state.tier, "team");
+    assert.equal(state.freePlan, false);
+    assert.equal(state.counted[MODEL], PAID_50M_COUNTED, "the paid week's counter, not the lapse counter");
+    const meters = await person.meters(at);
+    assert.equal(((meters as any).models ?? []).find((row: any) => row.model === MODEL)?.counted, PAID_50M_COUNTED, "meters() is the account's own paid week, not an empty lapse snapshot");
+  });
 });
