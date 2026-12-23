@@ -94,6 +94,105 @@ describe("admin auth", () => {
     assert.equal((await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } })).status, 401);
   });
 
+  it("refuses a rotated refresh token at POST /admin/session and revokes the family (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const old = admin.refresh_token;
+    const refreshed = await service.request("POST", "/v1/token/refresh", { body: { refresh_token: old } });
+    assert.equal(refreshed.status, 200);
+    const next = (await refreshed.json()) as { access_token: string; refresh_token: string };
+    service.clock.now += 20 * 86_400_000; // far past the reuse grace
+    const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: old } });
+    assert.equal(exchange.status, 401);
+    assert.equal(await errorCode(exchange), "invalid_grant");
+    // The replay ended the family: the current token can no longer refresh.
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next.refresh_token } })).status, 401);
+  });
+
+  it("a rotated token presented at POST /admin/session inside the reuse grace is refused without revoking the family (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const old = admin.refresh_token;
+    const next = (await (await service.request("POST", "/v1/token/refresh", { body: { refresh_token: old } })).json()) as { access_token: string; refresh_token: string };
+    service.clock.now += 2 * 60_000; // inside REFRESH_REUSE_GRACE_MS (5 min)
+    const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: old } });
+    assert.equal(exchange.status, 401);
+    assert.equal(await errorCode(exchange), "invalid_grant");
+    // The family is NOT revoked: the current token still refreshes and its exchange works.
+    const again = await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next.refresh_token } });
+    assert.equal(again.status, 200, await again.clone().text());
+    const rotated = (await again.json()) as { refresh_token: string };
+    const fresh = await service.request("POST", "/admin/session", { body: { refresh_token: rotated.refresh_token } });
+    assert.equal(fresh.status, 200, await fresh.clone().text());
+  });
+
+  it("a used and expired refresh token still revokes the live family (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const first = await service.request("POST", "/v1/token/refresh", { body: { refresh_token: admin.refresh_token } });
+    assert.equal(first.status, 200);
+    const next = (await first.json()) as { refresh_token: string };
+    service.clock.now += 20 * 86_400_000;
+    const second = await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next.refresh_token } });
+    assert.equal(second.status, 200);
+    const next2 = (await second.json()) as { refresh_token: string };
+    service.clock.now += 20 * 86_400_000; // the original admin.refresh_token is now used and expired; next2 is still live
+    const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } });
+    assert.equal(exchange.status, 401);
+    assert.equal(await errorCode(exchange), "invalid_grant");
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next2.refresh_token } })).status, 401);
+  });
+
+  it("a rotated token replayed at POST /admin/session ends the family's live access tokens too (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const old = admin.refresh_token;
+    const next = (await (await service.request("POST", "/v1/token/refresh", { body: { refresh_token: old } })).json()) as { access_token: string; refresh_token: string };
+    service.clock.now += 6 * 60_000; // past the reuse grace, inside the access token's hour
+    assert.equal((await service.request("GET", "/v1/me", { token: next.access_token })).status, 200);
+    const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: old } });
+    assert.equal(exchange.status, 401);
+    assert.equal((await service.request("GET", "/v1/me", { token: next.access_token })).status, 401);
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next.refresh_token } })).status, 401);
+  });
+
+  it("rotate then exchange works for the shared admin login, and the exchange has its own 10/h limiter (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const refreshed = await service.request("POST", "/v1/token/refresh", { body: { refresh_token: admin.refresh_token } });
+    assert.equal(refreshed.status, 200);
+    const next = (await refreshed.json()) as { refresh_token: string };
+    // adm.py rotates the shared CLI sign-in and exchanges the new, unused token.
+    for (let i = 0; i < 10; i++) {
+      const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: next.refresh_token } });
+      assert.equal(exchange.status, 200, `exchange ${i + 1}`);
+    }
+    const over = await service.request("POST", "/admin/session", { body: { refresh_token: next.refresh_token } });
+    assert.equal(over.status, 429);
+    assert.equal(await errorCode(over), "rate_limited");
+    // The refresh route's own limiter is separate: the unused token still refreshes.
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: next.refresh_token } })).status, 200);
+  });
+
+  it("a familyOf result without usedAt (old AuthObject during a deploy) still mints an admin session (ENG-1064)", async () => {
+    const service = await createService();
+    const admin = await service.signIn({ id: ADMIN_ID, login: "owner" });
+    // During the 5% canary a new Worker can reach an AuthObject still running the old code, whose
+    // familyOf() has no usedAt field at all. That is an unused token, not a replay.
+    const authObject = service.namespaces.AUTH!.getByName("auth") as { familyOf: (token: string) => Promise<Record<string, unknown> | undefined> };
+    const original = authObject.familyOf.bind(authObject);
+    authObject.familyOf = async (token: string) => {
+      const found = await original(token);
+      if (!found) return undefined;
+      const { usedAt: _omit, ...skewed } = found;
+      return skewed;
+    };
+    const exchange = await service.request("POST", "/admin/session", { body: { refresh_token: admin.refresh_token } });
+    assert.equal(exchange.status, 200, await exchange.clone().text());
+    // Nothing was revoked: the token still refreshes.
+    assert.equal((await service.request("POST", "/v1/token/refresh", { body: { refresh_token: admin.refresh_token } })).status, 200);
+  });
+
   it("refuses a dl_sk_ key as a bearer on /admin", async () => {
     const service = await createService();
     await service.signIn({ id: ADMIN_ID, login: "owner" });
