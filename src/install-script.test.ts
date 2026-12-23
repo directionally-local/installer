@@ -671,29 +671,28 @@ describe("install.sh on a laptop", () => {
     assert.equal(pinned.npm, undefined);
   });
 
-  it("stops when the bundle doesn't match the signed list's checksum, instead of falling back to npm", () => {
+  it("falls back to npm with a warning when the tarball doesn't match the signed list, the list's signature is missing or doesn't verify", () => {
+    const entry = (result: ReturnType<typeof run>) => result.read(join(result.home, ".directionallylocal", "dl", "lib", "node_modules", "directionallylocal", "bin", "directionallylocal.mjs"));
     const corrupt = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
-    assert.equal(corrupt.status, 1);
-    assert.match(corrupt.stderr, /didn't match the signed list \(checksum mismatch\)/);
-    assert.equal(corrupt.npm, undefined, "no npm install");
-    assert.ok(!existsSync(join(corrupt.home, ".directionallylocal", "dl")), "dl not installed");
+    assert.equal(corrupt.status, 0, corrupt.stderr);
+    assert.match(corrupt.stdout, /The prebuilt download didn't work \(it didn't match the signed list's checksum\); installing with npm instead\./);
+    assert.match(corrupt.npm ?? "", /^install -g /m, "npm install ran");
     assert.ok(!existsSync(join(corrupt.home, ".directionallylocal", "dl-0.14.0-darwin-arm64.tar.gz.download")), "the bad download is removed");
-  });
+    assert.equal(entry(corrupt), "// dl\n", "dl came from npm, never the unverified tarball");
 
-  it("stops when the bundle list's signature is missing or doesn't verify", () => {
     const tampered = run({ dist: (dist) => bundleDist(dist, { tamperList: true }) });
-    assert.equal(tampered.status, 1);
-    assert.match(tampered.stderr, /failed its signature check/);
-    assert.equal(tampered.npm, undefined, "no npm install");
-    assert.ok(!existsSync(join(tampered.home, ".directionallylocal", "dl")), "dl not installed");
+    assert.equal(tampered.status, 0, tampered.stderr);
+    assert.match(tampered.stdout, /The prebuilt download didn't work \(its signature didn't verify\); installing with npm instead\./);
+    assert.match(tampered.npm ?? "", /^install -g /m, "npm install ran");
     assert.doesNotMatch(tampered.curl ?? "", /\.tar\.gz/, "no tarball downloaded");
+    assert.equal(entry(tampered), "// dl\n", "dl came from npm");
 
     const unsigned = run({ dist: (dist) => bundleDist(dist, { noSignature: true }) });
-    assert.equal(unsigned.status, 1);
-    assert.match(unsigned.stderr, /has no signature/);
-    assert.equal(unsigned.npm, undefined, "no npm install");
-    assert.ok(!existsSync(join(unsigned.home, ".directionallylocal", "dl")), "dl not installed");
+    assert.equal(unsigned.status, 0, unsigned.stderr);
+    assert.match(unsigned.stdout, /The prebuilt download didn't work \(its signature is missing\); installing with npm instead\./);
+    assert.match(unsigned.npm ?? "", /^install -g /m, "npm install ran");
     assert.doesNotMatch(unsigned.curl ?? "", /\.tar\.gz/, "no tarball downloaded");
+    assert.equal(entry(unsigned), "// dl\n", "dl came from npm");
   });
 
   it("falls back to npm when the bundle isn't there or isn't for this computer", () => {
@@ -869,11 +868,11 @@ describe("install.sh: the anonymous install count", () => {
     const { installId, ...rest } = bundled.counts()[0]!.body;
     assert.match(String(installId), /^[0-9a-f]{32}$/);
     assert.deepEqual(rest, { os: "darwin", arch: "arm64", mode: "laptop", dlVersion: "0.10.0", result: "ok", via: "run" });
-    const fellBack = run({ dist: (dist) => bundleDist(dist, { missing: true }) });
+    const fellBack = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
     assert.equal(fellBack.status, 0, fellBack.stderr);
     assert.match(fellBack.stdout, /installing with npm instead/);
     assert.deepEqual(fellBack.counts().map((count) => count.body.result), ["ok"], "a bundle that didn't work isn't a failed install");
-    const failed = run({ dist: (dist) => bundleDist(dist, { corrupt: true }) });
+    const failed = run({ dist: (dist) => bundleDist(dist, { corrupt: true }), npmFails: true });
     assert.equal(failed.status, 1);
     assert.deepEqual(failed.counts().map((count) => [count.body.result, count.body.failedStep]), [["failed", "install_dl"]]);
   });

@@ -168,6 +168,21 @@ jobs:
           minisign -S -s "$RUNNER_TEMP/minisign.key" -m bundles/dl-bundles.txt -x bundles/dl-bundles.txt.minisig -t "dl bundles $(node -p "require('./package.json').version")"
           rm -f "$RUNNER_TEMP/minisign.key"
 
+      # The install script verifies the list against the public key embedded in install.sh, so
+      # the signature must verify with that key too: a secret key that doesn't match it would
+      # make every install fall back to npm.
+      - name: Check the signature against the public key in install.sh
+        run: |
+          KEY=$(sed -n 's/^DL_BUNDLES_PUBKEY=${DL_BUNDLES_PUBKEY:-\(.*\)}$/\1/p' install.sh)
+          if [ -z "$KEY" ]; then
+            echo "::error::No DL_BUNDLES_PUBKEY line in install.sh"
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minisign
+          printf 'untrusted comment: dl\n%s\n' "$KEY" > "$RUNNER_TEMP/dl-bundles.pub"
+          minisign -V -q -p "$RUNNER_TEMP/dl-bundles.pub" -m bundles/dl-bundles.txt -x bundles/dl-bundles.txt.minisig
+
       # The list goes up last, so it never names a tarball that isn't there yet; its signature
       # goes up before it.
       - name: Upload to the GitHub release

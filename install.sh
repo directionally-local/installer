@@ -42,8 +42,9 @@
 # DL_NO_MODIFY_PATH=1 leaves your shell's startup file alone; DL_NO_BUNDLE=1 installs dl with
 # npm instead of the prebuilt bundle (one download from dl.new/dl/: its list is signed with
 # minisign and verified against an embedded public key before its lines are trusted, and the
-# tarball is checked against the signed list's SHA-256; npm is also what's used when there's no
-# bundle for this computer).
+# tarball is checked against the signed list's SHA-256; an install falls back to npm, with a
+# warning, when the signature is missing or doesn't verify or the tarball doesn't match the
+# signed list, and npm is also what's used when there's no bundle for this computer).
 # Invite links (curl -fsSL https://dl.new/r/CODE | sh) set DL_REFERRAL=CODE, a GitHub login:
 # it's passed on to dl, which passes it to Autopilot for the free tier sign-in. On a laptop it's
 # also kept in ~/.config/directionallylocal/pending-referral until that sign-in, so signing in on
@@ -807,7 +808,8 @@ install_bundle() {
   # raw file ("Ed", legacy -l), so no minisign binary is needed on this computer.
   sig=$(curl -fsSL --proto '=https' --tlsv1.2 "$bundles/${DL_VERSION:-latest}/dl-bundles.txt.minisig" 2>/dev/null) || sig=""
   if [ -z "$sig" ]; then
-    fail "The prebuilt bundle list has no signature, so the install stopped. To install with npm instead, run: DL_NO_BUNDLE=1 curl -fsSL https://dl.new | sh"
+    bundle_failed "its signature is missing"
+    return 1
   fi
   if ! printf '%s\n' "$list" | "$node" -e '
 const crypto=require("node:crypto"),fs=require("node:fs");
@@ -827,7 +829,8 @@ else if(alg!=="Ed")process.exit(4);
 const key=crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),raw]),format:"der",type:"spki"});
 process.exit(crypto.verify(null,data,key,sig)?0:1);
 ' "$DL_BUNDLES_PUBKEY" "$sig" >/dev/null 2>&1; then
-    fail "The prebuilt bundle list failed its signature check, so the install stopped. To install with npm instead, run: DL_NO_BUNDLE=1 curl -fsSL https://dl.new | sh"
+    bundle_failed "its signature didn't verify"
+    return 1
   fi
   # Lines of PLATFORM FILE SHA256 BYTES NODE_MAJOR; a bundle's native parts are built for one
   # major version of Node.js, so it's used only with that one.
@@ -847,8 +850,8 @@ process.exit(crypto.verify(null,data,key,sig)?0:1);
     return 1
   fi
   if [ "$(sha256_of "$archive")" != "$sum" ]; then
-    rm -f "$archive"
-    fail "The prebuilt download didn't match the signed list (checksum mismatch), so the install stopped. To install with npm instead, run: DL_NO_BUNDLE=1 curl -fsSL https://dl.new | sh"
+    bundle_failed "it didn't match the signed list's checksum"
+    return 1
   fi
   step "Unpacking dl"
   staging="$DL_HOME/dl.unpacking"
@@ -867,7 +870,7 @@ process.exit(crypto.verify(null,data,key,sig)?0:1);
 
 # The bundle was there but didn't work: say so, once, before npm takes over.
 bundle_failed() {
-  rm -f "$archive"
+  rm -f "${archive:-}"
   hint "The prebuilt download didn't work ($1); installing with npm instead."
 }
 
