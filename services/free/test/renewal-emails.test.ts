@@ -68,8 +68,8 @@ const failedSubject = USER_EMAILS.renewal_payment_failed.subject;
 const downgradeSubject = USER_EMAILS.renewal_downgrade_soon.subject;
 const paidSubject = USER_EMAILS.renewal_paid.subject;
 const mails = (service: Service, subject: string | RegExp) => service.calls.userEmail.filter((mail) => (typeof subject === "string" ? mail.subject === subject : subject.test(String(mail.subject))));
-const DOWNGRADE_SUBJECT = /^your plan moves to free on \d+ [a-z]{3}$/;
-const PAID_SUBJECT = /^you're all set, your starter plan \(\$7\/month\) is back$/;
+const DOWNGRADE_SUBJECT = /^your plan moves to free on [a-z]{3} \d+$/;
+const PAID_SUBJECT = "you're all set, your plan is back";
 
 async function tick(service: Service, at: number): Promise<void> {
   service.clock.now = at;
@@ -107,8 +107,9 @@ describe("ENG-1003: renewal emails", () => {
     assert.equal((await webhook(service, "invoice.paid", paidInvoice, "evt_paid_paid_1")).body.outcome, "plan_active");
     const sent = mails(service, PAID_SUBJECT);
     assert.equal(sent.length, 1);
-    assert.equal(sent[0]!.subject, "you're all set, your starter plan ($7/month) is back");
+    assert.equal(sent[0]!.subject, "you're all set, your plan is back");
     assert.match(String(sent[0]!.text), /your starter plan \(\$7\/month\) is active again/);
+    assert.match(String(sent[0]!.text), /anything you used on the free plan doesn't count against your week/);
     // Redelivery of the same event and of a fresh event id for the same invoice: nothing more.
     await webhook(service, "invoice.paid", paidInvoice, "evt_paid_paid_1");
     await webhook(service, "invoice.paid", paidInvoice, "evt_paid_paid_2");
@@ -169,9 +170,14 @@ describe("ENG-1003: renewal emails", () => {
     const sent = mails(service, DOWNGRADE_SUBJECT);
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.to, "pat@example.com");
-    assert.match(String(sent[0]!.subject), /^your plan moves to free on \d+ \w+$/);
+    // Month-first day, e.g. "dec 27", matching Joe's final copy.
+    const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    const dt = new Date(downgradeAt);
+    const day = `${months[dt.getUTCMonth()]} ${dt.getUTCDate()}`;
+    assert.match(String(sent[0]!.subject), new RegExp(`^your plan moves to free on ${day}$`));
     assert.match(String(sent[0]!.text), /your starter plan \(\$7\/month\)/);
-    assert.match(String(sent[0]!.text), /10m deepseek tokens a week/);
+    assert.match(String(sent[0]!.text), new RegExp(`on ${day} your account moves to the free plan \\(deepseek only\\)`));
+    assert.doesNotMatch(String(sent[0]!.text), /10m/);
 
     // Day 2 + 10 min: still one (idempotent).
     await tick(service, downgradeAt - 12 * 3600_000 + 10 * 60_000);

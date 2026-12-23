@@ -14,12 +14,19 @@ import type { FreeConfig } from "./config.js";
 import type { PlanId } from "./plan-prices.js";
 import { applyOverrides } from "./runtime-config.js";
 import { invoiceSubscription } from "./stripe.js";
-import { dayText } from "./trials.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { deliverUserEmail, EMAIL_STOP_BASE, logUserEmails, userEmailsOn, userEmailRoutes, type UserEmailStore } from "./user-email-send.js";
 import { unsubscribeKey } from "./app.js";
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** "dec 27": the day the plan moves to Free, month-first as the copy reads, in UTC. */
+export function downgradeDayText(at: number): string {
+  const date = new Date(at);
+  return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
+}
 
 /**
  * renewal_payment_failed: right after a renewal payment fails (paid-web.ts invoice.payment_failed).
@@ -97,7 +104,7 @@ export async function scheduledRenewalDowngradeEmails(env: Env, envConfig: FreeC
         githubId,
         period: `${subscriptionId}:${downgradeAt}`,
         now,
-        renewal: { planline: cancelPlanLine(tier ?? undefined), downgrade: dayText(downgradeAt) },
+        renewal: { planline: cancelPlanLine(tier ?? undefined), downgrade: downgradeDayText(downgradeAt) },
       });
       outcomes.push(outcome);
       if (outcome === "sent") counts.sent++;

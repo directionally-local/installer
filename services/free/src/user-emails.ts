@@ -490,20 +490,19 @@ sina`,
 
   // 7. ENG-1003: the three transactional renewal emails for dl.new plan subscriptions
   // (renewal-emails.ts). {planline} is cancelPlanLine(tier) ("your plus plan ($20/month)");
-  // {downgrade} is the day the plan moves to Free (trials.ts dayText, "27 dec"). DRAFT copy
-  // (Omar, 23 Dec) pending Joe's wording and Sina's OK via Valerie; the renewalEmails flag stays
-  // off until then.
+  // {downgrade} is the day the plan moves to Free, month-first ("dec 27"). Joe's final copy
+  // (23 Dec), pending Sina's OK via Valerie; the renewalEmails flag stays off until then.
   renewal_payment_failed: {
     subject: "your payment didn't go through",
     body: `hey,
 
-we couldn't charge the card on {planline} for this month's renewal. the plan stays on for 3 days, including your week's full tokens. most failed payments are just an expired card or a bank check.
+we couldn't charge the card for {planline} this month. your plan stays fully on for the next 3 days, so nothing changes while you sort it. usually it's just an expired card or a bank check.
 
 update your card here: https://dl.new/billing
 
-if it still hasn't gone through after 3 days, your account moves to the free plan (10m deepseek tokens a week) while we keep retrying, and your plan comes back automatically once the payment lands.
+if it still hasn't gone through after 3 days, your account moves to the free plan while we keep retrying. once the payment lands your plan comes back by itself.
 
-reply here if anything looks off.
+reply here if anything looks off, happy to help.
 
 sina`,
   },
@@ -512,24 +511,24 @@ sina`,
     subject: "your plan moves to free on {downgrade}",
     body: `hey,
 
-our payment still hasn't gone through for {planline}, so on {downgrade} your account moves to the free plan: 10m deepseek tokens a week, deepseek only. we keep retrying the payment, and your plan comes back automatically as soon as it lands.
+your payment for {planline} still hasn't gone through, so on {downgrade} your account moves to the free plan (deepseek only). we'll keep retrying, and your plan comes back by itself as soon as the payment lands.
 
 update your card here: https://dl.new/billing
 
-reply here if anything looks off.
+we'd love to keep you building at full speed, so reply here if anything looks off.
 
 sina`,
   },
 
   renewal_paid: {
-    subject: "you're all set, {planline} is back",
+    subject: "you're all set, your plan is back",
     body: `hey,
 
 the payment went through and {planline} is active again. anything you used on the free plan doesn't count against your week.
 
 your usage: https://dl.new/usage
 
-reply here if anything looks off.
+thanks for sticking with us. reply here anytime.
 
 sina`,
   },
@@ -708,7 +707,7 @@ export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cach
 export interface RenewalEmailValues {
   /** "your plus plan ($20/month)", or "your dl.new plan" when the price isn't one of ours. */
   planline: string;
-  /** The day the plan moves to Free, like "27 dec" (trials.ts dayText); "" where the email doesn't use it. */
+  /** The day the plan moves to Free, month-first like "dec 27" (renewal-emails.ts); "" where the email doesn't use it. */
   downgrade: string;
 }
 
