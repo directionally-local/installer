@@ -67,8 +67,11 @@ values.
   `synthetic-<base36 timestamp>-<6 hex>@<domain>` and never use a `+` tag.
 - An admin credential: `SYNTHETIC_ADMIN_TOKEN` or `SYNTHETIC_ADMIN_TOKEN_FILE` (falling back
   to `SMOKE_ADMIN_TOKEN` / `SMOKE_ADMIN_TOKEN_FILE`), or
+  `SYNTHETIC_ADMIN_SESSION_FILE` pointing at the shared admin session file that `adm.py` keeps
+  fresh (`{access_token, expires_at}`), or
   `SYNTHETIC_ADMIN_REFRESH_TOKEN` / `SYNTHETIC_ADMIN_REFRESH_TOKEN_FILE` exchanged at
-  `POST /admin/session`.
+  `POST /admin/session`. ENG-1100: on dl-test prefer the shared session file; a monitor must not
+  hold its own copy of the rotating admin refresh token.
 - A Slack incoming webhook URL in `SYNTHETIC_SLACK_WEBHOOK_URL` or a file named by
   `SYNTHETIC_SLACK_WEBHOOK_FILE` / `--webhook-file` (file mode is ignored).
 - State and log directories under `/var/lib/dl-synthetic-new-user` (created on demand).

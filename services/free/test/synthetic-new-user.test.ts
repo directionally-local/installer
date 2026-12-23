@@ -466,6 +466,66 @@ describe("ENG-1064 synthetic new-user: admin token cache", () => {
   });
 });
 
+describe("ENG-1100 synthetic new-user: shared adm.py admin session", () => {
+  it("uses a valid shared admin session file without POSTing /admin/session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "synthetic-new-user-shared-"));
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const sessionFile = join(dir, "admin-tok.json.session");
+      writeFileSync(sessionFile, JSON.stringify({ access_token: ADMIN, expires_at: (NOW + 3600_000) / 1000 }));
+      const fake = fakeApi();
+      const result = await runOnce({
+        apiBase: API,
+        siteUrl: SITE,
+        adminSessionFile: sessionFile,
+        email: generateEmail(NOW, "abcdef", "synthetic.dl.new"),
+        timeoutMs: 5000,
+        fetchImpl: fake.fetchImpl,
+        now: NOW,
+        stateFile,
+        logFile,
+        webhookUrl: "",
+        log: () => {},
+      });
+      assert.equal(result.result.ok, true);
+      assert.equal(fake.calls.filter((c) => c.url === "/admin/session").length, 0);
+      const login = fake.calls.find((c) => c.url === "/admin/e2e/login-code");
+      assert.equal(login?.headers.authorization, `Bearer ${ADMIN}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not use a shared session inside the 120 s refresh margin", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "synthetic-new-user-shared-"));
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const sessionFile = join(dir, "admin-tok.json.session");
+      writeFileSync(sessionFile, JSON.stringify({ access_token: ADMIN, expires_at: (NOW + 60_000) / 1000 }));
+      const fake = fakeApi();
+      const result = await runOnce({
+        apiBase: API,
+        siteUrl: SITE,
+        adminSessionFile: sessionFile,
+        email: generateEmail(NOW, "abcdef", "synthetic.dl.new"),
+        timeoutMs: 5000,
+        fetchImpl: fake.fetchImpl,
+        now: NOW,
+        stateFile,
+        logFile,
+        webhookUrl: "",
+        log: () => {},
+      });
+      assert.equal(result.result.ok, false);
+      assert.equal(fake.calls.find((c) => c.url === "/admin/e2e/login-code"), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("ENG-981 synthetic new-user: runOnce state, alerting and logs", () => {
   function tempDir() {
     return mkdtempSync(join(tmpdir(), "synthetic-new-user-"));
