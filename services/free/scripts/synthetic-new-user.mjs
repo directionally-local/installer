@@ -514,6 +514,23 @@ export function writeAdminTokenCache(cacheFile, accessToken, expiresIn, now = Da
   } catch {}
 }
 
+/** Shared admin session kept fresh by adm.py (ENG-1100): {access_token, expires_at (unix seconds)}. Never logs it. */
+export function readAdminSessionToken(sessionFile, now = Date.now()) {
+  if (!sessionFile) return "";
+  try {
+    const session = JSON.parse(readFileSync(sessionFile, "utf8"));
+    if (
+      typeof session?.access_token === "string" &&
+      session.access_token &&
+      Number.isFinite(session.expires_at) &&
+      session.expires_at > now / 1000 + ADMIN_TOKEN_REFRESH_MARGIN_MS / 1000
+    ) {
+      return session.access_token;
+    }
+  } catch {}
+  return "";
+}
+
 const warnedNoWebhook = new Set();
 
 /**
@@ -528,6 +545,7 @@ export async function runOnce(options) {
     adminToken = "",
     adminRefreshToken = "",
     adminTokenCacheFile = "",
+    adminSessionFile = "",
     email,
     emailDomain = DEFAULT_EMAIL_DOMAIN,
     existingEmail = "",
@@ -547,6 +565,8 @@ export async function runOnce(options) {
   let token = adminToken;
   let result;
   if (!token && adminRefreshToken) token = readAdminTokenCache(adminTokenCacheFile, now);
+  // ENG-1100: prefer the shared admin session adm.py keeps fresh (no own refresh token on dl-test).
+  if (!token && adminSessionFile) token = readAdminSessionToken(adminSessionFile, now);
   if (!token && adminRefreshToken) {
     try {
       const session = await fetchAdminJson(
@@ -660,6 +680,7 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     adminToken: credential(env, "SYNTHETIC_ADMIN_TOKEN") || credential(env, "SMOKE_ADMIN_TOKEN"),
     adminRefreshToken: credential(env, "SYNTHETIC_ADMIN_REFRESH_TOKEN"),
     adminTokenCacheFile: String(env.SYNTHETIC_ADMIN_TOKEN_CACHE_FILE ?? "").trim() || join(dirname(stateFile), "admin-session.json"),
+    adminSessionFile: String(env.SYNTHETIC_ADMIN_SESSION_FILE ?? "").trim(),
     dryRun: args.dryRun,
     json: args.json,
   };
@@ -690,7 +711,7 @@ export async function runCli(argv, env = process.env, io = {}, deps = {}) {
     stdout(`  logFile: ${config.logFile}`);
     stdout(`  webhook: ${config.webhookUrl ? "configured" : "not configured"}`);
     stdout(`  existingEmail: ${config.existingEmail ? "configured" : "not configured"}`);
-    stdout(`  adminCredential: ${config.adminToken || config.adminRefreshToken ? "configured" : "not configured"}`);
+    stdout(`  adminCredential: ${config.adminToken || config.adminRefreshToken || config.adminSessionFile ? "configured" : "not configured"}`);
     return 0;
   }
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -703,6 +724,7 @@ export async function runCli(argv, env = process.env, io = {}, deps = {}) {
       adminToken: config.adminToken,
       adminRefreshToken: config.adminRefreshToken,
       adminTokenCacheFile: config.adminTokenCacheFile,
+      adminSessionFile: config.adminSessionFile,
       email: generateEmail(now, undefined, config.emailDomain),
       emailDomain: config.emailDomain,
       existingEmail: config.existingEmail,

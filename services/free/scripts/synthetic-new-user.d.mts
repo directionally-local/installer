@@ -8,6 +8,7 @@ export const CHAT_MODEL: string;
 export const ADMIN_TOKEN_REFRESH_MARGIN_MS: number;
 export function readAdminTokenCache(cacheFile: string, now?: number): string;
 export function writeAdminTokenCache(cacheFile: string, accessToken: string, expiresIn: unknown, now?: number): void;
+export function readAdminSessionToken(sessionFile: string, now?: number): string;
 
 export type ParsedArgs = {
   apiBase?: string;
@@ -63,6 +64,7 @@ export function runOnce(options: {
   adminToken?: string;
   adminRefreshToken?: string;
   adminTokenCacheFile?: string;
+  adminSessionFile?: string;
   email?: string;
   emailDomain?: string;
   existingEmail?: string;
@@ -96,6 +98,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Pars
   adminToken: string;
   adminRefreshToken: string;
   adminTokenCacheFile: string;
+  adminSessionFile: string;
   dryRun: boolean;
   json: boolean;
 };
