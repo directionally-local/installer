@@ -229,6 +229,7 @@ describe("runtime settings (units)", () => {
       nudgeExperimentStartsAt: 0,
       // ENG-495: the low-cache warning, dark behind its flag.
       lowCacheWarning: false,
+      renewalEmails: false,
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

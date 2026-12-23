@@ -26,7 +26,7 @@ import {
   type TokenPrices,
   type Usage,
 } from "./quota.js";
-import { weekEnd, weekStart } from "./week.js";
+import { DAY_MS, weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
@@ -1185,6 +1185,36 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const on = row.state === "active" || pastDueOn;
     const grace = row.state === "active" && row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
     return on && (row.period_end === null || now < row.period_end + grace);
+  }
+
+  /**
+   * ENG-1003: the day-2 renewal downgrade notice: when a failed renewal (a past_due row) will
+   * lapse the account to Free within the next 24 hours — the last on row's grace ends — and no
+   * other row or team seat keeps the paid plan on. Returns the grace end (Unix ms), the
+   * past_due subscription it comes from and the highest on tier; null when there is no such
+   * lapse. This is the ENG-872 3-day grace (PRO_GRACE_MS) the downgrade email is keyed on.
+   */
+  async renewalDowngradeNotice(now: number): Promise<{ subscriptionId: string; downgradeAt: number; tier: PlanId | null } | null> {
+    if (this.#teamSeat(now) !== undefined) return null;
+    const rows = this.#subscriptionRows();
+    if (rows.length === 0) return null;
+    const firstPaidAt = this.#billing().firstPaidAt;
+    const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+    let dunningId: string | null = null;
+    let downgradeAt: number | null = null;
+    const onTiers: PaidPlan[] = [];
+    for (const row of rows) {
+      if (row.state === "past_due" && row.tier !== null && (firstPaidAt !== null || trialKind !== "card") && row.cancel_at_period_end !== 1) dunningId = row.subscription_id;
+      if (!this.#rowOn(row, now, firstPaidAt, trialKind)) continue;
+      if (isPaidPlan(row.tier)) onTiers.push(row.tier);
+      const grace = row.state === "active" && row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
+      const end = row.period_end === null ? null : row.period_end + grace;
+      if (end !== null && (downgradeAt === null || end > downgradeAt)) downgradeAt = end;
+    }
+    if (dunningId === null || downgradeAt === null) return null;
+    if (now < downgradeAt - DAY_MS || now >= downgradeAt) return null;
+    const highest = highestPlanOf(onTiers.map((tier) => ({ tier, seats: 1 })));
+    return { subscriptionId: dunningId, downgradeAt, tier: isPaidPlan(highest) ? highest : null };
   }
 
   /**

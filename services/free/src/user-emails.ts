@@ -56,7 +56,10 @@ export type UserEmailKind =
   | "nudge_30"
   | "nudge_d1"
   | "c1_low_cache"
-  | "cancel_why";
+  | "cancel_why"
+  | "renewal_payment_failed"
+  | "renewal_downgrade_soon"
+  | "renewal_paid";
 
 /** The welcome kinds: held back while the person waits in line for free tokens. */
 export const WELCOME_KINDS: readonly UserEmailKind[] = ["welcome", "welcome_basic", "welcome_starter", "welcome_starter_small", "welcome_trial"];
@@ -485,6 +488,53 @@ you can reply to this email directly. it comes straight to me and i read every o
 sina`,
   },
 
+  // 7. ENG-1003: the three transactional renewal emails for dl.new plan subscriptions
+  // (renewal-emails.ts). {planline} is cancelPlanLine(tier) ("your plus plan ($20/month)");
+  // {downgrade} is the day the plan moves to Free (trials.ts dayText, "27 dec"). DRAFT copy
+  // (Omar, 23 Dec) pending Joe's wording and Sina's OK via Valerie; the renewalEmails flag stays
+  // off until then.
+  renewal_payment_failed: {
+    subject: "your payment didn't go through",
+    body: `hey,
+
+we couldn't charge the card on {planline} for this month's renewal. the plan stays on for 3 days, including your week's full tokens. most failed payments are just an expired card or a bank check.
+
+update your card here: https://dl.new/billing
+
+if it still hasn't gone through after 3 days, your account moves to the free plan (10m deepseek tokens a week) while we keep retrying, and your plan comes back automatically once the payment lands.
+
+reply here if anything looks off.
+
+sina`,
+  },
+
+  renewal_downgrade_soon: {
+    subject: "your plan moves to free on {downgrade}",
+    body: `hey,
+
+our payment still hasn't gone through for {planline}, so on {downgrade} your account moves to the free plan: 10m deepseek tokens a week, deepseek only. we keep retrying the payment, and your plan comes back automatically as soon as it lands.
+
+update your card here: https://dl.new/billing
+
+reply here if anything looks off.
+
+sina`,
+  },
+
+  renewal_paid: {
+    subject: "you're all set, {planline} is back",
+    body: `hey,
+
+the payment went through and {planline} is active again. anything you used on the free plan doesn't count against your week.
+
+your usage: https://dl.new/usage
+
+reply here if anything looks off.
+
+sina`,
+  },
+
+
   // 3l. Experiment A1: the +30 minute "no first request" nudge (app.ts scheduledNudge), a 50/50
   // account holdout. Sina's copy, verbatim; no placeholders of its own.
   nudge_30: {
@@ -654,6 +704,14 @@ export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cach
   return `your ${plan} plan has ${planAllowanceText(plan, config, undefined, now)} ${CACHING_LABEL}, and it resets every week.`;
 }
 
+/** The renewal emails' values (renewal-emails.ts): the plan line and the day the plan moves to Free. */
+export interface RenewalEmailValues {
+  /** "your plus plan ($20/month)", or "your dl.new plan" when the price isn't one of ours. */
+  planline: string;
+  /** The day the plan moves to Free, like "27 dec" (trials.ts dayText); "" where the email doesn't use it. */
+  downgrade: string;
+}
+
 /** cancel_why's values (paid-web.ts): the one line naming the plan that was cancelled. */
 export interface CancelWhyValues {
   /** "your plus plan ($20/month)", or "your dl.new plan" when the price isn't one of ours. */
@@ -765,7 +823,7 @@ const PRO_OR_TOPUP = /dl pro or a top up/g;
  */
 export function renderUserEmail(
   kind: UserEmailKind,
-  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues; cancelWhy?: CancelWhyValues; lowCache?: LowCacheValues },
+  values: { resets: string; unsubscribeUrl: string; proOffered?: boolean; weeklyReset?: WeeklyResetValues; planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; planReset?: PlanResetValues; trial?: TrialEmailValues; tips?: TipsEmailValues; cancelWhy?: CancelWhyValues; lowCache?: LowCacheValues; renewal?: RenewalEmailValues },
 ): UserEmailCopy {
   const reset = values.weeklyReset;
   const named: Record<string, string> = {
@@ -786,6 +844,7 @@ export function renderUserEmail(
     ...(values.tips ?? {}),
     ...(values.cancelWhy ?? {}),
     ...(values.lowCache ?? {}),
+    ...(values.renewal ?? {}),
   };
   const fill = (text: string) => {
     const filled = text.replace(/\{(\w+)\}/g, (match, name: string) => named[name] ?? match);
