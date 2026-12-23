@@ -7990,7 +7990,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (otherAlerts.length > 0) await alert(c, otherAlerts);
       // ENG-883: key-safety alerts go to #product-eng (Ash) only — never the owner alert email
       // (same as ENG-1014 for burn alerts), best-effort and never on the response path.
-      queueKeySafetySlack(c, settled.alerts);
+      // ENG-1023: off by default since 23 Dec (Sina: the new-network posts spammed #product-eng);
+      // keySafetyAlerts turns the post back on. The alert is still produced and deduped.
+      if (gate.config.keySafetyAlerts) queueKeySafetySlack(c, settled.alerts);
     }
     // ENG-615: a provider's refusal, counted per day, upstream, model, status and account. The
     // reason is the existing identifier only; the provider's message and the request never are.

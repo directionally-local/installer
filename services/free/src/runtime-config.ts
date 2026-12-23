@@ -466,6 +466,8 @@ export const RUNTIME_SETTINGS = {
   burnAlertBaselineMultiple: { kind: "count", env: "BURN_ALERT_BASELINE_MULTIPLE" },
   /** Real tokens the last hour must reach for the baseline rule; the floor for both rules. */
   burnAlertMinHourTokens: { kind: "count", env: "BURN_ALERT_MIN_HOUR_TOKENS" },
+  /** ENG-1023: post key-safety "new network" alerts to #product-eng; false (default) skips the Slack post. */
+  keySafetyAlerts: { kind: "flag", env: "KEY_SAFETY_ALERTS" },
   /** A short automated description and safety label per session (use-description.ts); false turns it off. */
   useDescriptions: { kind: "flag", env: "USE_DESCRIPTIONS" },
   /** Description calls a UTC day across everyone; 0 stops them. */
