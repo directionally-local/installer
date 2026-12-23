@@ -305,6 +305,21 @@ describe("deploy-free workflow", () => {
     assert.equal(stagingJob.includes("PROD_ADMIN"), false);
   });
 
+  it("records the staging version before a plain deploy and rolls back on failure (ENG-999)", () => {
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
+    const deriveAt = stagingJob.indexOf("staging-config.mjs");
+    const recordAt = stagingJob.indexOf('staging-rollback.mjs --config="$STAGING_CONFIG" --state-file="$RUNNER_TEMP/staging-rollback.json" --record');
+    const deployAt = stagingJob.indexOf('deploy -c "$STAGING_CONFIG"');
+    assert.ok(recordAt > 0, "staging job records the baseline");
+    assert.ok(deriveAt > 0 && deriveAt < recordAt, "the record step runs after deriving the staging config");
+    assert.ok(deployAt > recordAt, "the record step runs before the plain deploy");
+    const recordStep = stagingJob.slice(stagingJob.lastIndexOf("- name:", recordAt), recordAt);
+    assert.match(recordStep, /if: inputs\.staging_canary != true/);
+    assert.match(stagingJob, /staging-rollback\.mjs --config="\$STAGING_CONFIG" --state-file="\$RUNNER_TEMP\/staging-rollback\.json" --rollback/);
+    assert.equal(prodJob.includes("staging-rollback.mjs"), false, "prod job does not call staging-rollback.mjs");
+  });
+
   it("has the full-deploy escape hatch (dispatch input and Deploy: full commit trailer) and the cleanup step", () => {
     assert.match(workflow, /full_deploy:/);
     assert.match(workflow, /inputs\.full_deploy/);
