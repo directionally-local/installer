@@ -872,10 +872,37 @@ export const DEFAULTS = {
  * `promptEstimate` is quota.ts estimatePromptTokens: bytes / 2, roughly twice the real token
  * count, so it is halved here before the rate applies.
  */
-export function luminalFirstByteTimeoutForPrompt(baseSeconds: number, promptEstimate: number): number {
+export interface PromptTimeoutOptions {
+  maxSeconds: number;
+  cachedShare?: number | null;
+}
+
+/**
+ * ENG-1038: the first-byte wait for a prompt of this size, given how much of it the provider's
+ * prompt cache is expected to hold. Only the uncached part pays prefill: a conversation whose
+ * last serve was 95% cached waits the base timeout for a prompt that would otherwise be cold.
+ */
+export function firstByteTimeoutForPrompt(baseSeconds: number, promptEstimate: number, options: PromptTimeoutOptions): number {
   const realTokens = Math.max(0, promptEstimate) / 2;
-  const above = Math.max(0, realTokens - SMALL_PROMPT_TOKENS) / TOKENS_PER_EXTRA_SECOND;
-  return Math.min(LUMINAL_TIMEOUT_MAX_SECONDS, Math.max(baseSeconds, baseSeconds + above));
+  const share = Math.min(1, Math.max(0, options.cachedShare ?? 0));
+  const uncached = realTokens * (1 - share);
+  const above = Math.max(0, uncached - SMALL_PROMPT_TOKENS) / TOKENS_PER_EXTRA_SECOND;
+  return Math.min(options.maxSeconds, Math.max(baseSeconds, baseSeconds + above));
+}
+
+export function luminalFirstByteTimeoutForPrompt(baseSeconds: number, promptEstimate: number): number {
+  return firstByteTimeoutForPrompt(baseSeconds, promptEstimate, { maxSeconds: LUMINAL_TIMEOUT_MAX_SECONDS });
+}
+
+// ENG-1038: Inferact streaming first-byte p99 ~3.8 s -> base 5 s; same 8k-token small-prompt
+// allowance and 8k-tokens/s prefill rate as Luminal; capped at 40 s for paid (Ash's call 23 Dec:
+// a 900k cold paid prompt waits up to ~40 s on Inferact rather than failing at 12 s into a cold
+// multi-hop chain).
+export const PAID_FIRST_BYTE_BASE_SECONDS = 5;
+export const PAID_FIRST_BYTE_MAX_SECONDS = 40;
+
+export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShare?: number | null): number {
+  return firstByteTimeoutForPrompt(PAID_FIRST_BYTE_BASE_SECONDS, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
 }
 
 /** A prompt this big or smaller waits only the base timeout (ENG-511). */

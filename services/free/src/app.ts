@@ -27,7 +27,7 @@ import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, luminalFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
+import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
 import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
@@ -1580,6 +1580,9 @@ const MAX_UPSTREAM_COOLDOWN_S = 300;
  */
 const TIMEOUT_UPSTREAM_COOLDOWN_S = 30;
 
+/** ENG-1038: on Inferact 429/timeout, retry Inferact once after ~1 s before any other provider (its prefill cache may still be warm). */
+const WARM_RETRY_DELAY_MS = 1000;
+
 /** ENG-1031: how many first-byte timeouts on one (provider, model) within the window cool it down. */
 export const TIMEOUT_COOLDOWN_STREAK = 2;
 /** ENG-1031: the window in which first-byte timeouts count toward the same streak. */
@@ -1605,7 +1608,12 @@ export const FAILOVER_BUDGET_MS = 45_000;
  * providers that split their timeouts use the non-stream one for a non-stream request (`stream`
  * false), so the failover budget is not clipped to the shorter streaming timeout.
  */
-export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, config: FreeConfig, promptEstimate: number, stream = true): number {
+export interface FirstByteTimeoutContext {
+  tier?: SpeedTier;
+  cachedShare?: number | null;
+}
+
+export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext): number {
   let seconds = 0;
   if (provider === "openai") seconds = config.openaiFirstByteTimeoutSeconds;
   else if (provider === "luminal") seconds = luminalFirstByteTimeoutForPrompt(config.luminalFirstByteTimeoutSeconds, promptEstimate);
@@ -1616,6 +1624,11 @@ export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, conf
   else if (provider === "autoloops") seconds = config.autoloopsFirstByteTimeoutSeconds;
   else if (provider === "fireworks") seconds = config.fireworksFirstByteTimeoutSeconds;
   else if (provider === "openrouter") seconds = registryOpenRouterModel(model, config) ? (stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds) : 0;
+  // ENG-1038: paid-tier streaming first-byte timeouts grow with the uncached prompt on the paid
+  // first-choice providers, capped at 40 s.
+  if (context?.tier === "paid" && stream && tieredSpeedRules(config).priority.paid.includes(provider)) {
+    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, context.cachedShare);
+  }
   return Math.round(seconds * 1000);
 }
 
@@ -1625,14 +1638,14 @@ export function failoverBudgetMs(primaryTimeoutMs: number, backupTimeoutMs: numb
 }
 
 /** The failover budget for one request, scaled to its primary and next-hop first-byte timeouts. */
-function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true): number {
-  const primaryTimeoutMs = firstByteTimeoutMsFor(provider, model, config, promptEstimate, stream);
+function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext): number {
+  const primaryTimeoutMs = firstByteTimeoutMsFor(provider, model, config, promptEstimate, stream, context);
   const nextProvider = backups?.[0];
   const fallback = nextProvider === undefined ? fallbackOf(model.id) : undefined;
   const backupTimeoutMs = nextProvider !== undefined
-    ? firstByteTimeoutMsFor(nextProvider, model, config, promptEstimate, stream)
+    ? firstByteTimeoutMsFor(nextProvider, model, config, promptEstimate, stream, context)
     : fallback !== undefined
-      ? firstByteTimeoutMsFor(fallback.provider, fallback, config, promptEstimate, stream)
+      ? firstByteTimeoutMsFor(fallback.provider, fallback, config, promptEstimate, stream, context)
       : 0;
   return failoverBudgetMs(primaryTimeoutMs, backupTimeoutMs);
 }
@@ -7608,13 +7621,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const speedTier: SpeedTier = speedTierFor({ unmetered, paidPlan: paidPlan !== undefined, trial: trialMeter !== undefined });
   // ENG-815 cache-aware routing: the conversation (account + model + prompt prefix) stays on the
   // provider that last served it. Looked up only while tiered routing is on for Standard DeepSeek.
-  let conversation: { key: string; home?: string } | undefined;
+  let conversation: { key: string; home?: string; cachedShare?: number | null } | undefined;
   let conversationModelId: string | undefined;
-  const conversationFor = async (modelId: string): Promise<{ key: string; home?: string } | undefined> => {
+  const conversationFor = async (modelId: string): Promise<{ key: string; home?: string; cachedShare?: number | null } | undefined> => {
     if (gate.config.tieredSpeedRouting !== true || modelId !== DEEPSEEK_MODEL) return undefined;
     const key = await conversationKeyFor(identity.githubId, modelId, body);
     if (!key) return undefined;
-    let found: { provider: string; tier: string } | undefined;
+    let found: { provider: string; tier: string; cacheShare?: number } | undefined;
     try {
       found = await directory(c).conversationProvider(key);
     } catch (error) {
@@ -7626,7 +7639,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       console.error("conversation affinity: lookup failed", error instanceof Error ? error.name : "error");
       return { key };
     }
-    return found ? { key, home: found.provider } : { key };
+    return found ? { key, home: found.provider, ...(found.cacheShare !== undefined ? { cachedShare: found.cacheShare } : {}) } : { key };
   };
   if (gate.config.tieredSpeedRouting === true && effective.id === DEEPSEEK_MODEL) {
     conversation = await conversationFor(effective.id);
@@ -7990,7 +8003,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
   const started = c.now();
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream);
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null });
+  let warmRetried = false;
   const trustSession = sessionId ?? (identity.harnessKeyId ? `harness:${identity.harnessKeyId}` : undefined);
 
   /**
@@ -8043,7 +8057,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         else if (speedTier === "free" && tieredSpeedRules(gate.config).excludeFromFirstFree.includes(home)) reason = "rank";
         else reason = "not_ready";
       } else if (cooledSwap) reason = "cooldown";
-      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome && !(home === undefined && cooledSwap), reason };
+      const cacheShare = usage && usage.promptTokens > 0 ? usage.cachedTokens / usage.promptTokens : undefined;
+      conversationServe = { key: conversation.key, model: model.id, tier: speedTier, provider, allowMove: !failover && !cooledHome && !(home === undefined && cooledSwap), reason, ...(cacheShare !== undefined ? { cacheShare } : {}) };
     }
     const meter = { tool: recordedClient ?? "autopilot", failover, bonus: planServe?.bonus === true && model.id === planServe.model, ...(trialMeter ? { trial: true } : {}), ...(freeMeter?.lapseStart !== undefined && freeMeter.lapseStart !== null ? { lapseStart: freeMeter.lapseStart } : {}) };
     // The request row. The settle writes it from inside the Account DO (ENG-142): the charge and
@@ -8226,7 +8241,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   };
 
   /** One attempt on `model`, with a fresh reservation; on a failure before any bytes, `then` in order (nextSteps). */
-  const attempt = async (model: FreeModel, provider: Upstream, res: Extract<typeof reservation, { ok: true }>, then: readonly Step[] = [], allowed = false, elapsedAtDecisionMs?: number): Promise<Response> => {
+  const attempt = async (model: FreeModel, provider: Upstream, res: Extract<typeof reservation, { ok: true }>, then: readonly Step[] = [], allowed = false, elapsedAtDecisionMs?: number, noWarm = false): Promise<Response> => {
     // ENG-894: an allowed retry counts its budget from the moment the retry was decided (before
     // the previous attempt settled); its hop timeout is still capped at the remaining budget.
     const elapsedMs = allowed && elapsedAtDecisionMs !== undefined ? elapsedAtDecisionMs : c.now() - started;
@@ -8236,9 +8251,23 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" });
     }
     const hopTimeoutMs = (configuredMs: number) => Math.max(0, Math.min(configuredMs, remainingMs));
+    // ENG-1038: the paid first-choice providers' streaming timeout grows with the uncached prompt.
+    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null }) / 1000;
     const timing: AttemptTiming = { index: ++attemptCount };
     const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
     const retry = retryOn(then);
+    const warmRetry = provider === "inferact" && !noWarm && !warmRetried
+      ? async (): Promise<Response | undefined> => {
+          if (warmRetried) return undefined;
+          if (c.now() - started + WARM_RETRY_DELAY_MS >= budgetMs) return undefined;
+          warmRetried = true;
+          await new Promise((resolve) => setTimeout(resolve, WARM_RETRY_DELAY_MS));
+          if (c.now() - started >= budgetMs) return undefined;
+          const again = await reserveFor(pool, { model, provider });
+          if (!again.ok) return undefined;
+          return attempt(model, provider, again, then, false, undefined, true);
+        }
+      : undefined;
     if (provider === "openai") {
       return openaiChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.openaiFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.openaiFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(gate.config.openaiFirstByteTimeoutSeconds * 1000) } : {}), ...(retry ? { retry } : {}) });
     }
@@ -8249,20 +8278,20 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       // With no session id, a key must still be prune-safe: the same per-week day bucket the plan
       // notices use, never an invented constant and never a raw Date (plan_meters keeps one week).
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      const relaySec = upstreamStream ? gate.config.openrelayFirstByteTimeoutSeconds : gate.config.openrelayNonStreamTimeoutSeconds;
+      const relaySec = secFor("openrelay");
       return openRelayChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: relaySec, timeoutMs: hopTimeoutMs(relaySec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(relaySec * 1000) } : {}), ...(cacheKey ? { cacheKey } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "deepinfra") {
-      const sec = upstreamStream ? gate.config.deepinfraFirstByteTimeoutSeconds : gate.config.deepinfraNonStreamTimeoutSeconds;
+      const sec = secFor("deepinfra");
       return deepinfraChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "relace") {
-      const sec = upstreamStream ? gate.config.relaceFirstByteTimeoutSeconds : gate.config.relaceNonStreamTimeoutSeconds;
+      const sec = secFor("relace");
       return relaceChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "inferact") {
-      const sec = upstreamStream ? gate.config.inferactFirstByteTimeoutSeconds : gate.config.inferactNonStreamTimeoutSeconds;
-      return inferactChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retry ? { retry } : {}) });
+      const sec = secFor("inferact");
+      return inferactChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retry ? { retry } : {}), ...(warmRetry ? { warmRetry } : {}), ...(noWarm ? { skipTimeoutCooldown: true } : {}) });
     }
     if (provider === "autoloops") {
       return autoloopsChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: gate.config.autoloopsFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(gate.config.autoloopsFirstByteTimeoutSeconds * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(gate.config.autoloopsFirstByteTimeoutSeconds * 1000) } : {}), ...(retry ? { retry } : {}) });
@@ -8276,7 +8305,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       return luminalChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: luminalSec, timeoutMs: hopTimeoutMs(luminalSec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(luminalSec * 1000) } : {}), ...(retry ? { retry } : {}) });
     }
     if (provider === "openrouter" && registryOpenRouterModel(model, gate.config)) {
-      const sec = upstreamStream ? gate.config.deepinfraFirstByteTimeoutSeconds : gate.config.deepinfraNonStreamTimeoutSeconds;
+      const sec = secFor("openrouter");
       return registryOpenRouterChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance: res.allowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retry ? { retry } : {}) });
     }
     return openRouterChat(c, { model, config: gate.config, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, sessionId, started, settle: settleFor, attempt: timing, reservedAllowance: res.allowance, failingHosts, ...(alwaysStream ? { firstContentWaitMs: firstByteTimeoutMsFor("openrouter", model, gate.config, promptEstimate, upstreamStream) || undefined } : {}), ...(retry ? { retry } : {}) });
@@ -8302,11 +8331,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // OpenAI's models and registry models retry on what nextSteps gives; Luminal only on its backups
   // (DeepSeek: Open Relay, for people outside its first-choice split); OpenRouter doesn't.
+  // ENG-1038 max 2 providers (primary + 1 backup) per paid request.
+  const backups = serving.backups ?? [];
+  const retryBackups = speedTier === "paid" ? backups.slice(0, 1) : backups;
   const retries =
     serving.provider === "openai" || isRegistryProvider(serving.provider)
-      ? nextSteps(serving.model, serving.backups ?? [])
+      ? nextSteps(serving.model, retryBackups)
       : serving.provider === "luminal"
-        ? (serving.backups ?? []).map((provider) => ({ model: onUpstream(modelById(serving!.model.id)!, provider), provider, fallback: false }))
+        ? retryBackups.map((provider) => ({ model: onUpstream(modelById(serving!.model.id)!, provider), provider, fallback: false }))
         : [];
   const answered = await unknownRefusalAfterRepair(
     await attempt(serving.model, serving.provider, reservation, retries),
@@ -9338,6 +9370,8 @@ async function inferactChat(
     reservedAllowance: Allowance;
     attempt?: AttemptTiming;
     retry?: Retry;
+    warmRetry?: () => Promise<Response | undefined>;
+    skipTimeoutCooldown?: boolean;
   },
 ): Promise<Response> {
   const payload: Record<string, unknown> = chatPayload(input.body, { model: input.model.upstreamModel, max_tokens: input.maxTokens, user: input.user, stream: input.stream });
@@ -9446,18 +9480,22 @@ async function registryOpenRouterChat(c: Ctx, input: { model: FreeModel; body: R
 async function compatibleChat(
   c: Ctx,
   target: { upstream: "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter"; url: string; key: string | undefined; payload: Record<string, unknown>; toolNames?: ReadonlyMap<string, string>; usageParser?: typeof parseUsage },
-  input: { model: FreeModel; stream: boolean; clientStream?: boolean; firstContentWaitMs?: number; started: number; settle: Settle; timeoutSeconds: number; timeoutMs?: number; reservedAllowance: Allowance; attempt?: AttemptTiming; retry?: Retry },
+  input: { model: FreeModel; stream: boolean; clientStream?: boolean; firstContentWaitMs?: number; started: number; settle: Settle; timeoutSeconds: number; timeoutMs?: number; reservedAllowance: Allowance; attempt?: AttemptTiming; retry?: Retry; warmRetry?: () => Promise<Response | undefined>; skipTimeoutCooldown?: boolean },
 ): Promise<Response> {
   const { stream, started, settle } = input;
   const clientStream = input.clientStream ?? stream;
   const { payload } = target;
 
-  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number; upstreamId?: string | null; httpStatus?: number | null }) => {
+  const transient = async (status: 429 | 503, code: string, message: string, retryAfterHeader: string | null, record: { status: string; outcome: UpstreamOutcome; ttfbMs?: number; upstreamId?: string | null; httpStatus?: number | null }, warm?: () => Promise<Response | undefined>) => {
     // ENG-571: with no retry left this failure reaches the client, so it counts as user-visible.
     // ENG-894: decide once before settling, so the row and the response agree on visibleError.
     const canRetry = retryAvailable(input.retry);
     const retryElapsedMs = c.now() - started;
     const allowance = await settle(undefined, record.status, { chargeNothing: true, upstreamError: true, outcome: record.outcome, visibleError: !canRetry, upstreamId: record.upstreamId ?? null, upstreamStatus: record.httpStatus ?? null, ...(record.ttfbMs !== undefined ? { ttfbMs: record.ttfbMs } : {}) });
+    if (warm) {
+      const warmed = await warm();
+      if (warmed) return warmed;
+    }
     if (input.retry) return input.retry(canRetry, retryElapsedMs);
     const retryAfter = Math.max(1, Math.ceil(Number(retryAfterHeader)) || DEFAULT_RETRY_AFTER_S);
     return apiError(status, code, message, { retryAfter, retryable: true, upstream: target.upstream }, { ...quotaHeaders(allowance), "retry-after": String(retryAfter) });
@@ -9487,11 +9525,13 @@ async function compatibleChat(
     // ENG-1037: only a streaming request whose hop timeout was not clipped by the remaining
     // failover budget counts toward the streak. A non-stream timeout is a long-prompt signal,
     // and a clipped timeout is the budget expiring, not the upstream stalling.
+    // ENG-1038: the warm retry is the same request, so its timeout does not count a second time.
     const configuredMs = input.timeoutSeconds * 1000;
     const effectiveMs = input.timeoutMs ?? configuredMs;
     const clipped = effectiveMs < configuredMs;
-    if (input.stream && !clipped) await noteUpstreamTimeout(c, target.upstream, input.model.id);
-    return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" });
+    if (input.stream && !clipped && !input.skipTimeoutCooldown) await noteUpstreamTimeout(c, target.upstream, input.model.id);
+    // ENG-1038: a non-stream timeout is an answer-length artifact, so only streaming requests warm-retry.
+    return transient(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, null, { status: "upstream_timeout", outcome: "timeout" }, stream ? input.warmRetry : undefined);
   }
   const headersAt = c.now();
   const ttfbMs = headersAt - started;
@@ -9514,6 +9554,15 @@ async function compatibleChat(
       return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter ?? (seconds !== undefined ? String(seconds) : null), { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }
     if (response.status === 429) {
+      if (target.upstream === "inferact" && input.warmRetry) {
+        const warm = input.warmRetry;
+        return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus }, async () => {
+          const warmed = await warm();
+          if (warmed) return warmed;
+          await coolDownUpstream(c, target.upstream, input.model.id, upstreamCooldownSeconds(retryAfter));
+          return undefined;
+        });
+      }
       await coolDownUpstream(c, target.upstream, input.model.id, upstreamCooldownSeconds(retryAfter));
       return transient(429, "upstream_busy", UPSTREAM_BUSY_MESSAGE, retryAfter, { status: "upstream_busy", outcome: "rate_limited", ttfbMs, upstreamId, httpStatus });
     }

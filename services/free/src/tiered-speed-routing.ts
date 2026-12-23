@@ -375,13 +375,37 @@ export function tierOrder(input: {
     .map((candidate) => candidate.provider);
   const emergency = [...emergencyMeasured, ...emergencyUnmeasured];
 
+  // ENG-1038: paid backups ranked by first-token p90, not only tok/s, within each group
+  // (qualifying backups stay before emergency ones).
+  const sortPaidBackups = (list: readonly ProviderId[]): ProviderId[] => {
+    if (tier !== "paid" || list.length < 2) return [...list];
+    const byProvider = new Map<ProviderId, TierCandidate>(candidates.map((candidate) => [candidate.provider, candidate]));
+    const p90Of = (candidate: TierCandidate | undefined): number | null => {
+      const p90 = candidate?.measure?.ttftP90Ms;
+      return typeof p90 === "number" && Number.isFinite(p90) && p90 > 0 ? p90 : null;
+    };
+    return [...list].sort((a, b) => {
+      const ca = byProvider.get(a);
+      const cb = byProvider.get(b);
+      const pa = p90Of(ca);
+      const pb = p90Of(cb);
+      if (pa !== null && pb !== null && pa !== pb) return pa - pb;
+      if (pa !== null && pb === null) return -1;
+      if (pa === null && pb !== null) return 1;
+      const ta = ca?.tokensPerSecond ?? 0;
+      const tb = cb?.tokensPerSecond ?? 0;
+      if (tb !== ta) return tb - ta;
+      return (ca?.order ?? 0) - (cb?.order ?? 0);
+    });
+  };
+
   let first: ProviderId | undefined;
   let backups: ProviderId[];
   let qualifying: ProviderId[];
   if (affinityCandidate) {
     first = affinityCandidate.provider;
     qualifying = [first, ...qualifyingCandidates.filter((candidate) => candidate.provider !== first).map((candidate) => candidate.provider)];
-    backups = [...qualifying.slice(1), ...emergency];
+    backups = [...sortPaidBackups(qualifying.slice(1)), ...sortPaidBackups(emergency)];
   } else if (qualifyingCandidates.length > 0) {
     let chosen = qualifyingCandidates[0]!;
     // ENG-815 switch margin: the current first choice stays first unless the challenger is at
@@ -396,13 +420,13 @@ export function tierOrder(input: {
     }
     first = chosen.provider;
     qualifying = [chosen, ...qualifyingCandidates.filter((candidate) => candidate !== chosen)].map((candidate) => candidate.provider);
-    backups = [...qualifyingCandidates.filter((candidate) => candidate !== chosen).map((candidate) => candidate.provider), ...emergency];
+    backups = [...sortPaidBackups(qualifyingCandidates.filter((candidate) => candidate !== chosen).map((candidate) => candidate.provider)), ...sortPaidBackups(emergency)];
   } else if (emergencyMeasured.length > 0) {
     // Everything is below threshold or excluded: still serve, the best measured emergency backup
     // first, never a 503 while a measured upstream can serve.
     first = emergencyMeasured[0]!;
     qualifying = [];
-    backups = [...emergencyMeasured.slice(1), ...emergencyUnmeasured];
+    backups = [...sortPaidBackups(emergencyMeasured.slice(1)), ...sortPaidBackups(emergencyUnmeasured)];
   } else {
     // No valid measure at all: no first-choice upstream is chosen here (the caller's usual route
     // decides); they stay as backups.

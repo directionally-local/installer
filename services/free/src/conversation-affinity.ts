@@ -31,6 +31,8 @@ export interface ConversationServe {
   /** False on a failover or cooldown substitution: the request is served by the backup and home stays. */
   allowMove: boolean;
   reason: ConversationSwitchReason;
+  /** ENG-1038: the last successful serve's cached share of prompt tokens (0-1), when known. */
+  cacheShare?: number | null;
 }
 
 function messageContent(value: unknown): string {

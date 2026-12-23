@@ -1821,6 +1821,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   // ENG-986: the API key that made the request (server_keys.id, never the secret), for the
   // burn-rate alert to name the key. NULL for sign-in tokens and rows from before.
   ["requests", "key_id", "TEXT"],
+  // ENG-1038: the last successful serve's cached share of prompt tokens (0-1).
+  ["conversation_provider", "cache_share", "REAL"],
   // Whether the request succeeded, for the upstream p99 over successes only (ENG-351). Rows from
   // before this column existed default to 0 and are left out of that p99.
   ["upstream_timings", "ok", "INTEGER NOT NULL DEFAULT 0"],
@@ -5022,10 +5024,10 @@ export class DirectoryObject extends DurableObject {
    * ENG-815 cache-aware routing: the provider a conversation (opaque account + model +
    * prompt-prefix hash) last succeeded on, or undefined for a new conversation.
    */
-  async conversationProvider(key: string): Promise<{ provider: string; tier: string } | undefined> {
+  async conversationProvider(key: string): Promise<{ provider: string; tier: string; cacheShare?: number } | undefined> {
     if (typeof key !== "string" || key.length === 0 || key.length > 128) return undefined;
-    const row = this.ctx.storage.sql.exec<{ provider: string; tier: string }>("SELECT provider, tier FROM conversation_provider WHERE conversation_key = ?", key).toArray()[0];
-    return row ? { provider: row.provider, tier: row.tier } : undefined;
+    const row = this.ctx.storage.sql.exec<{ provider: string; tier: string; cacheShare: number | null }>("SELECT provider, tier, cache_share AS cacheShare FROM conversation_provider WHERE conversation_key = ?", key).toArray()[0];
+    return row ? { provider: row.provider, tier: row.tier, ...(typeof row.cacheShare === "number" ? { cacheShare: row.cacheShare } : {}) } : undefined;
   }
 
   /**
@@ -5044,18 +5046,19 @@ export class DirectoryObject extends DurableObject {
       // yet; do not pin the substitute, so the next request routes to the tier first choice.
       if (!conv.allowMove) return;
       sql.exec(
-        `INSERT INTO conversation_provider (conversation_key, model, tier, provider, updated_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (conversation_key) DO UPDATE SET model = excluded.model, tier = excluded.tier, provider = excluded.provider, updated_at = excluded.updated_at`,
+        `INSERT INTO conversation_provider (conversation_key, model, tier, provider, cache_share, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (conversation_key) DO UPDATE SET model = excluded.model, tier = excluded.tier, provider = excluded.provider, cache_share = excluded.cache_share, updated_at = excluded.updated_at`,
         conv.key,
         conv.model,
         conv.tier,
         conv.provider,
+        conv.cacheShare ?? null,
         at,
       );
       return;
     }
     if (previous.provider === conv.provider) {
-      sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, at, conv.key);
+      sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, cache_share = COALESCE(?, cache_share), updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, conv.cacheShare ?? null, at, conv.key);
       return;
     }
     if (!conv.allowMove) {
@@ -5080,7 +5083,7 @@ export class DirectoryObject extends DurableObject {
       }
       return;
     }
-    sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, provider = ?, updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, conv.provider, at, conv.key);
+    sql.exec("UPDATE conversation_provider SET model = ?, tier = ?, provider = ?, cache_share = COALESCE(?, cache_share), updated_at = ? WHERE conversation_key = ?", conv.model, conv.tier, conv.provider, conv.cacheShare ?? null, at, conv.key);
     sql.exec(
       "INSERT INTO conversation_switches (at, model, tier, from_provider, to_provider, reason) VALUES (?, ?, ?, ?, ?, ?)",
       at,
