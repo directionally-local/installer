@@ -9630,9 +9630,12 @@ async function compatibleChat(
         logDegenerate({ upstream: target.upstream, model, stage: "stream", info, retried: false });
       },
       idleTimeoutMs: c.config.streamIdleTimeoutSeconds > 0 ? c.config.streamIdleTimeoutSeconds * 1000 : undefined,
-      ...(input.firstContentWaitMs !== undefined
-        ? { visibleWaitMs: c.config.streamVisibleTimeoutSeconds > 0 ? Math.min(c.config.streamVisibleTimeoutSeconds * 1000, input.firstContentWaitMs) : input.firstContentWaitMs, firstContentWaitMs: input.firstContentWaitMs }
-        : { visibleWaitMs: c.config.streamVisibleTimeoutSeconds > 0 ? c.config.streamVisibleTimeoutSeconds * 1000 : undefined }),
+      // ENG-1036: firstContentWaitMs bounds only the head's wait for the first content (text,
+      // reasoning or a tool call) when nothing has arrived at all. The post-head visible-content
+      // safety net stays streamVisibleTimeoutSeconds (600 s): shortening it to firstContentWaitMs
+      // cut reasoning-only streams at 12–20 s (relace/deepinfra/inferact, 23 Dec).
+      visibleWaitMs: c.config.streamVisibleTimeoutSeconds > 0 ? c.config.streamVisibleTimeoutSeconds * 1000 : undefined,
+      ...(input.firstContentWaitMs !== undefined ? { firstContentWaitMs: input.firstContentWaitMs } : {}),
       onTimeout: (info) => {
         timedOut = info;
         logStreamTimeout({ upstream: target.upstream, model, ...info });
