@@ -245,11 +245,17 @@ export type GuardResult = { degenerate: DegenerateInfo } | { empty: true; timedO
  * reaches the client instead of arriving in a burst at the first content chunk (ENG-922); a
  * stream that finishes with no visible content inside the hold still returns `{ empty: true }`.
  */
-export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible"; reasoningHoldMs?: number; idleTimeoutMs?: number; visibleWaitMs?: number; onTimeout?: (info: StreamTimeoutInfo) => void }): Promise<GuardResult> {
+export async function guardStream(body: ReadableStream<Uint8Array>, options: { onDegenerate: (info: DegenerateInfo) => void; headChars?: number; headWaitMs?: number; emptyWaitMs?: number; emptyOnTruncated?: boolean | "no-visible"; reasoningHoldMs?: number; idleTimeoutMs?: number; visibleWaitMs?: number; firstContentWaitMs?: number; onTimeout?: (info: StreamTimeoutInfo) => void }): Promise<GuardResult> {
   const headChars = options.headChars ?? HEAD_CHARS;
-  const headWaitMs = options.headWaitMs ?? HEAD_WAIT_MS;
   const emptyWaitMs = options.emptyWaitMs ?? EMPTY_VISIBLE_WAIT_MS;
   const emptyOnTruncated = options.emptyOnTruncated ?? false;
+  // ENG-1036: in "no-visible" mode with firstContentWaitMs, the wait for the first visible content
+  // (content or a tool call) is that limit instead of HEAD_WAIT_MS; when it expires with none, the
+  // upstream is cancelled and treated as empty+timedOut so the turn fails over. Reasoning deltas
+  // still pass through after reasoningHoldMs (ENG-922).
+  const firstContentWaitMs = options.firstContentWaitMs;
+  const visibleGuard = emptyOnTruncated === "no-visible" && firstContentWaitMs !== undefined;
+  const headWaitMs = options.headWaitMs ?? (emptyOnTruncated === "no-visible" && firstContentWaitMs !== undefined ? firstContentWaitMs : HEAD_WAIT_MS);
   const reasoningHoldMs = options.reasoningHoldMs ?? REASONING_HOLD_MS;
   // Both modes wait for visible content (or the stream's end) instead of HEAD_CHARS.
   const waitForContent = emptyOnTruncated !== false;
@@ -300,6 +306,10 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
         await reader.cancel("empty-timeout").catch(() => undefined);
         return { empty: true, timedOut: true };
       }
+      if (visibleGuard && Date.now() - startedAt >= headWaitMs) {
+        await reader.cancel("visible-timeout").catch(() => undefined);
+        return { empty: true, timedOut: true };
+      }
       const pending = reader.read();
       let result: ReadableStreamReadResult<Uint8Array> | "wait" | "empty-timeout" | "reasoning-hold";
       try {
@@ -322,7 +332,13 @@ export async function guardStream(body: ReadableStream<Uint8Array>, options: { o
       }
       // Too slow to judge before answering: the read still under way is the stream's next chunk.
       // This only applies when not in emptyOnTruncated mode (Autoloops).
-      if (result === "wait") return { stream: replay(head, reader, guard, { pending }) };
+      if (result === "wait") {
+        if (visibleGuard) {
+          await reader.cancel("visible-timeout").catch(() => undefined);
+          return { empty: true, timedOut: true };
+        }
+        return { stream: replay(head, reader, guard, { pending }) };
+      }
       // ENG-922: reasoning has been held long enough; pass it through and keep watching the rest.
       if (result === "reasoning-hold") return { stream: replay(head, reader, guard, { pending }) };
       if (result.done) {

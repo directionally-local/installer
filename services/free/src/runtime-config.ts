@@ -257,6 +257,8 @@ export const RUNTIME_SETTINGS = {
   ultraFloorTps: { kind: "count", env: "ULTRA_FLOOR_TPS" },
   /** ENG-815: adaptive routing selector in shadow mode (default false): computes and logs decisions, never changes routing. */
   adaptiveSelectorShadow: { kind: "flag", env: "ADAPTIVE_SELECTOR_SHADOW" },
+  /** ENG-1036: always stream from the provider (`stream: true`), buffering server-side for non-stream clients, and bound the wait for first visible content by the first-byte timeout (default false). */
+  alwaysStreamUpstream: { kind: "flag", env: "ALWAYS_STREAM_UPSTREAM" },
   /** ENG-815: read the selector's upstream metrics from the per-attempt timings (default false = approximate legacy adapter). */
   selectorUsePerAttempt: { kind: "flag", env: "SELECTOR_USE_PER_ATTEMPT" },
   /** ENG-815: recent window (ms) for the selector's speed evidence (default 300000). */

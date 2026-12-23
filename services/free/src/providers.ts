@@ -265,6 +265,8 @@ export type RegistrySettingsConfig = {
   ultraFloorTps: number;
   /** ENG-815: adaptive routing selector in shadow mode (default false). On: it computes and logs decisions, never changes routing. */
   adaptiveSelectorShadow: boolean;
+  /** ENG-1036: always send `stream: true` upstream and buffer server-side for non-stream clients (default false). */
+  alwaysStreamUpstream: boolean;
   /** ENG-815: use the per-attempt upstream-only adapter (default false = approximate legacy adapter). */
   selectorUsePerAttempt: boolean;
   /** ENG-815: recent window (ms) for the selector's speed evidence (default 300000). */
@@ -454,6 +456,7 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   ultraFloorTps: 800,
   // ENG-815: adaptive selector shadow off: it computes and logs only, never routes.
   adaptiveSelectorShadow: false,
+  alwaysStreamUpstream: false,
   // ENG-815: approximate legacy adapter until the per-attempt swap.
   selectorUsePerAttempt: false,
   selectorRecentWindowMs: 300_000,
