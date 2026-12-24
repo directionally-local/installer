@@ -88,7 +88,7 @@ describe("Relace: settings", () => {
   it("is the third first-choice upstream of DeepSeek, after Open Relay and DeepInfra and before Luminal", () => {
     assert.deepEqual(
       upstreamsOf(modelById(MODEL)!).map((upstream) => upstream.provider),
-      ["fireworks", "openrelay", "deepinfra", "relace", "inferact", "luminal", "openrouter"],
+      ["fireworks", "openrelay", "deepinfra", "relace", "autoloops", "inferact", "luminal", "openrouter"],
     );
     const firstChoice = modelById(MODEL)!.firstChoice!.map((upstream) => upstream.provider);
     assert.ok(firstChoice.indexOf("relace") > firstChoice.indexOf("deepinfra"));

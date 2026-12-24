@@ -218,6 +218,7 @@ describe("runtime settings (units)", () => {
       "providerOptIn.autoloops": false,
       "providerPlans.autoloops": "all",
       "providerModels.autoloops": [],
+      "providerAllowlist.autoloops": [],
       "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": null,
       "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
       "percent.force.autoloops.deepseek-v4.1-flash-1017": null,

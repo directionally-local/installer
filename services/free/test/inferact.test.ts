@@ -77,7 +77,7 @@ describe("Inferact: disabled registration and settings", () => {
     assert.equal(providerSpec("inferact").keyEnv, "INFERACT_API_KEY");
     assert.equal(providerSpec("inferact").hidden, true);
     assert.deepEqual(providerModels("inferact").map((m) => m.id), [MODEL]);
-    assert.deepEqual(upstreamsOf(modelById(MODEL)!).map((u) => u.provider), ["fireworks", "openrelay", "deepinfra", "relace", "inferact", "luminal", "openrouter"]);
+    assert.deepEqual(upstreamsOf(modelById(MODEL)!).map((u) => u.provider), ["fireworks", "openrelay", "deepinfra", "relace", "autoloops", "inferact", "luminal", "openrouter"]);
     assert.equal(FREE_MODELS.some((m) => m.provider === "inferact"), false);
     assert.deepEqual(upstreamsOf(modelById("deepseek/deepseek-v4.1-flash-ultrafast")!).map((u) => u.provider), ["fireworks", "luminal"]);
     assert.deepEqual(upstreamsOf(modelById("moonshotai/kimi-k3.1-pro")!).map((u) => u.provider), ["openrelay", "deepinfra"]);
