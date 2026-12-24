@@ -161,7 +161,7 @@ describe("ENG-444: /web/account budget", () => {
     assert.equal(trialingMe.budget, null);
   });
 
-  it("planBudgetView: null when budgetOn is false, a trial is shown, or DeepSeek is uncapped", () => {
+  it("planBudgetView: null when budgetOn is false or a trial is shown; shows while DeepSeek is uncapped", () => {
     const cfg = config();
     const state = {
       tier: "plus" as const,
@@ -186,7 +186,7 @@ describe("ENG-444: /web/account budget", () => {
     assert.deepEqual(planBudgetView({ state, config: cfg }), { usedUnits: 0, limitUnits: 19_230_000, usedShare: 0, spent: 0 });
     assert.equal(planBudgetView({ state, config: cfg, budgetOn: false }), null);
     assert.equal(planBudgetView({ state, config: cfg, trial: true }), null);
-    assert.equal(planBudgetView({ state, config: cfg, uncapped: true }), null);
+    assert.deepEqual(planBudgetView({ state, config: cfg, uncapped: true }), { usedUnits: 0, limitUnits: 19_230_000, usedShare: 0, spent: 0 });
     assert.equal(planBudgetView({ state: { ...state, tier: "none", plans: [] }, config: cfg }), null);
     // Lite is a one-model plan (planSharesBudget false): not a shared budget.
     const lite = { ...state, tier: "lite" as const, plans: [{ tier: "lite" as const, seats: 1 }] };

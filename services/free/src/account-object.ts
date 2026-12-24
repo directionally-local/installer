@@ -312,9 +312,16 @@ export interface ReserveMeter {
   /**
    * ENG-514: this is an experimental DeepSeek reservation admitted under the Plus/Max test.
    * The Account object rechecks the week's provider spend against `guardUsd` before admitting it,
-   * and latches the account back onto the shadow meter once the guard is reached.
+   * and latches the account once the guard is reached: the latch ends the uncapped path for the rest
+   * of the UTC week, and usage already served uncapped stays exempt from the plan's meters (ENG-1119).
    */
   test?: { guardUsd: number };
+  /**
+   * ENG-1119: counted tokens of this meter's model served uncapped under the ENG-514 test this
+   * week; left out of the meter's used count so ending the uncapped path never applies them
+   * retroactively.
+   */
+  exemptCounted?: number;
   /**
    * ENG-872: served under the Free lapse of a failed renewal being retried (its start, Unix ms):
    * the meter is the lapse counter (its own Free allowance, fresh at the lapse), never the paid
@@ -1046,11 +1053,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // alone; its in-flight reservations are separate from the plan week's.
     const lapseStart = meter.lapseStart ?? null;
     const share = this.#cachedShareOrUndefined(row.github_id);
-    const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight, lapseStart);
+    // ENG-1119: a capped DeepSeek reservation (post-latch, or any standard account) leaves out
+    // uncapped-test attempts still in flight: they never draw the plan meter.
+    const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight, lapseStart, meter.kind === "tokens" && !uncappedDeepseek);
     const outputCap = model?.family === "deepseek" ? Math.min(model.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS;
     const plan = planReservation(input.promptEstimate, input.requestedMaxTokens, Number.MAX_SAFE_INTEGER, outputCap)!;
     const cost = model ? estimateCostUsd(input.promptEstimate, plan.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + plan.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
-    const used = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, meter.model, input.now) : countedThisWeek(sql, meter.model, input.now);
+    const rawUsed = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, meter.model, input.now) : countedThisWeek(sql, meter.model, input.now);
+    const exemptCounted = meter.kind === "tokens" && lapseStart === null && meter.model === DEEPSEEK_MODEL ? Math.max(0, meter.exemptCounted ?? 0) : 0;
+    const used = Math.max(0, rawUsed - exemptCounted);
     const inFlight = meter.kind === "bonus" ? flight.usd : flight.counted;
     const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight) + plan.maxTokens;
     // The plan's one weekly budget (ENG-281): everything this person drew this week, at each
@@ -1060,7 +1071,10 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // the budget (ENG-310), so a Kimi reservation is held to its own meter alone and never
     // reserves against, or is refused by, the budget.
     const budget = meter.budget !== undefined && Object.hasOwn(meter.budget.rates, meter.model) ? meter.budget : undefined;
-    const drawn = budget === undefined ? 0 : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
+    // ENG-1119: the settled draw comes from budget_usage (drawn at the asked model's rate, the same
+    // basis its units and the exempt units are in), else from the served counted rows.
+    const budgetDrawn = budgetUsageUnits(sql, input.now);
+    const drawn = budget === undefined ? 0 : budgetDrawn !== undefined ? budgetDrawn / BUDGET_UNITS : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
     const ownDrawn = own * (budget?.rates[meter.model] ?? 1);
     const budgetFits = budget === undefined || (flight.count === 0 ? drawn < budget.units : drawn + ownDrawn <= budget.units);
     // The plan's weekly real-token guard (ENG-317): the week's settled real DeepSeek tokens, plus
@@ -2123,7 +2137,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * notices and cache health go back to 0, and the legacy weekly counters with them (requests in
    * flight still settle). The plan, top-ups, bonus and grants are kept, and so are the ENG-514
    * DeepSeek test's spend and guard latch: an account the guard latched stays on the normal plan
-   * for the rest of the week instead of returning to the uncapped path. Undefined with no account.
+   * for the rest of the week instead of returning to the uncapped path. The week's exempt uncapped
+   * usage counters (deepseek_test_usage) are cleared with the meters they exempt (ENG-1119), so
+   * the fresh week is not given extra room. Undefined with no account.
    */
   async resetPlanWeek(now: number): Promise<{ weekStart: number; cleared: Record<string, number> } | undefined> {
     const row = this.#current(now);
@@ -2147,6 +2163,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       del("key_usage", "week_start = ?", start);
       del("plan_cost_usage", "week_start = ?", start);
       del("cost_guard", "week_start = ?", start);
+      del("deepseek_test_usage", "week_start = ?", start);
       del("plan_notices", "week_start = ?", start);
       del("cache_health", "week_start = ?", start);
       del("conversation_cache", "week_start = ?", start);

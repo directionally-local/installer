@@ -158,6 +158,9 @@ export function planUsageView(input: {
   // into countedUsed or any limit (the bars and cap math stay plan-only).
   const topup = meters.topup ?? { models: [], days: [], tools: [] };
   const topupRowOf = (model: string) => topup.models.find((row) => row.model === model);
+  // ENG-1119: the test bar applies while the test is on for this account, and for the rest of a
+  // week that already served uncapped usage (the same usage the serving path keeps exempt).
+  const testBasis = input.deepseekTest !== undefined || (state.deepseekTestCounted ?? 0) > 0;
   const modelView = (model: string, name: string, limit?: { realTokens: number; countedTokens: number }) => {
     const row = rowOf(model);
     // Only a Fast-only account's earlier DeepSeek count belongs to the Ultra Fast bar (a mixed
@@ -165,19 +168,21 @@ export function planUsageView(input: {
     const legacy = legacyMerged && model === ULTRAFAST_MODEL ? rowOf(DEEPSEEK_MODEL) : undefined;
     const topupRow = topupRowOf(model);
     // The plan's bar leaves out what a free trial used this week (trials.ts): it never counts against the plan.
-    const counted = Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (limit ? (row?.trialCounted ?? 0) : 0));
+    const planReal = (row?.prompt ?? 0) + (row?.output ?? 0) + (legacy?.prompt ?? 0) + (legacy?.output ?? 0);
+    // ENG-1119: test accounts read the normal plan bar on real tokens used (restated at the plan
+    // mix), never the shadow counted meter.
+    const testAccount = testBasis && model === DEEPSEEK_MODEL;
+    const counted = testAccount ? Math.max(0, planReal * countedFactor(config.cachedTokenWeight)) : Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (limit ? (row?.trialCounted ?? 0) : 0));
     // Display fields include what grants and top-up packs paid (ENG-689); the bar stays plan-only.
     const cached = (row?.cached ?? 0) + (legacy?.cached ?? 0) + (topupRow?.cached ?? 0);
     const prompt = (row?.prompt ?? 0) + (legacy?.prompt ?? 0) + (topupRow?.prompt ?? 0);
     const output = (row?.output ?? 0) + (legacy?.output ?? 0) + (topupRow?.output ?? 0);
-    // ENG-514: while the test serves this account uncapped, DeepSeek has no bar (there is no cap).
-    const noCap = input.deepseekTest?.uncapped === true && model === DEEPSEEK_MODEL;
     // ENG-993: the weekly real-token guard (ENG-317) on the standard plans' DeepSeek row: the cap
     // in real DeepSeek tokens, this week's real tokens and cache share (the numbers the guard
     // counts and its refusal names), the mode and whether the week has reached the cap. Same
     // fields as the dashboard bar's `costGuard` (planLimitsView), plus `cacheShare` (0..1, null
-    // with no prompt tokens). Absent on a plan with no guard: Free, Fast, team, the uncapped test.
-    const guardCeiling = !noCap && model === DEEPSEEK_MODEL && state.tier !== "none"
+    // with no prompt tokens). Absent on a plan with no guard: Free, Fast, team, the test accounts.
+    const guardCeiling = !testBasis && model === DEEPSEEK_MODEL && state.tier !== "none"
       ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now)
       : undefined;
     const costGuard = guardCeiling
@@ -187,12 +192,12 @@ export function planUsageView(input: {
       model,
       name,
       ...(costGuard ? { costGuard } : {}),
-      realLimit: noCap ? null : (limit?.realTokens ?? null),
-      countedLimit: noCap ? null : (limit?.countedTokens ?? null),
-      countedUsed: counted,
+      realLimit: limit?.realTokens ?? null,
+      countedLimit: limit?.countedTokens ?? null,
+      countedUsed: Math.round(counted),
       /** The bar: counted used as real tokens at the plan mix ("19.6M of ~62M"). */
-      usedAtPlanMix: noCap ? null : limit && limit.countedTokens > 0 ? Math.round((counted / limit.countedTokens) * limit.realTokens) : null,
-      usedShare: noCap ? null : limit && limit.countedTokens > 0 ? Math.min(1, counted / limit.countedTokens) : null,
+      usedAtPlanMix: testAccount ? Math.round(planReal) : limit && limit.countedTokens > 0 ? Math.round((counted / limit.countedTokens) * limit.realTokens) : null,
+      usedShare: limit && limit.countedTokens > 0 ? Math.min(1, counted / limit.countedTokens) : null,
       realTokens: prompt + output,
       cachedInput: cached,
       freshInput: prompt - cached,
@@ -257,14 +262,13 @@ export function planUsageView(input: {
     /**
      * ENG-993: this week's real-token guard (ENG-317) on the account's active standard plan, for
      * `dl usage`: `{ plan, limitRealTokens, usedRealTokens, cacheShare, mode, binds }`, or null when
-     * no guard applies (Free, Fast, team, the uncapped test). `cacheShare` is cached prompt ÷
+     * no guard applies (Free, Fast, team, the test accounts). `cacheShare` is cached prompt ÷
      * prompt over the week (0..1, null with no prompt tokens); `binds` once real tokens reach the
      * cap. The same numbers as each DeepSeek row's `costGuard`.
      */
     costGuard: (() => {
-      // ENG-514: no guard while the test serves this account uncapped (there is no cap).
-      const uncapped = input.deepseekTest?.uncapped === true;
-      const ceiling = plan !== "none" && !uncapped ? planCostCeiling(plan, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now) : undefined;
+      // ENG-1119: test accounts read the normal plan bar, never the shadow guard.
+      const ceiling = plan !== "none" && !testBasis ? planCostCeiling(plan, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now) : undefined;
       if (!ceiling) return null;
       return { plan, limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, cacheShare: state.cacheShare ?? null, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens };
     })(),
@@ -322,7 +326,7 @@ export function planUsageView(input: {
     /** ENG-514: the effective uncapped state while the test applies, else null. */
     deepseekCapState: deepseekCapStateView(input.deepseekTest, now),
     /** ENG-882: the shared weekly budget for this week, or null when there is none to show. */
-    budget: planBudgetUsageView({ state, config, trial: input.trial === true, uncapped: input.deepseekTest?.uncapped === true, budgetOn: input.budgetOn ?? (config.planBudgetOn !== false), now }),
+    budget: planBudgetUsageView({ state, config, trial: input.trial === true, uncapped: testBasis, budgetOn: input.budgetOn ?? (config.planBudgetOn !== false), now }),
     bonus,
   };
 }
@@ -349,38 +353,40 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
   // ENG-745/ENG-753: capacityLimits scales each grant by its own seats and sums per model.
   const config = input.config;
   const resetsAt = new Date(weekEnd(now)).toISOString();
-  // ENG-751/ENG-753: both plans' bars when a kept plan holds (Standard models + Ultra Fast); for
-  // a Fast-only account the transition week's earlier count under the old DeepSeek id is added.
+  // ENG-1119: the same test-bar basis as planUsageView (test on, or uncapped usage this week).
+  const testBasis = input.deepseekTest !== undefined || (state.deepseekTestCounted ?? 0) > 0;
   return capacityLimits(state, config, state.extra, now).map((limit) => {
     const row = meters.models.find((entry) => entry.model === limit.model);
     const legacy = limit.model === ULTRAFAST_MODEL && standardPlanOf(state) === undefined ? meters.models.find((entry) => entry.model === DEEPSEEK_MODEL) : undefined;
-    const countedUsed = Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (row?.trialCounted ?? 0));
+    const realUsed = (row?.prompt ?? 0) + (row?.output ?? 0) + (legacy?.prompt ?? 0) + (legacy?.output ?? 0);
+    // ENG-1119: test accounts read the normal plan bar on real tokens used (restated at the plan
+    // mix), never the shadow counted meter.
+    const testAccount = testBasis && limit.model === DEEPSEEK_MODEL;
+    const countedUsed = testAccount ? Math.max(0, Math.round(realUsed * countedFactor(config.cachedTokenWeight))) : Math.max(0, (row?.counted ?? 0) + (legacy?.counted ?? 0) - (row?.trialCounted ?? 0));
     const percent = limit.countedTokens > 0 ? Math.min(100, Math.floor((countedUsed / limit.countedTokens) * 100)) : 100;
-    // ENG-514: no bar while the test serves this account uncapped.
-    const noCap = input.deepseekTest?.uncapped === true && limit.model === DEEPSEEK_MODEL;
     // ENG-512: the ENG-317 real-token guard's week, next to the bar, so /usage can say why a bar
     // with room is refusing. `binds` is true once the week's real tokens reach the guard's cap.
     const ceiling = limit.model === DEEPSEEK_MODEL && state.tier !== "none"
       ? planCostCeiling(state.tier, { ...config, planCostGuard: config.planCostGuard ?? "off" }, now)
       : undefined;
-    const costGuard = ceiling && !noCap
+    const costGuard = ceiling && !testBasis
       ? { limitRealTokens: ceiling.limitRealTokens, usedRealTokens: state.costTokensUsed, mode: ceiling.mode, binds: state.costTokensUsed >= ceiling.limitRealTokens }
       : null;
     return {
       model: limit.model,
       name: limit.name,
-      tokensPerWeek: noCap ? null : limit.realTokens,
-      countedTokensPerWeek: noCap ? null : limit.countedTokens,
+      tokensPerWeek: limit.realTokens,
+      countedTokensPerWeek: limit.countedTokens,
       countedUsed,
       /** Real tokens processed (prompt with cached, plus output). */
-      realUsed: (row?.prompt ?? 0) + (row?.output ?? 0) + (legacy?.prompt ?? 0) + (legacy?.output ?? 0),
+      realUsed,
       /** The bar in real tokens at the plan mix: "19.6M of ~62M". */
-      usedAtPlanMix: noCap ? null : limit.countedTokens > 0 ? Math.round((countedUsed / limit.countedTokens) * limit.realTokens) : 0,
+      usedAtPlanMix: testAccount ? Math.round(realUsed) : limit.countedTokens > 0 ? Math.round((countedUsed / limit.countedTokens) * limit.realTokens) : 0,
       cachingShare: row && row.prompt > 0 ? Math.round((row.cached / row.prompt) * 1000) / 1000 : null,
-      percent: noCap ? 0 : percent,
+      percent,
       costGuard,
       resetsAt,
-      state: noCap ? ("ok" as const) : countedUsed >= limit.countedTokens ? ("used_up" as const) : countedUsed >= limit.countedTokens * 0.8 ? ("warning" as const) : ("ok" as const),
+      state: countedUsed >= limit.countedTokens ? ("used_up" as const) : countedUsed >= limit.countedTokens * 0.8 ? ("warning" as const) : ("ok" as const),
     };
   });
 }
@@ -401,16 +407,17 @@ export function planLimitsView(input: { state: PlanState; meters: MeterSnapshot;
  *
  * Null when there is no shared budget to show: no paid plan, a one-model plan (Lite: its single
  * DeepSeek allowance is its own meter, `planSharesBudget` false), a trial or a trialing plan
- * (their own meter is on the page), an uncapped DeepSeek week (ENG-514), the shared budget
- * turned off (planBudgetOn false, or the per-account stacked caps, ENG-331), or a Fast-only
- * account (its single DeepSeek allowance is its own meter, not a shared budget).
+ * (their own meter is on the page), the shared budget turned off (planBudgetOn false, or the
+ * per-account stacked caps, ENG-331), or a Fast-only account (its single DeepSeek allowance is
+ * its own meter, not a shared budget). ENG-1119: the budget bar shows while the test applies,
+ * on the week's real tokens used (plus the other budget models' counted draw).
  */
 export function planBudgetView(input: {
   state: PlanState;
   config: Config;
   /** A trial's meter is on the page instead of the plan's budget (a trial, or a plan still trialing). */
   trial?: boolean;
-  /** ENG-514: this week's DeepSeek cap is lifted; /usage shows the uncapped state, not a budget. */
+  /** ENG-514: the test applies this week; the budget bar reads the week's real tokens used. */
   uncapped?: boolean;
   /** The shared budget is off for this account (planBudgetOn false, or planStackedUntil, ENG-331). */
   budgetOn?: boolean;
@@ -418,19 +425,26 @@ export function planBudgetView(input: {
 }): { usedUnits: number; limitUnits: number; usedShare: number | null; spent: number } | null {
   const { state, config } = input;
   const now = input.now ?? Date.now();
-  if (input.budgetOn === false || input.trial === true || input.uncapped === true) return null;
+  if (input.budgetOn === false || input.trial === true) return null;
   const plan = standardPlanOf(state);
   if (plan === undefined) return null;
   // ENG-882: a one-model plan (Lite) is not a shared budget; every endpoint showing `budget` agrees.
   if (!planSharesBudget(plan)) return null;
   const meter = capacityBudgetMeter(state, config, state.extra, now);
   if (meter === undefined || meter.units <= 0) return null;
-  const usedUnits = Math.round(planBudgetUsed(plan, state.counted ?? {}, config, state.budgetDrawnUnits));
+  const factor = countedFactor(config.cachedTokenWeight);
+  const testBar = input.uncapped === true || (state.deepseekTestCounted ?? 0) > 0;
+  const usedUnits = Math.round(testBar
+    ? (state.costTokensUsed ?? 0) * factor + BUDGET_MODELS.reduce((total, key) => {
+        const model = PLAN_MODEL_KEYS[key];
+        return model === DEEPSEEK_MODEL ? total : total + (state.counted?.[model] ?? 0) * PLAN_MODEL_RATES[key];
+      }, 0)
+    : planBudgetUsed(plan, state.counted ?? {}, config, state.budgetDrawnUnits));
   return {
     usedUnits,
     limitUnits: meter.units,
     usedShare: Math.min(1, usedUnits / meter.units),
-    spent: Math.round(usedUnits / countedFactor(config.cachedTokenWeight)),
+    spent: Math.round(usedUnits / factor),
   };
 }
 
@@ -439,7 +453,8 @@ export function planBudgetView(input: {
  * planBudgetView fields plus `left` (real tokens at the plan mix left this week, never negative:
  * round(max(0, limitUnits - usedUnits) / countedFactor), the same currency as `spent`, because the
  * CLI prints it directly as real tokens) and `sharePct` (usedShare as a percentage floored to one
- * decimal, capped at 100). Null under the same guards as planBudgetView.
+ * decimal, capped at 100). Null under the same guards as planBudgetView; ENG-1119: while the
+ * test applies it reads the week's real tokens used, never the shadow counted meter.
  */
 export function planBudgetUsageView(input: {
   state: PlanState;

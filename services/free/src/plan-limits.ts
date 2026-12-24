@@ -7,7 +7,7 @@
  */
 
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, capacityBudget, capacityGrants, capacityLimitFor, capacityLimits, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planForModel, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudgetUsed, planLimitFor, planLimits, planName, seatsForPlan, upgradeFor, withSeats, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, capacityBudget, capacityGrants, capacityLimitFor, capacityLimits, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planForModel, planSharesBudget, PLAN_MODEL_KEYS, BUDGET_UNITS, displayName, planBudgetUsed, planLimitFor, planLimits, planName, seatsForPlan, upgradeFor, withSeats, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { PLANS, PLAN_GUIDE_URL, capacityAllowanceText, planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -268,6 +268,8 @@ export function decide(input: {
   uncappedDeepseek?: boolean;
   /** Budget used (counted units) that experimental DeepSeek drew: the effective meter leaves it out. */
   budgetExemptUnits?: number;
+  /** ENG-1119: counted tokens of experimental DeepSeek served uncapped this week, left out of DeepSeek's own meter. */
+  deepseekExemptCounted?: number;
   /** This week's own cache share and real tokens, for the below-mix copy (ENG-490). */
   week?: OwnWeek;
   now: number;
@@ -284,7 +286,14 @@ export function decide(input: {
   const name = model ? displayName(model) : requested;
   const resetsAt = new Date(weekEnd(now)).toISOString();
   const exempt = Math.max(0, input.budgetExemptUnits ?? 0);
-  const meter = capacityMeterFor(capacity, requested, input.counted[requested] ?? 0, config, input.extra, now);
+  const exemptCounted = Math.max(0, input.deepseekExemptCounted ?? 0);
+  const countedFor = (modelId: string): number => {
+    const raw = input.counted[modelId] ?? 0;
+    return modelId === DEEPSEEK_MODEL ? Math.max(0, raw - exemptCounted) : raw;
+  };
+  const counted = exemptCounted > 0 ? { ...input.counted, [DEEPSEEK_MODEL]: countedFor(DEEPSEEK_MODEL) } : input.counted;
+  const drawn = input.budgetDrawnUnits !== undefined && exempt > 0 ? Math.max(0, input.budgetDrawnUnits - exempt * BUDGET_UNITS) : input.budgetDrawnUnits;
+  const meter = capacityMeterFor(capacity, requested, countedFor(requested), config, input.extra, now);
   if (!meter) {
     const included = includedNames(fullCapacity, config, input.extra, now);
     const upgrade = upgradeFor(plan, requested, copyConfigFor(fullCapacity, plan, config), now)?.plan;
@@ -312,31 +321,30 @@ export function decide(input: {
     if (!budgetOn) return undefined;
     const budget = capacityBudget(capacity, config, input.extra, now);
     if (budget === undefined) return undefined;
-    const raw = planBudgetUsed(plan, input.counted, config, input.budgetDrawnUnits);
-    const used = isBudgetModel(requested) ? Math.max(0, raw - exempt) : raw;
+    const used = planBudgetUsed(plan, counted, config, drawn);
     return used >= budget.countedUnits ? { budget, used } : undefined;
   };
   if (isBudgetModel(requested)) {
     const spent = budgetSpent();
-    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week, fullCapacity);
+    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, counted, drawn, input.extra, input.week, fullCapacity);
   }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
   // Used up: DeepSeek in its place when the person allows it and DeepSeek has room. DeepSeek
   // spends the budget, so a fallback from Kimi still needs the budget to have room.
   if (input.fallback && requested !== DEEPSEEK_MODEL && input.deepseekAvailable) {
-    const deepseek = capacityMeterFor(capacity, DEEPSEEK_MODEL, input.counted[DEEPSEEK_MODEL] ?? 0, config, input.extra, now);
+    const deepseek = capacityMeterFor(capacity, DEEPSEEK_MODEL, countedFor(DEEPSEEK_MODEL), config, input.extra, now);
     if (deepseek) {
       if (input.uncappedDeepseek === true) {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
       const spent = budgetSpent();
-      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week, fullCapacity);
+      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, counted, drawn, input.extra, input.week, fullCapacity);
       if (deepseek.counted < deepseek.limit) {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
     }
   }
-  return limitRefusal(plan, meter, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week, fullCapacity);
+  return limitRefusal(plan, meter, now, config, input.fallback, counted, drawn, input.extra, input.week, fullCapacity);
 }
 
 /**
