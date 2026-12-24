@@ -628,8 +628,9 @@ export function firstSignupAlert(input: { login: string; how: SignupHow; at: num
 export interface DailyDigest {
   /** The UTC day reported, YYYY-MM-DD. */
   date: string;
+  /** External accounts only (matching /admin/metrics). */
   signups: { count: number; people: Array<{ login: string; how: SignupHow }> };
-  /** People with a request that day. */
+  /** External people with a request that day (matching /admin/metrics). */
   active: number;
   usage: DigestUsage;
   /** Payments that day: revenue before tax. */

@@ -9640,10 +9640,14 @@ export class DirectoryObject extends DurableObject {
         admins,
       )
       .toArray()[0];
+    const external = externalActivity(sql, { from, until, fromDay: from / DAY_MS, untilDay: until / DAY_MS, adminIds: policy.adminIds });
     const people = sql
       .exec<{ login: string; admitted_via: string; referral: number }>(
         `SELECT p.login AS login, p.admitted_via AS admitted_via, EXISTS (SELECT 1 FROM referrals r WHERE r.referred_id = p.github_id AND r.outcome = 'ok') AS referral
-         FROM people p WHERE p.admitted_at >= ? AND p.admitted_at < ? AND ${notAdmin("p.github_id")} ORDER BY p.admitted_at, p.github_id LIMIT ?`,
+         FROM people p WHERE p.admitted_at >= ? AND p.admitted_at < ? AND ${notAdmin("p.github_id")}
+           AND p.admitted_via != 'admin'
+           AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+         ORDER BY p.admitted_at, p.github_id LIMIT ?`,
         from,
         until,
         admins,
@@ -9661,8 +9665,8 @@ export class DirectoryObject extends DurableObject {
     const proLine = proDigestLine(proDay ?? { seen: 0, clicked: 0, paid: 0, cancelled: 0 }, activePro(sql, [...policy.adminIds]));
     return withNoGithubLine(dailyDigestAlert({
       date,
-      signups: { count: day.signedUp, people },
-      active: day.active,
+      signups: { count: external.signupsByDay.get(from / DAY_MS) ?? 0, people },
+      active: external.activeByDay.get(from / DAY_MS) ?? 0,
       usage: this.#usage(from, until),
       payments: this.#payments(from, until),
       // dl Pro's day, every day (zeros included): saw the prompt, clicked Upgrade, paid, cancelled.
