@@ -76,7 +76,7 @@ describe("POST /admin/people/:id/reset-week (ENG-1119)", () => {
     assert.ok(state.deepseekTestSpendUsd >= 28, String(state.deepseekTestSpendUsd));
     const meters = await service.account(100).meters(service.clock.now);
     assert.deepEqual(meters.models, []);
-    assert.deepEqual(meters.days.reduce((sum, day) => sum + day.counted, 0), 0);
+    assert.deepEqual(meters.days.reduce((sum: number, day: { counted: number }) => sum + day.counted, 0), 0);
 
     // The admin meters view reads 0 too.
     const view = await service.request("GET", "/admin/people/100/meters", { headers: { cookie } });
