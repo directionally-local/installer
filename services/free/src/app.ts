@@ -11114,7 +11114,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ githubId, revoked });
   }
 
-  const match = new RegExp(`^people/(${PERSON_ID})(?:/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|delete|reset|internal))?$`).exec(rest);
+  const match = new RegExp(`^people/(${PERSON_ID})(?:/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|reset-week|delete|reset|internal))?$`).exec(rest);
   if (match) {
     const githubId = personNumber(match[1]!);
     const action = match[2];
@@ -11255,6 +11255,22 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       await directory(c).logCredit(githubId, { model: modelId, countedTokens, reason, ...credited }, actor);
       const own = await personLimits(c, config, githubId, now);
       return json({ githubId, model: modelId, requested: countedTokens, credited, allowance: allowanceView(await account(c, githubId).allowance(now, own.limits)) });
+    }
+    if (action === "reset-week") {
+      if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/people/:id/reset-week.");
+      // ENG-1119: starts this week's plan meter over for one account (the per-model, budget, day,
+      // tool and key meters and this week's real-token guard counts back to 0). The plan, top-ups
+      // and the ENG-514 test guard latch stay, so a latched account is capped on the normal plan
+      // with a fresh week, never back on the uncapped path. Logged like a credit.
+      const body = (await readJson(c)) ?? {};
+      const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 300) : "";
+      if (reason === "") return apiError(400, "invalid_request", 'Send {reason: "why"} (1 to 300 characters).');
+      const person = await directory(c).getPerson(githubId);
+      if (!person) return apiError(404, "not_found", "No such person.");
+      const reset = await account(c, githubId).resetPlanWeek(now);
+      if (!reset) return apiError(404, "not_found", "No such person.");
+      await directory(c).logCredit(githubId, { kind: "plan_week_reset", reason, weekStart: new Date(reset.weekStart).toISOString(), cleared: reset.cleared }, actor);
+      return json({ githubId, login: person.login, weekStart: new Date(reset.weekStart).toISOString(), cleared: reset.cleared });
     }
     if (action === "grant" && method === "POST") {
       const body = (await readJson(c)) ?? {};

@@ -2117,6 +2117,44 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return true;
   }
 
+  /**
+   * Admin: starts this week's paid-plan meter over for this person (ENG-1119): the per-model
+   * meters, the shared budget, the day, tool and key meters, this week's real-token guard counts,
+   * notices and cache health go back to 0, and the legacy weekly counters with them (requests in
+   * flight still settle). The plan, top-ups, bonus and grants are kept, and so are the ENG-514
+   * DeepSeek test's spend and guard latch: an account the guard latched stays on the normal plan
+   * for the rest of the week instead of returning to the uncapped path. Undefined with no account.
+   */
+  async resetPlanWeek(now: number): Promise<{ weekStart: number; cleared: Record<string, number> } | undefined> {
+    const row = this.#current(now);
+    if (!row) return undefined;
+    const start = weekStart(now);
+    const end = weekEnd(now);
+    const cleared = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const counts: Record<string, number> = {};
+      const del = (table: string, where: string, ...bindings: unknown[]): void => {
+        const removed = sql.exec(`DELETE FROM ${table} WHERE ${where} RETURNING 1`, ...bindings).toArray().length;
+        if (removed > 0) counts[table] = removed;
+      };
+      sql.exec("UPDATE account SET used = 0, cost_used = 0, cost_used_deepseek = 0 WHERE github_id = ?", row.github_id);
+      del("pool_usage", "week_start = ?", start);
+      del("family_tokens", "week_start = ?", start);
+      del("model_usage", "week_start = ?", start);
+      del("model_usage_daily", "day >= ? AND day < ?", start, end);
+      del("tool_usage", "week_start = ?", start);
+      del("budget_usage", "week_start = ?", start);
+      del("key_usage", "week_start = ?", start);
+      del("plan_cost_usage", "week_start = ?", start);
+      del("cost_guard", "week_start = ?", start);
+      del("plan_notices", "week_start = ?", start);
+      del("cache_health", "week_start = ?", start);
+      del("conversation_cache", "week_start = ?", start);
+      return counts;
+    });
+    return { weekStart: start, cleared };
+  }
+
   /** Adds tokens and dollars to this week's counters: the total, the pool's tokens and, for DeepSeek, its own dollars. */
   #addWeekly(githubId: number, pool: Pool, tokens: number, usd: number, now: number): void {
     const sql = this.ctx.storage.sql;
