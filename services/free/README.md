@@ -90,7 +90,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   Each also reads from env (`OPENRELAY_*` for Open Relay; `DEEPINFRA_STATUS`,
   `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`, `DEEPINFRA_OPT_IN`,
   `DEEPINFRA_PERSON_WEEKLY_USD`, `DEEPINFRA_PLANS`, `DEEPINFRA_MODELS` for DeepInfra), and the
-  key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the ten `AUTOLOOPS_*` names below and
+  key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the eleven `AUTOLOOPS_*` names below and
   its key is the `AUTOLOOPS_API_KEY` secret.
 - **DeepInfra** is the second first-choice upstream of DeepSeek (after Open Relay) and Kimi
   K3.1 Pro's backup upstream (models.ts `firstChoice`/`backups`; set
@@ -109,15 +109,20 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
   `RELACE_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is charged at its list prices
   (0.075 / 0.0015 / 0.30 per Mtok).
-- **Autoloops** is registered but paused by default, so it receives zero traffic. It is
-  OpenAI-compatible (`https://api.autoloops.ai/v1`), but it no longer serves DeepSeek: its
-  DeepSeek upstream was dropped from DeepSeek routing (ENG-785), and its settings are kept only so
-  saved config keeps validating. The secret is `AUTOLOOPS_API_KEY`; the env names are
+- **Autoloops** is an internal-only per-person pilot (ENG-1089), not a public route: it serves
+  Standard DeepSeek 1214 (wire id `deepseek-v4.1-flash`) first, before Inferact, for just the
+  account numbers in `providerAllowlist.autoloops` (env `AUTOLOOPS_ALLOWLIST`), and nobody else —
+  never a default, first choice or backup for anyone off the list, and never in a public provider
+  list. It is OpenAI-compatible (`https://api.autoloops.ai/v1`), ships paused with no models on
+  by default, and its model is on once `providerModels.autoloops` lists
+  `deepseek/deepseek-v4.1-flash-1214`. The secret is `AUTOLOOPS_API_KEY`; the env names are
   `AUTOLOOPS_STATUS`, `AUTOLOOPS_CREDIT_USD`, `AUTOLOOPS_WEEKLY_CREDIT_USD`,
   `AUTOLOOPS_PERSON_WEEKLY_USD`, `AUTOLOOPS_OPT_IN`, `AUTOLOOPS_PLANS`, `AUTOLOOPS_MODELS`,
-  `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
+  `AUTOLOOPS_ALLOWLIST`, `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
   `AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
-  `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is set in live config.
+  `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is set in live config; the
+  `AUTOLOOPS_*_DEEPSEEK_V4_1_FLASH` names are the old 1017 settings kept so saved config keeps
+  validating. Its credit is charged at its list prices (0.141 / 0.00282 / 0.564 per Mtok).
 - **Fireworks** is a per-person pilot (ENG-266), not a public route: DeepSeek V4.1 Flash on its
   Ultra-fast router (`accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast`, >1,000
   tok/s) for just the GitHub ids in `providerAllowlist.fireworks` (env `FIREWORKS_ALLOWLIST`),

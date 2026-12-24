@@ -397,16 +397,18 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.autoloops": { kind: "providerPlans", env: "AUTOLOOPS_PLANS" },
   /** The Autoloops models that are on, by id; [] (the default) for none. */
   "providerModels.autoloops": { kind: "models", env: "AUTOLOOPS_MODELS" },
-  /** ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating. The most of Autoloops' weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
+  /** The account numbers (personId) the Autoloops internal pilot serves, and only they; [] (the default) serves nobody. */
+  "providerAllowlist.autoloops": { kind: "githubIds", env: "AUTOLOOPS_ALLOWLIST" },
+  /** ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot). The most of Autoloops' weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },
   /**
-   * ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
+   * ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot).
    * The share of people, a whole percent 0 to 100, served DeepSeek by Autoloops first (after
    * Fireworks, Open Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default):
    * nobody goes to Autoloops first.
    */
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": { kind: "firstChoicePercent", env: "AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH" },
-  /** ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating. ENG-385: force Autoloops' DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  /** ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot). ENG-385: force Autoloops' DeepSeek share above the 10% canary cap (true), or clear the force (null). */
   "percent.force.autoloops.deepseek-v4.1-flash-1017": { kind: "percentForce" },
   /** The speed probes (probes.ts): one tiny request per model every 10 minutes; false stops them. */
   speedProbes: { kind: "flag", env: "SPEED_PROBES" },
