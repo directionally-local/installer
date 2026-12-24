@@ -73,3 +73,62 @@ export function internalByName(sql: Sql, name: string): { account: number; name:
   const row = sql.exec<{ account: number; name: string; created_at: number }>("SELECT account, name, created_at FROM internal_accounts WHERE name = ?", name).toArray()[0];
   return row ? { account: row.account, name: row.name, createdAt: row.created_at } : undefined;
 }
+
+/** ENG-1115: the synthetic new-user monitor's throwaway accounts (synthetic-new-user.mjs). */
+export const SYNTHETIC_ACCOUNT_PREFIX = "synthetic-new-user-";
+/** A synthetic monitor internal name: the monitor's `synthetic-new-user-<base36 timestamp>`. */
+export const SYNTHETIC_ACCOUNT_NAME = /^synthetic-new-user-[0-9a-z]+$/;
+export const SYNTHETIC_ACCOUNT_EMAIL_DOMAIN = "synthetic.dl.new";
+export const SYNTHETIC_ACCOUNT_RETENTION_DAYS = 7;
+export const SYNTHETIC_ACCOUNT_RETENTION_MS = SYNTHETIC_ACCOUNT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+export interface SyntheticAccountRow {
+  account: number;
+  login: string;
+  name: string | null; // internal_accounts.name, null when the account is not flagged internal
+  email: string;       // normalized @synthetic.dl.new address
+  admittedAt: number;
+}
+
+/**
+ * ENG-1115: the synthetic new-user monitor's accounts old enough to clean (people.admitted_at <=
+ * now - 7 days): contact email identity (kind='email') in @synthetic.dl.new, no github/google
+ * identity, and either not flagged internal or flagged internal with a name matching
+ * synthetic-new-user-<base36> (any other internal service account is never returned).
+ * keepEmails (the monitor's existing-account address) are never returned. `accounts` narrows to
+ * those ids. Oldest first; `limit` caps the list.
+ */
+export function syntheticAccounts(sql: Sql, input: { now: number; keepEmails?: readonly string[]; accounts?: readonly number[]; limit?: number }): SyntheticAccountRow[] {
+  const cutoff = input.now - SYNTHETIC_ACCOUNT_RETENTION_MS;
+  const keep = new Set((input.keepEmails ?? []).map((email) => email.trim().toLowerCase()));
+  const only = input.accounts === undefined ? undefined : new Set(input.accounts);
+  const suffix = `@${SYNTHETIC_ACCOUNT_EMAIL_DOMAIN}`;
+  const rows = sql
+    .exec<{
+      account: number;
+      login: string;
+      admitted_at: number | null;
+      internal_name: string | null;
+      email_subject: string | null;
+      other_identities: number;
+    }>(
+      `SELECT p.github_id AS account, p.login AS login, p.admitted_at AS admitted_at, i.name AS internal_name,
+              (SELECT e.subject FROM identities e WHERE e.account = p.github_id AND e.kind = 'email' LIMIT 1) AS email_subject,
+              (SELECT COUNT(*) FROM identities x WHERE x.account = p.github_id AND x.kind != 'email') AS other_identities
+       FROM people p LEFT JOIN internal_accounts i ON i.account = p.github_id`,
+    )
+    .toArray();
+  const out: SyntheticAccountRow[] = [];
+  for (const row of rows) {
+    if (row.admitted_at === null || row.admitted_at > cutoff) continue;
+    if (row.other_identities !== 0) continue;
+    if (row.internal_name !== null && !SYNTHETIC_ACCOUNT_NAME.test(row.internal_name)) continue;
+    const email = (row.email_subject ?? "").trim().toLowerCase();
+    if (!email.endsWith(suffix) || email.length === suffix.length) continue;
+    if (keep.has(email)) continue;
+    if (only !== undefined && !only.has(row.account)) continue;
+    out.push({ account: row.account, login: row.login, name: row.internal_name, email, admittedAt: row.admitted_at });
+  }
+  out.sort((a, b) => a.admittedAt - b.admittedAt || a.account - b.account);
+  return input.limit === undefined ? out : out.slice(0, input.limit);
+}

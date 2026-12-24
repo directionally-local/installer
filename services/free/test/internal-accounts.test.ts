@@ -12,7 +12,7 @@ import { adminCookie } from "./admin-web.js";
  * one tool key, idempotent by name; it has no weekly cap; reset and delete refuse it.
  */
 
-type Db = { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined } };
+type Db = { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined; run(...args: unknown[]): unknown } };
 
 const NAME = "team-app (internal)";
 const ZED = { "user-agent": "Zed/0.200" };
@@ -304,5 +304,222 @@ describe("reset and delete refuse an internal account", () => {
     await service.signIn({ id: 100, login: "alice" });
     const response = await service.request("POST", "/admin/people/100/delete", { headers: { cookie: await adminCookie(service) }, body: { confirmLogin: "alice" } });
     assert.equal(response.status, 200, await response.clone().text());
+  });
+});
+
+describe("ENG-1115 synthetic new-user account cleanup", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  let seq = 0;
+
+  /** An internal account whose Directory rows look like the synthetic monitor's (old, @synthetic.dl.new). */
+  async function syntheticInternal(
+    service: Service,
+    admin: string,
+    opts: { email?: string; admittedAt?: number; internalName?: string | null } = {},
+  ): Promise<Made & { key: string; accountNumber: number; email: string; admittedAt: number; internalName: string | null }> {
+    const base = `base-${++seq}`;
+    const response = await make(service, admin, { name: base });
+    assert.equal(response.status, 201, await response.clone().text());
+    const made = (await response.json()) as Made & { key: string };
+    const account = made.account.githubId;
+    const email = opts.email ?? `synthetic-${account}@synthetic.dl.new`;
+    const admittedAt = opts.admittedAt ?? service.clock.now - 8 * DAY;
+    const internalName = opts.internalName === undefined ? `synthetic-new-user-t${account.toString(36)}` : opts.internalName;
+    const directory = db(service);
+    directory.prepare("UPDATE people SET admitted_at = ?, email = ?, email_norm = ? WHERE github_id = ?").run(admittedAt, email, email.trim().toLowerCase(), account);
+    directory.prepare("INSERT INTO identities (kind, subject, account, label, created_at) VALUES ('email', ?, ?, NULL, ?)").run(email.trim().toLowerCase(), account, admittedAt);
+    if (internalName === null) {
+      directory.prepare("DELETE FROM internal_accounts WHERE account = ?").run(account);
+    } else {
+      directory.prepare("UPDATE internal_accounts SET name = ?, created_at = ? WHERE account = ?").run(internalName, admittedAt, account);
+      await accountOf(service, account).markInternal(internalName);
+    }
+    return { ...made, accountNumber: account, email, admittedAt, internalName };
+  }
+
+  const cleanup = (service: Service, cookie: string, body: unknown = {}) =>
+    service.request("POST", "/admin/synthetic-accounts/cleanup", { headers: { cookie }, body });
+
+  it("deletes an eligible old synthetic account, its internal row and its Account object", async () => {
+    const { service, admin } = await world();
+    const made = await syntheticInternal(service, admin);
+    assert.equal((await chat(service, made.key)).status, 200);
+    const response = await cleanup(service, admin);
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { olderThanDays: number; eligible: number; attempted: number; deleted: number; remaining: number; accounts: number[]; failures: unknown[] };
+    assert.equal(body.olderThanDays, 7);
+    assert.equal(body.eligible, 1);
+    assert.equal(body.attempted, 1);
+    assert.equal(body.deleted, 1);
+    assert.equal(body.remaining, 0);
+    assert.deepEqual(body.accounts, [made.accountNumber]);
+    assert.deepEqual(body.failures, []);
+    const directory = db(service);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(made.accountNumber)!.n, 0);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM internal_accounts WHERE account = ?").get(made.accountNumber)!.n, 0);
+    assert.notEqual((await chat(service, made.key)).status, 200);
+  });
+
+  it("is for admins only and validates the body", async () => {
+    const { service, admin } = await world();
+    const alice = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    assert.equal((await service.request("POST", "/admin/synthetic-accounts/cleanup", { token: alice, body: {} })).status, 401);
+    assert.equal((await service.request("GET", "/admin/synthetic-accounts/cleanup", { headers: { cookie: admin } })).status, 405);
+    for (const body of [{ keepEmails: "x" }, { keepEmails: [1] }, { exclude: "x" }, { exclude: [0] }, { exclude: [1.5] }, { exclude: ["1"] }, { dryRun: "yes" }, { limit: 0 }, { limit: 51 }, { limit: 1.5 }, { limit: "25" }]) {
+      const response = await cleanup(service, admin, body);
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.equal(await errorCode(response), "invalid_request");
+    }
+  });
+
+  it("dryRun deletes nothing; keepEmails keeps the existing address; a fresh account is not eligible", async () => {
+    const { service, admin } = await world();
+    const old = await syntheticInternal(service, admin);
+    const dry = await cleanup(service, admin, { dryRun: true });
+    assert.equal(dry.status, 200);
+    const dryBody = (await dry.json()) as { eligible: number; attempted: number; deleted: number; remaining: number; accounts: number[]; dryRun: boolean };
+    assert.equal(dryBody.dryRun, true);
+    assert.equal(dryBody.eligible, 1);
+    assert.equal(dryBody.attempted, 1);
+    assert.equal(dryBody.deleted, 0);
+    assert.equal(dryBody.remaining, 0);
+    assert.deepEqual(dryBody.accounts, []);
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(old.accountNumber)!.n, 1);
+
+    const kept = await cleanup(service, admin, { keepEmails: [`  ${old.email.toUpperCase()}  `] });
+    assert.equal(kept.status, 200);
+    assert.equal(((await kept.json()) as { eligible: number }).eligible, 0);
+
+    const fresh = await syntheticInternal(service, admin, { admittedAt: service.clock.now - 6 * DAY });
+    const freshCleanup = await cleanup(service, admin, { keepEmails: [old.email] });
+    assert.equal(freshCleanup.status, 200);
+    const freshBody = (await freshCleanup.json()) as { eligible: number; deleted: number };
+    assert.equal(freshBody.eligible, 0);
+    assert.equal(freshBody.deleted, 0);
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(fresh.accountNumber)!.n, 1);
+  });
+
+  it("never returns a normal internal account, and delete still refuses it", async () => {
+    const { service, admin } = await world();
+    const normal = await internal(service, admin);
+    const directory = db(service);
+    const old = service.clock.now - 8 * DAY;
+    const email = `synthetic-${normal.account.githubId}@synthetic.dl.new`;
+    directory.prepare("UPDATE people SET admitted_at = ?, email = ?, email_norm = ? WHERE github_id = ?").run(old, email, email, normal.account.githubId);
+    directory.prepare("INSERT INTO identities (kind, subject, account, label, created_at) VALUES ('email', ?, ?, NULL, ?)").run(email, normal.account.githubId, old);
+    directory.prepare("UPDATE internal_accounts SET created_at = ? WHERE account = ?").run(old, normal.account.githubId);
+    const response = await cleanup(service, admin);
+    assert.equal(response.status, 200);
+    assert.equal(((await response.json()) as { eligible: number }).eligible, 0);
+    const refused = await service.request("POST", `/admin/people/${normal.account.githubId}/delete`, { headers: { cookie: admin }, body: { confirmLogin: normal.account.login } });
+    assert.equal(refused.status, 409);
+    assert.equal(await errorCode(refused), "internal_account");
+    // Even with synthetic: true, the Directory and Account object refuse a non-synthetic internal account.
+    const actor = { githubId: ADMIN_ID, login: "owner", now: service.clock.now };
+    await assert.rejects(service.directory().deletePerson({ githubId: normal.account.githubId, accounts: [normal.account.githubId], login: normal.account.login, audit: {}, actor, synthetic: true }), InternalAccountError);
+    await assert.rejects(accountOf(service, normal.account.githubId).purge({ sids: [], until: service.clock.now, notBefore: 0, synthetic: true }), InternalAccountError);
+  });
+
+  it("an unflagged person with an old @synthetic.dl.new identity is eligible; a github identity or other email is not", async () => {
+    const { service, admin } = await world();
+    // Unflagged: sign in, then replace the GitHub identity with an email identity.
+    await service.signIn({ id: 4242, login: "tester" });
+    const directory = db(service);
+    const old = service.clock.now - 8 * DAY;
+    const email = "synthetic-4242@synthetic.dl.new";
+    directory.prepare("DELETE FROM identities WHERE account = ?").run(4242);
+    directory.prepare("UPDATE people SET admitted_at = ?, email = ?, email_norm = ? WHERE github_id = ?").run(old, email, email, 4242);
+    directory.prepare("INSERT INTO identities (kind, subject, account, label, created_at) VALUES ('email', ?, ?, NULL, ?)").run(email, 4242, old);
+    const response = await cleanup(service, admin);
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { eligible: number; deleted: number; accounts: number[] };
+    assert.equal(body.eligible, 1);
+    assert.equal(body.deleted, 1);
+    assert.deepEqual(body.accounts, [4242]);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(4242)!.n, 0);
+
+    // A github identity on an otherwise synthetic account: not eligible.
+    const withGithub = await syntheticInternal(service, admin);
+    directory.prepare("INSERT INTO identities (kind, subject, account, label, created_at) VALUES ('github', ?, ?, NULL, ?)").run("999999", withGithub.accountNumber, old);
+    // A non-synthetic email: not eligible.
+    const otherEmail = await syntheticInternal(service, admin, { email: "someone@example.com" });
+    const second = await cleanup(service, admin);
+    assert.equal(second.status, 200);
+    assert.equal(((await second.json()) as { eligible: number }).eligible, 0);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(withGithub.accountNumber)!.n, 1);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(otherEmail.accountNumber)!.n, 1);
+  });
+
+  it("exclude skips accounts in the batch and remaining counts only un-attempted candidates", async () => {
+    const { service, admin } = await world();
+    const made = [await syntheticInternal(service, admin), await syntheticInternal(service, admin), await syntheticInternal(service, admin)];
+    const oldest = made.slice().sort((a, b) => a.admittedAt - b.admittedAt || a.accountNumber - b.accountNumber)[0]!;
+    const first = await cleanup(service, admin, { limit: 1, exclude: [oldest.accountNumber] });
+    const firstBody = (await first.json()) as { eligible: number; attempted: number; deleted: number; remaining: number; accounts: number[] };
+    assert.equal(firstBody.eligible, 3);
+    assert.equal(firstBody.attempted, 1);
+    assert.equal(firstBody.deleted, 1);
+    assert.equal(firstBody.remaining, 1);
+    assert.ok(!firstBody.accounts.includes(oldest.accountNumber));
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(oldest.accountNumber)!.n, 1);
+  });
+
+  it("only synthetic-new-user-<base36> internal names qualify", async () => {
+    const { service, admin } = await world();
+    const odd = await syntheticInternal(service, admin, { internalName: "synthetic-new-user-not-a-timestamp" });
+    const response = await cleanup(service, admin);
+    assert.equal(response.status, 200);
+    assert.equal(((await response.json()) as { eligible: number }).eligible, 0);
+    // The Directory re-check honors keepEmails too: deletePerson with synthetic: true refuses a kept email.
+    const kept = await syntheticInternal(service, admin);
+    const actor = { githubId: ADMIN_ID, login: "owner", now: service.clock.now };
+    await assert.rejects(
+      service.directory().deletePerson({ githubId: kept.accountNumber, accounts: [kept.accountNumber], login: kept.account.login, audit: {}, actor, synthetic: true, keepEmails: [kept.email.toUpperCase()] }),
+      InternalAccountError,
+    );
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(odd.accountNumber)!.n, 1);
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(kept.accountNumber)!.n, 1);
+  });
+
+  it("limit caps the slice and reports remaining", async () => {
+    const { service, admin } = await world();
+    const made = [await syntheticInternal(service, admin), await syntheticInternal(service, admin), await syntheticInternal(service, admin)];
+    const first = await cleanup(service, admin, { limit: 2 });
+    assert.equal(first.status, 200);
+    const firstBody = (await first.json()) as { eligible: number; attempted: number; deleted: number; remaining: number; accounts: number[] };
+    assert.equal(firstBody.eligible, 3);
+    assert.equal(firstBody.attempted, 2);
+    assert.equal(firstBody.deleted, 2);
+    assert.equal(firstBody.remaining, 1);
+    assert.equal(firstBody.accounts.length, 2);
+    const second = await cleanup(service, admin, { limit: 2 });
+    const secondBody = (await second.json()) as { eligible: number; attempted: number; deleted: number; remaining: number };
+    assert.equal(secondBody.eligible, 1);
+    assert.equal(secondBody.attempted, 1);
+    assert.equal(secondBody.deleted, 1);
+    assert.equal(secondBody.remaining, 0);
+    const directory = db(service);
+    for (const account of made) assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(account.accountNumber)!.n, 0);
+  });
+
+  it("reset still refuses a synthetic internal account; delete works for an old one and refuses a fresh one", async () => {
+    const { service, admin } = await world();
+    const old = await syntheticInternal(service, admin);
+    const fresh = await syntheticInternal(service, admin, { admittedAt: service.clock.now - 1 * DAY });
+    const reset = await service.request("POST", `/admin/people/${old.accountNumber}/reset`, { headers: { cookie: admin }, body: { confirmLogin: old.account.login } });
+    assert.equal(reset.status, 409);
+    assert.equal(await errorCode(reset), "internal_account");
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(old.accountNumber)!.n, 1);
+
+    const freshDelete = await service.request("POST", `/admin/people/${fresh.accountNumber}/delete`, { headers: { cookie: admin }, body: { confirmLogin: fresh.account.login } });
+    assert.equal(freshDelete.status, 409);
+    assert.equal(await errorCode(freshDelete), "internal_account");
+
+    const deleted = await service.request("POST", `/admin/people/${old.accountNumber}/delete`, { headers: { cookie: admin }, body: { confirmLogin: old.account.login } });
+    assert.equal(deleted.status, 200, await deleted.clone().text());
+    const directory = db(service);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(old.accountNumber)!.n, 0);
+    assert.equal(directory.prepare("SELECT COUNT(*) AS n FROM internal_accounts WHERE account = ?").get(old.accountNumber)!.n, 0);
+    assert.notEqual((await chat(service, old.key)).status, 200);
   });
 });

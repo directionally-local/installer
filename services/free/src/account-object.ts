@@ -30,7 +30,7 @@ import { weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
-import { InternalAccountError } from "./internal-accounts.js";
+import { InternalAccountError, SYNTHETIC_ACCOUNT_NAME } from "./internal-accounts.js";
 import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, cacheHealthThisWeek, cacheSignal, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, lapseCountedThisWeek, lapseMeterSnapshot, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, priorConversationCache, pruneMeters, readMeta, recordCacheHealth, recordConversationCache, recordCostGuard, recordKeyUsage, recordLapseMeter, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type CacheSignal, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
 import {
@@ -2863,12 +2863,20 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * every key, usage, meters, billing, trial, top-ups, settings and notices. Only the session
    * revocations stay (`revoked_sessions` and meta's `not_before`), with `sids` and `notBefore`
    * added, so access tokens issued before stop working at once and a new sign-in starts clean.
-   * Returns rows removed per table.
+   * Returns rows removed per table. An internal service account is refused (InternalAccountError)
+   * unless `synthetic` is true and its internal name has the synthetic new-user monitor's
+   * synthetic-new-user-<base36> format (ENG-1115; app.ts and the Directory check the rest).
    */
-  async purge(input: { sids: string[]; until: number; notBefore: number }): Promise<Record<string, number>> {
+  async purge(input: { sids: string[]; until: number; notBefore: number; synthetic?: boolean }): Promise<Record<string, number>> {
     const sql = this.ctx.storage.sql;
-    // An internal service account (internal-accounts.ts) is never purged: app.ts refuses it first.
-    if (readMeta(sql, INTERNAL_META) !== undefined) throw new InternalAccountError(this.#row()?.github_id ?? 0);
+    // An internal service account (internal-accounts.ts) is never purged, except the synthetic
+    // new-user monitor's own accounts (ENG-1115): app.ts and the Directory check the email
+    // identity, age and keepEmails; this last line only sees the internal name, so it accepts
+    // nothing but the monitor's synthetic-new-user-<base36> format.
+    const internalName = readMeta(sql, INTERNAL_META);
+    if (internalName !== undefined && !(input.synthetic === true && SYNTHETIC_ACCOUNT_NAME.test(internalName))) {
+      throw new InternalAccountError(this.#row()?.github_id ?? 0);
+    }
     const removed = this.ctx.storage.transactionSync(() => {
       const removed: Record<string, number> = {};
       const tables = sql

@@ -102,7 +102,7 @@ import {
   type UsageRow,
 } from "./paid-store.js";
 import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
-import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName } from "./internal-accounts.js";
+import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName, syntheticAccounts, type SyntheticAccountRow } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
@@ -4436,6 +4436,23 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-1115: the synthetic new-user monitor's accounts old enough to clean (see syntheticAccounts).
+   */
+  async syntheticAccountsToClean(input: { now: number; keepEmails?: string[]; limit?: number }): Promise<SyntheticAccountRow[]> {
+    return syntheticAccounts(this.ctx.storage.sql, input);
+  }
+
+  /**
+   * ENG-1115: which of `accounts` are flagged internal synthetic monitor accounts old enough to
+   * clean (only flagged ones; an unflagged person is not an internal account).
+   */
+  async syntheticInternalAmong(accounts: readonly number[], now: number, keepEmails: readonly string[] = []): Promise<number[]> {
+    return syntheticAccounts(this.ctx.storage.sql, { now, accounts, keepEmails })
+      .filter((row) => row.name !== null)
+      .map((row) => row.account);
+  }
+
+  /**
    * Deletes one person from the Directory (`POST /admin/people/:githubId/delete`), so the GitHub
    * account signs up again as someone new: every row of every table with a `github_id` column for
    * the GitHub id or its accounts (people, devices, queue, referral code, event code uses, user
@@ -4445,6 +4462,9 @@ export class DirectoryObject extends DurableObject {
    * up with (a referral they gave stays, without them as referrer) and their per-person alert
    * marks. Invites they used stay used. One config log line records who deleted whom; `audit`
    * (what the account and auth objects removed) goes in it. Returns rows removed per table.
+   * An internal service account is refused (InternalAccountError) unless `synthetic` is true and
+   * it is one of the synthetic new-user monitor's own accounts old enough to clean, honoring
+   * `keepEmails` (ENG-1115).
    */
   async deletePerson(input: {
     githubId: number;
@@ -4458,13 +4478,23 @@ export class DirectoryObject extends DurableObject {
      * rows of these Stripe customers and subscriptions (personStripeRefs). Logged as person_reset.
      */
     money?: { customers: string[]; subscriptions: string[]; stripe: Record<string, number> };
+    /** ENG-1115: allow deleting the synthetic new-user monitor's own old internal accounts. */
+    synthetic?: boolean;
+    /** ENG-1115: addresses the synthetic cleanup must keep (the monitor's existing-account email). */
+    keepEmails?: string[];
   }): Promise<Record<string, number>> {
     const sql = this.ctx.storage.sql;
     const ids = [...new Set([input.githubId, ...input.accounts])];
     const marks = ids.map(() => "?").join(", ");
     // app.ts refuses an internal service account first; this is the last line, should a caller not.
     const internal = internalAmong(sql, ids);
-    if (internal.length > 0) throw new InternalAccountError(internal[0]!);
+    if (internal.length > 0) {
+      const allowed = input.synthetic === true
+        ? syntheticAccounts(sql, { now: input.actor.now, accounts: internal, keepEmails: input.keepEmails }).filter((row) => row.name !== null).map((row) => row.account)
+        : [];
+      const refused = internal.find((id) => !allowed.includes(id));
+      if (refused !== undefined) throw new InternalAccountError(refused);
+    }
     return this.ctx.storage.transactionSync(() => {
       const removed: Record<string, number> = {};
       const count = (table: string, n: number) => {
@@ -4487,6 +4517,8 @@ export class DirectoryObject extends DurableObject {
       remove("funnel_events", `account IN (${marks})`, ...ids);
       remove("free_plans", `account IN (${marks})`, ...ids);
       remove("trials", `account IN (${marks})`, ...ids);
+      // internal_accounts is keyed by account, not github_id, so personTables doesn't find it.
+      remove("internal_accounts", `account IN (${marks})`, ...ids);
       remove("referrals", `referred_id IN (${marks})`, ...ids);
       count("referrals_unlinked", sql.exec(`UPDATE referrals SET referrer_id = NULL WHERE referrer_id IN (${marks}) RETURNING 1`, ...ids).toArray().length);
       for (const id of ids) remove("alerts_sent", "key LIKE ?", `use-high:${id}:%`);

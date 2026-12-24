@@ -12,6 +12,7 @@ import {
   nextState,
   parseArgs,
   runCheck,
+  runCleanup,
   runCli,
   runOnce,
   safeDetail,
@@ -53,6 +54,8 @@ interface FakeOptions {
   existingChatStatus?: number;
   existingChatBody?: any;
   revokeStatus?: number;
+  cleanupStatus?: number;
+  cleanupResponses?: Array<{ status: number; body?: any; headers?: Record<string, string> }>;
 }
 
 function fakeApi(overrides: FakeOptions = {}) {
@@ -120,9 +123,19 @@ function fakeApi(overrides: FakeOptions = {}) {
       if (overrides.internalStatus !== undefined) return json({ error: { code: "boom", message: "internal failed" } }, overrides.internalStatus);
       return json({ ok: true });
     }
+    if (url.pathname === "/admin/synthetic-accounts/cleanup") {
+      if (headers.authorization !== `Bearer ${ADMIN}`) return json({ error: { code: "unauthorized", message: "bad admin" } }, 401);
+      if (overrides.cleanupResponses && overrides.cleanupResponses.length > 0) {
+        const next = overrides.cleanupResponses.shift()!;
+        return json(next.body ?? {}, next.status, next.headers);
+      }
+      if (overrides.cleanupStatus !== undefined) return json({ error: { code: "boom", message: "cleanup failed" } }, overrides.cleanupStatus);
+      return json({ olderThanDays: 7, eligible: 0, attempted: 0, deleted: 0, remaining: 0, accounts: [], failures: [] });
+    }
     return json({ error: { code: "not_found", message: "no route" } }, 404);
   };
-  return { calls, fetchImpl, issuedKey, webToken, code, accountId, accountNumber, keyId: "key_test_dummy" };
+  const cleanupCalls = () => calls.filter((c) => c.url === "/admin/synthetic-accounts/cleanup");
+  return { calls, cleanupCalls, fetchImpl, issuedKey, webToken, code, accountId, accountNumber, keyId: "key_test_dummy" };
 }
 
 function baseOptions(fake: ReturnType<typeof fakeApi>, extra: Record<string, unknown> = {}) {
@@ -648,6 +661,133 @@ describe("ENG-981 synthetic new-user: runOnce state, alerting and logs", () => {
   });
 });
 
+describe("ENG-1115 synthetic new-user: account cleanup", () => {
+  function tempDir() {
+    return mkdtempSync(join(tmpdir(), "synthetic-new-user-cleanup-"));
+  }
+
+  it("runOnce calls cleanup after the check, keeping the existing email and limit 25", async () => {
+    const dir = tempDir();
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const fake = fakeApi();
+      const existingEmail = "keep@synthetic.dl.new";
+      const result = await runOnce({
+        apiBase: API, siteUrl: SITE, adminToken: ADMIN, email: "fresh@synthetic.dl.new", existingEmail, timeoutMs: 5000,
+        fetchImpl: fake.fetchImpl, now: NOW, stateFile, logFile, webhookUrl: "", log: () => {},
+      });
+      assert.equal(result.result.ok, true);
+      const cleanupCalls = fake.cleanupCalls();
+      assert.equal(cleanupCalls.length, 1);
+      assert.equal(cleanupCalls[0]!.method, "POST");
+      assert.equal(cleanupCalls[0]!.headers.authorization, `Bearer ${ADMIN}`);
+      assert.deepEqual(cleanupCalls[0]!.body, { keepEmails: [existingEmail], limit: 25, exclude: [] });
+      const cleanupIndex = fake.calls.findIndex((c) => c.url === "/admin/synthetic-accounts/cleanup");
+      const internalIndex = fake.calls.findIndex((c) => c.url === `/admin/people/${fake.accountNumber}/internal`);
+      assert.ok(cleanupIndex > internalIndex, "cleanup runs after the check");
+      assert.deepEqual(result.cleanup, { skipped: false, eligible: 0, deleted: 0, failed: 0 });
+      const line = JSON.parse(readFileSync(logFile, "utf8").trim());
+      assert.deepEqual(line.cleanup, { skipped: false, eligible: 0, deleted: 0, failed: 0 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends keepEmails [] when no existing email is configured", async () => {
+    const dir = tempDir();
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const fake = fakeApi();
+      await runOnce({
+        apiBase: API, siteUrl: SITE, adminToken: ADMIN, email: "fresh@synthetic.dl.new", timeoutMs: 5000,
+        fetchImpl: fake.fetchImpl, now: NOW, stateFile, logFile, webhookUrl: "", log: () => {},
+      });
+      assert.deepEqual(fake.cleanupCalls()[0]!.body, { keepEmails: [], limit: 25, exclude: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleanup failure (500 or thrown fetch) leaves the run's ok, exitCode, state and alert unchanged and logs a warning", async () => {
+    for (const mode of ["500", "throw"] as const) {
+      const dir = tempDir();
+      try {
+        const stateFile = join(dir, "state.json");
+        const logFile = join(dir, "runs.jsonl");
+        const warnings: string[] = [];
+        const fake = fakeApi({ cleanupStatus: 500 });
+        const fetchImpl = mode === "throw"
+          ? async (input: any, init: any = {}) => {
+              if (String(input).includes("/admin/synthetic-accounts/cleanup")) throw new Error("cleanup network down");
+              return fake.fetchImpl(input, init);
+            }
+          : fake.fetchImpl;
+        const result = await runOnce({
+          apiBase: API, siteUrl: SITE, adminToken: ADMIN, email: "fresh@synthetic.dl.new", timeoutMs: 5000,
+          fetchImpl, now: NOW, stateFile, logFile, webhookUrl: "", log: (m: string) => warnings.push(m),
+        });
+        assert.equal(result.result.ok, true, mode);
+        assert.equal(result.exitCode, 0, mode);
+        assert.equal(result.action, "none", mode);
+        assert.equal(JSON.parse(readFileSync(stateFile, "utf8")).status, "green", mode);
+        assert.ok(warnings.some((w) => w.includes("synthetic account cleanup")), mode);
+        assert.deepEqual(result.cleanup, { skipped: false, eligible: 0, deleted: 0, failed: 0 }, mode);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("runCleanup loops while remaining > 0, caps at maxCalls, and skips without an admin token", async () => {
+    const fake = fakeApi({
+      cleanupResponses: [
+        { status: 200, body: { olderThanDays: 7, eligible: 27, attempted: 25, deleted: 25, remaining: 2, accounts: [], failures: [] } },
+        // The second call sees only the 2 left; eligible stays the first call's total.
+        { status: 200, body: { olderThanDays: 7, eligible: 2, attempted: 2, deleted: 2, remaining: 0, accounts: [], failures: [] } },
+      ],
+    });
+    const logs: string[] = [];
+    const result = await runCleanup({ apiBase: API, adminToken: ADMIN, fetchImpl: fake.fetchImpl, log: (m: string) => logs.push(m) });
+    assert.deepEqual(result, { skipped: false, eligible: 27, deleted: 27, failed: 0 });
+    assert.equal(fake.cleanupCalls().length, 2);
+    assert.deepEqual(fake.cleanupCalls()[1]!.body, { keepEmails: [], limit: 25, exclude: [] });
+    assert.ok(logs.some((l) => l.includes("cleanup: deleted 27 synthetic account(s) older than 7 days")));
+
+    const capped = fakeApi({
+      cleanupResponses: [
+        { status: 200, body: { olderThanDays: 7, eligible: 100, attempted: 25, deleted: 25, remaining: 75, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 7, eligible: 100, attempted: 25, deleted: 25, remaining: 50, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 7, eligible: 100, attempted: 25, deleted: 25, remaining: 25, accounts: [], failures: [] } },
+      ],
+    });
+    const cappedResult = await runCleanup({ apiBase: API, adminToken: ADMIN, fetchImpl: capped.fetchImpl, maxCalls: 2 });
+    assert.equal(capped.cleanupCalls().length, 2);
+    assert.equal(cappedResult.deleted, 50);
+
+    const skipped = fakeApi();
+    const skippedResult = await runCleanup({ apiBase: API, adminToken: "", fetchImpl: skipped.fetchImpl });
+    assert.deepEqual(skippedResult, { skipped: true, eligible: 0, deleted: 0, failed: 0 });
+    assert.equal(skipped.calls.length, 0);
+  });
+
+  it("counts failures, logs a warning without throwing, and excludes failed accounts from the next call", async () => {
+    const fake = fakeApi({
+      cleanupResponses: [
+        { status: 200, body: { olderThanDays: 7, eligible: 3, attempted: 2, deleted: 1, remaining: 1, accounts: [1], failures: [{ account: 2, status: 409, code: "internal_account" }] } },
+        { status: 200, body: { olderThanDays: 7, eligible: 2, attempted: 1, deleted: 1, remaining: 0, accounts: [3], failures: [] } },
+      ],
+    });
+    const logs: string[] = [];
+    const result = await runCleanup({ apiBase: API, adminToken: ADMIN, fetchImpl: fake.fetchImpl, log: (m: string) => logs.push(m) });
+    assert.deepEqual(result, { skipped: false, eligible: 3, deleted: 2, failed: 1 });
+    assert.equal(fake.cleanupCalls().length, 2);
+    assert.deepEqual(fake.cleanupCalls()[1]!.body, { keepEmails: [], limit: 25, exclude: [2] });
+    assert.ok(logs.some((l) => l.includes("failed to delete 1 account(s)")));
+  });
+});
+
 describe("ENG-981 synthetic new-user: CLI", () => {
   it("--dry-run makes no network calls, writes no files and exits 0", async () => {
     const dir = mkdtempSync(join(tmpdir(), "synthetic-new-user-cli-"));
@@ -704,6 +844,7 @@ describe("ENG-981 synthetic new-user: CLI", () => {
       assert.equal(summary.status, "green");
       assert.equal(summary.alerted, "none");
       assert.equal(typeof summary.durationMs, "number");
+      assert.deepEqual(summary.cleanup, { skipped: false, eligible: 0, deleted: 0, failed: 0 });
       assert.ok(!out.join("\n").includes(fake.issuedKey));
     } finally {
       rmSync(dir, { recursive: true, force: true });

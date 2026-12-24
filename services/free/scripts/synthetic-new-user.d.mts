@@ -28,6 +28,12 @@ export type CheckResult = {
   poolFull: boolean;
   existingAccount: "ok" | "failed" | "skipped";
 };
+export type CleanupResult = {
+  skipped: boolean;
+  eligible: number;
+  deleted: number;
+  failed: number;
+};
 export type AlertState = {
   status: "green" | "red";
   since: number;
@@ -58,6 +64,18 @@ export function runCheck(options: {
   log?: (message: string) => void;
 }): Promise<CheckResult>;
 
+export function runCleanup(options: {
+  apiBase: string;
+  adminToken?: string;
+  existingEmail?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  log?: (message: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+  maxCalls?: number;
+  limit?: number;
+}): Promise<CleanupResult>;
+
 export function runOnce(options: {
   apiBase: string;
   siteUrl: string;
@@ -83,6 +101,7 @@ export function runOnce(options: {
   action: "alert" | "recovery" | "none";
   exitCode: number;
   durationMs: number;
+  cleanup: CleanupResult;
 }>;
 
 export function readConfig(env?: Record<string, string | undefined>, args?: ParsedArgs): {
