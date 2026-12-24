@@ -456,10 +456,9 @@ export class FakeStripe {
   }
 }
 
-/** POSTs a signed Stripe event to the webhook. */
-export async function webhook(service: Service, type: string, object: Record<string, unknown>, id = `evt_${type}_${Math.random().toString(36).slice(2)}`): Promise<{ status: number; body: Record<string, unknown> }> {
+/** POSTs a signed Stripe event to the webhook (`created`: override the event time, in Unix seconds). */
+export async function webhook(service: Service, type: string, object: Record<string, unknown>, id = `evt_${type}_${Math.random().toString(36).slice(2)}`, created = Math.floor(service.clock.now / 1000)): Promise<{ status: number; body: Record<string, unknown> }> {
   const { signatureHeader } = await import("../src/stripe.js");
-  const created = Math.floor(service.clock.now / 1000);
   const body = JSON.stringify({ id, object: "event", type, created, data: { object } });
   const header = await signatureHeader(WEBHOOK_SECRET, created, body);
   const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": header } });

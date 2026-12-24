@@ -52,7 +52,7 @@ import { notifyNewPaidSub } from "./slack-support.js";
 import { MAX_MANAGEMENT_KEYS, type BillingState, type ServerKeyView, type SubscriptionState } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
-import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, isPriceUpgrade, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { capacityLimits, countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, MAX_SEATS, parseSeatQuantity, planHasSeats, planLimits, planName, plansAfter, standardPlanOf, withSeats, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
@@ -3730,7 +3730,24 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // ENG-745: the subscription's item quantity keeps the account's seats in sync (add/remove,
       // Stripe Dashboard, a portal quantity change).
       const person = account(c, owner);
-      const applied = await person.applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, seats: subscriptionQuantity(object), ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
+      const existing = (await person.listSubscriptions()).find((row) => row.subscriptionId === object.id);
+      const currentTier = existing !== undefined && (existing.state === "active" || existing.state === "past_due") && isPlanId(existing.tier) ? existing.tier : null;
+      // ENG-1130: a plan change can be invoiced later (proration_behavior=create_prorations in the
+      // Customer Portal), so a move to a higher-priced plan is held as pending until its invoice is
+      // paid; only invoice.paid (or the in-app upgrade, which invoices now) raises the tier.
+      const unconfirmedUpgrade = tier !== undefined && currentTier !== null && isPriceUpgrade(currentTier, tier);
+      const holdTier = event.type === "customer.subscription.updated" && state !== "canceled" && unconfirmedUpgrade;
+      const applied = await person.applySubscription({
+        subscriptionId: object.id,
+        state,
+        periodEnd: end,
+        cancelAtPeriodEnd: cancelsAtPeriodEnd(object),
+        eventAt: event.created,
+        seats: subscriptionQuantity(object),
+        ...(tier !== undefined && !unconfirmedUpgrade ? { tier } : {}),
+        ...(holdTier && tier !== undefined ? { pendingTier: tier } : {}),
+        trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object),
+      });
       if (applied) {
         const summary = await person.subscriptionSummary();
         await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
@@ -3750,7 +3767,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         const others = (await person.listSubscriptions()).some((sub) => sub.subscriptionId !== object.id && (sub.state === "active" || sub.state === "past_due"));
         if (!others) await sendCancelEmail(c, owner, object, tier, event.type);
       }
-      return applied ? `plan_${state}` : "stale";
+      return applied ? (holdTier ? "plan_upgrade_pending" : `plan_${state}`) : "stale";
     }
   }
   return "ignored";
