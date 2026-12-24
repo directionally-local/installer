@@ -23,7 +23,7 @@ import { liveActivityStats, liveBurnStats, liveCacheStats, liveCohortStats, live
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
-import { capHitHistory, dailyCohorts, dashboardData, installBreakdown, median, notAdmin, RETENTION_DAYS, signupFunnel, UPSTREAM_NAMES, type CapHitWeek, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
+import { capHitHistory, dailyCohorts, dashboardData, installBreakdown, median, notAdmin, notInternalOrSynthetic, RETENTION_DAYS, signupFunnel, UPSTREAM_NAMES, type CapHitWeek, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
 import type { CleanEvent, GpuCount } from "./events.js";
 import { healthData, type HealthData, type HealthWindow } from "./health-data.js";
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
@@ -9959,7 +9959,8 @@ export class DirectoryObject extends DurableObject {
     // ok) request (`first_ok_request` row, `people.first_ok_at`) is reported as `firstOkRequest`
     // and `medianMinutesToFirstOk`.
     const signupPeople = sql.exec<{ github_id: number; admitted_at: number; first_request_at: number | null; first_ok_at: number | null; signup_source: string | null; signup_campaign: string | null }>(
-      "SELECT github_id, admitted_at, first_request_at, first_ok_at, signup_source, signup_campaign FROM people WHERE admitted_at >= ? AND admitted_at < ?",
+      `SELECT p.github_id, p.admitted_at, p.first_request_at, p.first_ok_at, p.signup_source, p.signup_campaign FROM people p
+       WHERE p.admitted_at >= ? AND p.admitted_at < ? AND ${notInternalOrSynthetic("p.github_id")}`,
       from,
       until,
     ).toArray();
@@ -10812,7 +10813,7 @@ function externalActivity(
      WHERE a.day >= ? AND a.day < ?
        AND a.github_id NOT IN (SELECT value FROM json_each(?))
        AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND ${notInternalOrSynthetic("a.github_id")}
        AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
      GROUP BY k`,
     fromDay,
@@ -10824,7 +10825,7 @@ function externalActivity(
      WHERE p.admitted_at >= ? AND p.admitted_at < ?
        AND p.admitted_via != 'admin'
        AND p.github_id NOT IN (SELECT value FROM json_each(?))
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+       AND ${notInternalOrSynthetic("p.github_id")}
      GROUP BY k`,
     from,
     until,
@@ -10835,7 +10836,7 @@ function externalActivity(
      WHERE a.day >= ? AND a.day < ?
        AND a.github_id NOT IN (SELECT value FROM json_each(?))
        AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND ${notInternalOrSynthetic("a.github_id")}
        AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
      GROUP BY k`,
     weekStart(from) / DAY_MS,
@@ -10847,7 +10848,7 @@ function externalActivity(
      WHERE a.day >= ? AND a.day < ?
        AND a.github_id NOT IN (SELECT value FROM json_each(?))
        AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND ${notInternalOrSynthetic("a.github_id")}
        AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
        AND a.github_id NOT IN (SELECT github_id FROM people WHERE status = 'blocked')
      GROUP BY k`,
@@ -10860,7 +10861,7 @@ function externalActivity(
      WHERE p.admitted_at >= ? AND p.admitted_at < ?
        AND p.admitted_via != 'admin'
        AND p.github_id NOT IN (SELECT value FROM json_each(?))
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)`,
+       AND ${notInternalOrSynthetic("p.github_id")}`,
     from,
     until,
     admins,

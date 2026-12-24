@@ -234,15 +234,17 @@ describe("ENG-721 sign-up route x first-touch source", () => {
     ]);
     assert.equal(week.via.some((route: { via: string }) => route.via === "admin"), false, "no admin route");
     assert.equal(week.via.reduce((sum: number, route: { people: number }) => sum + route.people, 0), 4, "blocked and internal people are not counted");
-    // Existing week fields keep their semantics (all 7 sign-ups, unfiltered).
-    assert.equal(week.signedUp, 7);
+    // Existing week fields count every sign-up except internal service accounts (and
+    // @synthetic.dl.new test accounts): 6 of the 7; the via breakdown above also drops the
+    // admin and blocked rows.
+    assert.equal(week.signedUp, 6);
     assert.deepEqual(week.source, [
-      { source: "unknown", people: 5 },
+      { source: "unknown", people: 4 },
       { source: "direct", people: 1 },
       { source: "producthunt", people: 1 },
     ]);
     assert.deepEqual(week.campaign, [
-      { campaign: "unknown", people: 6 },
+      { campaign: "unknown", people: 5 },
       { campaign: "launch", people: 1 },
     ]);
   });
