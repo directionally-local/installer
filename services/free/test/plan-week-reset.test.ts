@@ -2,13 +2,13 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { MODEL, completion, createService, luminalUsage, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
-import { DEEPSEEK_TEST_GUARD_LINE } from "../src/deepseek-test.js";
 
 /**
  * ENG-1119: POST /admin/people/:id/reset-week starts this week's paid-plan meter over for one
  * account (per-model, budget, day, tool and key meters, real-token guard counts), keeping its
  * plan, top-ups and the ENG-514 DeepSeek test's spend and guard latch: a latched account is
- * capped on the normal plan with a fresh week, never back on the uncapped path.
+ * capped on the normal plan with a fresh week, never back on the uncapped path. The week's
+ * exempt uncapped-test usage counters are cleared with the meters (ENG-1119).
  */
 
 const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LUMINAL_API_KEY: "sk_test_dummy", OPENRELAY_API_KEY: "sk_test_dummy", OPENRELAY_STATUS: "on" };
@@ -85,12 +85,14 @@ describe("POST /admin/people/:id/reset-week (ENG-1119)", () => {
     assert.equal(seen.state.counted[MODEL], 0);
     assert.equal(seen.state.deepseekGuardLatched, true);
 
-    // Served again on the normal Max meter, still capped by the test guard (not uncapped).
+    // Served again on the normal Max meter, still latched (not uncapped): the week's exempt
+    // uncapped-test counters were cleared with the meters, so the fresh week is a normal week.
     service.setLuminal(() => completion(luminalUsage(1000, 100)));
     const served = await chat(service, token);
     assert.equal(served.status, 200, await served.clone().text());
     await service.settle();
-    // The fresh week's Max cap binds again once it is used up.
+    // The fresh week's Max cap binds again once it is used up; the refusal is the plan's normal
+    // one (ENG-1119: the guard latch ended the uncapped path, it is not a guard-line refusal).
     service.setLuminal(() => completion(luminalUsage(100, 130_000_000, 0)));
     const overCap = await chat(service, token);
     assert.equal(overCap.status, 200, await overCap.clone().text());
@@ -99,7 +101,8 @@ describe("POST /admin/people/:id/reset-week (ENG-1119)", () => {
     assert.equal(refusedAgain.status, 402);
     const error = await errorOf(refusedAgain);
     assert.equal(error.code, "plan_limit");
-    assert.ok(String(error.message).startsWith(DEEPSEEK_TEST_GUARD_LINE), error.message);
+    assert.equal(error.reason, "budget");
+    assert.ok(String(error.message).startsWith("Your Max week is used up:"), error.message);
   });
 
   it("leaves other accounts' meters alone and checks its inputs", async () => {

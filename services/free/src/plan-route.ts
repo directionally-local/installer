@@ -7,7 +7,7 @@
 
 import type { PlanState, ReserveMeter } from "./account-object.js";
 import type { CostGuardMode } from "./config.js";
-import { DEEPSEEK_TEST_GUARD_LINE, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { deepseekTestExempt, deepseekTestState } from "./deepseek-test.js";
 import { BONUS_MODEL, BONUS_NAME, bonusBlock, bonusRefusalMessage, measuredRunRate, type BonusProjectionInput, type Gpt6BonusSettingsConfig, BONUS_ENDS_AT } from "./gpt6-bonus.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById, type FreeModel } from "./models.js";
 import { budgetRefusal, capacityMeterFor, decide, fallbackNotice, limitRefusal, timeLeft, warningFor, type ModelMeter, type PlanDecisionConfig } from "./plan-limits.js";
@@ -66,8 +66,13 @@ export function bonusProjection(config: PlanRouteConfig, gate: { openaiCreditUse
 }
 
 /** The reservation meter for a plan meter, with the plan's shared budget and real-token guard (ENG-317). */
-export function tokenMeter(view: ModelMeter, cachedTokenWeight: number, budget?: ReserveMeter["budget"], cost?: ReserveMeter["cost"]): ReserveMeter {
-  return { kind: "tokens", model: view.model, limit: view.limit, cachedTokenWeight, ...(budget ? { budget } : {}), ...(cost ? { cost } : {}) };
+export function tokenMeter(view: ModelMeter, cachedTokenWeight: number, budget?: ReserveMeter["budget"], cost?: ReserveMeter["cost"], exemptCounted?: number): ReserveMeter {
+  return { kind: "tokens", model: view.model, limit: view.limit, cachedTokenWeight, ...(budget ? { budget } : {}), ...(cost ? { cost } : {}), ...(exemptCounted !== undefined && exemptCounted > 0 && view.model === DEEPSEEK_MODEL ? { exemptCounted } : {}) };
+}
+
+/** ENG-1119: raises a shared budget's units by the week's exempt experimental-DeepSeek units. */
+function withExemptBudget(budget: ReserveMeter["budget"] | undefined, units: number): ReserveMeter["budget"] | undefined {
+  return budget === undefined || units <= 0 ? budget : { ...budget, units: budget.units + units };
 }
 
 export async function planRoute(input: {
@@ -89,7 +94,7 @@ export async function planRoute(input: {
   const resetsAt = new Date(weekEnd(now)).toISOString();
   const test = deepseekTestState({ plan, on: config.deepseekUncappedTest === true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0 });
   const uncapped = test?.uncapped === true;
-  const exemptUnits = uncapped ? deepseekTestExemptCounted(state.deepseekTestBudgetUnits ?? 0) : 0;
+  const exempt = deepseekTestExempt(state);
   if (requested.family === "gpt6") {
     const gptRefusal = (reason: string, message: string): PlanRefuse => ({
       kind: "refuse",
@@ -108,9 +113,10 @@ export async function planRoute(input: {
     const grant = await input.grantBonus(projection);
     if (!grant.granted) return gptRefusal("bonus_fully_claimed", bonusRefusalMessage("not_granted", ""));
     if (state.bonusUsd >= config.gpt6BonusWeeklyUsd) {
-      const deepseek = capacityMeterFor(state, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra, now);
+      const deepseek = capacityMeterFor(state, DEEPSEEK_MODEL, Math.max(0, (state.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted), config, state.extra, now);
       if (state.fallback && input.deepseekAvailable && deepseek && (uncapped || deepseek.counted < deepseek.limit)) {
-        const meter = tokenMeter(deepseek, weight, config.planBudgetOn === false ? undefined : capacityBudgetMeter(state, config, state.extra, now), capacityCostCeiling(state, config, now));
+        const budget = config.planBudgetOn === false ? undefined : withExemptBudget(capacityBudgetMeter(state, config, state.extra, now), exempt.budgetUnits);
+        const meter = tokenMeter(deepseek, weight, budget, capacityCostCeiling(state, config, now), exempt.counted);
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: uncapped ? { ...meter, test: { guardUsd: test!.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) } : meter, view: deepseek, notices: [], serveNotice: fallbackNotice(BONUS_NAME, deepseek.name), fellBack: true, bonus: false, ...(uncapped ? { uncapped: true as const } : {}) };
       }
       return gptRefusal("bonus_used_up", bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))));
@@ -127,19 +133,11 @@ export async function planRoute(input: {
     };
   }
   const week = { share: state.cacheShare ?? null, realUsed: state.costTokensUsed };
-  const decision = decide({ plan, capacity: state, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, week, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
-  if (decision.kind === "refuse") {
-    // ENG-514: an account under the test but capped by its guard gets the guard's line, whether
-    // the shared budget or DeepSeek's own meter refused it.
-    if (test !== undefined && !uncapped && decision.details.model === DEEPSEEK_MODEL) return { ...decision, message: DEEPSEEK_TEST_GUARD_LINE };
-    return decision;
-  }
+  const decision = decide({ plan, capacity: state, requested: requested.id, counted: state.counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, week, now, ...(uncapped ? { uncappedDeepseek: true } : {}), budgetExemptUnits: exempt.budgetUnits, deepseekExemptCounted: exempt.counted });
+  if (decision.kind === "refuse") return decision;
   const servedDeepseekUncapped = uncapped && decision.model === DEEPSEEK_MODEL;
-  let budget = config.planBudgetOn === false ? undefined : capacityBudgetMeter(state, config, state.extra, now);
-  if (budget !== undefined && uncapped && decision.model !== DEEPSEEK_MODEL && Object.hasOwn(budget.rates, decision.model)) {
-    budget = { ...budget, units: budget.units + exemptUnits };
-  }
-  const built = tokenMeter(decision.meter, weight, budget, capacityCostCeiling(state, config, now));
+  const budget = config.planBudgetOn === false ? undefined : withExemptBudget(capacityBudgetMeter(state, config, state.extra, now), exempt.budgetUnits);
+  const built = tokenMeter(decision.meter, weight, budget, capacityCostCeiling(state, config, now), exempt.counted);
   const meter = servedDeepseekUncapped && test !== undefined
     ? { ...built, test: { guardUsd: test.guardUsd }, ...(built.cost ? { cost: { ...built.cost, mode: "observe" as const } } : {}) }
     : built;
@@ -164,21 +162,18 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
   const { plan, state, served, config, now } = input;
   const test = deepseekTestState({ plan, on: config.deepseekUncappedTest === true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0 });
   const uncapped = test?.uncapped === true;
-  const exemptUnits = uncapped ? deepseekTestExemptCounted(state.deepseekTestBudgetUnits ?? 0) : 0;
+  const exempt = deepseekTestExempt(state);
   if (served.uncapped) return served;
   if (served.bonus) {
     return { kind: "refuse", status: 402, code: "gpt_limit", message: bonusRefusalMessage("used_up", timeLeft(now, weekEnd(now))), details: { family: "gpt6", reason: "bonus_used_up", plan, alternative: DEEPSEEK_MODEL, resetsAt: new Date(weekEnd(now)).toISOString() } };
   }
   const counted = { ...state.counted, [served.model]: Number.MAX_SAFE_INTEGER };
   if (served.model !== DEEPSEEK_MODEL) {
-    const decision = decide({ plan, capacity: state, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, week: { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, now, ...(uncapped ? { uncappedDeepseek: true, budgetExemptUnits: exemptUnits } : {}) });
+    const decision = decide({ plan, capacity: state, requested: served.model, counted, budgetDrawnUnits: state.budgetDrawnUnits, fallback: state.fallback, deepseekAvailable: input.deepseekAvailable, config, extra: state.extra, week: { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, now, ...(uncapped ? { uncappedDeepseek: true } : {}), budgetExemptUnits: exempt.budgetUnits, deepseekExemptCounted: exempt.counted });
     if (decision.kind === "serve") {
       const servedUncapped = uncapped && decision.model === DEEPSEEK_MODEL;
-      let budget = config.planBudgetOn === false ? undefined : capacityBudgetMeter(state, config, state.extra, now);
-      if (budget !== undefined && uncapped && decision.model !== DEEPSEEK_MODEL && Object.hasOwn(budget.rates, decision.model)) {
-        budget = { ...budget, units: budget.units + exemptUnits };
-      }
-      const built = tokenMeter(decision.meter, config.cachedTokenWeight, budget, capacityCostCeiling(state, config, now));
+      const budget = config.planBudgetOn === false ? undefined : withExemptBudget(capacityBudgetMeter(state, config, state.extra, now), exempt.budgetUnits);
+      const built = tokenMeter(decision.meter, config.cachedTokenWeight, budget, capacityCostCeiling(state, config, now), exempt.counted);
       const meter = servedUncapped && test !== undefined
         ? { ...built, test: { guardUsd: test.guardUsd }, ...(built.cost ? { cost: { ...built.cost, mode: "observe" as const } } : {}) }
         : built;
@@ -186,13 +181,15 @@ export function afterMeterFull(input: { plan: Plan; state: PlanState; served: Pl
     }
     return decision;
   }
-  const view = served.view ?? capacityMeterFor(state, DEEPSEEK_MODEL, state.counted[DEEPSEEK_MODEL] ?? 0, config, state.extra, now)!;
+  const adjustedCount = exempt.counted > 0 ? { ...state.counted, [DEEPSEEK_MODEL]: Math.max(0, (state.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : state.counted;
+  const adjustedDrawn = state.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, state.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : state.budgetDrawnUnits;
+  const view = served.view ?? capacityMeterFor(state, DEEPSEEK_MODEL, adjustedCount[DEEPSEEK_MODEL] ?? 0, config, state.extra, now)!;
   // The shared budget was the thing that ran out (the per-model cap fills with it): say so.
   const budget = capacityBudget(state, config, state.extra, now);
-  if (budget !== undefined && config.planBudgetOn !== false && planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits) >= budget.countedUnits) {
-    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, state.counted, config, state.budgetDrawnUnits), budget, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra, { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, state);
+  if (budget !== undefined && config.planBudgetOn !== false && planBudgetUsed(plan, adjustedCount, config, adjustedDrawn) >= budget.countedUnits) {
+    return budgetRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, planBudgetUsed(plan, adjustedCount, config, adjustedDrawn), budget, now, config, state.fallback, adjustedCount, adjustedDrawn, state.extra, { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, state);
   }
-  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, counted, state.budgetDrawnUnits, state.extra, { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, state);
+  return limitRefusal(plan, { ...view, counted: Math.max(view.counted, view.limit) }, now, config, state.fallback, adjustedCount, adjustedDrawn, state.extra, { share: state.cacheShare ?? null, realUsed: state.costTokensUsed }, state);
 }
 
 /** The 80% warning for the meter that serves, when it is due (whether it was shown this week is the caller's to claim). */

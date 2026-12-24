@@ -374,8 +374,8 @@ Ends this web session at once (the token stops working).
 - `limits`: one entry per model of the plan, the bar data (part B's `planLimitsView`), or null
   without a plan: `[{"model", "name", "tokensPerWeek", "countedTokensPerWeek", "countedUsed",
   "realUsed", "usedAtPlanMix", "cachingShare", "percent", "resetsAt", "state": "ok" | "warning" |
-  "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M"). The limits come from `capacityLimits(state, config, state.extra)` across every grant (ENG-985), so an account whose active plan is none or Fast but still holds a kept Standard grant (mid-week switch) gets that grant's bars too.
-- `budget`: the shared weekly budget (ENG-444, `planBudgetView`), or null when there is none to show (no active paid plan, a trial or trialing plan, an uncapped DeepSeek week, the shared budget off, or a Fast-only plan): `{"usedUnits", "limitUnits", "usedShare", "spent"}`. `usedUnits` is this week's use in whole budget units (`planBudgetUsed`: the drawn budget_usage units at the requested model's rate, else the counted tokens per budget model at their rates), `limitUnits` the plan's counted budget (`planBudgetMeter`, across seats and extra copies), `usedShare` is `usedUnits / limitUnits` capped at 1, and `spent` is those used units as real tokens at the plan mix (`round(usedUnits / countedFactor)`). /usage displays these instead of recomputing the budget from `limits`.
+  "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M"). The limits come from `capacityLimits(state, config, state.extra)` across every grant (ENG-985), so an account whose active plan is none or Fast but still holds a kept Standard grant (mid-week switch) gets that grant's bars too. ENG-1119: the DeepSeek entry always carries the plan's normal limit (never dropped). While the test serves the account uncapped (`deepseekCapState.state === "uncapped"`) the DeepSeek bar reads the week's real tokens used: `usedAtPlanMix` is the real tokens used, `countedUsed` those real tokens restated at the plan mix, and `percent`/`state` follow; no `costGuard`. Once capped (guard latched, test inactive/tripped/ended) the bar is the enforced counted meter: `countedUsed` is the week's counted DeepSeek usage less the exempt uncapped usage, `usedAtPlanMix` restates that at the plan mix, `percent`/`state` follow, `realUsed` is the raw real tokens used this week (a label only), and `costGuard` is present.
+- `budget`: the shared weekly budget (ENG-444, `planBudgetView`), or null when there is none to show (no active paid plan, a trial or trialing plan, the shared budget off, or a Fast-only plan): `{"usedUnits", "limitUnits", "usedShare", "spent"}`. `usedUnits` is this week's use in whole budget units (`planBudgetUsed`: the drawn budget_usage units at the requested model's rate, else the counted tokens per budget model at their rates), `limitUnits` the plan's counted budget (`planBudgetMeter`, across seats and extra copies), `usedShare` is `usedUnits / limitUnits` capped at 1, and `spent` is those used units as real tokens at the plan mix (`round(usedUnits / countedFactor)`). /usage displays these instead of recomputing the budget from `limits`. ENG-1119: while the test serves the account uncapped (`deepseekCapState.state === "uncapped"`) `usedUnits` is the week's real DeepSeek tokens at the plan mix (`costTokensUsed x countedFactor`) plus any Hy4/GLM counted use at their rates, so the budget bar reads real tokens used too. Once capped (guard latched, test inactive/tripped/ended) `usedUnits` is the drawn budget units less the exempt uncapped units.
 - `gpt6Bonus`: `{"usdPerWeek": 2, "usedUsd": 0.8, "leftUsd": 1.2, "resetsAt",
   "until": "2027-01-31", "label": "launch bonus, through 31 Jan 2027", "line"}` (part B's
   `bonusAccountView`) or null: the bonus is off, or the account doesn't hold it.
@@ -562,7 +562,14 @@ Device-code style; the CLI never sees a password or pastes a key.
   fallback Kimi → DeepSeek, bonus used up → DeepSeek, provider failover).
 - `models[]`: the plan's models (always listed, with their bar) and any other model used that
   week. `models[].limit`: the same object as `/web/account` `limits[]` (this week only), or null.
-- `budget`: the shared weekly budget for this week only (this week's request): `{usedUnits, limitUnits, left, sharePct, usedShare, spent}` (ENG-882, `planBudgetUsageView`). `usedUnits` and `limitUnits` are whole budget units; `spent = round(usedUnits / countedFactor)` and `left = round(max(0, limitUnits - usedUnits) / countedFactor)` are real tokens at the plan mix (the same currency, so the CLI prints `left` directly); `usedShare` is 0..1 and `sharePct = min(100, floor(1000 * usedShare) / 10)`. Null on a past week or when there is none to show: no paid plan, a one-model plan (Lite or Fast-only), trial/trialing, uncapped DeepSeek, shared budget off or stacked.
+  ENG-1119: the DeepSeek row always keeps its limit (never dropped). While the test serves the
+  account uncapped (`deepseekCapState.state === "uncapped"`) the bar reads the week's real tokens
+  used (`usedAtPlanMix` = real tokens, `countedUsed` those tokens at the plan mix, no `costGuard`).
+  Once capped (guard latched, test inactive/tripped/ended) the bar is the enforced counted meter:
+  `countedUsed` = the week's counted DeepSeek usage less the exempt uncapped usage,
+  `usedAtPlanMix` restates that at the plan mix, `realUsed` is the raw real tokens used this week
+  (a label only), and `costGuard` is present.
+- `budget`: the shared weekly budget for this week only (this week's request): `{usedUnits, limitUnits, left, sharePct, usedShare, spent}` (ENG-882, `planBudgetUsageView`). `usedUnits` and `limitUnits` are whole budget units; `spent = round(usedUnits / countedFactor)` and `left = round(max(0, limitUnits - usedUnits) / countedFactor)` are real tokens at the plan mix (the same currency, so the CLI prints `left` directly); `usedShare` is 0..1 and `sharePct = min(100, floor(1000 * usedShare) / 10)`. Null on a past week or when there is none to show: no paid plan, a one-model plan (Lite or Fast-only), trial/trialing, shared budget off or stacked (ENG-1119: while the test serves the account uncapped it reads the real tokens used; once capped it is the drawn budget units less the exempt uncapped units).
 - `gpt6Bonus`: this week's bonus `{usdPerWeek, usedUsd, leftUsd, label, line}` while the account
   holds it, else null.
 - `budgetRates` (ENG-985, on `GET /v1/usage`, whose payload is `planUsageView`): what each
@@ -573,7 +580,7 @@ Device-code style; the CLI never sees a password or pastes a key.
   Kimi never counts in the budget (ENG-310).
 - `costGuard` (ENG-993, on `GET /v1/usage`, whose payload is `planUsageView`): this week's weekly
   real-token guard (ENG-317) on the account's active standard plan, or null when no guard applies
-  (Free, Fast, team, the uncapped test): `{"plan": "plus", "limitRealTokens": 343000000,
+  (Free, Fast, team, or while the test serves the account uncapped): `{"plan": "plus", "limitRealTokens": 343000000,
   "usedRealTokens": 214000000, "cacheShare": 0.957, "mode": "enforce", "binds": false}`. The cap
   is real DeepSeek tokens a week; `usedRealTokens` is this week's count (the guard's number);
   `cacheShare` is cached prompt ÷ prompt over the week (0..1, null with no prompt tokens); `binds`
@@ -599,7 +606,9 @@ current week (no `?week=`).
 
 - `budget`: the shared weekly budget `{usedUnits, limitUnits, left, sharePct, usedShare, spent}`
   (ENG-882, `planBudgetUsageView`), or null under the same guards as /web/account (no paid plan,
-  Lite/Fast-only one-model plan, trial/trialing, uncapped DeepSeek, shared budget off/stacked).
+  Lite/Fast-only one-model plan, trial/trialing, shared budget off/stacked; ENG-1119: while the
+  test serves the account uncapped it reads the real tokens used; once capped it is the drawn
+  budget units less the exempt uncapped units).
   `left` and `spent` are real tokens at the plan mix; `usedUnits` and `limitUnits` are budget units.
 
 ### GET /web/usage/live?after=<id> (web token): the connect page's live box

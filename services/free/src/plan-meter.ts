@@ -534,10 +534,18 @@ export function costGuardCounts(sql: MeterSql, now: number): Array<{ weekStart: 
  * (the reservation's `amount` less the prompt estimate), so a cache-miss burst overshoots by at
  * most one request per in-flight slot and settle corrects it.
  */
-export function inFlightOn(sql: MeterSql, model: string, cachedShare: number | undefined, cachedTokenWeight: number, lapseStart: number | null = null): { count: number; counted: number; usd: number } {
+export function inFlightOn(sql: MeterSql, model: string, cachedShare: number | undefined, cachedTokenWeight: number, lapseStart: number | null = null, excludeUncapped = false): { count: number; counted: number; usd: number } {
   // ENG-872: a lapse request is held to the lapse counter alone, a paid/Free request to the plan
   // week alone, so each counts only its own reservations in flight (`lapse_start IS ?`).
-  const rows = sql.exec<{ prompt_estimate: number | null; amount: number; cost_estimate: number | null }>("SELECT prompt_estimate, amount, cost_estimate FROM reservations WHERE model = ? AND lapse_start IS ?", model, lapseStart).toArray();
+  // ENG-1119: a capped standard reservation leaves out still-in-flight uncapped-test attempts
+  // (they never draw the plan meter and settle exempt).
+  const rows = sql
+    .exec<{ prompt_estimate: number | null; amount: number; cost_estimate: number | null }>(
+      `SELECT prompt_estimate, amount, cost_estimate FROM reservations WHERE model = ? AND lapse_start IS ?${excludeUncapped ? " AND uncapped = 0" : ""}`,
+      model,
+      lapseStart,
+    )
+    .toArray();
   const share = cachedShare ?? PLAN_CACHED_SHARE;
   let counted = 0;
   let usd = 0;

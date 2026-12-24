@@ -1719,8 +1719,10 @@ export async function accountView(c: Ctx, accountNumber: number) {
   // ENG-444: the shared weekly budget as the plan meter enforces it (planBudgetUsed /
   // capacityBudgetMeter), so /usage displays the service's number instead of re-deriving it from
   // `limits`. Null when there is no budget bar to show: no active paid plan, a trial or trialing
-  // plan, an uncapped DeepSeek week (ENG-514), the shared budget turned off for this account
-  // (planBudgetOn false, or the per-account stacked caps, ENG-331) or a Fast-only plan.
+  // plan, the shared budget turned off for this account (planBudgetOn false, or the per-account
+  // stacked caps, ENG-331) or a Fast-only plan. ENG-1119: while the test serves the account
+  // uncapped the bar reads the week's real tokens used; once capped the exempt uncapped units are
+  // subtracted from the enforced counted budget.
   const stackedUntil = gate.config.planStackedUntil[String(accountNumber)];
   const budget = tier !== null
     ? planBudgetView({
@@ -1784,8 +1786,9 @@ export async function accountView(c: Ctx, accountNumber: number) {
     legacy: isPaidAccountNumber(accountNumber) || billing.tier !== null ? null : { plan },
     settings,
     // Part B: one bar per plan model and the GPT-6 launch bonus (plan-usage.ts), null without them.
-    // ENG-514: DeepSeek's bar drops out while the test has this account uncapped (no cap to draw).
-    limits: uncapped && bars.limits ? bars.limits.filter((bar) => bar.model !== DEEPSEEK_MODEL) : bars.limits,
+    // ENG-1119: DeepSeek's bar stays while the test applies; it reads the normal plan bar on real
+    // tokens used.
+    limits: bars.limits,
     // ENG-444: the shared weekly budget in one place (planBudgetView): usedUnits and limitUnits
     // are whole budget units, usedShare is 0..1 capped at 1, spent is the used units as real
     // tokens at the plan mix; null when there is no budget to show.
@@ -2569,7 +2572,7 @@ async function usage(c: Ctx): Promise<Response> {
       failovers: t.failovers,
     },
     models: view.models
-      // ENG-514: keep the uncapped DeepSeek row (it carries usage numbers and `limit: null`).
+      // ENG-514: keep the uncapped DeepSeek row (it carries usage numbers and its normal limit).
       .filter((model) => model.requests > 0 || model.realLimit !== null || (uncapped && model.model === DEEPSEEK_MODEL))
       .map((model) => ({
         model: model.model,
@@ -2582,7 +2585,7 @@ async function usage(c: Ctx): Promise<Response> {
         countedTokens: model.countedUsed,
         cachingShare: share(model.cachedInput, model.cachedInput + model.freshInput),
         failovers: model.failovers,
-        limit: uncapped && model.model === DEEPSEEK_MODEL ? null : (bars?.find((bar) => bar.model === model.model) ?? null),
+        limit: bars?.find((bar) => bar.model === model.model) ?? null,
       })),
     days: view.days.map((day) => ({ day: day.date, countedTokens: day.counted, realTokens: day.real })),
     tools: view.tools.map((tool) => ({ tool: meterTool(tool.tool), requests: tool.requests, realTokens: tool.real, countedTokens: tool.counted })).sort((a, b) => b.countedTokens - a.countedTokens),

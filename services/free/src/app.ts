@@ -151,12 +151,12 @@ import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
-import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
+import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { cleanTrySource, isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
 import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
-import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExempt, deepseekTestState } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, capacityAllowanceText, isPlanId, planAllowanceText, PLAN_IDS, PLANS, planOfPrice, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -5079,14 +5079,15 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
   ]);
   // ENG-514: the effective uncapped state (the account's guard AND the global coordinator). The
   // coordinator is asked only when the flag is on and the plan is eligible, never on every load.
-  const testApplies = gate.config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max");
+  // ENG-1119: the test bar and state are this week's only; a past week keeps its stored meters.
+  const testApplies = weekStart(at) === weekStart(c.now()) && gate.config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max");
   const coordinator = testApplies ? await stopLossState(c.env, c.now()) : undefined;
   const deepseekTest = testApplies
     ? deepseekTestEffective({ plan: state.tier, on: true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0, now: at, coordinator })
     : undefined;
   // ENG-882: a trial or a plan still trialing shows its own meter instead of the shared budget.
   const trialShown = accountTrialView(state.trial, gate.config, at) !== null || (await person.billing()).trialing === true;
-  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, trial: trialShown, budgetOn, now: at });
+  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, trial: trialShown, budgetOn, currentWeek: weekStart(at) === weekStart(c.now()), now: at });
 }
 
 /**
@@ -5373,8 +5374,12 @@ async function planWeek(c: Ctx, githubId: number) {
     // DeepSeek, Hy4 and GLM share one weekly budget, so Hy4 or GLM use must reduce the reported
     // DeepSeek-equivalent number: the same rule as plan-limits.ts stillAvailableLine (ENG-478).
     const budget = capacityBudget(bars.state, config, bars.state.extra, c.now());
+    // ENG-1119: usage served uncapped this week stays out of the shared budget after a latch.
+    const exempt = deepseekTestExempt(bars.state);
+    const exemptCounted = exempt.counted > 0 ? { ...bars.state.counted, [DEEPSEEK_MODEL]: Math.max(0, (bars.state.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : bars.state.counted;
+    const exemptDrawn = bars.state.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, bars.state.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : bars.state.budgetDrawnUnits;
     const budgetLeft = config.planBudgetOn !== false && budget !== undefined
-      ? budget.countedUnits - planBudgetUsed(plan, bars.state.counted, config, bars.state.budgetDrawnUnits)
+      ? budget.countedUnits - planBudgetUsed(plan, exemptCounted, config, exemptDrawn)
       : Infinity;
     // The DeepSeek row's own cap is a safety net inside the budget; whichever is smaller binds.
     const dsLeft = paid.countedTokensPerWeek - paid.countedUsed;
@@ -7542,10 +7547,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ? 0
       : await person.grantTokensLeft(c.now(), { packs: requested.id === DEEPSEEK_MODEL || legacyFastCarry });
     if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && grantCarry > 0) {
-      const view = capacityMeterFor(capacity, DEEPSEEK_MODEL, routeState.counted[DEEPSEEK_MODEL] ?? 0, gate.config, planState.extra, c.now()) ?? { model: DEEPSEEK_MODEL, name: planDisplayName(modelById(DEEPSEEK_MODEL)!), counted: routeState.counted[DEEPSEEK_MODEL] ?? 0, limit: 0, realLimit: 0 };
+      const exempt = deepseekTestExempt(planState);
+      const viewCounted = Math.max(0, (routeState.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted);
+      const view = capacityMeterFor(capacity, DEEPSEEK_MODEL, viewCounted, gate.config, planState.extra, c.now()) ?? { model: DEEPSEEK_MODEL, name: planDisplayName(modelById(DEEPSEEK_MODEL)!), counted: viewCounted, limit: 0, realLimit: 0 };
       if (view) {
-        const budget = gate.config.planBudgetOn !== false ? capacityBudgetMeter(capacity, gate.config, planState.extra, c.now()) : undefined;
-        const meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, capacityCostCeiling(capacity, gate.config, c.now()));
+        let budget = gate.config.planBudgetOn !== false ? capacityBudgetMeter(capacity, gate.config, planState.extra, c.now()) : undefined;
+        if (budget !== undefined && exempt.budgetUnits > 0) budget = { ...budget, units: budget.units + exempt.budgetUnits };
+        const meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, capacityCostCeiling(capacity, gate.config, c.now()), exempt.counted);
         const uncappedTest = deepseekTest?.uncapped === true && requested.id !== ULTRAFAST_MODEL ? deepseekTest : undefined;
         served = {
           kind: "serve",
@@ -7809,15 +7817,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const servingState = routeState ?? planState;
     const meterPlan = planForModel(capacity, modelId);
     if (meterPlan === undefined) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
-    const view = capacityMeterFor(capacity, modelId, capacityCounted(capacity, modelId, servingState.counted), gate.config, servingState.extra, c.now());
+    const exempt = deepseekTestExempt(servingState);
+    const rawCounted = capacityCounted(capacity, modelId, servingState.counted);
+    const viewCounted = modelId === DEEPSEEK_MODEL ? Math.max(0, rawCounted - exempt.counted) : rawCounted;
+    const view = capacityMeterFor(capacity, modelId, viewCounted, gate.config, servingState.extra, c.now());
     if (!view) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
-    let meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : capacityBudgetMeter(capacity, gate.config, servingState.extra, c.now()), capacityCostCeiling(capacity, gate.config, c.now()));
-    if (deepseekTest?.uncapped && allowTest) {
-      if (modelId === DEEPSEEK_MODEL) {
-        meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
-      } else if (meter.budget !== undefined && Object.hasOwn(meter.budget.rates, modelId)) {
-        meter = { ...meter, budget: { ...meter.budget, units: meter.budget.units + deepseekTestExemptCounted(planState.deepseekTestBudgetUnits ?? 0) } };
-      }
+    let budget = gate.config.planBudgetOn === false ? undefined : capacityBudgetMeter(capacity, gate.config, servingState.extra, c.now());
+    if (budget !== undefined && exempt.budgetUnits > 0 && Object.hasOwn(budget.rates, modelId)) budget = { ...budget, units: budget.units + exempt.budgetUnits };
+    let meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, capacityCostCeiling(capacity, gate.config, c.now()), exempt.counted);
+    if (deepseekTest?.uncapped && allowTest && modelId === DEEPSEEK_MODEL) {
+      meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
     }
     return meter;
   };
@@ -7884,10 +7893,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     if (!paidPlan || !planState || !capacity || failed.meter.kind !== "tokens") return undefined;
     const servingState = routeState ?? planState;
+    // ENG-1119: the hint counts usage net of what uncapped-test DeepSeek already drew.
+    const exempt = deepseekTestExempt(servingState);
+    const exemptCounted = exempt.counted > 0 ? { ...servingState.counted, [DEEPSEEK_MODEL]: Math.max(0, (servingState.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : servingState.counted;
+    const exemptDrawn = servingState.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, servingState.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : servingState.budgetDrawnUnits;
     const meterPlan = planForModel(capacity, failed.meter.model) ?? paidPlan;
     const view = capacityMeterFor(capacity, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, servingState.extra, c.now());
     if (!view) return undefined;
-    const refusal = limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity);
+    const refusal = limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, exemptCounted, exemptDrawn, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity);
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return planRefusalResponse(refusal, quota);
   };
@@ -7956,7 +7969,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       }
       const meterPlan = (capacity !== undefined ? planForModel(capacity, next.model) : undefined) ?? paidPlan;
       const view = capacity !== undefined ? capacityMeterFor(capacity, next.model, Number.MAX_SAFE_INTEGER, gate.config, servingState.extra, c.now()) : undefined;
-      const refusal = view && capacity !== undefined ? limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity) : undefined;
+      const exempt = deepseekTestExempt(servingState);
+      const exemptCounted = exempt.counted > 0 ? { ...servingState.counted, [DEEPSEEK_MODEL]: Math.max(0, (servingState.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : servingState.counted;
+      const exemptDrawn = servingState.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, servingState.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : servingState.budgetDrawnUnits;
+      const refusal = view && capacity !== undefined ? limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, exemptCounted, exemptDrawn, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity) : undefined;
       if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
     }
   }
@@ -8448,9 +8464,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && servedPlan !== undefined && !isFastPlan(servedPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && servedPlan !== undefined && !isFastPlan(servedPlan) && planServe && servedState && !planServe.bonus) {
-    const warnDrawn = deepseekTest?.uncapped === true && stopLossRefusalReason === undefined && servedState.budgetDrawnUnits !== undefined
-      ? Math.max(0, servedState.budgetDrawnUnits - servedState.deepseekTestBudgetUnits)
-      : servedState.budgetDrawnUnits ?? undefined;
+    const warnDrawn = servedState.budgetDrawnUnits !== undefined ? Math.max(0, servedState.budgetDrawnUnits - (servedState.deepseekTestBudgetUnits ?? 0)) : undefined;
     budgetWarn = budgetWarning(servedPlan, servedState.counted, gate.config, warnDrawn, 0.8, servedState.extra, servedState, c.now());
   }
   const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
@@ -11077,7 +11091,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS, gate.config), person.meters(c.now(), at)]);
     // ENG-882: this admin meter view keeps its original shape (no `budget`): it can read an
     // earlier ?at= week and does not apply the trial/stacked guards the usage endpoints do.
-    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at });
+    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, currentWeek: weekStart(at) === weekStart(c.now()), now: at });
     return json({ githubId, state, meters, usage });
   }
 
