@@ -876,6 +876,32 @@ describe("notices in a JSON answer", () => {
   });
 });
 
+describe("notices in an SSE answer", () => {
+  it("propagates a client cancel to the inner stream and keeps the notice lead first (ENG-1098)", async () => {
+    let cancelReason: unknown;
+    const encoder = new TextEncoder();
+    const inner = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'));
+      },
+      cancel(reason) {
+        cancelReason = reason;
+      },
+    });
+    const response = new Response(inner, { status: 200, headers: { "content-type": "text/event-stream" } });
+    const wrapped = await withNotices(response, ["hello notice"], MODEL);
+    assert.equal(wrapped.status, 200);
+    assert.equal(wrapped.headers.get("x-dl-notice"), "hello notice");
+    const reader = wrapped.body!.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    const firstText = new TextDecoder().decode(first.value);
+    assert.ok(firstText.includes("[dl.new] hello notice"), firstText);
+    await reader.cancel("client-gone");
+    assert.equal(cancelReason, "client-gone");
+  });
+});
+
 describe("the dashboard's plan data (CONTRACT.md part B)", () => {
   const meters = { weekStart: Date.UTC(2026, 10, 2), models: [{ model: MODEL, counted: 3_200_000, prompt: 50_000_000, cached: 47_800_000, output: 300_000, requests: 40, failovers: 1, costUsd: 0.5, trialCounted: 0 }], days: [], tools: [], bonusUsd: 0.8, topup: { models: [], days: [], tools: [] } };
   const state = { tier: "starter" as const, seats: 1, plans: [], paidSince: NOW, fallback: true, counted: {}, bonusUsd: 0.8, trial: null, converting: false, freePlan: false, lapseStart: null, costTokensUsed: 0, costUsdUsed: 0, deepseekTestSpendUsd: 0, deepseekGuardLatched: false, deepseekTestLatchGuardUsd: 0, deepseekTestBudgetUnits: 0, deepseekTestCounted: 0 };
