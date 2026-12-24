@@ -37,6 +37,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   waitProbesSeconds: number;
   apiKey: string;
   fastApiKey: string;
+  freeApiKey: string;
   adminToken: string;
   adminRefreshToken: string;
   statusReadKey: string;

@@ -22,6 +22,7 @@ const FULL_CI_ENV: Record<string, string> = {
   CLOUDFLARE_ACCOUNT_ID: "account-id-value",
   SMOKE_API_KEY: "smoke-key-value",
   SMOKE_FAST_API_KEY: "smoke-fast-key-value",
+  SMOKE_FREE_API_KEY: "smoke-free-key-value",
   SMOKE_ADMIN_REFRESH_TOKEN: "admin-refresh-value",
   SMOKE_STATUS_READ_KEY: "status-read-value",
   PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.example/product-eng",
@@ -66,7 +67,7 @@ describe("preflight --ci", () => {
   });
 
   it("makes SMOKE_FAST_API_KEY optional on prod (--allow-no-admin) and warns when it is missing (ENG-802)", () => {
-    assert.deepEqual(PROD_OPTIONAL_CI_VARS, ["SMOKE_FAST_API_KEY"]);
+    assert.deepEqual(PROD_OPTIONAL_CI_VARS, ["SMOKE_FAST_API_KEY", "SMOKE_FREE_API_KEY"]);
     const prodNoFast = { ...FULL_CI_ENV, SMOKE_FAST_API_KEY: "" };
     assert.deepEqual(ciPreflightErrors(prodNoFast, { allowNoAdmin: true }), []);
     assert.deepEqual(ciPreflightWarnings(prodNoFast, { allowNoAdmin: true }), ["SMOKE_FAST_API_KEY"]);
@@ -77,6 +78,19 @@ describe("preflight --ci", () => {
     const stagingNoFast = { ...FULL_CI_ENV, SMOKE_FAST_API_KEY: "" };
     assert.deepEqual(ciPreflightErrors(stagingNoFast), ["SMOKE_FAST_API_KEY"]);
     assert.deepEqual(ciPreflightWarnings(stagingNoFast), []);
+  });
+
+  it("makes SMOKE_FREE_API_KEY optional on prod (--allow-no-admin) and warns when it is missing (ENG-982)", () => {
+    const prodNoFree = { ...FULL_CI_ENV, SMOKE_FREE_API_KEY: "" };
+    assert.deepEqual(ciPreflightErrors(prodNoFree, { allowNoAdmin: true }), []);
+    assert.deepEqual(ciPreflightWarnings(prodNoFree, { allowNoAdmin: true }), ["SMOKE_FREE_API_KEY"]);
+    assert.deepEqual(ciPreflightWarnings(FULL_CI_ENV, { allowNoAdmin: true }), []);
+  });
+
+  it("still requires SMOKE_FREE_API_KEY on staging (plain --ci, allowNoAdmin false)", () => {
+    const stagingNoFree = { ...FULL_CI_ENV, SMOKE_FREE_API_KEY: "" };
+    assert.deepEqual(ciPreflightErrors(stagingNoFree), ["SMOKE_FREE_API_KEY"]);
+    assert.deepEqual(ciPreflightWarnings(stagingNoFree), []);
   });
 });
 
@@ -207,7 +221,7 @@ describe("deploy-free workflow", () => {
   it("preflights CI secrets and Worker secrets in both jobs", () => {
     assert.equal(workflow.split("preflight.mjs --ci").length - 1, 2, "one --ci preflight in staging and one in prod");
     assert.equal(workflow.split("preflight.mjs --worker").length - 1, 2, "one --worker preflight in staging and one in prod");
-    for (const name of ["SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_STATUS_READ_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "PRODUCT_ENG_WEBHOOK_URL"]) {
+    for (const name of ["SMOKE_API_KEY", "SMOKE_FAST_API_KEY", "SMOKE_FREE_API_KEY", "SMOKE_ADMIN_REFRESH_TOKEN", "SMOKE_STATUS_READ_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "PRODUCT_ENG_WEBHOOK_URL"]) {
       assert.match(workflow, new RegExp(`secrets\\.${name}`), name);
     }
   });

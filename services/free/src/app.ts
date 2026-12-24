@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -5137,7 +5137,9 @@ async function plansPublic(c: Ctx): Promise<Response> {
   const trials = trialsOffer(gate.config, await directory(c).trialBudgets(gate.config, c.now()));
   // ENG-940: the per-plan speed floors from the live routing rules (never a measured median).
   const speed = await publicSpeedFloors(c, policyOf(gate.config));
-  return json({ ...catalog, plans, promo, trials, speed }, 200, cors);
+  // ENG-982: the Free plan offer, exactly as /web/plans has it (free-plan.ts), only while its switch is on.
+  const freePlan = freePlanOn(gate.config) ? { freePlan: freePlanOffer(gate.config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) } : {};
+  return json({ ...catalog, plans, promo, trials, speed, ...freePlan }, 200, cors);
 }
 
 /** GET /v1/speed: public, like /v1/plans (ENG-940). The per-plan speed floors from the live routing rules. */

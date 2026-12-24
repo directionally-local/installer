@@ -55,6 +55,8 @@ function validCatalog() {
     fastPlans: EXPECTED_FAST_PLANS.map(fast),
     mix: { cached: 0.955, fresh: 0.038, output: 0.007, label: "95.5% caching applied", cachedTokenWeight: 0.02, countedFactor: 0.0641 },
     resets: "Mon 00:00 UTC",
+    // ENG-982: the Free plan offer /v1/plans carries while the freePlan switch is on.
+    freePlan: { enabled: true, available: true, capacityFull: false },
   };
 }
 
@@ -81,7 +83,7 @@ interface Recorded {
 }
 
 /** A fake dl.new whose endpoints pass the smoke suite, recording each request. */
-function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number; missingStatusTarget?: string; emptyProviderTarget?: string; statusUptimeStatus?: number } = {}) {
+function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastPlan?: string; configStatus?: number; failPlanModel?: string; failPlanStatus?: number; transientPlanModel?: string; fallbackPlanModel?: string; captureStatus?: number; captureText?: string; pollStatus?: number; revokeStatus?: number; missingStatusTarget?: string; emptyProviderTarget?: string; statusUptimeStatus?: number; freePlanAvailable?: boolean; freePlanMissing?: boolean; freePlanStatus?: number; freePlanChatStatus?: number; freePlanChatCode?: string; freePlanChatMessage?: string; freePlanChatFallback?: string; freePlanChatEmptyChoices?: boolean } = {}) {
   const calls: Recorded[] = [];
   const transientSeen = new Set<string>();
   const issuedKey = "dl_sk_test_000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -98,7 +100,13 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     const json = (data: unknown, status = 200, extra: Record<string, string> = {}) =>
       new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...extra } });
     if (url.pathname === "/health") return json({ ok: true, mode: "live", build: "abc123" }, 200, { "cache-control": "no-store" });
-    if (url.pathname === "/v1/plans") return json(validCatalog());
+    if (url.pathname === "/v1/plans") {
+      if (overrides.freePlanStatus !== undefined) return json({ error: { code: "unavailable", message: "plans unavailable" } }, overrides.freePlanStatus);
+      const catalog = validCatalog();
+      if (overrides.freePlanMissing) delete (catalog as any).freePlan;
+      else if (overrides.freePlanAvailable !== undefined) catalog.freePlan = { ...catalog.freePlan, available: overrides.freePlanAvailable, capacityFull: !overrides.freePlanAvailable };
+      return json(catalog);
+    }
     if (url.pathname === "/signin") return new Response(SIGNIN_HTML, { status: 200, headers: { "content-type": "text/html" } });
     if (url.pathname === "/v1/health/uptime") {
       if (headers.authorization !== "Bearer status-key-123") return json({ error: { code: "unauthorized", message: "bad key" } }, 401);
@@ -108,6 +116,15 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
     if (url.pathname === "/v1/usage") return json({ plan: overrides.fastPlan ?? "fast60" });
     if (url.pathname === "/v1/chat/completions") {
       const model = body?.model;
+      // ENG-982: the Free probe key's 1-token chat probe (free-plan:deepseek).
+      if (headers.authorization === `Bearer ${cfg.freeApiKey}` && body?.max_tokens === 1) {
+        if (overrides.freePlanChatStatus !== undefined) {
+          return json({ error: { code: overrides.freePlanChatCode ?? "free_capacity_full", message: overrides.freePlanChatMessage ?? "The Free plan is full this week." } }, overrides.freePlanChatStatus);
+        }
+        if (overrides.freePlanChatFallback) return json({ choices: [{ message: { content: "" } }] }, 200, { "x-dl-fallback": overrides.freePlanChatFallback });
+        if (overrides.freePlanChatEmptyChoices) return json({ choices: [] }, 200);
+        return json({ choices: [{ message: { content: "" } }] }, 200);
+      }
       if (model === overrides.failModel) return json({ error: { code: "upstream_unavailable", message: "model down" } }, 503);
       if (model === overrides.transientPlanModel && body?.max_tokens === 1) {
         const key = `openai:${model}`;
@@ -227,6 +244,7 @@ function fakeSite(overrides: { failModel?: string; fallbackModel?: string; fastP
       SMOKE_SITE_URL: "https://smoke.test",
       SMOKE_API_KEY: "sk_secret_key_123",
       SMOKE_FAST_API_KEY: "sk_fast_secret_456",
+      SMOKE_FREE_API_KEY: "sk_free_secret_789",
       SMOKE_ADMIN_REFRESH_TOKEN: "refresh-token-123",
       SMOKE_STATUS_READ_KEY: "status-key-123",
     },
@@ -445,7 +463,7 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     const { calls, fetchImpl, cfg } = fakeSite();
     const result = await runSmoke(cfg, { fetchImpl, now: NOW });
     assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
-    assert.equal(result.checks.length, 21, "10 checks + 10 plan probes (5 ids x 2 routes) + models:anthropic:content");
+    assert.equal(result.checks.length, 23, "10 checks + 10 plan probes (5 ids x 2 routes) + models:anthropic:content + free-plan:available + free-plan:deepseek");
     assert.deepEqual(result.skipped.map((s) => s.name), ["checkout-test-mode"]);
     assert.equal(calls.some((c) => c.url.startsWith("/web/checkout/plan")), false, "no Checkout Session on prod");
     for (const path of ["/web/auth/email/start", "/web/auth/email/verify", "/v1/admin/email-capture", "/admin/e2e/plan", "/v1/cli-login/start", "/v1/cli-login/poll"]) {
@@ -454,7 +472,8 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(calls.some((c) => c.url.startsWith("/web/cli-login/")), false, "prod must not approve a CLI login");
     const chatCalls = calls.filter((c) => c.url === "/v1/chat/completions");
     const fullCalls = chatCalls.filter((c) => c.body?.max_tokens === 256);
-    const oneTokenCalls = chatCalls.filter((c) => c.body?.max_tokens === 1);
+    // The Free probe key's own 1-token chat probe (free-plan:deepseek, ENG-982) is not a plan-model probe.
+    const oneTokenCalls = chatCalls.filter((c) => c.body?.max_tokens === 1 && c.headers.authorization !== "Bearer sk_free_secret_789");
     const anthropicCalls = calls.filter((c) => c.url === "/anthropic/v1/messages");
     const anthropicOneTokenCalls = anthropicCalls.filter((c) => c.body?.max_tokens === 1);
     const anthropicContentCalls = anthropicCalls.filter((c) => c.body?.max_tokens === 256);
@@ -497,10 +516,10 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.match(anthropicContent.detail, /route=anthropic status=200 latency=/);
     assert.ok(anthropicContent.detail.includes(`${DEEPSEEK} route=anthropic status=200 latency=${anthropicContent.latency_ms}ms`));
     assert.equal(calls.some((c) => c.url === "/v1/admin/config" && c.headers.authorization === "Bearer admin-jwt-123"), true);
-    for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
+    for (const secret of ["sk_secret_key_123", "sk_fast_secret_456", "sk_free_secret_789", "refresh-token-123", "status-key-123", "admin-jwt-123"]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);
     }
-    for (const secret of [cfg.apiKey, cfg.fastApiKey]) {
+    for (const secret of [cfg.apiKey, cfg.fastApiKey, cfg.freeApiKey]) {
       assert.equal(JSON.stringify(result).includes(secret), false, secret);
     }
   });
@@ -1090,9 +1109,161 @@ describe("runSmoke: staging-only disposable sign-in email capture and CLI login 
   });
 });
 
+describe("runSmoke: Free-plan checks (ENG-982)", () => {
+  it("passes free-plan:available and free-plan:deepseek with SMOKE_FREE_API_KEY, using the Free key and DEEPSEEK with max_tokens 1", async () => {
+    const site = fakeSite();
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    const available = result.checks.find((c) => c.name === "free-plan:available")!;
+    assert.equal(available.ok, true);
+    assert.equal(available.detail, "freePlan.available=true");
+    const deepseek = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.equal(deepseek.ok, true);
+    assert.match(deepseek.detail, /200/);
+    const freeCall = site.calls.find((c) => c.url === "/v1/chat/completions" && c.headers.authorization === "Bearer sk_free_secret_789")!;
+    assert.ok(freeCall, "free-plan:deepseek must call /v1/chat/completions with the Free key");
+    assert.equal(freeCall.method, "POST");
+    assert.equal(freeCall.headers["content-type"], "application/json");
+    assert.equal(freeCall.body.model, DEEPSEEK);
+    assert.equal(freeCall.body.max_tokens, 1);
+    assert.deepEqual(freeCall.body.messages, [{ role: "user", content: "Reply with the single word: ok" }]);
+    // The Free probe key is never used for the paid plan-model probes.
+    assert.equal(site.calls.some((c) => c.url === "/v1/chat/completions" && c.body?.max_tokens === 256 && c.headers.authorization === "Bearer sk_free_secret_789"), false);
+  });
+
+  it("fails free-plan:available on staging when freePlan.available is false, and skips it with a WARNING on prod while the run stays ok", async () => {
+    const stagingSite = fakeSite({ freePlanAvailable: false });
+    const staging = await runSmoke({ ...stagingSite.cfg, staging: true }, { fetchImpl: stagingSite.fetchImpl, now: NOW });
+    assert.equal(staging.ok, false);
+    const stagingCheck = staging.checks.find((c) => c.name === "free-plan:available")!;
+    assert.equal(stagingCheck.ok, false);
+    assert.match(stagingCheck.detail, /freePlan\.available=false \(capacity full this week\)/);
+
+    const prodSite = fakeSite({ freePlanAvailable: false });
+    const prod = await runSmoke(prodSite.cfg, { fetchImpl: prodSite.fetchImpl, now: NOW });
+    assert.equal(prod.ok, true, JSON.stringify(prod.checks, null, 2));
+    assert.equal(prod.checks.some((c) => c.name === "free-plan:available"), false);
+    const skip = prod.skipped.find((s) => s.name === "free-plan:available")!;
+    assert.ok(skip, "prod freePlan.available=false must be a skipped entry");
+    assert.equal(skip.detail.startsWith("WARNING"), true);
+    assert.match(skip.detail, /capacity full this week/);
+  });
+
+  it("fails free-plan:available when freePlan is missing, available is not a boolean, or /v1/plans is not 200", async () => {
+    for (const overrides of [{ freePlanMissing: true }, { freePlanStatus: 503 }]) {
+      const site = fakeSite(overrides);
+      const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW });
+      assert.equal(result.ok, false, JSON.stringify(overrides));
+      assert.equal(result.checks.find((c) => c.name === "free-plan:available")!.ok, false, JSON.stringify(overrides));
+    }
+    const nonBoolean = fakeSite();
+    const fetchImpl = async (input: any, init: any = {}) => {
+      const response = await nonBoolean.fetchImpl(input, init);
+      if (new URL(String(input)).pathname !== "/v1/plans") return response;
+      const body = await response.json();
+      body.freePlan.available = "yes";
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const result = await runSmoke(nonBoolean.cfg, { fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    const check = result.checks.find((c) => c.name === "free-plan:available")!;
+    assert.equal(check.ok, false);
+    assert.match(check.detail, /freePlan\.available is "yes", expected a boolean/);
+  });
+
+  it("fails free-plan:deepseek with the status and error code on a 402 free_capacity_full (no retry)", async () => {
+    const site = fakeSite({ freePlanChatStatus: 402, freePlanChatCode: "free_capacity_full", freePlanChatMessage: "The Free plan is full this week." });
+    let sleeps = 0;
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => { sleeps += 1; } });
+    assert.equal(result.ok, false);
+    const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.equal(check.ok, false);
+    assert.match(check.detail, /402/);
+    assert.match(check.detail, /free_capacity_full/);
+    assert.match(check.detail, /The Free plan is full this week\./);
+    assert.equal(sleeps, 0, "a 4xx fails immediately, no retry");
+    assert.equal(site.calls.filter((c) => c.url === "/v1/chat/completions" && c.headers.authorization === "Bearer sk_free_secret_789").length, 1);
+  });
+
+  it("records free-plan:deepseek ok on prod when freePlan.available is false and the chat returns 402 free_capacity_full", async () => {
+    const site = fakeSite({ freePlanAvailable: false, freePlanChatStatus: 402, freePlanChatCode: "free_capacity_full", freePlanChatMessage: "The Free plan is full this week." });
+    let sleeps = 0;
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => { sleeps += 1; } });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.equal(check.ok, true, check.detail);
+    assert.match(check.detail, /402/);
+    assert.match(check.detail, /free_capacity_full/);
+    assert.match(check.detail, /capacity full this week/);
+    assert.equal(sleeps, 0, "a 402 free_capacity_full is not retried");
+    // free-plan:available keeps its prod WARNING skip.
+    assert.equal(result.checks.some((c) => c.name === "free-plan:available"), false);
+    assert.ok(result.skipped.find((s) => s.name === "free-plan:available"));
+  });
+
+  it("fails free-plan:deepseek on prod when freePlan.available is false but the 402 has a different error code", async () => {
+    const site = fakeSite({ freePlanAvailable: false, freePlanChatStatus: 402, freePlanChatCode: "free_plan_limit", freePlanChatMessage: "limit reached" });
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    assert.equal(result.ok, false);
+    const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.equal(check.ok, false, check.detail);
+    assert.match(check.detail, /402/);
+    assert.match(check.detail, /free_plan_limit/);
+  });
+
+  it("fails free-plan:deepseek on staging when freePlan.available is false and the chat returns 402 free_capacity_full", async () => {
+    const site = fakeSite({ freePlanAvailable: false, freePlanChatStatus: 402, freePlanChatCode: "free_capacity_full", freePlanChatMessage: "The Free plan is full this week." });
+    const result = await runSmoke({ ...site.cfg, staging: true }, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    assert.equal(result.ok, false);
+    const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.equal(check.ok, false, check.detail);
+    assert.match(check.detail, /402/);
+    assert.match(check.detail, /free_capacity_full/);
+  });
+
+  it("fails free-plan:deepseek on a 4xx, a 200 with x-dl-fallback, or a 200 with no choices", async () => {
+    for (const overrides of [{ freePlanChatStatus: 403, freePlanChatCode: "forbidden", freePlanChatMessage: "not allowed" }, { freePlanChatFallback: DEEPSEEK }, { freePlanChatEmptyChoices: true }]) {
+      const site = fakeSite(overrides);
+      const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+      assert.equal(result.ok, false, JSON.stringify(overrides));
+      const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+      assert.equal(check.ok, false, JSON.stringify(overrides));
+      if (overrides.freePlanChatStatus) assert.match(check.detail, /403 forbidden/);
+      if (overrides.freePlanChatFallback) assert.match(check.detail, /x-dl-fallback/);
+      if (overrides.freePlanChatEmptyChoices) assert.match(check.detail, /no choices/);
+    }
+  });
+
+  it("skips free-plan:deepseek on prod with a WARNING while SMOKE_FREE_API_KEY is absent, and still reads freePlan.available", async () => {
+    const site = fakeSite();
+    const prodCfg = { ...site.cfg, freeApiKey: "" };
+    const result = await runSmoke(prodCfg, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, true, JSON.stringify(result.checks, null, 2));
+    assert.equal(result.checks.some((c) => c.name === "free-plan:deepseek"), false);
+    assert.equal(result.checks.find((c) => c.name === "free-plan:available")?.ok, true);
+    const skip = result.skipped.find((s) => s.name === "free-plan:deepseek")!;
+    assert.ok(skip);
+    assert.equal(skip.detail, "WARNING: SMOKE_FREE_API_KEY is not set; the Free plan probe is skipped on prod (ENG-982)");
+    assert.equal(site.calls.some((c) => c.url === "/v1/chat/completions" && c.body?.max_tokens === 1 && c.body?.model === DEEPSEEK && c.headers.authorization === "Bearer "), false);
+  });
+
+  it("still requires SMOKE_FREE_API_KEY on staging", async () => {
+    const site = fakeSite();
+    const stagingCfg = { ...site.cfg, staging: true, freeApiKey: "" };
+    const result = await runSmoke(stagingCfg, { fetchImpl: site.fetchImpl, now: NOW });
+    assert.equal(result.ok, false);
+    const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.equal(check.ok, false);
+    assert.equal(check.detail, "missing SMOKE_FREE_API_KEY (or SMOKE_FREE_API_KEY_FILE)");
+    assert.equal(result.skipped.some((s) => s.name === "free-plan:deepseek"), false);
+  });
+});
+
 describe("runSmoke: plan-model probe retries (ENG-878)", () => {
+  // The plan-model probes use SMOKE_API_KEY / SMOKE_FAST_API_KEY; the Free probe key's own
+  // free-plan:deepseek call (ENG-982) is not a plan-model probe.
   const planCalls = (calls: Recorded[], route: "openai" | "anthropic", model: string) =>
-    calls.filter((c) => c.url === (route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages") && c.body?.model === model && c.body?.max_tokens === 1);
+    calls.filter((c) => c.url === (route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages") && c.body?.model === model && c.body?.max_tokens === 1 && c.headers.authorization !== "Bearer sk_free_secret_789");
 
   for (const route of ["openai", "anthropic"] as const) {
     it(`retries a transient 503 once on the ${route} route and reports retried 1x`, async () => {

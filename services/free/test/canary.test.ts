@@ -59,6 +59,7 @@ const BASE_ENV: Record<string, string> = {
   CLOUDFLARE_ACCOUNT_ID: "account-id-value",
   SMOKE_API_KEY: "dl_sk_standard_key",
   SMOKE_FAST_API_KEY: "dl_sk_fast_key",
+  SMOKE_FREE_API_KEY: "dl_sk_free_key",
   PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.test/services/eng",
   WRANGLER: "wrangler@4.156.2",
   GITHUB_REPOSITORY: "directionally-local/installer",
@@ -721,6 +722,8 @@ function plansBody() {
       { id: "plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214" }, { model: "moonshotai/kimi-k3.1-pro" }] },
     ],
     fastPlans: [{ id: "fast60", models: [{ model: "deepseek/deepseek-v4.1-flash-ultrafast" }] }],
+    // ENG-982: the Free plan offer /v1/plans carries while the freePlan switch is on.
+    freePlan: { enabled: true, available: true, capacityFull: false },
   };
 }
 
@@ -748,6 +751,7 @@ describe("runProbeRound", () => {
       "model:moonshotai/kimi-k3.1-pro",
       "model:deepseek/deepseek-v4.1-flash-ultrafast",
       "anthropic",
+      "free-plan",
     ]);
     assert.equal(modelList.length, 3);
     assert.equal(seen[0]!.url, "https://free.directionallylocal.com/health", "/health is probed on the custom domain that routes it to the Worker");
@@ -834,6 +838,7 @@ describe("runProbeRound", () => {
       "model:deepseek/deepseek-v4.1-flash-1214",
       "model:moonshotai/kimi-k3.1-pro",
       "anthropic",
+      "free-plan",
     ]);
     assert.equal(results.some((r) => r.name === "model:deepseek/deepseek-v4.1-flash-ultrafast"), false);
     assert.equal(seen.some((href) => href.endsWith("/v1/chat/completions")), true);
@@ -859,6 +864,190 @@ describe("runProbeRound", () => {
     assert.equal(fast.ok, false);
     assert.equal(fast.detail, "missing SMOKE_FAST_API_KEY");
     assert.deepEqual(notes, []);
+  });
+
+  it("probes the Free plan chat with the version override header and PROBE_USER_AGENT on SMOKE_FREE_API_KEY (ENG-982)", async () => {
+    const seen: Array<{ url: string; headers: Record<string, string>; body?: any }> = [];
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      const href = String(url);
+      const headers = { ...(init.headers || {}) };
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      seen.push({ url: href, headers, body });
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(plansBody()), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const { results } = await runProbeRound({ config: probeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const free = results.find((r) => r.name === "free-plan")!;
+    assert.equal(free.ok, true, free.detail);
+    const freeCall = seen.find((r) => r.url.endsWith("/v1/chat/completions") && r.headers.authorization === `Bearer ${BASE_ENV.SMOKE_FREE_API_KEY}`)!;
+    assert.ok(freeCall, "free-plan must POST /v1/chat/completions with SMOKE_FREE_API_KEY");
+    assert.equal(freeCall.headers["Cloudflare-Workers-Version-Overrides"], `directionallylocal-free="${NEW}"`);
+    assert.equal(freeCall.headers["user-agent"], PROBE_USER_AGENT);
+    assert.equal(freeCall.headers["content-type"], "application/json");
+    assert.equal(freeCall.body.model, "deepseek/deepseek-v4.1-flash-1214");
+    assert.equal(freeCall.body.max_tokens, 1);
+    assert.deepEqual(freeCall.body.messages, [{ role: "user", content: "hi" }]);
+  });
+
+  it("fails the free-plan probe on a 402 free_capacity_full with the status and error code (ENG-982)", async () => {
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(plansBody()), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) {
+        if (init.headers?.authorization === `Bearer ${BASE_ENV.SMOKE_FREE_API_KEY}`) {
+          return new Response(JSON.stringify({ error: { code: "free_capacity_full", message: "The Free plan is full this week." } }), { status: 402 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const { results } = await runProbeRound({ config: probeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const free = results.find((r) => r.name === "free-plan")!;
+    assert.equal(free.ok, false);
+    assert.match(free.detail, /402/);
+    assert.match(free.detail, /free_capacity_full/);
+    assert.match(free.detail, /The Free plan is full this week\./);
+  });
+
+  it("fails the free-plan probe on a 200 with x-dl-fallback or no choices (ENG-982)", async () => {
+    for (const mode of ["fallback", "no-choices"] as const) {
+      const fetchImpl = async (url: string | URL, init: any = {}) => {
+        const href = String(url);
+        if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(plansBody()), { status: 200 });
+        if (href.endsWith("/v1/chat/completions")) {
+          if (init.headers?.authorization === `Bearer ${BASE_ENV.SMOKE_FREE_API_KEY}`) {
+            if (mode === "fallback") return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200, headers: { "x-dl-fallback": "deepinfra" } });
+            return new Response(JSON.stringify({ choices: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+        }
+        if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+        throw new Error(`unexpected url ${href}`);
+      };
+      const { results } = await runProbeRound({ config: probeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+      const free = results.find((r) => r.name === "free-plan")!;
+      assert.equal(free.ok, false, mode);
+      assert.match(free.detail, mode === "fallback" ? /x-dl-fallback/ : /no choices/);
+    }
+  });
+
+  it("fails the free-plan probe on staging when SMOKE_FREE_API_KEY is unset, and notes a warning on prod (ENG-982)", async () => {
+    const fetchImpl = async (url: string | URL) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(plansBody()), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const staging = await runProbeRound({ config: stagingProbeConfig({ SMOKE_FREE_API_KEY: "" }), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const stagingFree = staging.results.find((r) => r.name === "free-plan")!;
+    assert.equal(stagingFree.ok, false);
+    assert.equal(stagingFree.detail, "missing SMOKE_FREE_API_KEY");
+    assert.deepEqual(staging.notes, []);
+
+    const prod = await runProbeRound({ config: probeConfig({ SMOKE_FREE_API_KEY: "" }), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const prodFree = prod.results.find((r) => r.name === "free-plan")!;
+    assert.equal(prodFree.ok, true, prodFree.detail);
+    assert.equal(prod.notes.length, 1);
+    assert.match(prod.notes[0]!, /SMOKE_FREE_API_KEY is not set/);
+  });
+
+  it("fails the free-plan probe on staging when freePlan.available is false, and records ok on prod (ENG-982)", async () => {
+    const body = plansBody();
+    body.freePlan = { enabled: true, available: false, capacityFull: true };
+    const fetchImpl = async (url: string | URL) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(body), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const staging = await runProbeRound({ config: stagingProbeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const stagingFree = staging.results.find((r) => r.name === "free-plan")!;
+    assert.equal(stagingFree.ok, false);
+    assert.match(stagingFree.detail, /freePlan\.available=false/);
+
+    const prod = await runProbeRound({ config: probeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const prodFree = prod.results.find((r) => r.name === "free-plan")!;
+    assert.equal(prodFree.ok, true, prodFree.detail);
+    assert.match(prodFree.detail, /capacity full this week/);
+  });
+
+  it("records the free-plan probe ok on prod when freePlan.available is false and the chat returns 402 free_capacity_full (ENG-982)", async () => {
+    const body = plansBody();
+    body.freePlan = { enabled: true, available: false, capacityFull: true };
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(body), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) {
+        if (String(init.headers?.authorization || "").includes(String(BASE_ENV.SMOKE_FREE_API_KEY))) {
+          return new Response(JSON.stringify({ error: { code: "free_capacity_full", message: "The Free plan is full this week." } }), { status: 402 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const prod = await runProbeRound({ config: probeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const prodFree = prod.results.find((r) => r.name === "free-plan")!;
+    assert.equal(prodFree.ok, true, prodFree.detail);
+    assert.match(prodFree.detail, /402/);
+    assert.match(prodFree.detail, /free_capacity_full/);
+    assert.match(prodFree.detail, /capacity full this week/);
+  });
+
+  it("fails the free-plan probe on prod when freePlan.available is false but the 402 has a different error code (ENG-982)", async () => {
+    const body = plansBody();
+    body.freePlan = { enabled: true, available: false, capacityFull: true };
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(body), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) {
+        if (String(init.headers?.authorization || "").includes(String(BASE_ENV.SMOKE_FREE_API_KEY))) {
+          return new Response(JSON.stringify({ error: { code: "free_plan_limit", message: "limit reached" } }), { status: 402 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const prod = await runProbeRound({ config: probeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const prodFree = prod.results.find((r) => r.name === "free-plan")!;
+    assert.equal(prodFree.ok, false, prodFree.detail);
+    assert.match(prodFree.detail, /402/);
+    assert.match(prodFree.detail, /free_plan_limit/);
+  });
+
+  it("fails the free-plan probe on staging when freePlan.available is false and the chat returns 402 free_capacity_full (ENG-982)", async () => {
+    const body = plansBody();
+    body.freePlan = { enabled: true, available: false, capacityFull: true };
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      const href = String(url);
+      if (href.endsWith("/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (href.endsWith("/v1/plans")) return new Response(JSON.stringify(body), { status: 200 });
+      if (href.endsWith("/v1/chat/completions")) {
+        if (String(init.headers?.authorization || "").includes(String(BASE_ENV.SMOKE_FREE_API_KEY))) {
+          return new Response(JSON.stringify({ error: { code: "free_capacity_full", message: "The Free plan is full this week." } }), { status: 402 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }
+      if (href.endsWith("/anthropic/v1/messages")) return new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { status: 200 });
+      throw new Error(`unexpected url ${href}`);
+    };
+    const staging = await runProbeRound({ config: stagingProbeConfig(), versionId: NEW, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const stagingFree = staging.results.find((r) => r.name === "free-plan")!;
+    assert.equal(stagingFree.ok, false, stagingFree.detail);
+    assert.match(stagingFree.detail, /freePlan\.available=false/);
   });
 
   it("keeps probing the previous model list when /v1/plans fails", async () => {

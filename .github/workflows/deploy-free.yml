@@ -26,7 +26,8 @@
 # call: merge is the approval; the canary is the gate).
 # The staging and production environments each carry their own SMOKE_* values (staging test keys
 # vs prod read-only keys); the same secret names are used in both jobs. Prod preflight warns when
-# SMOKE_FAST_API_KEY is absent (no prod Fast test grant, ENG-802); staging still requires it. Staging's admin token is
+# SMOKE_FAST_API_KEY is absent (no prod Fast test grant, ENG-802); staging still requires it. Staging requires
+# SMOKE_FREE_API_KEY; prod warns while absent (ENG-982). Staging's admin token is
 # minted for one job run from the staging Worker's own signing key (STAGING_ADMIN_SIGNING_KEY,
 # never prod's; mint-admin-token.mjs). The prod job needs no admin credential: the prod smoke does
 # no admin read for now (ENG-802).
@@ -138,6 +139,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_FREE_API_KEY: ${{ secrets.SMOKE_FREE_API_KEY }}
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
@@ -166,6 +168,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_FREE_API_KEY: ${{ secrets.SMOKE_FREE_API_KEY }}
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
@@ -186,6 +189,7 @@ jobs:
         env:
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_FREE_API_KEY: ${{ secrets.SMOKE_FREE_API_KEY }}
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           SMOKE_STRIPE_TEST_KEY: ${{ secrets.SMOKE_STRIPE_TEST_KEY }}
@@ -231,6 +235,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_FREE_API_KEY: ${{ secrets.SMOKE_FREE_API_KEY }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
         run: node services/free/scripts/preflight.mjs --ci --allow-no-admin
@@ -246,6 +251,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
           SMOKE_FAST_API_KEY: ${{ secrets.SMOKE_FAST_API_KEY }}
+          SMOKE_FREE_API_KEY: ${{ secrets.SMOKE_FREE_API_KEY }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           PRODUCT_ENG_WEBHOOK_URL: ${{ secrets.PRODUCT_ENG_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ github.token }}

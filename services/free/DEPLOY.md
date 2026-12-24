@@ -49,6 +49,10 @@ hand `wrangler deploy` for this service. Emergency rollback is the exception.
   1-token completion on each listed model id, and an Anthropic-route request.
   Fast models need a separately capped Fast smoke key. Website health is not
   router health. Probe responses with fallback fail the chat check.
+- The forced probes also check GET /v1/plans `freePlan.available` and a 1-token
+  completion on the Free probe key (SMOKE_FREE_API_KEY); staging fails on either,
+  prod treats `available=false` or a missing key as a warning because the Free
+  weekly pool can be full (ENG-982).
 - On the split path, Cloudflare per-version exceptions and HTTP 5xx are polled
   every 2 minutes. Candidate exceptions with zero baseline exceptions fail at
   any volume. Exception/5xx rates compare only when both versions have at least
