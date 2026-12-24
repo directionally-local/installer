@@ -46,7 +46,8 @@ describe("ENG-1038: paid first-byte timeout grows with the uncached prompt", () 
     assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 16_500);
     assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0.95 }), 5_000);
     assert.equal(firstByteTimeoutMsFor("relace", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 16_500);
-    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "free", cachedShare: 0 }), 12_000);
+    // ENG-1101: the free tier now grows from its own 12 s base (5 s paid base stays paid-only).
+    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "free", cachedShare: 0 }), 23_500);
     assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, false, { tier: "paid", cachedShare: 0 }), 20_000);
     assert.equal(firstByteTimeoutMsFor("deepinfra", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 20_000);
   });
