@@ -7,6 +7,8 @@ import {
   CHAT_MODEL,
   classifyPlans,
   accountNumberFromToken,
+  dailyEmail,
+  dailyInternalName,
   extractCode,
   generateEmail,
   nextState,
@@ -176,6 +178,30 @@ describe("ENG-981 synthetic new-user: pure helpers", () => {
     assert.match(random, /^synthetic-[0-9a-z]+-[0-9a-f]{6}@synthetic\.dl\.new$/);
   });
 
+  it("dailyEmail is stable within a UTC day, changes at UTC midnight, and has the documented format", () => {
+    const dayStart = Date.UTC(2026, 11, 22);
+    const expected = `synthetic-${dayStart.toString(36)}-daily@synthetic.dl.new`;
+    assert.equal(dailyEmail(NOW), expected);
+    assert.equal(dailyEmail(dayStart), expected);
+    assert.equal(dailyEmail(dayStart + 15 * 60 * 1000), expected);
+    assert.equal(dailyEmail(dayStart + 86_400_000 - 1), expected);
+    assert.match(expected, /^synthetic-[0-9a-z]+-daily@synthetic\.dl\.new$/);
+    assert.ok(!expected.includes("+"));
+    assert.notEqual(dailyEmail(dayStart + 86_400_000), expected);
+    assert.equal(dailyEmail(NOW, "example.test"), `synthetic-${dayStart.toString(36)}-daily@example.test`);
+  });
+
+  it("dailyInternalName is stable per UTC day and matches the documented format", () => {
+    const dayStart = Date.UTC(2026, 11, 22);
+    const expected = `synthetic-new-user-${dayStart.toString(36)}`;
+    assert.equal(dailyInternalName(NOW), expected);
+    assert.equal(dailyInternalName(dayStart), expected);
+    assert.equal(dailyInternalName(dayStart + 15 * 60 * 1000), expected);
+    assert.equal(dailyInternalName(dayStart + 86_400_000 - 1), expected);
+    assert.match(expected, /^synthetic-new-user-[0-9a-z]+$/);
+    assert.notEqual(dailyInternalName(dayStart + 86_400_000), expected);
+  });
+
   it("classifyPlans requires freePlan with a boolean available", () => {
     assert.deepEqual(classifyPlans(200, { freePlan: { available: true, capacityFull: false } }), { ok: true, available: true, capacityFull: false, detail: "free plan available" });
     assert.deepEqual(classifyPlans(200, { freePlan: { available: false, capacityFull: true } }), { ok: true, available: false, capacityFull: true, detail: "free plan pool full" });
@@ -265,6 +291,31 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     for (const secret of [fake.issuedKey, fake.webToken, fake.code, ADMIN]) {
       assert.ok(!result.detail.includes(secret), `detail leaked ${secret}`);
     }
+  });
+
+  it("plans-available path signs in with the passed email and flags internal with the day-stable name", async () => {
+    const fake = fakeApi();
+    const reusable = dailyEmail(NOW);
+    const result = await runCheck(baseOptions(fake, { email: reusable }));
+    assert.equal(result.ok, true);
+    assert.deepEqual(fake.calls[1]!.body, { email: reusable });
+    assert.deepEqual(fake.calls[2]!.body, { email: reusable, code: fake.code });
+    const internal = fake.calls.find((c) => c.url.endsWith("/internal"));
+    assert.ok(internal);
+    assert.deepEqual(internal!.body, { name: dailyInternalName(NOW) });
+  });
+
+  it("pool_full path signs in with freshEmail when provided and creates no key or chat", async () => {
+    const fake = fakeApi({ available: false, capacityFull: true, verifyStatus: 403, verifyBody: { error: { code: "free_plan_unavailable", reason: "capacity_full" } } });
+    const reusable = dailyEmail(NOW);
+    const fresh = generateEmail(NOW, "a1b2c3");
+    const result = await runCheck(baseOptions(fake, { email: reusable, freshEmail: fresh }));
+    assert.equal(result.ok, true);
+    assert.equal(result.poolFull, true);
+    assert.deepEqual(fake.calls[1]!.body, { email: fresh });
+    assert.deepEqual(fake.calls[2]!.body, { email: fresh, code: fake.code });
+    assert.notEqual(fresh, reusable);
+    assert.ok(!fake.calls.some((c) => c.url === "/web/api-keys" || c.url === "/v1/chat/completions"));
   });
 
   it("pool_full: verify 403 free_plan_unavailable/capacity_full is OK and creates no key", async () => {
@@ -627,6 +678,38 @@ describe("ENG-981 synthetic new-user: runOnce state, alerting and logs", () => {
     }
   });
 
+  it("two runOnce runs 15 minutes apart on the same UTC day reuse the daily email and internal name", async () => {
+    const dir = tempDir();
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const fake = fakeApi();
+      const run = (now: number) => runOnce({
+        apiBase: API, siteUrl: SITE, adminToken: ADMIN, freshEmail: generateEmail(now, "a1b2c3"), timeoutMs: 5000,
+        fetchImpl: fake.fetchImpl, now, stateFile, logFile, log: () => {},
+      });
+      const r1 = await run(NOW);
+      const r2 = await run(NOW + 15 * 60 * 1000);
+      assert.equal(r1.exitCode, 0);
+      assert.equal(r2.exitCode, 0);
+      const logins = fake.calls.filter((c) => c.url === "/admin/e2e/login-code");
+      const verifies = fake.calls.filter((c) => c.url === "/web/auth/email/verify");
+      const internals = fake.calls.filter((c) => c.url.endsWith("/internal"));
+      assert.equal(logins.length, 2);
+      assert.equal(verifies.length, 2);
+      assert.equal(internals.length, 2);
+      const expectedEmail = dailyEmail(NOW);
+      for (const call of logins) assert.deepEqual(call.body, { email: expectedEmail });
+      for (const call of verifies) assert.equal(call.body.email, expectedEmail);
+      for (const call of internals) assert.deepEqual(call.body, { name: dailyInternalName(NOW) });
+      for (const call of [...logins, ...verifies]) {
+        assert.ok(!/^synthetic-[0-9a-z]+-[0-9a-f]{6}@/.test(call.body.email), `per-run address used: ${call.body.email}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("no webhook configured still updates state and logs a warning once", async () => {
     const dir = tempDir();
     try {
@@ -683,6 +766,36 @@ describe("ENG-981 synthetic new-user: CLI", () => {
     const code = await runCli(["--nope"], {}, { stdout: () => {}, stderr: (l: string) => errs.push(l) });
     assert.equal(code, 2);
     assert.ok(errs.some((e) => e.includes("unknown argument")));
+  });
+
+  it("--json run twice on the same UTC day reuses the same daily address", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "synthetic-new-user-cli-"));
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const fake = fakeApi();
+      const run = async (now: number) => {
+        const out: string[] = [];
+        const code = await runCli(
+          [`--api-base=${API}`, `--site-url=${SITE}`, `--state-file=${stateFile}`, `--log-file=${logFile}`, "--json"],
+          { SYNTHETIC_ADMIN_TOKEN: ADMIN },
+          { stdout: (l: string) => out.push(l), stderr: () => {} },
+          { fetchImpl: fake.fetchImpl, now },
+        );
+        assert.equal(code, 0);
+        return JSON.parse(out[out.length - 1]!);
+      };
+      const s1 = await run(NOW);
+      const s2 = await run(NOW + 15 * 60 * 1000);
+      assert.equal(s1.ok, true);
+      assert.equal(s2.ok, true);
+      const logins = fake.calls.filter((c) => c.url === "/admin/e2e/login-code");
+      assert.equal(logins.length, 2);
+      assert.deepEqual(logins[0]!.body, { email: dailyEmail(NOW) });
+      assert.deepEqual(logins[1]!.body, { email: dailyEmail(NOW) });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("--json prints one summary line with no secrets", async () => {

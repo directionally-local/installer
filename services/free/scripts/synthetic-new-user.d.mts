@@ -40,6 +40,8 @@ export type AlertState = {
 
 export function parseArgs(argv: string[]): ParsedArgs;
 export function generateEmail(nowMs: number, randHex?: string, domain?: string): string;
+export function dailyEmail(nowMs: number, domain?: string): string;
+export function dailyInternalName(nowMs: number): string;
 export function safeDetail(value: unknown, max?: number): string;
 export function accountNumberFromToken(token: unknown): number | null;
 export function extractCode(body: unknown): string;
@@ -51,6 +53,7 @@ export function runCheck(options: {
   siteUrl: string;
   adminToken?: string;
   email?: string;
+  freshEmail?: string;
   existingEmail?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -66,6 +69,7 @@ export function runOnce(options: {
   adminTokenCacheFile?: string;
   adminSessionFile?: string;
   email?: string;
+  freshEmail?: string;
   emailDomain?: string;
   existingEmail?: string;
   timeoutMs?: number;

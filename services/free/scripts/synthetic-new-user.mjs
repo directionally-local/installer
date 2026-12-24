@@ -5,6 +5,12 @@
 // within 15 minutes. A systemd timer runs it on dl-test; it posts to Slack only on a
 // green->red transition (one alert) and on red->green (one recovery).
 //
+// One test account per UTC day: the first run of a UTC day signs up the fresh daily address
+// (synthetic-<base36 day>-daily@<domain>), so new-account creation is still checked daily;
+// later runs sign in to that same account and flag it internal with the day-stable name
+// synthetic-new-user-<base36 day>. The pool_full branch still uses a fresh random address per
+// run because the refusal happens before any account exists.
+//
 //   node services/free/scripts/synthetic-new-user.mjs [--api-base=URL] [--site-url=URL]
 //     [--email-domain=DOMAIN] [--existing-email=ADDR] [--state-file=PATH] [--log-file=PATH]
 //     [--webhook-file=PATH] [--dry-run] [--json]
@@ -26,6 +32,7 @@ export const CHAT_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 // ENG-1064: POST /admin/session is limited to 10/h per IP, so the monitor caches its 1-hour admin
 // access token between timer runs and exchanges only when it is within 120 s of expiry.
 export const ADMIN_TOKEN_REFRESH_MARGIN_MS = 120_000;
+const DAY_MS = 86_400_000;
 
 const USAGE = "Usage: node services/free/scripts/synthetic-new-user.mjs [--api-base=URL] [--site-url=URL] [--email-domain=DOMAIN] [--existing-email=ADDR] [--state-file=PATH] [--log-file=PATH] [--webhook-file=PATH] [--dry-run] [--json]";
 
@@ -68,6 +75,21 @@ export function parseArgs(argv) {
 export function generateEmail(nowMs, randHex, domain = DEFAULT_EMAIL_DOMAIN) {
   const hex = randHex === undefined ? randomBytes(3).toString("hex") : String(randHex).toLowerCase();
   return `synthetic-${Math.floor(nowMs).toString(36)}-${hex}@${domain}`;
+}
+
+/**
+ * The reusable daily test address: synthetic-<base36 UTC day start>-daily@<domain>. Stable
+ * within a UTC day, changes at UTC midnight, and never uses a "+" tag.
+ */
+export function dailyEmail(nowMs, domain = DEFAULT_EMAIL_DOMAIN) {
+  const dayStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
+  return `synthetic-${dayStart.toString(36)}-daily@${domain}`;
+}
+
+/** The day-stable internal name for the daily test account: synthetic-new-user-<base36 day>. */
+export function dailyInternalName(nowMs) {
+  const dayStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
+  return `synthetic-new-user-${dayStart.toString(36)}`;
 }
 
 /** Collapse whitespace, redact obvious secrets and truncate a detail string. */
@@ -221,6 +243,7 @@ export async function runCheck(options) {
     siteUrl,
     adminToken = "",
     email,
+    freshEmail = "",
     existingEmail = "",
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = fetch,
@@ -336,6 +359,8 @@ export async function runCheck(options) {
 
   let fresh;
   if (plans.available) {
+    // 2. Plans available: sign in with the passed (daily reusable) address. The first run of a
+    // UTC day creates the fresh account; later runs sign in to the same account.
     const signed = await signIn(email);
     if (!signed.ok) {
       fresh = { ok: false, detail: signed.detail, poolFull: false };
@@ -355,9 +380,10 @@ export async function runCheck(options) {
           if (!keyed.ok) {
             fresh = { ok: false, detail: keyed.detail, poolFull: false };
           } else {
-            // 2e. Best-effort: mark the throwaway account internal so it is excluded from stats.
-            // The admin route keys on the numeric account number (the web session JWT's `sub`),
-            // not the acct_ public id.
+            // 2e. Best-effort: mark the daily test account internal so it is excluded from stats.
+            // The name is day-stable (synthetic-new-user-<base36 day>) so every run of the UTC day
+            // flags the same account with the same name. The admin route keys on the numeric
+            // account number (the web session JWT's `sub`), not the acct_ public id.
             const internalId = accountNumberFromToken(token) ?? accountId;
             try {
               const internal = await fetchAdminJson(
@@ -366,7 +392,7 @@ export async function runCheck(options) {
                 {
                   method: "POST",
                   headers: { authorization: `Bearer ${adminToken}`, ...jsonHeaders },
-                  body: JSON.stringify({ name: `synthetic-new-user-${Math.floor(now).toString(36)}` }),
+                  body: JSON.stringify({ name: dailyInternalName(now) }),
                 },
                 timeoutMs,
                 { sleep },
@@ -384,7 +410,9 @@ export async function runCheck(options) {
     }
   } else {
     // 3. Pool full: a brand-new sign-up must be refused at verify before any account/key exists.
-    const signed = await signIn(email);
+    // Use a fresh random address per run (freshEmail) because a never-seen address is required
+    // to observe the refusal; no account is created on this branch.
+    const signed = await signIn(freshEmail || email);
     if (!signed.ok) {
       fresh = { ok: false, detail: signed.detail, poolFull: true };
     } else {
@@ -547,6 +575,7 @@ export async function runOnce(options) {
     adminTokenCacheFile = "",
     adminSessionFile = "",
     email,
+    freshEmail = "",
     emailDomain = DEFAULT_EMAIL_DOMAIN,
     existingEmail = "",
     timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -587,8 +616,9 @@ export async function runOnce(options) {
     }
   }
   if (!result) {
-    const address = email || generateEmail(now, undefined, emailDomain);
-    result = await runCheck({ apiBase, siteUrl, adminToken: token, email: address, existingEmail, timeoutMs, fetchImpl, now, log, sleep });
+    // Default to the reusable daily address; freshEmail is only used on the pool_full branch.
+    const address = email || dailyEmail(now, emailDomain);
+    result = await runCheck({ apiBase, siteUrl, adminToken: token, email: address, freshEmail, existingEmail, timeoutMs, fetchImpl, now, log, sleep });
   }
 
   const transition = nextState(prev, result, now);
@@ -725,7 +755,8 @@ export async function runCli(argv, env = process.env, io = {}, deps = {}) {
       adminRefreshToken: config.adminRefreshToken,
       adminTokenCacheFile: config.adminTokenCacheFile,
       adminSessionFile: config.adminSessionFile,
-      email: generateEmail(now, undefined, config.emailDomain),
+      email: dailyEmail(now, config.emailDomain),
+      freshEmail: generateEmail(now, undefined, config.emailDomain),
       emailDomain: config.emailDomain,
       existingEmail: config.existingEmail,
       timeoutMs: config.timeoutMs,
