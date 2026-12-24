@@ -23,6 +23,13 @@ import { autopilotConfigFile, formatLocalTime, formatTokens, formatUsd, FREE_TIE
  *
  * Real tokens are what people see ("19.6M of 300M"); the service enforces counted tokens (cached
  * input at 2%), and the two convert at the plan mix ("95.5% caching applied").
+ *
+ * ENG-1121: during the ENG-514 no-weekly-DeepSeek-cap test, /v1/usage sends `deepseekCapState`
+ * (`state: "uncapped"`, or `state: "capped"` with `guardLatched`/`reason: "guard"` once the
+ * fair-use guard latches). The service sends the normal plan bar and `budget` in real tokens
+ * used; the CLI never prints the uncapped notice and shows the DeepSeek row in `realTokens`
+ * against `realLimit` (falling back to the /v1/plans catalogue allowance when the service sends
+ * null limit fields).
  */
 
 type Env = Record<string, string | undefined>;
@@ -97,7 +104,10 @@ export interface UsageView {
   resetsAt?: string;
   /** Present only while the shared Free pool is full. */
   capacityFull?: UsageCapacityFull;
-  /** ENG-514: the service's line for the DeepSeek test state (no cap / guard hit), shown where the DeepSeek row would be. */
+  /**
+   * ENG-514: the service's line for the DeepSeek test state (guard hit), shown where the DeepSeek
+   * row would be. ENG-1121: the uncapped notice is never shown.
+   */
   notice?: string;
   /** ENG-985: the shared weekly budget of a Standard paid plan, as /v1/usage sends it (ENG-882). */
   budget?: UsageBudget;
@@ -363,6 +373,8 @@ export function usageView(me: Rec, usage: Rec, plans: Rec = {}): UsageView {
   // budget is the budget object's `left` (real tokens at the plan mix, the same currency as these
   // rows), stated on those rows and never computed here. Kimi is its own weekly allowance and is
   // not part of the shared budget, so it is marked "(own weekly allowance)".
+  // ENG-1121: the ENG-514 test state, from /v1/usage's deepseekCapState.
+  const testState = deepseekTestState(usage);
   const budget = budgetOf(usage, freePlan);
   const rawRates = freePlan ? undefined : budgetRatesOf(usage);
   const rates = ratesOf(usage);
@@ -370,8 +382,22 @@ export function usageView(me: Rec, usage: Rec, plans: Rec = {}): UsageView {
   for (const entry of Array.isArray(usage.models) ? usage.models : []) {
     const model = rec(entry);
     const id = aliasModel(str(model.model) ?? "");
-    const limit = num(model.realLimit);
-    const used = num(model.usedAtPlanMix);
+    let limit = num(model.realLimit);
+    let used = num(model.usedAtPlanMix);
+    // ENG-1121: on the DeepSeek Standard row during the ENG-514 test, show real tokens used
+    // against the plan's real allowance: the service's plan-only usedAtPlanMix (see below), else
+    // realTokens; the allowance is realLimit when the service sends it, else the /v1/plans
+    // catalogue's realTokensPerWeek for the account's tier. Never derive it from countedUsed,
+    // and never subtract to print a left figure.
+    if (!freePlan && id === DEEPSEEK_STANDARD_ID && (testState === "uncapped" || testState === "guard")) {
+      const realTokens = num(model.realTokens);
+      // The new ENG-1119 service sends usedAtPlanMix as the plan-only real-token figure (top-up
+      // pack usage excluded), so it is kept when it is no larger than the week's realTokens; an
+      // old service sent null while uncapped or the plan-mix restatement (~4.7B) after the guard
+      // latched, so never show more real tokens used than realTokens.
+      if (realTokens !== undefined && (used === undefined || used > realTokens)) used = realTokens;
+      if (limit === undefined) limit = catalogueAllowance(plans, tier, id);
+    }
     if (limit === undefined && used === undefined) continue;
     const shared = !freePlan && budget !== undefined && isBudgetModel(id, rawRates);
     const own = !freePlan && id === "moonshotai/kimi-k3.1-pro";
@@ -424,7 +450,9 @@ export function usageView(me: Rec, usage: Rec, plans: Rec = {}): UsageView {
       })
     : undefined;
   const resetsAt = resetsAtOf(usage, me);
-  const notice = str(rec(usage.deepseekCapState).notice);
+  // ENG-1121: never print the uncapped notice; other notices (guard hit, or an older service's
+  // notice with no state field) are printed verbatim as before.
+  const notice = testState === "uncapped" ? undefined : str(rec(usage.deepseekCapState).notice);
 
   // ENG-985: the plans held and the pro-rata upgrade extra, only when the service lists them.
   const heldPlans = plansOf(usage);
@@ -627,12 +655,51 @@ function rateText(rate: number): string {
   return `${Number(rate.toPrecision(3))}x`;
 }
 
+/** The current DeepSeek Standard model id (the hidden -1017 alias resolves to it). */
+const DEEPSEEK_STANDARD_ID = "deepseek/deepseek-v4.1-flash-1214";
+
+/**
+ * ENG-1121: the ENG-514 DeepSeek test state from /v1/usage's `deepseekCapState`:
+ * "uncapped" while the test has no weekly DeepSeek cap, "guard" once the per-account fair-use
+ * guard latches (`state: "capped"` with `guardLatched: true` or `reason: "guard"`), and
+ * undefined otherwise (including an older service that sends no state).
+ */
+function deepseekTestState(usage: Rec): "uncapped" | "guard" | undefined {
+  const state = rec(usage.deepseekCapState);
+  if (state.state === "uncapped") return "uncapped";
+  if (state.state === "capped" && (state.guardLatched === true || state.reason === "guard")) return "guard";
+  return undefined;
+}
+
+/**
+ * ENG-1121: the plan catalogue's weekly real-token allowance for a model on the account's tier,
+ * from /v1/plans (`plans` or `fastPlans`). Only a finite positive `realTokensPerWeek` is used;
+ * undefined when the catalogue is absent or has no matching entry.
+ */
+function catalogueAllowance(plans: Rec, tier: string | undefined, modelId: string): number | undefined {
+  if (!tier) return undefined;
+  for (const list of [plans.plans, plans.fastPlans]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      const plan = rec(entry);
+      if (str(plan.id) !== tier) continue;
+      for (const modelEntry of Array.isArray(plan.models) ? plan.models : []) {
+        const model = rec(modelEntry);
+        if (aliasModel(str(model.model) ?? "") !== modelId) continue;
+        const allowance = num(model.realTokensPerWeek);
+        if (allowance !== undefined && allowance > 0) return allowance;
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * ENG-785: DeepSeek's old Standard id (…-1017) is a hidden accepted alias of the current one
  * (…-1214); both are the same budget model, so the row matches the service's `budgetRates` key.
  */
 function aliasModel(modelId: string): string {
-  return modelId === "deepseek/deepseek-v4.1-flash-1017" ? "deepseek/deepseek-v4.1-flash-1214" : modelId;
+  return modelId === "deepseek/deepseek-v4.1-flash-1017" ? DEEPSEEK_STANDARD_ID : modelId;
 }
 
 /** A model id as people know it ("tencent/hy4-flash" -> "Hy4 Flash"); an unknown id as sent. */

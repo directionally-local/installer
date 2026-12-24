@@ -298,10 +298,10 @@ describe("dl usage", () => {
   });
 
   it("prints the service's DeepSeek test notice verbatim, where the DeepSeek row would be", () => {
-    const notice = "deepseek: no weekly cap during this test. fair use applies, and heavy use can end the test early.";
+    const notice = "deepseek fair-use limit reached for this test. you're back on the standard weekly allowance until mon 00:00 UTC.";
     const view = { login: "alice", plan: "Plus", models: [], notice };
     assert.ok(usageText(view).includes(`  ${notice}\n`), usageText(view));
-    assert.equal(usageView({ login: "alice" }, { plan: "plus", deepseekCapState: { notice } }).notice, notice);
+    assert.equal(usageView({ login: "alice" }, { plan: "plus", deepseekCapState: { state: "capped", reason: "guard", notice } }).notice, notice);
   });
 
   it("shows the full shared free pool, the queue place and that their own allowance is untouched", async () => {
@@ -732,6 +732,356 @@ describe("dl usage", () => {
     assert.equal(result.code, 0, result.err);
     const view = JSON.parse(result.out);
     assert.deepEqual(view.holidayBoost, { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" });
+  });
+
+  it("ENG-1121: an uncapped Max account shows the normal weekly bar in real tokens used, with no uncapped notice", async () => {
+    const DEEPSEEK_UNCAPPED_LINE = "deepseek: no weekly cap during this test. fair use applies, and heavy use can end the test early.";
+    const usage = {
+      plan: "max",
+      deepseekCapState: {
+        state: "uncapped",
+        plan: "max",
+        guardUsd: 28,
+        guardLatched: false,
+        reason: null,
+        testEndsAt: "2027-01-01T00:00:00.000Z",
+        resetsAt: RESET,
+        notice: DEEPSEEK_UNCAPPED_LINE,
+      },
+      models: [
+        {
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          name: "DeepSeek",
+          realLimit: null,
+          usedAtPlanMix: null,
+          countedLimit: null,
+          realTokens: 629_600_000,
+          countedUsed: 40_000_000,
+          requests: 1234,
+        },
+      ],
+      resetsAt: RESET,
+    };
+    const plans = {
+      plans: [
+        {
+          id: "max",
+          name: "Max",
+          models: [
+            {
+              model: "deepseek/deepseek-v4.1-flash-1214",
+              name: "DeepSeek",
+              realTokensPerWeek: 2_000_000_000,
+              countedTokensPerWeek: 128_200_000,
+              text: "DeepSeek",
+            },
+          ],
+        },
+      ],
+      fastPlans: [],
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "max" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /DeepSeek {4}629\.6M of 2000M used/);
+    assert.doesNotMatch(result.out, /no weekly cap|uncapped|unlimited/i);
+    const asJson = await run(["--json"], { fetch: fake.fetch });
+    assert.equal(asJson.code, 0, asJson.err);
+    const view = JSON.parse(asJson.out);
+    assert.equal(view.notice, undefined);
+    assert.equal(view.models[0].used, 629_600_000);
+    assert.equal(view.models[0].limit, 2_000_000_000);
+  });
+
+  it("ENG-1121: an uncapped Max account prints the normal plan budget and shared-budget rows in real tokens", async () => {
+    const DEEPSEEK_UNCAPPED_LINE = "deepseek: no weekly cap during this test. fair use applies, and heavy use can end the test early.";
+    const usage = {
+      plan: "max",
+      deepseekCapState: {
+        state: "uncapped",
+        plan: "max",
+        guardUsd: 28,
+        guardLatched: false,
+        reason: null,
+        testEndsAt: "2027-01-01T00:00:00.000Z",
+        resetsAt: RESET,
+        notice: DEEPSEEK_UNCAPPED_LINE,
+      },
+      budget: { usedUnits: 40_357_360, limitUnits: 128_200_000, left: 1_370_000_000, sharePct: 31.4 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x" },
+      mix: { cached: 0.955, countedFactor: 0.0641 },
+      models: [
+        {
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          name: "DeepSeek",
+          realLimit: null,
+          usedAtPlanMix: null,
+          countedLimit: null,
+          realTokens: 629_600_000,
+          countedUsed: 40_000_000,
+          requests: 1234,
+        },
+      ],
+      resetsAt: RESET,
+    };
+    const plans = {
+      plans: [
+        {
+          id: "max",
+          name: "Max",
+          models: [
+            {
+              model: "deepseek/deepseek-v4.1-flash-1214",
+              name: "DeepSeek",
+              realTokensPerWeek: 2_000_000_000,
+              countedTokensPerWeek: 128_200_000,
+              text: "DeepSeek",
+            },
+          ],
+        },
+      ],
+      fastPlans: [],
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "max" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /Weekly budget: 31\.4% used · 629\.6M of 2B spent · 1\.3B left this week/);
+    assert.match(result.out, /DeepSeek {4}629\.6M of 2000M used · shared budget, 1\.3B left/);
+    assert.doesNotMatch(result.out, /no weekly cap|uncapped|unlimited/i);
+  });
+
+  it("ENG-1121: the hidden -1017 DeepSeek alias matches the 1214 catalogue entry", async () => {
+    const usage = {
+      plan: "max",
+      deepseekCapState: { state: "uncapped", notice: "deepseek: no weekly cap during this test." },
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek", realLimit: null, usedAtPlanMix: null, realTokens: 629_600_000 }],
+      resetsAt: RESET,
+    };
+    const plans = {
+      plans: [{ id: "max", name: "Max", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realTokensPerWeek: 2_000_000_000 }] }],
+      fastPlans: [],
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "max" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /DeepSeek {4}629\.6M of 2000M used/);
+    assert.doesNotMatch(result.out, /no weekly cap|uncapped|unlimited/i);
+  });
+
+  it("ENG-1121: an uncapped account with /v1/plans missing shows the used figure alone and no notice", async () => {
+    const usage = {
+      plan: "max",
+      deepseekCapState: { state: "uncapped", notice: "deepseek: no weekly cap during this test." },
+      models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: null, usedAtPlanMix: null, realTokens: 629_600_000 }],
+      resetsAt: RESET,
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "max" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 404, body: { error: { code: "not_found" } } },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /DeepSeek {4}629\.6M used this week/);
+    assert.doesNotMatch(result.out, /no weekly cap|uncapped|unlimited/i);
+    const asJson = await run(["--json"], { fetch: fake.fetch });
+    const view = JSON.parse(asJson.out);
+    assert.equal(view.notice, undefined);
+    assert.equal(view.models[0].used, 629_600_000);
+    assert.equal(view.models[0].limit, null);
+  });
+
+  it("ENG-1121: a guard-latched account prints the guard notice and the normal plan budget and bars in real tokens", async () => {
+    const GUARD_LINE = "deepseek fair-use limit reached for this test. you're back on the standard weekly allowance until mon 00:00 UTC.";
+    const usage = {
+      plan: "plus",
+      deepseekCapState: { state: "capped", reason: "guard", guardLatched: true, notice: GUARD_LINE },
+      budget: { usedUnits: 7_692_000, limitUnits: 19_230_000, left: 180_000_000, sharePct: 40 },
+      budgetRates: { "deepseek/deepseek-v4.1-flash-1214": "1x", "tencent/hy4-flash": "0.667x" },
+      mix: { cached: 0.955, fresh: 0.038, output: 0.007, cachedTokenWeight: 0.02, countedFactor: 0.0641 },
+      models: [
+        {
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          name: "DeepSeek",
+          realLimit: 300_000_000,
+          usedAtPlanMix: 120_000_000,
+          realTokens: 120_000_000,
+          countedUsed: 7_692_000,
+          countedLimit: 19_230_000,
+        },
+        {
+          model: "tencent/hy4-flash",
+          name: "Hy4 Flash",
+          realLimit: 900_000_000,
+          usedAtPlanMix: 0,
+        },
+      ],
+      resetsAt: RESET,
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "plus" } },
+      "GET /v1/usage": { status: 200, body: usage },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.ok(result.out.includes(`  ${GUARD_LINE}\n`), result.out);
+    assert.match(result.out, /Weekly budget: 40% used · 120M of 300M spent · 180M left this week/);
+    assert.match(result.out, /DeepSeek {4}120M of 300M used · shared budget, 180M left/);
+    assert.match(result.out, /Hy4 Flash {3}0 of 900M used · shared budget, 180M left/);
+    const asJson = await run(["--json"], { fetch: fake.fetch });
+    assert.equal(asJson.code, 0, asJson.err);
+    const view = JSON.parse(asJson.out);
+    assert.equal(view.budget.sharePct, 40);
+    assert.equal(view.models[0].used, 120_000_000);
+  });
+
+  it("ENG-1121: a guard-latched account on an old service (null limit fields, no budget) falls back to the catalogue allowance", async () => {
+    const GUARD_LINE = "deepseek fair-use limit reached for this test. you're back on the standard weekly allowance until mon 00:00 UTC.";
+    const usage = {
+      plan: "max",
+      deepseekCapState: { state: "capped", reason: "guard", guardLatched: true, notice: GUARD_LINE },
+      models: [
+        {
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          name: "DeepSeek",
+          realLimit: null,
+          usedAtPlanMix: null,
+          realTokens: 629_600_000,
+        },
+      ],
+      resetsAt: RESET,
+    };
+    const plans = {
+      plans: [{ id: "max", name: "Max", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realTokensPerWeek: 2_000_000_000 }] }],
+      fastPlans: [],
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "max" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.ok(result.out.includes(`  ${GUARD_LINE}\n`), result.out);
+    assert.match(result.out, /DeepSeek {4}629\.6M of 2000M used/);
+    assert.doesNotMatch(result.out, /4\.7B|4660M|4\.66B/);
+  });
+
+  it("ENG-1121: an old-service guard-latched row with a restated usedAtPlanMix shows realTokens, not the restatement", async () => {
+    const GUARD_LINE = "deepseek fair-use limit reached for this test. you're back on the standard weekly allowance until mon 00:00 UTC.";
+    const usage = {
+      plan: "max",
+      deepseekCapState: { state: "capped", reason: "guard", guardLatched: true, notice: GUARD_LINE },
+      models: [
+        {
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          name: "DeepSeek",
+          realLimit: 2_000_000_000,
+          usedAtPlanMix: 4_660_000_000,
+          realTokens: 629_600_000,
+        },
+      ],
+      resetsAt: RESET,
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "max" } },
+      "GET /v1/usage": { status: 200, body: usage },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.ok(result.out.includes(`  ${GUARD_LINE}\n`), result.out);
+    assert.match(result.out, /DeepSeek {4}629\.6M of 2000M used/);
+    assert.doesNotMatch(result.out, /4\.7B|4660M|4\.66B/);
+  });
+
+  it("ENG-1121: a new-service uncapped row with top-up pack usage keeps the plan-only usedAtPlanMix", async () => {
+    const DEEPSEEK_UNCAPPED_LINE = "deepseek: no weekly cap during this test.";
+    const usage = {
+      plan: "plus",
+      deepseekCapState: { state: "uncapped", notice: DEEPSEEK_UNCAPPED_LINE },
+      models: [
+        {
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          name: "DeepSeek",
+          realLimit: 300_000_000,
+          usedAtPlanMix: 120_000_000,
+          realTokens: 150_000_000,
+        },
+      ],
+      resetsAt: RESET,
+    };
+    const plans = {
+      plans: [{ id: "plus", name: "Plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realTokensPerWeek: 300_000_000 }] }],
+      fastPlans: [],
+    };
+    const fake = fakeFetch({
+      "GET /v1/me": { status: 200, body: { login: "sina", plan: "plus" } },
+      "GET /v1/usage": { status: 200, body: usage },
+      "GET /v1/plans": { status: 200, body: plans },
+    });
+    const result = await run([], { fetch: fake.fetch });
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /DeepSeek {4}120M of 300M used/);
+    assert.doesNotMatch(result.out, /150M/);
+    assert.doesNotMatch(result.out, /no weekly cap|uncapped|unlimited/i);
+  });
+
+  it("ENG-1121: edge cases: fastPlans and me.plan lookup, absent realTokens fallback, non-guard capped notice, zero allowance", () => {
+    const plans = {
+      plans: [],
+      fastPlans: [{ id: "plus", name: "Plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", realTokensPerWeek: 300_000_000 }] }],
+    };
+    // tier from me.plan, allowance from fastPlans
+    const fast = usageView(
+      { login: "sina", plan: "plus" },
+      { deepseekCapState: { state: "uncapped", notice: "no cap" }, models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: null, usedAtPlanMix: null, realTokens: 12_000_000 }] },
+      plans,
+    );
+    assert.equal(fast.notice, undefined);
+    assert.equal(fast.models[0]!.used, 12_000_000);
+    assert.equal(fast.models[0]!.limit, 300_000_000);
+    // realTokens absent: existing usedAtPlanMix fallback is kept
+    const fallback = usageView(
+      { login: "sina", plan: "plus" },
+      { deepseekCapState: { state: "uncapped" }, models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: null, usedAtPlanMix: 7_000_000 }] },
+      plans,
+    );
+    assert.equal(fallback.models[0]!.used, 7_000_000);
+    assert.equal(fallback.models[0]!.limit, 300_000_000);
+    // capped without guard: not a test state, notice printed verbatim, existing row behaviour
+    const capped = usageView(
+      { login: "sina", plan: "plus" },
+      {
+        deepseekCapState: { state: "capped", reason: "ended", notice: "test ended" },
+        budget: { usedUnits: 17_307_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 90 },
+        models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: 300_000_000, usedAtPlanMix: 5_000_000, realTokens: 99_000_000 }],
+      },
+      plans,
+    );
+    assert.equal(capped.notice, "test ended");
+    assert.equal(capped.models[0]!.used, 5_000_000);
+    assert.ok(capped.budget, "a capped non-guard state keeps its budget");
+    assert.match(usageText(capped), /Weekly budget:/);
+    // zero catalogue allowance is ignored: limit stays null
+    const zero = usageView(
+      { login: "sina", plan: "plus" },
+      { deepseekCapState: { state: "uncapped" }, models: [{ model: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek", realLimit: null, usedAtPlanMix: null, realTokens: 1_000 }] },
+      { plans: [{ id: "plus", models: [{ model: "deepseek/deepseek-v4.1-flash-1214", realTokensPerWeek: 0 }] }] },
+    );
+    assert.equal(zero.models[0]!.limit, null);
+    assert.match(usageText(zero), /DeepSeek {4}1k used this week/);
   });
 
 });

@@ -106,11 +106,9 @@ describe("formatWeekStatus: the line", () => {
     assert.equal(formatWeekStatus(treatment({ week: { trial: true, leftAtMix: 0 } })), "free trial tokens used up");
   });
 
-  it("prints the uncapped line for a future week with no DeepSeek cap", () => {
-    assert.equal(
-      formatWeekStatus(treatment({ week: { leftAtMix: 240_000_000, uncapped: true } })),
-      "no weekly DeepSeek cap during the current test",
-    );
+  it("prints nothing for a week with no DeepSeek cap during the test (ENG-1121)", () => {
+    assert.equal(formatWeekStatus(treatment({ week: { leftAtMix: 240_000_000, uncapped: true } })), undefined);
+    assert.equal(formatWeekStatus(treatment({ week: { uncapped: true, packLeftAtMix: 5_000_000, kimiLeftAtMix: 1_200_000 } })), undefined);
   });
 
   it("prints nothing without a readable week", () => {

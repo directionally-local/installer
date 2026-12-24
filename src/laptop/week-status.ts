@@ -49,6 +49,9 @@ export function formatWeekStatus(input: WeekStatusInput): string | undefined {
   if (input.r1?.arm !== "treatment") return undefined;
   const week = input.week;
   if (!week || typeof week !== "object") return undefined;
+  // ENG-514/U1, ENG-1121: a week with no DeepSeek cap during the test prints nothing (no line,
+  // no beacon) rather than claiming there is no weekly cap.
+  if (week.uncapped === true) return undefined;
   // A live trial's own meter is what is enforced (ENG-478): its line never mentions the plan's
   // week, top-up packs or Kimi, and a trial has no weekly reset.
   if (week.trial === true) {
@@ -57,8 +60,6 @@ export function formatWeekStatus(input: WeekStatusInput): string | undefined {
     if (trialLeft === 0) return "free trial tokens used up";
     return `~${formatTwoSig(trialLeft)} free trial tokens left · doesn't reset`;
   }
-  // ENG-514/U1: a future week with no DeepSeek cap says so, with no number.
-  if (week.uncapped === true) return "no weekly DeepSeek cap during the current test";
   const left = number(week.leftAtMix);
   if (left === undefined) return undefined;
   if (left === 0) return `weekly DeepSeek tokens used up · ${RESETS}`;
