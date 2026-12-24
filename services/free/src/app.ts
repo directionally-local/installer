@@ -27,7 +27,7 @@ import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
+import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
 import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
@@ -1693,7 +1693,12 @@ export const FAILOVER_BUDGET_MS = 45_000;
 export interface FirstByteTimeoutContext {
   tier?: SpeedTier;
   cachedShare?: number | null;
+  /** The provider that served the conversation last: `cachedShare` only describes its prompt cache. */
+  home?: string;
 }
+
+/** ENG-1101: the standard providers whose streaming wait grows with the prompt on the free and internal tiers. */
+const PROMPT_SIZED_FIRST_BYTE_PROVIDERS: ReadonlySet<Upstream> = new Set<Upstream>(["openrelay", "deepinfra", "relace", "inferact"]);
 
 export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext): number {
   let seconds = 0;
@@ -1706,10 +1711,17 @@ export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, conf
   else if (provider === "autoloops") seconds = config.autoloopsFirstByteTimeoutSeconds;
   else if (provider === "fireworks") seconds = config.fireworksFirstByteTimeoutSeconds;
   else if (provider === "openrouter") seconds = registryOpenRouterModel(model, config) ? (stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds) : 0;
+  // The cached share is the home provider's: a conversation served by another provider is cold here.
+  const cachedShare = context?.home !== undefined && context.home !== provider ? null : context?.cachedShare;
   // ENG-1038: paid-tier streaming first-byte timeouts grow with the uncached prompt on the paid
   // first-choice providers, capped at 40 s.
   if (context?.tier === "paid" && stream && tieredSpeedRules(config).priority.paid.includes(provider)) {
-    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, context.cachedShare);
+    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, cachedShare);
+  } else if (context?.tier !== "paid" && stream && PROMPT_SIZED_FIRST_BYTE_PROVIDERS.has(provider)) {
+    // ENG-1101: on the free and internal tiers the standard providers' streaming first-byte wait
+    // (and so the first-content wait under alwaysStreamUpstream) grows with the prompt, capped at
+    // 40 s: a cold 500k-token prompt prefills in 10-45 s, and the fixed 12 s limit cut it.
+    seconds = standardFirstByteTimeoutForPrompt(seconds, promptEstimate, cachedShare);
   }
   return Math.round(seconds * 1000);
 }
@@ -7080,6 +7092,9 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
       return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" }, quota());
     }
     const hopTimeoutMs = (configuredMs: number) => Math.max(0, Math.min(configuredMs, remainingMs));
+    // ENG-1101: the standard providers' streaming timeout grows with the prompt (no conversation
+    // home on the try route, so no cache share: the cold estimate).
+    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, config, promptEstimate, upstreamStream) / 1000;
     const timing: AttemptTiming = { index: ++attemptCount };
     const settleFor = settleForAttempt(model, provider, res.reservationId);
     const retryNext = retryOn(then);
@@ -7089,19 +7104,19 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     }
     if (provider === "openrelay") {
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      const relaySec = upstreamStream ? config.openrelayFirstByteTimeoutSeconds : config.openrelayNonStreamTimeoutSeconds;
+      const relaySec = secFor("openrelay");
       return openRelayChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: relaySec, timeoutMs: hopTimeoutMs(relaySec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(relaySec * 1000) } : {}), ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "deepinfra") {
-      const sec = upstreamStream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
+      const sec = secFor("deepinfra");
       return deepinfraChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "relace") {
-      const sec = upstreamStream ? config.relaceFirstByteTimeoutSeconds : config.relaceNonStreamTimeoutSeconds;
+      const sec = secFor("relace");
       return relaceChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "inferact") {
-      const sec = upstreamStream ? config.inferactFirstByteTimeoutSeconds : config.inferactNonStreamTimeoutSeconds;
+      const sec = secFor("inferact");
       return inferactChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.autoloopsFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(config.autoloopsFirstByteTimeoutSeconds * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
@@ -8111,7 +8126,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
   const started = c.now();
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null });
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) });
   let warmRetried = false;
   const trustSession = sessionId ?? (identity.harnessKeyId ? `harness:${identity.harnessKeyId}` : undefined);
 
@@ -8364,7 +8379,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     const hopTimeoutMs = (configuredMs: number) => Math.max(0, Math.min(configuredMs, remainingMs));
     // ENG-1038: the paid first-choice providers' streaming timeout grows with the uncached prompt.
-    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null }) / 1000;
+    // ENG-1101: so do the standard providers' on the free and internal tiers.
+    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) }) / 1000;
     const timing: AttemptTiming = { index: ++attemptCount };
     const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
     const retry = retryOn(then);

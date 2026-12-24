@@ -912,6 +912,18 @@ export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShar
   return firstByteTimeoutForPrompt(PAID_FIRST_BYTE_BASE_SECONDS, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
 }
 
+// ENG-1101: on the free and internal tiers the streaming first-byte and first-content waits
+// grow with the prompt the same way the paid tier's do (ENG-1038), on top of the provider's own
+// streaming first-byte timeout and capped at the same 40 s. Measured 24 Dec 2026 on 300k-860k
+// token prompts: cold prefill takes ~10-12 s on Open Relay (cut at the fixed 12 s), ~7-12 s on
+// Inferact and 30-45 s on Relace, so the fixed 12 s limit produced 122 timeouts in 26 min on
+// 23 Dec and ~350 in 13 h on 24 Dec. Small prompts (<= 8k uncached real tokens) keep the base timeout.
+export const STANDARD_FIRST_BYTE_MAX_SECONDS = 40;
+
+export function standardFirstByteTimeoutForPrompt(baseSeconds: number, promptEstimate: number, cachedShare?: number | null): number {
+  return firstByteTimeoutForPrompt(baseSeconds, promptEstimate, { maxSeconds: STANDARD_FIRST_BYTE_MAX_SECONDS, cachedShare });
+}
+
 /** A prompt this big or smaller waits only the base timeout (ENG-511). */
 export const SMALL_PROMPT_TOKENS = 8_000;
 /** Prompt tokens per extra second of wait (ENG-511, from Luminal's measured prefill). */
