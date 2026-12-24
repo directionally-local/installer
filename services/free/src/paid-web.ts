@@ -1719,15 +1719,17 @@ export async function accountView(c: Ctx, accountNumber: number) {
   // ENG-444: the shared weekly budget as the plan meter enforces it (planBudgetUsed /
   // capacityBudgetMeter), so /usage displays the service's number instead of re-deriving it from
   // `limits`. Null when there is no budget bar to show: no active paid plan, a trial or trialing
-  // plan, an uncapped DeepSeek week (ENG-514), the shared budget turned off for this account
-  // (planBudgetOn false, or the per-account stacked caps, ENG-331) or a Fast-only plan.
+  // plan, the shared budget turned off for this account (planBudgetOn false, or the per-account
+  // stacked caps, ENG-331) or a Fast-only plan. ENG-1119: while the test serves the account
+  // uncapped the bar reads the week's real tokens used; once capped the exempt uncapped units are
+  // subtracted from the enforced counted budget.
   const stackedUntil = gate.config.planStackedUntil[String(accountNumber)];
   const budget = tier !== null
     ? planBudgetView({
         state: bars.state,
         config: gate.config,
         trial: trial !== null || current?.trialing === true,
-        uncapped: deepseekTest !== undefined || (bars.state.deepseekTestCounted ?? 0) > 0,
+        uncapped,
         budgetOn: gate.config.planBudgetOn !== false && !(stackedUntil !== undefined && c.now() < stackedUntil),
         now: c.now(),
       })

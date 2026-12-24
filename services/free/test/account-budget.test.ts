@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createService, completion, luminalUsage, MODEL, type Service } from "./harness.js";
 import { DL, FakeStripe, PAGE_STATE, PAID_VARS, githubRoundTrip } from "./paid-fixtures.js";
 import { planBudgetMeter, planBudgetUsed } from "../src/plans.js";
+import { DEEPSEEK_MODEL } from "../src/models.js";
 import { planBudgetView } from "../src/plan-usage.js";
 import { PLAN_METER_MODELS } from "../src/plan-route.js";
 import { readFreeConfig } from "../src/config.js";
@@ -191,5 +192,34 @@ describe("ENG-444: /web/account budget", () => {
     // Lite is a one-model plan (planSharesBudget false): not a shared budget.
     const lite = { ...state, tier: "lite" as const, plans: [{ tier: "lite" as const, seats: 1 }] };
     assert.equal(planBudgetView({ state: lite, config: cfg }), null);
+
+    // ENG-1119: once capped, the exempt uncapped units are subtracted from the enforced counted budget.
+    const cappedState = {
+      ...state,
+      counted: { [DEEPSEEK_MODEL]: 6_100_000 },
+      budgetDrawnUnits: 6_100_000_000,
+      deepseekTestBudgetUnits: 4_000_000_000,
+      costTokensUsed: 60_000_000,
+    };
+    assert.deepEqual(planBudgetView({ state: cappedState, config: cfg }), {
+      usedUnits: 2_100_000,
+      limitUnits: 19_230_000,
+      usedShare: Math.min(1, 2_100_000 / 19_230_000),
+      spent: Math.round(2_100_000 / 0.0641),
+    });
+    // While uncapped the bar reads the week's real tokens used (60M * 0.0641).
+    assert.deepEqual(planBudgetView({ state: cappedState, config: cfg, uncapped: true }), {
+      usedUnits: 3_846_000,
+      limitUnits: 19_230_000,
+      usedShare: 0.2,
+      spent: 60_000_000,
+    });
+    // An earlier week keeps no exemption.
+    assert.deepEqual(planBudgetView({ state: cappedState, config: cfg, currentWeek: false }), {
+      usedUnits: 6_100_000,
+      limitUnits: 19_230_000,
+      usedShare: Math.min(1, 6_100_000 / 19_230_000),
+      spent: Math.round(6_100_000 / 0.0641),
+    });
   });
 });

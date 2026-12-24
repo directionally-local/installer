@@ -5087,7 +5087,7 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
     : undefined;
   // ENG-882: a trial or a plan still trialing shows its own meter instead of the shared budget.
   const trialShown = accountTrialView(state.trial, gate.config, at) !== null || (await person.billing()).trialing === true;
-  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, trial: trialShown, budgetOn, now: at });
+  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, trial: trialShown, budgetOn, currentWeek: weekStart(at) === weekStart(c.now()), now: at });
 }
 
 /**
@@ -11091,7 +11091,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS, gate.config), person.meters(c.now(), at)]);
     // ENG-882: this admin meter view keeps its original shape (no `budget`): it can read an
     // earlier ?at= week and does not apply the trial/stacked guards the usage endpoints do.
-    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at });
+    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, currentWeek: weekStart(at) === weekStart(c.now()), now: at });
     return json({ githubId, state, meters, usage });
   }
 

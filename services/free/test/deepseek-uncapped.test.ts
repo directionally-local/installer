@@ -304,7 +304,7 @@ const view = async (service: Service, route: string, token: string): Promise<Rec
 };
 
 describe("ENG-514: the effective state while uncapped", () => {
-  it("the account view drops DeepSeek's bar and packs and says uncapped; Starter keeps both", async () => {
+  it("the account view keeps DeepSeek's bar while uncapped and drops packs; Starter keeps both", async () => {
     const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "plus");
     const account = await view(service, "/web/account", token);
     assert.deepEqual(account.deepseekCapState, {
@@ -436,8 +436,8 @@ describe("ENG-514: /v1/usage exposes the state and keeps the DeepSeek bar", () =
   });
 });
 
-describe("ENG-1119: the real-token bar on the capped state", () => {
-  it("reads the DeepSeek bar on real tokens used after the guard latches", async () => {
+describe("ENG-1119: the enforced counted meter drives the capped bar (real tokens are a label)", () => {
+  it("reads the enforced counted meter after the guard latches, with real tokens as a label", async () => {
     const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "plus");
     const created = await service.request("POST", "/web/api-keys", { token, headers: DL, body: { name: "test" } });
     assert.equal(created.status, 201, await created.clone().text());
@@ -454,14 +454,19 @@ describe("ENG-1119: the real-token bar on the capped state", () => {
     assert.equal(row.limit.tokensPerWeek, 300_000_000);
     assert.equal(row.limit.countedTokensPerWeek, 19_230_000);
     assert.equal(row.limit.realUsed, 120_000_000);
-    assert.equal(row.limit.usedAtPlanMix, 120_000_000);
-    assert.equal(row.limit.countedUsed, 7_692_000);
-    assert.equal(row.limit.percent, 40);
+    assert.equal(row.limit.usedAtPlanMix, 0);
+    assert.equal(row.limit.countedUsed, 0);
+    assert.equal(row.limit.percent, 0);
     assert.equal(row.limit.state, "ok");
+    assert.notEqual(row.limit.costGuard, null);
+    assert.equal(row.limit.costGuard.usedRealTokens, 120_000_000);
+    assert.equal(row.limit.costGuard.limitRealTokens, 343_000_000);
     assert.notEqual(usage.budget, null);
-    assert.equal(usage.budget.usedUnits, 7_692_000);
+    assert.equal(usage.budget.usedUnits, 0);
     assert.equal(usage.budget.limitUnits, 19_230_000);
-    assert.equal(usage.budget.spent, 120_000_000);
+    assert.equal(usage.budget.spent, 0);
+    assert.equal(usage.budget.left, 300_000_000);
+    assert.equal(usage.budget.sharePct, 0);
     assert.equal(usage.deepseekCapState.state, "capped");
     assert.equal(usage.deepseekCapState.notice, DEEPSEEK_TEST_GUARD_LINE);
 
@@ -469,11 +474,65 @@ describe("ENG-1119: the real-token bar on the capped state", () => {
     const v1Row = v1.models.find((model: any) => model.model === MODEL);
     assert.equal(v1Row.realLimit, 300_000_000);
     assert.equal(v1Row.countedLimit, 19_230_000);
-    assert.equal(v1Row.usedAtPlanMix, 120_000_000);
-    assert.equal(v1Row.countedUsed, 7_692_000);
-    assert.equal(v1.budget.usedUnits, 7_692_000);
+    assert.equal(v1Row.usedAtPlanMix, 0);
+    assert.equal(v1Row.countedUsed, 0);
+    assert.notEqual(v1Row.costGuard, null);
+    assert.equal(v1Row.costGuard.usedRealTokens, 120_000_000);
+    assert.equal(v1.budget.usedUnits, 0);
     assert.equal(v1.budget.limitUnits, 19_230_000);
-    assert.equal(v1.budget.spent, 120_000_000);
+    assert.equal(v1.budget.spent, 0);
+  });
+
+  it("a Plus account never served uncapped reads the same capped meter as with the flag off", async () => {
+    const make = async (vars: Record<string, string>) => {
+      const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...vars }, { userEmail: true, email: true });
+      const stripe = new FakeStripe(service);
+      const session = await buy(service, stripe, "plus", "alice@example.com");
+      const signedIn = await emailSignIn(service, "alice@example.com", session.id);
+      const created = await service.request("POST", "/web/api-keys", { token: signedIn.token, headers: DL, body: { name: "test" } });
+      assert.equal(created.status, 201, await created.clone().text());
+      const { key } = (await created.json()) as { key: string };
+      // prompt 10M, completion 1M, cached 5M: counted 6.1M, real 11M, provider ~$1.30 (under the $9
+      // guard: it is only capped because the coordinator is inactive).
+      service.setLuminal(() => completion(luminalUsage(10_000_000, 1_000_000, 5_000_000)));
+      const response = await chat(service, key);
+      assert.equal(response.status, 200, await response.clone().text());
+      await service.settle();
+      return { service, token: signedIn.token, key };
+    };
+    const on = await make({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    const off = await make({});
+
+    const accountOn = await view(on.service, "/web/account", on.token);
+    const accountOff = await view(off.service, "/web/account", off.token);
+    const accountRow = (account: Record<string, any>) => (account.limits ?? []).find((bar: any) => bar.model === MODEL);
+    assert.deepEqual(accountRow(accountOn), accountRow(accountOff));
+    assert.equal(accountOn.deepseekCapState.state, "capped");
+
+    const usageOn = await view(on.service, "/web/usage", on.token);
+    const usageOff = await view(off.service, "/web/usage", off.token);
+    const usageRow = (usage: Record<string, any>) => usage.models.find((model: any) => model.model === MODEL);
+    assert.deepEqual(usageRow(usageOn).limit, usageRow(usageOff).limit);
+    assert.deepEqual(usageOn.budget, usageOff.budget);
+    assert.equal(usageOn.deepseekCapState.state, "capped");
+
+    const v1On = await view(on.service, "/v1/usage", on.key);
+    const v1Off = await view(off.service, "/v1/usage", off.key);
+    const v1Row = (usage: Record<string, any>) => usage.models.find((model: any) => model.model === MODEL);
+    assert.deepEqual(v1Row(v1On), v1Row(v1Off));
+    assert.deepEqual(v1On.costGuard, v1Off.costGuard);
+    assert.deepEqual(v1On.budget, v1Off.budget);
+
+    const limit = usageRow(usageOn).limit;
+    assert.equal(limit.countedUsed, 6_100_000);
+    assert.equal(limit.percent, 31);
+    assert.equal(limit.state, "ok");
+    assert.equal(limit.usedAtPlanMix, 95_163_807);
+    assert.equal(limit.realUsed, 11_000_000);
+    assert.notEqual(limit.costGuard, null);
+    assert.equal(limit.costGuard.usedRealTokens, 11_000_000);
+    assert.notEqual(v1Row(v1On).costGuard, null);
+    assert.equal(v1Row(v1On).costGuard.usedRealTokens, 11_000_000);
   });
 });
 
