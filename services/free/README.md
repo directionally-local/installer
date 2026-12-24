@@ -1675,7 +1675,7 @@ with who made it and when.
 | `luminalFirstByteTimeoutSeconds` | `LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS` | 12 (Luminal only; tuned to its p99 successful time-to-first-byte + 3 s, 12–15) |
 | `userEmails` | `USER_EMAILS` | true (sends only with the `USER_EMAIL` binding or `RESEND_API_KEY`) |
 | `weeklyResetEmail` | `WEEKLY_RESET_EMAIL` | true: the Monday "tokens reset" emails (`weekly_reset` for free tokens, `plan_reset` for paying accounts once `freeEndsAt` has passed); false stops them alone (`userEmails` off stops them too) |
-| `userEmailsDailyMax` | `USER_EMAILS_DAILY_MAX` | 300: emails to users a UTC day, every kind but codes (`src/email-budget.ts`; conservative, the provider's quota isn't known) |
+| `userEmailsDailyMax` | `USER_EMAILS_DAILY_MAX` | 1500: emails to users a UTC day, every kind but codes (`src/email-budget.ts`; conservative, the provider's quota isn't known) |
 | `userEmailsTransactionalReserve` | `USER_EMAILS_TRANSACTIONAL_RESERVE` | 100: of `userEmailsDailyMax`, kept for transactional mail (dl.new's claim and welcome emails, `plan_80`, access answers); bulk and lifecycle mail and broadcasts stop short of it |
 | `emailCodesDailyMax` | `EMAIL_CODES_DAILY_MAX` | 300: dl.new sign-in and email-change codes a UTC day; outside `userEmailsDailyMax`, never stopped by it |
 | `broadcastEmailProvider` | `BROADCAST_EMAIL_PROVIDER` | `resend`: with `RESEND_API_KEY` set beside the `USER_EMAIL` binding, bulk mail (broadcasts and lifecycle emails) goes through Resend and codes and transactional mail stay on the binding; `cloudflare` keeps everything on the binding |

@@ -262,7 +262,8 @@ describe("weekly reset email: once a week", () => {
   });
 
   it("keeps within the day's bulk share and carries on in later runs", async () => {
-    const s = await service();
+    // Pin the daily max so this test checks the bulk-share logic, not the default (ENG-1107).
+    const s = await service({ USER_EMAILS_DAILY_MAX: "300" });
     for (let id = 900; id < 905; id++) await person(s, id, `p${id}`);
     // 197 bulk emails already went today: the bulk share is 300 - 100 kept for transactional
     // mail (email-budget.ts), so room for 3.
