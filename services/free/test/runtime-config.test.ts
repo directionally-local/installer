@@ -263,7 +263,7 @@ describe("runtime settings (units)", () => {
       moderationAllowlist: [],
       moderationCooldownMinutes: 60,
       moderationDailyCap: 300,
-      userEmailsDailyMax: 300,
+      userEmailsDailyMax: 1500,
       userEmailsTransactionalReserve: 100,
       emailCodesDailyMax: 300,
       broadcastEmailProvider: "resend",
