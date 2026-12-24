@@ -525,6 +525,8 @@ interface SubscriptionRow {
   kept_until: number | null;
   kept_seats: number | null;
   customer_id: string | null;
+  /** ENG-1130: a higher tier Stripe's subscription is on but whose upgrade invoice is not paid yet. */
+  pending_tier: string | null;
   created_at: number;
   state_at: number;
 }
@@ -543,6 +545,8 @@ export interface SubscriptionState {
   keptTier: PlanId | null;
   keptUntil: number | null;
   keptSeats: number | null;
+  /** ENG-1130: the higher tier Stripe moved the subscription to, held until its upgrade invoice is paid. */
+  pendingTier: PlanId | null;
   /** The Stripe customer this subscription belongs to (null when unknown, e.g. an old row). */
   customerId: string | null;
   createdAt: number;
@@ -686,6 +690,7 @@ const SCHEMA = [
      kept_until           INTEGER,
      kept_seats           INTEGER,
      customer_id          TEXT,
+     pending_tier         TEXT,
      created_at           INTEGER NOT NULL DEFAULT 0,
      state_at             INTEGER NOT NULL DEFAULT 0
    )`,
@@ -773,6 +778,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       }
       const subscriptionColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('subscriptions')").toArray().map((column) => column.name);
       if (!subscriptionColumns.includes("customer_id")) this.ctx.storage.sql.exec("ALTER TABLE subscriptions ADD COLUMN customer_id TEXT");
+      // ENG-1130: the higher tier Stripe moved the subscription to but whose upgrade invoice isn't paid yet.
+      if (!subscriptionColumns.includes("pending_tier")) this.ctx.storage.sql.exec("ALTER TABLE subscriptions ADD COLUMN pending_tier TEXT");
       // ENG-753: move a single-row billing state into subscriptions (idempotent: only while the
       // table has no rows), including ENG-751's kept plan on that subscription.
       this.#migrateSubscriptions();
@@ -2317,7 +2324,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       if (target !== undefined) {
         const wasPaying = target.state === "active" || target.state === "past_due";
         const from = tierOf(wasPaying, target.tier ?? readMeta(sql, META.tier));
-        sql.exec("UPDATE subscriptions SET tier = ? WHERE subscription_id = ?", tier, target.subscription_id);
+        sql.exec("UPDATE subscriptions SET tier = ?, pending_tier = NULL WHERE subscription_id = ?", tier, target.subscription_id);
         if (wasPaying && from !== tier) {
           recordPlanUpgrade(sql, { from, to: tier, now, periodEnd: target.period_end, subscriptionId: target.subscription_id });
         }
@@ -2416,6 +2423,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         keptTier: isPaidPlan(row.kept_tier) ? row.kept_tier : null,
         keptUntil: typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
         keptSeats: typeof row.kept_seats === "number" && Number.isFinite(row.kept_seats) && row.kept_seats >= 1 ? Math.trunc(row.kept_seats) : null,
+        pendingTier: isPaidPlan(row.pending_tier) ? row.pending_tier : null,
         customerId: row.customer_id ?? null,
         createdAt: row.created_at,
         stateAt: row.state_at,
@@ -2462,8 +2470,13 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     cancelAtPeriodEnd?: boolean;
     customerId?: string;
     eventAt: number;
-    /** dl.new's plan; undefined keeps the one stored. */
+    /** dl.new's plan; undefined keeps the one stored. Clears any pending tier (the plan is confirmed). */
     tier?: PlanId;
+    /**
+     * ENG-1130: Stripe's subscription has moved to this higher-priced tier, but its upgrade invoice
+     * isn't paid yet. The stored tier stays as it is until the paid invoice confirms the tier.
+     */
+    pendingTier?: PlanId | null;
     /** The last invoice failed (true) or was paid (false); undefined keeps it. */
     paymentFailed?: boolean;
     /** Stripe's status is trialing (with its trial_end, Unix ms), or not; undefined keeps it. */
@@ -2474,21 +2487,36 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const sql = this.ctx.storage.sql;
     const rows = this.#subscriptionRows();
     const existing = rows.find((row) => row.subscription_id === input.subscriptionId);
-    if (existing !== undefined && input.eventAt < existing.state_at) return false;
+    const stale = existing !== undefined && input.eventAt < existing.state_at;
+    // ENG-1130: a paid invoice for an upgrade that a newer customer.subscription.updated recorded
+    // as pending still grants the tier. It only grants the tier (the newer state fields stay).
+    const paidPending =
+      stale &&
+      existing !== undefined &&
+      input.tier !== undefined &&
+      existing.pending_tier === input.tier &&
+      (existing.state === "active" || existing.state === "past_due");
+    if (stale && !paidPending) return false;
     // The plan before this event on THIS subscription, for the week's pro-rata upgrade extra
     // (ENG-416) and the kept plan (ENG-751): a new subscription or one that wasn't paying before
     // is a new plan, not an upgrade, and gets the whole allowance.
     const wasPaying = existing !== undefined && (existing.state === "active" || existing.state === "past_due");
     const from = existing !== undefined ? tierOf(wasPaying, existing.tier ?? readMeta(sql, META.tier)) : undefined;
     const nextTier = input.tier ?? existing?.tier ?? null;
-    const nextSeats = input.seats !== undefined ? normalizeSeats(input.seats) : existing !== undefined ? normalizeSeats(existing.seats) : 1;
-    const nextPeriodEnd = input.periodEnd ?? existing?.period_end ?? null;
-    const nextCancel = input.cancelAtPeriodEnd ?? (existing !== undefined ? existing.cancel_at_period_end === 1 : false);
-    const nextPaymentFailed = input.paymentFailed !== undefined ? (input.paymentFailed ? 1 : 0) : existing?.payment_failed ?? 0;
-    const nextTrialing = input.trial !== undefined ? (input.trial.trialing ? 1 : 0) : existing?.trialing ?? 0;
-    const nextTrialEnd = input.trial !== undefined ? (input.trial.trialing ? input.trial.trialEnd : null) : existing?.trial_end ?? null;
+    const nextState = paidPending ? existing!.state : input.state;
+    const nextSeats = paidPending ? normalizeSeats(existing!.seats) : input.seats !== undefined ? normalizeSeats(input.seats) : existing !== undefined ? normalizeSeats(existing.seats) : 1;
+    const nextPeriodEnd = paidPending ? existing!.period_end : (input.periodEnd ?? existing?.period_end ?? null);
+    const nextCancel = paidPending ? existing!.cancel_at_period_end === 1 : (input.cancelAtPeriodEnd ?? (existing !== undefined ? existing.cancel_at_period_end === 1 : false));
+    const nextPaymentFailed = paidPending ? existing!.payment_failed : input.paymentFailed !== undefined ? (input.paymentFailed ? 1 : 0) : (existing?.payment_failed ?? 0);
+    const nextTrialing = paidPending ? existing!.trialing : input.trial !== undefined ? (input.trial.trialing ? 1 : 0) : (existing?.trialing ?? 0);
+    const nextTrialEnd = paidPending ? existing!.trial_end : input.trial !== undefined ? (input.trial.trialing ? input.trial.trialEnd : null) : (existing?.trial_end ?? null);
+    const nextStateAt = paidPending ? existing!.state_at : input.eventAt;
     const createdAt = existing?.created_at ?? input.eventAt * 1000;
     const nextCustomer = existing?.customer_id ?? input.customerId ?? null;
+    let nextPending: PlanId | null = existing !== undefined && isPaidPlan(existing.pending_tier) ? existing.pending_tier : null;
+    if (input.pendingTier !== undefined) nextPending = input.pendingTier;
+    // A confirmed tier ends any pending upgrade; an event without one keeps it (until cancel).
+    if (input.tier !== undefined) nextPending = null;
     let keptTier: PaidPlan | null = existing !== undefined && isPaidPlan(existing.kept_tier) ? existing.kept_tier : null;
     let keptUntil: number | null = existing !== undefined && typeof existing.kept_until === "number" && Number.isSafeInteger(existing.kept_until) ? existing.kept_until : null;
     let keptSeats: number | null = existing !== undefined && typeof existing.kept_seats === "number" && Number.isFinite(existing.kept_seats) && existing.kept_seats >= 1 ? Math.trunc(existing.kept_seats) : null;
@@ -2496,14 +2524,14 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       // An upgrade within the billing period unlocks only its pro-rated share of the bigger
       // plan's extra allowance for the rest of the week (ENG-416). The event's own time orders
       // the week, so a delayed webhook still lands in the week it happened.
-      if (input.state === "active" && wasPaying && from !== undefined && from !== input.tier) {
-        const periodEnd = input.periodEnd ?? existing?.period_end;
+      if (nextState === "active" && wasPaying && from !== undefined && from !== input.tier) {
+        const periodEnd = nextPeriodEnd ?? existing?.period_end;
         recordPlanUpgrade(sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd, subscriptionId: input.subscriptionId });
         // ENG-751: a switch across the Standard/Fast line keeps the plan being left until the end
         // of the period already paid, on this subscription's own row.
         if (isPaidPlan(from)) {
           if (isFastPlan(from) !== isFastPlan(input.tier)) {
-            const until = input.periodEnd ?? existing?.period_end;
+            const until = nextPeriodEnd ?? existing?.period_end;
             if (typeof until === "number" && Number.isFinite(until) && until > input.eventAt * 1000) {
               keptTier = from;
               keptUntil = Math.floor(until);
@@ -2519,22 +2547,24 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         }
       }
     }
-    // A subscription that ended keeps nothing.
-    if (input.state === "canceled") {
+    // A subscription that ended keeps nothing (and no upgrade stays pending).
+    if (nextState === "canceled") {
       keptTier = null;
       keptUntil = null;
       keptSeats = null;
+      nextPending = null;
     }
     sql.exec(
-      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, created_at, state_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, pending_tier, created_at, state_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(subscription_id) DO UPDATE SET tier = excluded.tier, state = excluded.state, period_end = excluded.period_end,
          cancel_at_period_end = excluded.cancel_at_period_end, seats = excluded.seats, payment_failed = excluded.payment_failed,
          trialing = excluded.trialing, trial_end = excluded.trial_end, kept_tier = excluded.kept_tier,
-         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, customer_id = COALESCE(subscriptions.customer_id, excluded.customer_id), state_at = excluded.state_at`,
+         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, customer_id = COALESCE(subscriptions.customer_id, excluded.customer_id),
+         pending_tier = excluded.pending_tier, state_at = excluded.state_at`,
       input.subscriptionId,
       nextTier,
-      input.state,
+      nextState,
       nextPeriodEnd,
       nextCancel ? 1 : 0,
       nextSeats,
@@ -2545,8 +2575,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       keptUntil,
       keptSeats,
       nextCustomer,
+      nextPending,
       createdAt,
-      input.eventAt,
+      nextStateAt,
     );
     if (input.customerId !== undefined) {
       sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", input.customerId);

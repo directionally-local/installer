@@ -181,6 +181,15 @@ export function isUpgrade(from: Plan, to: Plan): boolean {
   return line.indexOf(to) > line.indexOf(from);
 }
 
+/**
+ * ENG-1130: whether moving from one plan to another raises the monthly price (so Stripe will
+ * charge a prorated difference for it). Covers every line, including a Standard↔Fast move that
+ * costs more; a same-price or cheaper move is not an upgrade that has to be paid for first.
+ */
+export function isPriceUpgrade(from: PlanId, to: PlanId): boolean {
+  return PLANS[to].priceUsd > PLANS[from].priceUsd;
+}
+
 /** The plan model key behind a model id, for its budget rate. */
 function keyOf(model: string): PlanModelKey | undefined {
   return (Object.keys(PLAN_MODEL_KEYS) as PlanModelKey[]).find((key) => PLAN_MODEL_KEYS[key] === model);

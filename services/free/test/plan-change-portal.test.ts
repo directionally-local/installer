@@ -62,8 +62,27 @@ describe("a portal plan change (ENG-637)", () => {
     const subscription = stripe.subscriptions.get(session.subscription!)!;
     service.clock.now += 60_000;
     subscription.price = PRICES.max;
-    const upgraded = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription));
-    assert.equal(upgraded.body.outcome, "plan_active");
+    // ENG-1130: the price change alone doesn't raise the tier while the prorated invoice is unpaid.
+    const changed = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription));
+    assert.equal(changed.body.outcome, "plan_upgrade_pending");
+    assert.equal(await person.paidPlan(service.clock.now), "plus");
+    // The prorated upgrade invoice is paid: Plus moves to Max.
+    const paid = await webhook(service, "invoice.paid", {
+      id: "in_upgrade",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 1300,
+      total: 1300,
+      subtotal: 1300,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.plus }, amount: -700, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.max }, amount: 2000, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    });
+    assert.equal(paid.body.outcome, "plan_active");
     assert.equal(await person.paidPlan(service.clock.now), "max");
   });
 

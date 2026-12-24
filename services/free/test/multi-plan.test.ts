@@ -638,8 +638,28 @@ describe("ENG-753: pro-rata upgrade extra belongs to the upgraded subscription",
     // 3 days left in the paid period: the pro-rata share is 3/7 of the upgrade's difference.
     starterSub.current_period_end = Math.floor((service.clock.now + 3 * DAY) / 1000);
     const updated = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(starterSub));
-    assert.equal(updated.body.outcome, "plan_active");
+    assert.equal(updated.body.outcome, "plan_upgrade_pending");
     const person = accountObject(service, paid.account);
+    const held = (await person.listSubscriptions()).find((row: any) => row.subscriptionId === starter.session.subscription);
+    assert.equal(held.tier, "starter");
+    assert.equal(held.pendingTier, "plus");
+    // The prorated upgrade invoice is paid: the Starter row moves to Plus and gets the extra.
+    const paidInvoice = await webhook(service, "invoice.paid", {
+      id: "in_extra_upgrade",
+      customer: starter.session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 1300,
+      total: 1300,
+      subtotal: 1300,
+      parent: { subscription_details: { subscription: starterSub.id, metadata: starterSub.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.starter }, amount: -700, proration: true, period: { end: starterSub.current_period_end } },
+          { price: { id: PRICES.plus }, amount: 2000, proration: true, period: { end: starterSub.current_period_end } },
+        ],
+      },
+    });
+    assert.equal(paidInvoice.body.outcome, "plan_active");
     const state = await person.planState(service.clock.now, [], cfg);
     assert.ok(state.extra, "the extra is on the upgraded subscription");
     assert.equal(state.extra!.subscriptionId, starter.session.subscription);
@@ -668,7 +688,24 @@ describe("ENG-753: pro-rata upgrade extra belongs to the upgraded subscription",
     const starterSub = stripe.subscriptions.get(starter.session.subscription!)!;
     starterSub.price = PRICES.plus;
     const updated = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(starterSub));
-    assert.equal(updated.body.outcome, "plan_active");
+    assert.equal(updated.body.outcome, "plan_upgrade_pending");
+    // The prorated upgrade invoice is paid: the Starter row moves to Plus and gets the extra.
+    const paidInvoice = await webhook(service, "invoice.paid", {
+      id: "in_extra_upgrade_max",
+      customer: starter.session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 1300,
+      total: 1300,
+      subtotal: 1300,
+      parent: { subscription_details: { subscription: starterSub.id, metadata: starterSub.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.starter }, amount: -700, proration: true, period: { end: starterSub.current_period_end } },
+          { price: { id: PRICES.plus }, amount: 2000, proration: true, period: { end: starterSub.current_period_end } },
+        ],
+      },
+    });
+    assert.equal(paidInvoice.body.outcome, "plan_active");
     const state = await accountObject(service, maxFirst.account).planState(service.clock.now, [], cfg);
     assert.equal(state.tier, "max");
     assert.ok(state.extra, "the extra is not lost when its tier is not the highest");
