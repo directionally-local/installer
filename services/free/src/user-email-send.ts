@@ -1,6 +1,6 @@
 import { base64urlDecode, base64urlEncode } from "../../shared/src/auth.js";
 import type { FreeConfig } from "./config.js";
-import { renderUserEmail, resetsText, trackEmailLinks, type CancelWhyValues, type LowCacheValues, type PlanCapValues, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, trackEmailLinks, type CancelWhyValues, type LowCacheValues, type PlanCapValues, type PlanResetValues, type PlanWarningValues, type PlanWelcomeValues, type RenewalEmailValues, type TipsEmailValues, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { classOfKind, emailBudgetOf, type EmailBudget, type EmailClass } from "./email-budget.js";
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
@@ -51,6 +51,13 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
  *                scheduledLowCache); once per account, with a 4-week cooldown
  *   cancel_why   dl.new: right after a subscription is set to cancel at its period end, or ends
  *                (paid-web.ts); once per subscription, and not held by the one-a-day rule
+ *   renewal_payment_failed dl.new: right after a renewal payment fails (paid-web.ts), once per
+ *                invoice; off until `renewalEmails` is switched on
+ *   renewal_downgrade_soon dl.new: day 2 before a past_due plan moves to Free (renewal-emails.ts
+ *                scheduledRenewalDowngradeEmails), once per subscription and grace end; off until
+ *                `renewalEmails` is switched on
+ *   renewal_paid dl.new: right after a failed renewal's payment lands and the plan is active
+ *                again (paid-web.ts), once per invoice; off until `renewalEmails` is switched on
  *
  * Only to people with an email who haven't pressed stop, never to admins (unless
  * USER_EMAILS_TO_ADMINS, for testing), at most one a day per person, each kind once per person
@@ -384,6 +391,8 @@ export async function deliverUserEmail(input: {
   lowCache?: LowCacheValues;
   /** cancel_why's values (the cancelled plan's line, paid-web.ts). */
   cancelWhy?: CancelWhyValues;
+  /** The renewal emails' values (the plan line and the downgrade day, renewal-emails.ts). */
+  renewal?: RenewalEmailValues;
   /** Claim only while fewer than this many emails to users were claimed today (every kind). */
   dailyLimit?: number;
   /** Refuse the claim when the person has made a first request (experiment A1's nudge, ENG-951's nudge_d1). */
@@ -415,7 +424,7 @@ export async function deliverUserEmail(input: {
   }
   if (!claim) return "skipped";
   const unsubscribeUrl = await stopUrl(input.base, input.unsubscribeKey, claim.githubId);
-  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}), ...(input.cancelWhy ? { cancelWhy: input.cancelWhy } : {}), ...(input.lowCache ? { lowCache: input.lowCache } : {}) });
+  const email = renderUserEmail(claim.kind, { resets: resetsText(weekEnd(input.now)), unsubscribeUrl, proOffered: config.proOffered, ...(input.weeklyReset ? { weeklyReset: input.weeklyReset } : {}), ...(input.planWarning ? { planWarning: input.planWarning } : {}), ...(input.planCap ? { planCap: input.planCap } : {}), ...(input.planWelcome ? { planWelcome: input.planWelcome } : {}), ...(input.planReset ? { planReset: input.planReset } : {}), ...(input.trial ? { trial: input.trial } : {}), ...(input.tips ? { tips: input.tips } : {}), ...(input.cancelWhy ? { cancelWhy: input.cancelWhy } : {}), ...(input.lowCache ? { lowCache: input.lowCache } : {}), ...(input.renewal ? { renewal: input.renewal } : {}) });
   const sender = userEmailSender(config, claim.kind);
   const { ok, messageId } = await sendPlainEmail(transport, config, {
     to: claim.email,

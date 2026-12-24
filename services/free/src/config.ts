@@ -453,6 +453,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   lowCacheWarning: boolean;
   /**
+   * ENG-1003: the three transactional renewal emails for dl.new plan subscriptions
+   * (renewal_payment_failed, renewal_downgrade_soon, renewal_paid; renewal-emails.ts) on or off
+   * (RENEWAL_EMAILS, default off); also a runtime setting. Off until Sina approves the copy via
+   * Valerie. `userEmails` off stops them too.
+   */
+  renewalEmails: boolean;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -1121,6 +1128,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     onboardingNudgeD1: flag(env.ONBOARDING_NUDGE_D1, false, "ONBOARDING_NUDGE_D1"),
     nudgeExperimentStartsAt: env.NUDGE_EXPERIMENT_STARTS_AT === undefined ? 0 : instant(env.NUDGE_EXPERIMENT_STARTS_AT, "NUDGE_EXPERIMENT_STARTS_AT") ?? 0,
     lowCacheWarning: flag(env.LOW_CACHE_WARNING, false, "LOW_CACHE_WARNING"),
+    renewalEmails: flag(env.RENEWAL_EMAILS, false, "RENEWAL_EMAILS"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),

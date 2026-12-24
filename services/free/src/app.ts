@@ -191,10 +191,11 @@ import {
   NUDGE_D1_AFTER_MS,
   NUDGE_D1_WINDOW_MS,
 } from "./user-email-send.js";
-import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type RenewalEmailValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant, d1NudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
+import { scheduledRenewalDowngradeEmails } from "./renewal-emails.js";
 import { adminEmailLog, adminEmailStats, emailLogRoute, normaliseAddress } from "./email-log.js";
 import { BROADCAST_BATCH, EMAIL_CALENDAR_URL, broadcastBody, broadcastHtml, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -747,6 +748,13 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("user emails (c1_low_cache): tick failed", error instanceof Error ? error.name : "error");
         }
+        // ENG-1003: the day-2 renewal downgrade notice (renewal_downgrade_soon) before a past_due
+        // plan moves to Free; flag-gated inside (renewalEmails, off by default).
+        try {
+          await scheduledRenewalDowngradeEmails(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
+        } catch (error) {
+          console.error("user emails (renewal_downgrade_soon): tick failed", error instanceof Error ? error.name : "error");
+        }
         // ENG-675: a paid Checkout whose "Finish setting up" email failed (or whose webhook
         // never stored it) is emailed from here, at most once a day until the claim window ends.
         try {
@@ -805,6 +813,12 @@ export function createHandler(options: HandlerOptions = {}): {
         await scheduledPlanReset(env, config, fetcher, now(), emailGapMs, "daily");
       } catch (error) {
         console.error("user emails (plan_reset): run failed", error instanceof Error ? error.name : "error");
+      }
+      // ENG-1003: the renewal downgrade email's daily backstop (flag-gated inside).
+      try {
+        await scheduledRenewalDowngradeEmails(env, config, fetcher, now(), emailGapMs);
+      } catch (error) {
+        console.error("user emails (renewal_downgrade_soon): run failed", error instanceof Error ? error.name : "error");
       }
     },
     async fetch(request: Request, env: Env, execution?: BackgroundContext): Promise<Response> {
@@ -2454,7 +2468,7 @@ export async function userEmail(
   kind: UserEmailKind,
   githubId: number,
   period: string,
-  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues; cooldownDays?: number } = {},
+  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues; renewal?: RenewalEmailValues; cooldownDays?: number } = {},
 ): Promise<"sent" | "failed" | "skipped"> {
   const routes = userEmailRoutesVia(c, config);
   if (!userEmailsOn(config, userEmailRoute(routes, kind).transport)) return "skipped";
@@ -2473,6 +2487,7 @@ export async function userEmail(
     ...(values.planWelcome ? { planWelcome: values.planWelcome } : {}),
     ...(values.trial ? { trial: values.trial } : {}),
     ...(values.cancelWhy ? { cancelWhy: values.cancelWhy } : {}),
+    ...(values.renewal ? { renewal: values.renewal } : {}),
     ...(values.cooldownDays !== undefined ? { cooldownDays: values.cooldownDays } : {}),
   });
   logUserEmails(kind, [outcome]);

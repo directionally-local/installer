@@ -305,7 +305,7 @@ export const EMAIL_CAPPED_KINDS: readonly (UserEmailKind | "broadcast")[] = [
 ];
 
 /** Answers people wait for and what their plan or trial does next: never capped, never counted. */
-export const EMAIL_EXEMPT_KINDS: readonly UserEmailKind[] = ["welcome_paid", "trial_converted", "cancel_why", "access_granted", "access_granted_trial"];
+export const EMAIL_EXEMPT_KINDS: readonly UserEmailKind[] = ["welcome_paid", "trial_converted", "cancel_why", "access_granted", "access_granted_trial", "renewal_payment_failed", "renewal_downgrade_soon", "renewal_paid"];
 
 /** The welcome and day-0 kinds: exempt only in the first 7 days after sign-up. */
 export const EMAIL_FIRST_WEEK_KINDS: readonly UserEmailKind[] = [
@@ -7222,6 +7222,18 @@ export class DirectoryObject extends DurableObject {
   /** Every mirrored account subscription (github_id, state, period_end): local side of the Stripe subscription reconciliation (app.ts runSubscriptionReconcile). */
   async subscriptionMirror(): Promise<Array<{ githubId: number; state: string; periodEnd: number | null }>> {
     return this.ctx.storage.sql.exec<{ githubId: number; state: string; periodEnd: number | null }>("SELECT github_id AS githubId, state, period_end AS periodEnd FROM subscriptions").toArray();
+  }
+
+  /**
+   * ENG-1003: the accounts whose mirrored subscription is past_due (the account-level mirror
+   * written by mirrorSubscription), oldest id first, at most `limit`. The renewal downgrade
+   * email's candidates; the Account Object is the authority on which rows are still past_due.
+   */
+  async pastDueAccounts(limit = 200): Promise<number[]> {
+    return this.ctx.storage.sql
+      .exec<{ githubId: number }>("SELECT github_id AS githubId FROM subscriptions WHERE state = 'past_due' ORDER BY github_id LIMIT ?", limit)
+      .toArray()
+      .map((row) => row.githubId);
   }
 
   /** The dashboard's copy of a Pro subscription's state; older events don't overwrite newer ones. */

@@ -67,6 +67,7 @@ import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
+import { renewalPaidEmail, renewalPaymentFailedEmail } from "./renewal-emails.js";
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
@@ -3652,6 +3653,9 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         if (applied) {
           const summary = await person.subscriptionSummary();
           await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+          // ENG-1003: the renewal payment failed email, after the state is applied (flag-gated inside).
+          // A card trial whose first charge failed never gets the 3-day grace, so the copy would be wrong.
+          if (await person.pastDueGraceHolds(subscriptionId, c.now())) await renewalPaymentFailedEmail(c, owner, object, tier);
         }
         return "plan_past_due";
       }
@@ -3672,6 +3676,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           props: { ...(tier ? { plan: tier } : {}), amountCents: Math.round(amount), ...(checkout?.promo_coupon ? { promo: checkout.promo_coupon } : {}) },
         });
       }
+      const prior = (await person.listSubscriptions()).find((sub) => sub.subscriptionId === subscriptionId);
+      const wasDunning = prior !== undefined && (prior.state === "past_due" || prior.paymentFailed);
       const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(tier ? { tier } : {}) });
       // The first money taken (a trial's $0 invoice isn't a payment): it starts the refund window.
       if (amount > 0 && typeof object.id === "string") await person.noteFirstPayment({ invoiceId: object.id, at: event.created * 1000 });
@@ -3692,6 +3698,8 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       if (applied) {
         const summary = await person.subscriptionSummary();
         await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+        // ENG-1003: the renewal paid email, after the state is applied (flag-gated inside).
+        if (amount > 0) await renewalPaidEmail(c, owner, object, tier, wasDunning);
       }
       const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0);
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";

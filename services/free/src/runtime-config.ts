@@ -426,6 +426,8 @@ export const RUNTIME_SETTINGS = {
   nudgeExperimentStartsAt: { kind: "instant", env: "NUDGE_EXPERIMENT_STARTS_AT" },
   /** Experiment C1: the low-cache warning email (c1_low_cache); off until Sina approves the copy. userEmails off stops it too. */
   lowCacheWarning: { kind: "flag", env: "LOW_CACHE_WARNING" },
+  /** ENG-1003: the three transactional renewal emails (renewal_payment_failed, renewal_downgrade_soon, renewal_paid); off until Sina approves the copy via Valerie. userEmails off stops them too. */
+  renewalEmails: { kind: "flag", env: "RENEWAL_EMAILS" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 300). */
   userEmailsDailyMax: { kind: "count", env: "USER_EMAILS_DAILY_MAX" },
   /** Of userEmailsDailyMax, kept for transactional mail (claim, paid welcome, plan_80): bulk and lifecycle mail stop short of it (default 100). */

@@ -90,6 +90,7 @@ describe("emails to users: the copy", () => {
         tips: { planline: "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week." },
         cancelWhy: { planline: "your starter plan ($7/month)" },
         lowCache: { cache: "90", x: "1.8" },
+        renewal: { planline: "your starter plan ($7/month)", downgrade: "27 dec" },
       });
       assert.match(rendered.body, /\n\ndon't want these\? https:\/\/free\.directionallylocal\.com\/email\/stop\?u=1&t=x\n$/);
       assert.doesNotMatch(rendered.body, /\{\w+\}/, `${kind} has a placeholder left`);
