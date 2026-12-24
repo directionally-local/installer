@@ -499,24 +499,26 @@ export async function withNotices(response: Response, notices: readonly string[]
   if (type.includes("text/event-stream") && response.body) {
     const chunk = { id: "dl-notice", object: "chat.completion.chunk", created: 0, model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] };
     const lead = new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`);
-    const body = response.body;
+    const reader = response.body.getReader();
+    let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         controller.enqueue(lead);
-        const reader = body.getReader();
         try {
           for (;;) {
             const { done, value } = await reader.read();
+            if (cancelled) return;
             if (done) break;
             controller.enqueue(value);
           }
           controller.close();
         } catch (error) {
-          controller.error(error);
+          if (!cancelled) controller.error(error);
         }
       },
       cancel(reason) {
-        return body.cancel(reason);
+        cancelled = true;
+        return reader.cancel(reason);
       },
     });
     return new Response(stream, { status: response.status, headers });
