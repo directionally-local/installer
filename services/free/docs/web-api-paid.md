@@ -485,11 +485,12 @@ Example:
   (`proration_behavior=always_invoice`, `payment_behavior=error_if_incomplete`). The plan only
   raises when the upgrade invoice actually collected money for the new price and shows a positive
   line for it (ENG-1130); a $0 invoice (e.g. older pending proration credits netting the charge to
-  nothing, or a full discount/credit) returns 402 `payment_failed` and the upgrade stays pending
+  nothing, or a full discount/credit) returns 402 `upgrade_pending` and the upgrade stays pending
   until a paid invoice confirms it. The page reloads
   `/web/account` (the webhook confirms within seconds). Errors: 404 `no_subscription`; 400
-  `not_an_upgrade` (same or lower plan: use the portal); 402 `payment_failed` (card declined, or
-  the upgrade invoice took no payment; plan unchanged); 503/502 as above.
+  `not_an_upgrade` (same or lower plan: use the portal); 402 `payment_failed` (card declined;
+  nothing changed); 402 `upgrade_pending` (payment not confirmed yet; the plan switches once a
+  paid invoice confirms it); 503/502 as above.
 - **POST /web/billing/refund-request {reason?}** (web token) → `200 {"requested": true, "eligible": true, "notEligible": null, "deadline"}`.
   No page links to it any more (no public refund promise); kept so a request from an old page
   still reaches the owner. Records the request and alerts the owner. Eligible: within 24 hours of the first payment

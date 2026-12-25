@@ -2166,7 +2166,7 @@ async function billingUpgrade(c: Ctx): Promise<Response> {
       // The subscription.updated and invoice.paid webhooks hold the upgrade as pending; the tier
       // rises once an invoice actually paid for the new price confirms it.
       console.error("billing: in-app upgrade invoice took no payment", { subscriptionId, plan, paidCents });
-      return apiError(402, "payment_failed", "This upgrade wasn't charged, so your plan didn't change. Try again in a moment or contact support.");
+      return apiError(402, "upgrade_pending", "We couldn't confirm the payment for this upgrade yet. Your plan switches as soon as it goes through; nothing extra is charged until then.");
     }
     await person.setTier(plan, c.now(), subscriptionId);
     return json({ plan, status: "upgraded", amountDueUsd: paidCents / 100 });

@@ -599,7 +599,7 @@ describe("billing", () => {
     stripe.zeroUpgradeInvoice = true;
     const response = await service.request("POST", "/web/billing/upgrade", { token, body: { plan: "max" }, headers: DL });
     assert.equal(response.status, 402, await response.clone().text());
-    assert.equal(await errorCode(response), "payment_failed");
+    assert.equal(await errorCode(response), "upgrade_pending");
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "lite");
     assert.equal(((await (await service.request("GET", "/web/account", { token })).json()) as any).plan.id, "lite");
     // The update's webhooks hold the upgrade pending on Lite: a $0 invoice never confirms it.
