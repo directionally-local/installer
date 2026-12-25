@@ -95,7 +95,9 @@ import {
   replaceEmailIdentity,
   resolveGoogleIdentity,
   resolveIdentity,
+  resolveIdentityByVerifiedEmail,
   unclaimedCheckoutsForEmail,
+  verifiedEmailAccount,
   usageRows,
   type PaidCheckoutRow,
   type CheckoutPromo,
@@ -7080,6 +7082,16 @@ export class DirectoryObject extends DurableObject {
   /** A Google sign-in's account: its own identity, or linked now to the account that signs in with that email (paid-store.ts). */
   async resolveGoogleIdentity(input: { subject: string; email: string; now: number }): Promise<number | undefined> {
     return this.ctx.storage.transactionSync(() => resolveGoogleIdentity(this.ctx.storage.sql, input));
+  }
+
+  /** The account that already signs in with this verified address, by email code or Google (paid-store.ts). */
+  async verifiedEmailAccount(email: string): Promise<number | undefined> {
+    return this.ctx.storage.transactionSync(() => verifiedEmailAccount(this.ctx.storage.sql, email));
+  }
+
+  /** Links an identity with no account to the account that already signs in with its verified address (paid-store.ts, ENG-1138). */
+  async resolveIdentityByVerifiedEmail(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): Promise<number | undefined> {
+    return this.ctx.storage.transactionSync(() => resolveIdentityByVerifiedEmail(this.ctx.storage.sql, input));
   }
 
   async linkIdentity(input: { kind: IdentityKind; subject: string; account: number; label: string | null; now: number }): Promise<"linked" | "taken"> {
