@@ -2682,7 +2682,7 @@ export class DirectoryObject extends DurableObject {
     touch?: Touch | undefined;
     /** ENG-988: the first-party visitor id (dl_vid) a web sign-in came with, kept on the account. */
     visitorId?: string | undefined;
-    /** ENG-1138: the GitHub primary verified email GitHub reported for this sign-in, kept once on a new account. */
+    /** ENG-1138: the GitHub primary verified email GitHub reported for this sign-in, kept once on the account (at creation, or at the first sign-in after it was recorded). */
     githubVerifiedEmail?: string | undefined;
     /** A keyed hash of the network the sign-in came from (referral anti-abuse). */
     networkHash?: string | undefined;
