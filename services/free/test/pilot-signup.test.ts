@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { completion, createService, errorCode, luminalUsage, type Service } from "./harness.js";
 import { DL, emailSignIn, PAID_VARS, PAGE_STATE, type SessionResponse } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
+import { FREE_PLAN_DEFAULTS, freePlanSeatReserveUsd } from "../src/free-plan.js";
 
 /**
  * The invite-only pilot sign-up (PILOT_SIGNUP + PILOT_EMAILS): a listed verified address signs in
@@ -44,7 +45,7 @@ describe("pilot sign-up", () => {
       ["google", ANA.sub],
       ["email", "ana@example.com"],
     ]);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 1);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
   });
 
   it("signs the same Google subject back into the same account, creating no second one", async () => {
@@ -53,7 +54,7 @@ describe("pilot sign-up", () => {
     const again = (await (await session(service, await googleRoundTrip(service, google, ANA))).json()) as SessionResponse;
     assert.equal(again.created, false);
     assert.equal(again.account.accountId, first.account.accountId);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 1);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
   });
 
   it("makes a Free account for a listed email one-time-code sign-in", async () => {
@@ -71,7 +72,7 @@ describe("pilot sign-up", () => {
     const response = await session(service, await googleRoundTrip(service, google, { sub: "200", email: "nobody@example.com" }));
     assert.equal(response.status, 403);
     assert.equal(await errorCode(response), "no_account");
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 0);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 0);
   });
 
   it("refuses even a listed address while the flag is off", async () => {
@@ -79,7 +80,7 @@ describe("pilot sign-up", () => {
     const response = await session(service, await googleRoundTrip(service, google, ANA));
     assert.equal(response.status, 403);
     assert.equal(await errorCode(response), "no_account");
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 0);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 0);
   });
 
   it("matches an @domain entry against an address at that domain", async () => {
@@ -106,7 +107,7 @@ describe("pilot sign-up", () => {
     const second = await emailSignIn(service, "ana@example.com");
     assert.equal(second.created, false);
     assert.equal(second.account.accountId, first.account.accountId);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 1);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
   });
 
   it("links a Google sign-in to the account an email pilot sign-up made, not a second one", async () => {
@@ -115,7 +116,7 @@ describe("pilot sign-up", () => {
     const second = (await (await session(service, await googleRoundTrip(service, google, ANA))).json()) as SessionResponse;
     assert.equal(second.created, false);
     assert.equal(second.account.accountId, first.account.accountId);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 1);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
   });
 
   it("does not sign a Google pilot sign-in into an account that only pre-bound the address", async () => {
@@ -126,33 +127,29 @@ describe("pilot sign-up", () => {
     await service.signIn({ id: 600, login: "squatter" });
     assert.equal(await service.directory().setEmail(600, "ana@example.com", false, service.clock.now), true);
     assert.equal(await service.directory().resolveIdentity("email", "ana@example.com", service.clock.now), undefined);
-    const before = (await service.directory().freePlanWeek(service.clock.now)).accounts;
+    const before = (await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts;
     const response = await session(service, await googleRoundTrip(service, google, ANA));
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
     const account = accountNumber(body);
     assert.notEqual(account, 600);
     assert.equal(body.created, true);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, before + 1);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, before + 1);
     // The squatter's account was left alone: no Google identity was linked to it.
     assert.ok(!(await service.directory().identities(600)).some((row: any) => row.kind === "google"));
     assert.ok((await service.directory().identities(account)).some((row: any) => row.kind === "google"));
   });
 
-  it("refuses a listed pilot sign-up while the Free pool is full: no account, the 402 copy (ENG-983)", async () => {
-    // A cap below one request's free cost: the pool fills after the first account's request.
-    const { service, google } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "ana@example.com, bo@example.com", FREE_PLAN: "on", FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
+  it("refuses a listed pilot sign-up while the Free pool is full: no account, the 402 copy (ENG-983, ENG-984)", async () => {
+    // ENG-984: the pool is reserved at issuance, one seat per Free account, priced at the worst
+    // eligible DeepSeek upstream. A cap of 1.5 seats admits the first account and refuses the
+    // second (2 seats) before any row is made.
+    const oneSeat = String(freePlanSeatReserveUsd(FREE_PLAN_DEFAULTS) * 1.5);
+    const { service, google } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "ana@example.com, bo@example.com", FREE_PLAN: "on", FREE_PLAN_WEEKLY_USD_CAP: oneSeat });
     const first = await emailSignIn(service, "ana@example.com");
     assert.equal(first.created, true);
-    // A Free request fills the pool (Luminal is the world's provider).
-    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
-    const made = await service.request("POST", "/web/api-keys", { token: first.token, body: { name: "cc" }, headers: DL });
-    assert.equal(made.status, 201, await made.clone().text());
-    const key = ((await made.json()) as { key: string }).key;
-    assert.equal((await service.request("POST", "/v1/chat/completions", { token: key, body: { model: "deepseek/deepseek-v4.1-flash-1214", messages: [{ role: "user", content: "hello" }] } })).status, 200);
-    await service.settle();
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).usd >= 0.0000001, true);
-    const before = (await service.directory().freePlanWeek(service.clock.now)).accounts;
+    const before = (await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts;
+    assert.equal(before, 1);
     // A second listed address (Google pilot) is refused, no account row, the same copy as the 402.
     const response = await session(service, await googleRoundTrip(service, google, { sub: "500", email: "bo@example.com" }));
     assert.equal(response.status, 403, await response.clone().text());
@@ -160,7 +157,25 @@ describe("pilot sign-up", () => {
     assert.equal(error.code, "free_plan_unavailable");
     assert.equal(error.reason, "capacity_full");
     assert.match(error.message, /^Free capacity is full this week\. It opens again Mon 00:00 UTC\. Upgrade at https:\/\/dl\.new/);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, before, "no new Free account");
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, before, "no new Free account");
+  });
+
+  it("signs an existing pilot account in with a new listed identity even when no seat fits (ENG-984)", async () => {
+    // One seat exactly: after the email sign-up the pool is full for NEW accounts.
+    const oneSeat = String(freePlanSeatReserveUsd(FREE_PLAN_DEFAULTS) * 1.5);
+    const { service, google } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "ana@example.com", FREE_PLAN: "on", FREE_PLAN_WEEKLY_USD_CAP: oneSeat });
+    const first = await emailSignIn(service, "ana@example.com");
+    assert.equal(first.created, true);
+    const account = accountNumber(first);
+    // The same person signs in with Google: a new listed identity whose email already maps to
+    // their account -> linked, never 403 capacity_full for a seat they already hold.
+    const second = await session(service, await googleRoundTrip(service, google, ANA));
+    assert.equal(second.status, 200, await second.clone().text());
+    const body = (await second.json()) as SessionResponse;
+    assert.equal(body.created, false);
+    assert.equal(accountNumber(body), account);
+    assert.ok((await service.directory().identities(account)).some((row: any) => row.kind === "google"));
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
   });
 
   it("refuses a blocked address even when it is listed, creating no account", async () => {
@@ -168,7 +183,7 @@ describe("pilot sign-up", () => {
     const response = await session(service, await googleRoundTrip(service, google, ANA));
     assert.equal(response.status, 403);
     assert.equal(await errorCode(response), "no_account");
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 0);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 0);
   });
 
   it("refuses a disposable address even when it is listed, creating no account", async () => {
@@ -176,6 +191,6 @@ describe("pilot sign-up", () => {
     const response = await session(service, await googleRoundTrip(service, google, { sub: "400", email: "temp@mailinator.com" }));
     assert.equal(response.status, 403);
     assert.equal(await errorCode(response), "no_account");
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 0);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 0);
   });
 });

@@ -22,8 +22,8 @@
  * paid-web.ts (sign-in, /web/plans, /web/account, /web/usage).
  */
 
-import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
-import { DEEPSEEK_MODEL } from "./models.js";
+import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX, PLAN_MIX_LABEL, usdPerMillionReal, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
+import { creditPrices, DEEPSEEK_MODEL, modelById, upstreamsOf } from "./models.js";
 import { PLANS, PLAN_GUIDE_URL } from "./plan-prices.js";
 import { weekEnd, weekStart } from "./week.js";
 
@@ -710,13 +710,69 @@ export function noteFreePlanSpend(sql: FreePlanSql, input: { at: number; usd: nu
   sql.exec("DELETE FROM free_plan_spend_hourly WHERE hour < ?", hour - FREE_PLAN_BUCKET_KEEP_HOURS);
 }
 
-export function freePlanWeek(sql: FreePlanSql, now: number): { usd: number; counted: number; requests: number; accounts: number } {
-  const row = sql.exec<{ usd: number; counted: number; requests: number }>("SELECT usd, counted, requests FROM free_plan_spend WHERE week_start = ?", weekStart(now)).toArray()[0];
-  const accounts = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM free_plans").toArray()[0]?.n ?? 0;
-  return { usd: row?.usd ?? 0, counted: row?.counted ?? 0, requests: row?.requests ?? 0, accounts };
+/**
+ * ENG-984 (Sina, 22 Dec): the worst eligible DeepSeek upstream cost per 1M real tokens at the plan
+ * mix. Every admitted Free account holds one seat each week, priced at this worst case, so the
+ * shared weekly pool is reserved at issuance and an existing Free account is never refused for
+ * pool reasons. Fireworks is skipped: it is the allowlisted Ultra-fast pilot only, never on Free.
+ */
+export const FREE_PLAN_RESERVE_USD_PER_M: number = (() => {
+  const model = modelById(DEEPSEEK_MODEL);
+  if (!model) return 0;
+  const fallback = usdPerMillionReal(creditPrices(model));
+  const eligible = upstreamsOf(model).filter((upstream) => upstream.provider !== "fireworks");
+  if (eligible.length === 0) return fallback;
+  return Math.max(...eligible.map((upstream) => usdPerMillionReal(upstream.creditPrices ?? creditPrices(model))));
+})();
+
+/** One Free seat's reserved worst-case week, USD: the worst eligible upstream at the plan mix. */
+export function freePlanSeatReserveUsd(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): number {
+  return (FREE_PLAN_RESERVE_USD_PER_M * Math.max(0, config.freePlanWeeklyRealTokens)) / 1_000_000;
 }
 
-/** Whether the week's global cap is reached. */
+/**
+ * ENG-984: a weekly USD cap below one Free seat's worst-case week refuses every Free sign-in, so
+ * config load and admin updates refuse it. Null when the cap fits at least one seat.
+ */
+export function freePlanCapBelowReserve(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">): string | null {
+  const reserve = freePlanSeatReserveUsd(config);
+  if (config.freePlanWeeklyUsdCap < reserve) {
+    return `FREE_PLAN_WEEKLY_USD_CAP ($${config.freePlanWeeklyUsdCap}) is below one Free seat's worst-case week ($${reserve.toFixed(2)}); every Free sign-in would be refused.`;
+  }
+  return null;
+}
+
+export function freePlanWeek(sql: FreePlanSql, now: number, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): { usd: number; counted: number; requests: number; accounts: number; reservedUsd: number; committedUsd: number } {
+  const row = sql.exec<{ usd: number; counted: number; requests: number }>("SELECT usd, counted, requests FROM free_plan_spend WHERE week_start = ?", weekStart(now)).toArray()[0];
+  const accounts = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM free_plans").toArray()[0]?.n ?? 0;
+  const usd = row?.usd ?? 0;
+  const reservedUsd = accounts * freePlanSeatReserveUsd(config);
+  const committedUsd = Math.max(usd, reservedUsd);
+  return { usd, counted: row?.counted ?? 0, requests: row?.requests ?? 0, accounts, reservedUsd, committedUsd };
+}
+
+/**
+ * ENG-984: the committed USD after admitting one more Free seat (max of the week's actual spend
+ * and the seats' reserved worst-case with that seat added). A new sign-in fits while this is
+ * under freePlanWeeklyUsdCap (see freePlanNoSeat).
+ */
+export function freePlanNextSeatUsd(week: Pick<ReturnType<typeof freePlanWeek>, "usd" | "accounts">, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): number {
+  return Math.max(week.usd, (week.accounts + 1) * freePlanSeatReserveUsd(config));
+}
+
+/**
+ * ENG-984: the single seat predicate — whether a new Free sign-in has no seat left in the week's
+ * pool (freePlanNextSeatUsd strictly above the cap; a seat that lands exactly on the cap fits).
+ * Used by the sign-in early checks, /web/plans capacityFull and the Directory transaction.
+ */
+export function freePlanNoSeat(week: Pick<ReturnType<typeof freePlanWeek>, "usd" | "accounts">, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">): boolean {
+  return freePlanNextSeatUsd(week, config) > config.freePlanWeeklyUsdCap;
+}
+
+/**
+ * Whether the week's global cap is reached (ENG-980 pool view and alerts): at or past the cap.
+ * Seat admission uses freePlanNoSeat; both refuse at the cap.
+ */
 export function capacityFull(spentUsd: number, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap">): boolean {
   return spentUsd >= config.freePlanWeeklyUsdCap;
 }

@@ -33,7 +33,7 @@ import {
 import type { TrialEmailValues } from "./user-emails.js";
 import type { Campaign, Touch } from "./web-signup.js";
 import { DAY_MS, isoDay } from "./week.js";
-import { capacityFull, freeCapacityFullMessage, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
+import { freeCapacityFullMessage, freePlanNoSeat, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
 import { allowlisted } from "./moderation.js";
 import type { RefusalReason } from "./refusals.js";
 
@@ -458,11 +458,12 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (existing !== undefined) return { account: existing, created: false };
   const norm = normalizeEmail(input.email);
   const check = input.check;
-  // ENG-983: a full week's pool refuses a new Free account (no account, no key) with the same copy
-  // as the 402 free_capacity_full a Free key gets, before any other check: it is nobody's fault.
+  // ENG-983/ENG-984: the pool is reserved at issuance; a new Free account is refused when no seat
+  // fits (no account, no key) with the same copy as before, before any other check.
   // No funnel free_refused row (that row counts per-GitHub-id gates); the refusal counts under its
   // own refusal reason and is logged with gate=capacity_full.
-  if (capacityFull((await dir.freePlanWeek(c.now())).usd, config)) {
+  const week = await dir.freePlanWeek(c.now(), config);
+  if (freePlanNoSeat(week, config)) {
     console.log(`free plan: refused gate=capacity_full level=${check?.level ?? "none"} ageDays=${check?.accountAgeDays ?? "unknown"} batch=${check?.batchFlagged === true} network=${check?.networkLimited === true}`);
     await countRefusal(c, "free_capacity_signin", input.githubId, "web");
     return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: FREE_PLAN_URL });
@@ -485,8 +486,17 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE, "email_used");
   const domain = emailDomain(norm);
   if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check !== undefined && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
-  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
-  if (!started.created) return started;
+  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), config, now: c.now() });
+  if (!started.created) {
+    // ENG-984: lost the race between the check above and the Directory transaction (a seat was
+    // taken by a concurrent sign-in): the same 403 as the early refusal, no account or key made.
+    if ("refused" in started) {
+      console.log(`free plan: refused gate=capacity_full level=${check?.level ?? "none"} ageDays=${check?.accountAgeDays ?? "unknown"} batch=${check?.batchFlagged === true} network=${check?.networkLimited === true}`);
+      await countRefusal(c, "free_capacity_signin", input.githubId, "web");
+      return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: FREE_PLAN_URL });
+    }
+    return started;
+  }
   const person = account(c, started.account);
   const stored = await dir.getPerson(started.account);
   await person.activate({ githubId: started.account, login: stored?.login ?? input.login, isAdmin: false, now: c.now() });

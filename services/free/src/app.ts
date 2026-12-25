@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, freeCacheTipText, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCapBelowReserve, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanNoSeat, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -5166,7 +5166,7 @@ async function plansPublic(c: Ctx): Promise<Response> {
   // ENG-940: the per-plan speed floors from the live routing rules (never a measured median).
   const speed = await publicSpeedFloors(c, policyOf(gate.config));
   // ENG-982: the Free plan offer, exactly as /web/plans has it (free-plan.ts), only while its switch is on.
-  const freePlan = freePlanOn(gate.config) ? { freePlan: freePlanOffer(gate.config, capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) } : {};
+  const freePlan = freePlanOn(gate.config) ? { freePlan: freePlanOffer(gate.config, freePlanNoSeat(await directory(c).freePlanWeek(c.now(), gate.config), gate.config)) } : {};
   return json({ ...catalog, plans, promo, trials, speed, ...freePlan }, 200, cors);
 }
 
@@ -7261,8 +7261,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     await countLimitHit("free_ended");
     return apiError(402, FREE_ENDED_CODE, FREE_ENDED_MESSAGE, { reason: "free_ended", plansUrl: "https://dl.new" }, await headers());
   }
-  // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week), then
-  // its global weekly dollar cap (every Free account together).
+  // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week). The
+  // global weekly dollar pool is reserved at sign-in (ENG-984), never checked on a request.
   const freeRefusal = async (extraHeaders: Record<string, string>, counted: number, limit: number) => {
     await countLimitHit("free_plan_limit");
     // ENG-490: one message for the 402 and free_100, so the tool and the email cannot disagree at
@@ -7327,11 +7327,6 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         }
       }
       if (grantLeft <= 0) return freeRefusal(await headers(), counted, limit);
-    } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
-      if ((await person.grantTokensLeft(c.now())) <= 0) {
-        await countLimitHit("free_capacity_full");
-        return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
-      }
     }
     freeMeter = { limit, counted, lapseStart: planState.lapseStart };
   }
@@ -10857,6 +10852,18 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       const { force: forceRaw, autoLift: autoLiftRaw, ...settings } = body;
       const parsed = parseSettingsUpdate(settings);
       if ("error" in parsed) return apiError(400, "invalid_request", parsed.error);
+      // ENG-984: applying a change that leaves the Free plan on with a weekly USD cap below one
+      // Free seat's worst-case week would refuse every Free sign-in; refuse the update instead.
+      const nextFree = { freePlan: config.freePlan, freePlanWeeklyUsdCap: config.freePlanWeeklyUsdCap, freePlanWeeklyRealTokens: config.freePlanWeeklyRealTokens };
+      for (const change of parsed.changes) {
+        if (change.key === "freePlan" || change.key === "freePlanWeeklyUsdCap" || change.key === "freePlanWeeklyRealTokens") {
+          (nextFree as Record<string, unknown>)[change.key] = change.value === undefined ? (c.config as unknown as Record<string, unknown>)[change.key] : change.value;
+        }
+      }
+      if (nextFree.freePlan === "on") {
+        const below = freePlanCapBelowReserve(nextFree);
+        if (below !== null) return apiError(400, "invalid_request", below);
+      }
       // `force: true` is the explicit "route this share now, canary or not": it records the force
       // routing reads (percent.force.<provider>.<key>) and is logged as an automatic change.
       const forced = forceRaw === true;

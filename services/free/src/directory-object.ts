@@ -109,7 +109,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool } from "./free-plan.js";
+import { FREE_PLAN_DEFAULTS, FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanNoSeat, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool, type FreePlanSettingsConfig } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -4934,7 +4934,7 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">; now: number }): Promise<{ account: number; created: boolean } | { created: false; refused: "capacity_full" }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4942,6 +4942,10 @@ export class DirectoryObject extends DurableObject {
       if (existing !== undefined) {
         return { account: existing, created: false };
       }
+      // ENG-984: the seat check and the free_plans insert are one transaction, so concurrent
+      // sign-ins never oversell the week's pool. No row is created when no seat fits.
+      const week = freePlanWeek(sql, input.now, input.config);
+      if (freePlanNoSeat(week, input.config)) return { created: false as const, refused: "capacity_full" as const };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
       if (input.signals) {
         sql.exec(
@@ -4983,7 +4987,7 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for an allowlisted pilot sign-in of any identity
    * kind, in one step with its record; the existing account when the identity already has one.
    */
-  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">; now: number }): Promise<{ account: number; created: boolean } | { created: false; refused: "capacity_full" }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4991,6 +4995,10 @@ export class DirectoryObject extends DurableObject {
       if (existing !== undefined) {
         return { account: existing, created: false };
       }
+      // ENG-984: the seat check and the free_plans insert are one transaction, so concurrent
+      // sign-ins never oversell the week's pool. No row is created when no seat fits.
+      const week = freePlanWeek(sql, input.now, input.config);
+      if (freePlanNoSeat(week, input.config)) return { created: false as const, refused: "capacity_full" as const };
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
@@ -5003,9 +5011,9 @@ export class DirectoryObject extends DurableObject {
     });
   }
 
-  /** This week's Free plan totals (the global cap's spend) and how many Free accounts there are. */
-  async freePlanWeek(now: number): Promise<{ usd: number; counted: number; requests: number; accounts: number }> {
-    return freePlanWeek(this.ctx.storage.sql, now);
+  /** This week's Free plan totals (the global cap's spend), how many Free accounts there are, and the seats' reserved worst-case. */
+  async freePlanWeek(now: number, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): Promise<{ usd: number; counted: number; requests: number; accounts: number; reservedUsd: number; committedUsd: number }> {
+    return freePlanWeek(this.ctx.storage.sql, now, config);
   }
 
   /**
@@ -5015,7 +5023,7 @@ export class DirectoryObject extends DurableObject {
    */
   async freePlanPool(now: number, envPolicy: Policy): Promise<FreePlanPool> {
     const policy = this.#policy(envPolicy);
-    const week = freePlanWeek(this.ctx.storage.sql, now);
+    const week = freePlanWeek(this.ctx.storage.sql, now, { freePlanWeeklyRealTokens: policy.freePlanWeeklyRealTokens ?? FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens });
     return freePlanPoolView({
       now,
       weekStart: weekStart(now),
@@ -7993,7 +8001,7 @@ export class DirectoryObject extends DurableObject {
   #freePoolAlerts(now: number, policy: Policy): Alert[] {
     const cap = policy.freePlanWeeklyUsdCap;
     if (cap === undefined || cap <= 0) return [];
-    const week = freePlanWeek(this.ctx.storage.sql, now);
+    const week = freePlanWeek(this.ctx.storage.sql, now, { freePlanWeeklyRealTokens: policy.freePlanWeeklyRealTokens ?? FREE_PLAN_DEFAULTS.freePlanWeeklyRealTokens });
     const spent = week.usd;
     const prefix = freePlanPoolAlertPrefix(now);
     const hit = crossed(spent / cap, this.#sentThresholds(prefix), FREE_PLAN_POOL_ALERT_THRESHOLDS);
