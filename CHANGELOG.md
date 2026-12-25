@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.100.0](https://github.com/directionally-local/installer/compare/v0.99.0...v0.100.0) (2026-12-25)
+
+
+### Features
+
+* **free:** renewal billing emails: payment failed, day-2 before Free downgrade, plan restored (ENG-1003) ([#1091](https://github.com/directionally-local/installer/issues/1091)) ([4b2bd3c](https://github.com/directionally-local/installer/commit/4b2bd3c18d7868921b73e768f475f9c3636615b1))
+
+
+### Bug Fixes
+
+* **free:** block signed-out Checkout for 24h after 3 failed payments in 1h (ENG-1135) ([#1147](https://github.com/directionally-local/installer/issues/1147)) ([d7288e9](https://github.com/directionally-local/installer/commit/d7288e92e03eee75f1b77be411faa53c8b1de137))
+* **free:** confirm a held portal upgrade only on a paid invoice (ENG-1130) ([#1142](https://github.com/directionally-local/installer/issues/1142)) ([4950786](https://github.com/directionally-local/installer/commit/4950786d0677f608383b832be8bc5600836f4fd1))
+* **free:** don't grant an in-app upgrade when its invoice takes no payment (ENG-1130) ([#1143](https://github.com/directionally-local/installer/issues/1143)) ([e0a5e17](https://github.com/directionally-local/installer/commit/e0a5e17504d6b82f958db3e53b6416503ff7bb14))
+* **free:** GLM deploy smoke plan probe uses max_tokens 256 (ENG-1106) ([#1138](https://github.com/directionally-local/installer/issues/1138)) ([39e5f2f](https://github.com/directionally-local/installer/commit/39e5f2f01e1aeb9b0e3b2f17d48e07d7e644abd6))
+* **free:** hold a portal plan upgrade until its invoice is paid (ENG-1130) ([#1140](https://github.com/directionally-local/installer/issues/1140)) ([945df35](https://github.com/directionally-local/installer/commit/945df35017de33a28e808ad0f604a585313d69df))
+* **free:** link web sign-in across methods by verified email (ENG-1138) ([#1144](https://github.com/directionally-local/installer/issues/1144)) ([10b3c21](https://github.com/directionally-local/installer/commit/10b3c21f940f98fcec067d7dfc1ae438a663434f))
+* **free:** notices go only in x-dl-notice, never in the model's answer (ENG-1136) ([#1148](https://github.com/directionally-local/installer/issues/1148)) ([eec1240](https://github.com/directionally-local/installer/commit/eec1240218bf70d180d6e5aa244807e39d123014))
+* **free:** raise daily user-email budget default to 1500 so paid welcomes are not dropped (ENG-1107) ([#1139](https://github.com/directionally-local/installer/issues/1139)) ([5cf181f](https://github.com/directionally-local/installer/commit/5cf181f4c2419d28b574d17e3f7856944931c90d))
+* **free:** reach a GitHub-made account from email code or Google by its verified GitHub email (ENG-1138) ([#1146](https://github.com/directionally-local/installer/issues/1146)) ([fc92d94](https://github.com/directionally-local/installer/commit/fc92d9483d6d545053a79410d01829ac887e8cf9))
+* **free:** size free and internal first-byte and first-content waits by prompt (ENG-1101) ([#1141](https://github.com/directionally-local/installer/issues/1141)) ([5e20371](https://github.com/directionally-local/installer/commit/5e2037146b26d0591a57e430b8b87e0c5c14cf04))
+* **free:** uncapped test guard latch ends the uncapped path only (ENG-1119) ([#1134](https://github.com/directionally-local/installer/issues/1134)) ([345ae21](https://github.com/directionally-local/installer/commit/345ae21ad59dc42d1076d4b4217b84a00b5175ac))
+* **monitor:** synthetic new-user check reuses one test account instead of a fresh account per run ([#1136](https://github.com/directionally-local/installer/issues/1136)) ([a497d56](https://github.com/directionally-local/installer/commit/a497d56c9150628fe2f3cf618b20daa89a034de1))
+
 ## [0.99.0](https://github.com/directionally-local/installer/compare/v0.98.0...v0.99.0) (2026-12-24)
 
 
