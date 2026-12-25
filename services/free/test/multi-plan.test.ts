@@ -508,7 +508,7 @@ describe("ENG-753: billing portal and upgrade target one subscription", () => {
     // fast60 -> fast129: the Fast subscription is the only eligible one.
     const upFast = await service.request("POST", "/web/billing/upgrade", { token, body: { plan: "fast129" }, headers: DL });
     assert.equal(upFast.status, 200, await upFast.clone().text());
-    assert.deepEqual(await upFast.json(), { plan: "fast129", status: "upgraded", amountDueUsd: 13 });
+    assert.deepEqual(await upFast.json(), { plan: "fast129", status: "upgraded", amountDueUsd: 69 });
     let subs = await accountObject(service, account).listSubscriptions();
     assert.equal(subs.find((row: any) => row.subscriptionId === fast.session.subscription).tier, "fast129");
     assert.equal(subs.find((row: any) => row.subscriptionId === plus.subscription).tier, "plus");

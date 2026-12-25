@@ -590,6 +590,27 @@ describe("billing", () => {
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "plus");
   });
 
+  it("does not raise the plan when an in-app upgrade invoice takes no payment (ENG-1130)", async () => {
+    const { service, stripe } = await world();
+    const { session, account, token } = await paidAccount(service, stripe, "lite", "zero-inapp@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    service.clock.now += 60_000;
+    // Older pending proration credits net the upgrade charge to $0 (-X/+X on Max): nothing was paid.
+    stripe.zeroUpgradeInvoice = true;
+    const response = await service.request("POST", "/web/billing/upgrade", { token, body: { plan: "max" }, headers: DL });
+    assert.equal(response.status, 402, await response.clone().text());
+    assert.equal(await errorCode(response), "payment_failed");
+    assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "lite");
+    assert.equal(((await (await service.request("GET", "/web/account", { token })).json()) as any).plan.id, "lite");
+    // The update's webhooks hold the upgrade pending on Lite: a $0 invoice never confirms it.
+    assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription))).body.outcome, "plan_upgrade_pending");
+    assert.equal((await webhook(service, "invoice.paid", { ...stripe.invoices.get("in_upgrade")! })).body.outcome, "plan_upgrade_unpaid_zero");
+    assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "lite");
+    const row = (await accountObject(service, account).listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(row.tier, "lite");
+    assert.equal(row.pendingTier, "max");
+  });
+
   it("keeps the upgraded plan when the prorated invoice lists the old plan's credit first", async () => {
     const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com" });
     const { session, account, token } = await paidAccount(service, stripe);
