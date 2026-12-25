@@ -7329,7 +7329,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           });
           if (grant.created) {
             console.log(`auto top-up: github ${identity.githubId} granted ${grant.tokens} counted tokens once, until ${new Date(grant.expiresAt).toISOString()}`);
-            freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens) + (referralLine ? ` ${referralLine}` : "");
+            freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens);
             // The funnel: the grant's own id, so a retry or the once-ever marker adds nothing.
             await recordFunnel(c, { id: `topup:grant:auto-cap-${identity.githubId}`, at: c.now(), event: "topup_granted", account: identity.githubId });
           }
@@ -8564,12 +8564,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       }
     }
   }
-  // ENG-687: old dl clients never call POST /v1/invite/shown, so the router puts the invite
-  // line in the answer itself, once a week per account, for every client version. Same
-  // wording as the Free cap message (no days suffix), only on a 200 answer.
-  if (answered.status === 200 && referralLine !== undefined && !unmetered && (await person.claimPlanNotice("invite:inband", c.now()))) {
-    notices.push(referralLine);
-  }
+  // ENG-1136: dl never writes into the model's answer. The invite line (ENG-687) is no longer
+  // put in a 200 answer or its headers; it remains on the Free cap-hit refusal only.
   // ENG-719: one-time in-tool line when the account holds an unused admin grant (never a pack,
   // claim, referral or auto-cap grant). Claimed once per grant id ever, so it shows once.
   if (answered.status === 200 && reservation.ok && reservation.grantNoticeDue) {

@@ -624,7 +624,9 @@ describe("the Free plan: switched on", () => {
     // what this week buys.
     const limit = freePlanCountedLimit({ ...config, freePlanWeeklyRealTokens: 5000 });
     const expected80 = freePlanWarning({ counted: 286, limit, realUsed: 4_010, cachedShare: 0.95, config: { ...config, freePlanWeeklyRealTokens: 5000 } });
-    assert.equal(await content(first).then((text) => text.split("\n")[0]), `[dl.new] ${expected80}`);
+    // ENG-1136: the warning is in x-dl-notice only; the answer stays the model's own.
+    assert.equal(first.headers.get("x-dl-notice"), expected80);
+    assert.equal(await content(first), "hi");
     await service.settle();
     const second = await chat(service, key);
     assert.equal(second.status, 200);
@@ -718,11 +720,12 @@ describe("the Free plan: switched on", () => {
     const { key } = await freeAccount(service, { id: 8031, login: "cold", email: "cold@example.com" });
     const first = await chat(service, key);
     assert.equal(first.status, 200);
-    const lines = (await content(first)).split("\n");
-    assert.match(lines[0]!, /^\[dl\.new\] Free plan: \d+% of this week used/);
-    const tipLine = lines.find((text) => text.startsWith("[dl.new] Tip:")) ?? "";
-    assert.ok(tipLine.includes("this week 0% of what you sent was cached"), tipLine);
-    assert.ok(tipLine.includes("Here's a visual guide and what we recommend: https://dl.new/caching"), tipLine);
+    // ENG-1136: the notice is in x-dl-notice only; the answer is the provider's own.
+    const notice = first.headers.get("x-dl-notice") ?? "";
+    assert.match(notice, /^Free plan: \d+% of this week used/);
+    assert.ok(notice.includes("this week 0% of what you sent was cached"), notice);
+    assert.ok(notice.includes("Here's a visual guide and what we recommend: https://dl.new/caching"), notice);
+    assert.equal(await content(first), "hi");
     await service.settle();
     // The next request crosses the cap: no second warning, and no free_80 in place of the tip.
     const second = await chat(service, key);
@@ -764,9 +767,8 @@ describe("the Free plan: switched on", () => {
     const second = await chat(service, key);
     assert.equal(second.status, 200, await second.clone().text());
     // No tip line and no plan line: the notice is skipped quietly, not claimed.
-    const lines = (await content(second)).split("\n");
-    assert.equal(lines.some((text) => text.startsWith("[dl.new] Tip:")), false, lines.join("\n"));
-    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    assert.equal(second.headers.get("x-dl-notice"), null);
+    assert.equal(await content(second), "hi");
     await service.settle();
     const emails = emailsTo(service, "warned@example.com");
     const subjects = emails.map((m) => m.subject);
@@ -792,8 +794,8 @@ describe("the Free plan: switched on", () => {
     // 80% warning, even though free:80 is unclaimed and the pre-request count was in the band.
     const second = await chat(service, key);
     assert.equal(second.status, 200, await second.clone().text());
-    const lines = (await content(second)).split("\n");
-    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    assert.equal(second.headers.get("x-dl-notice"), null);
+    assert.equal(await content(second), "hi");
     await service.settle();
     // The next request hits the cap: free_100 once, and no 80% email ever went out.
     assert.equal((await chat(service, key)).status, 402);
@@ -825,8 +827,8 @@ describe("the Free plan: switched on", () => {
     service.setLuminal(() => completion(luminalUsage(500, 10, 476)));
     const response = await chat(service, key);
     assert.equal(response.status, 200, await response.clone().text());
-    const lines = (await content(response)).split("\n");
-    assert.equal(lines.some((text) => text.startsWith("[dl.new] Free plan:")), false, lines.join("\n"));
+    assert.equal(response.headers.get("x-dl-notice"), null);
+    assert.equal(await content(response), "hi");
     await service.settle();
     const subjects = emailsTo(service, "cappedfirst@example.com").map((m) => m.subject);
     assert.equal(subjects.filter((subject) => subject === "your free week is 80% used" || subject.startsWith("your tokens are going") || subject === "your free plan tokens are used for this week").length, 0, JSON.stringify(subjects));
@@ -1134,8 +1136,9 @@ describe("the Free plan: the old free tier's accounts at freeEndsAt", () => {
 
     const kimi = await chat(service, full, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
-    assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash 1214\./);
-    assert.match(await content(kimi), /Free plan: \d+% of this week used \(.* real tokens, 95% cached\), ~[\d.]+(K|M|B)? left until Mon 00:00 UTC\./);
+    // ENG-1136: both notices are in x-dl-notice only; the answer is the provider's own.
+    assert.match(kimi.headers.get("x-dl-notice") ?? "", /isn't on the Free plan\. Now using DeepSeek V4\.1 Flash 1214\. Free plan: \d+% of this week used \(.* real tokens, 95% cached\), ~[\d.]+(K|M|B)? left until Mon 00:00 UTC\./);
+    assert.equal(await content(kimi), "hi");
     const second = await chat(service, full);
     assert.equal(second.status, 200);
     assert.doesNotMatch(second.headers.get("x-dl-notice") ?? "", /Free plan: \d+% of this week used/);

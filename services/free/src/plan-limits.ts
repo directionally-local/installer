@@ -2,8 +2,8 @@
  * What a paid plan does with one request (plans.ts has the numbers): serve the requested model
  * on its own meter, fall back to DeepSeek when the model is used up (unless the person turned
  * that off), or refuse with a clear limit error. Also the 80% warning, the end of free tokens,
- * and how a notice reaches the tool: as a short note at the start of the answer, which every
- * client shows (Autopilot, Claude Code, OpenCode, Cline, Cursor), plus the `x-dl-notice` header.
+ * and how a notice reaches the tool: only in the `x-dl-notice` header, never in the answer body
+ * (ENG-1136).
  */
 
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById } from "./models.js";
@@ -483,65 +483,19 @@ export { PLAN_MIX_LABEL, timeLeft };
 
 // ─── Showing a notice in the tool ────────────────────────────────────────────
 
-/** How a notice starts in the answer, so it reads as the service's and not the model's. */
+/** How a notice starts (the admin notice and CLI lines still read it as the service's). */
 export const NOTICE_PREFIX = "[dl.new] ";
 
-/** The notice text as the answer carries it: prefixed, one line each, then a blank line. */
-export function noticeText(notices: readonly string[]): string {
-  return `${notices.map((notice) => `${NOTICE_PREFIX}${notice}`).join("\n")}\n\n`;
-}
-
 /**
- * The response with `notices` shown: `x-dl-notice` (printable ASCII, the notices joined) for
- * clients that read headers, and the notices as the first content of the answer, which every
- * client shows. A stream gets one leading chat.completion.chunk with the text; a JSON answer has
- * it put before its first choice's content. Error answers are passed through untouched.
+ * The response carrying `notices` out of band: `x-dl-notice` (printable ASCII, the notices joined)
+ * for clients that read headers. The body is passed through untouched: dl never writes into the
+ * model's answer (ENG-1136, a buyer cancelled over an "[dl.new] invite a friend" line inside one).
+ * Error answers and a notice-less call are passed through as they are.
  */
-export async function withNotices(response: Response, notices: readonly string[], model: string): Promise<Response> {
+export async function withNotices(response: Response, notices: readonly string[], _model?: string): Promise<Response> {
   if (notices.length === 0 || response.status !== 200) return response;
   const headers = new Headers(response.headers);
   headers.set("x-dl-notice", notices.join(" ").replace(/[^\x20-\x7e]/g, ""));
   headers.delete("content-length");
-  const text = noticeText(notices);
-  const type = headers.get("content-type") ?? "";
-  if (type.includes("text/event-stream") && response.body) {
-    const chunk = { id: "dl-notice", object: "chat.completion.chunk", created: 0, model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] };
-    const lead = new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`);
-    const reader = response.body.getReader();
-    let cancelled = false;
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        controller.enqueue(lead);
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (cancelled) return;
-            if (done) break;
-            controller.enqueue(value);
-          }
-          controller.close();
-        } catch (error) {
-          if (!cancelled) controller.error(error);
-        }
-      },
-      cancel(reason) {
-        cancelled = true;
-        return reader.cancel(reason);
-      },
-    });
-    return new Response(stream, { status: response.status, headers });
-  }
-  if (type.includes("application/json")) {
-    const raw = await response.text();
-    try {
-      const body = JSON.parse(raw) as { choices?: Array<{ message?: { content?: unknown } }> };
-      const message = body.choices?.[0]?.message;
-      if (!message) return new Response(raw, { status: response.status, headers });
-      message.content = typeof message.content === "string" ? `${text}${message.content}` : text.trimEnd();
-      return new Response(JSON.stringify(body), { status: response.status, headers });
-    } catch {
-      return new Response(raw, { status: response.status, headers });
-    }
-  }
-  return new Response(response.body, { status: response.status, headers });
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

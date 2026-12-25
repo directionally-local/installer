@@ -106,8 +106,9 @@ describe("the automatic top-up: the first cap hit", () => {
     await setConfig(service, { autoTopupOn: true });
     const served = await chat(service, key);
     assert.equal(served.status, 200, await served.clone().text());
-    // The notice is the first line of the answer, exactly as written, through withNotices.
-    assert.equal((await content(served)).split("\n")[0], `[dl.new] ${autoTopupNotice(50_000_000)}`);
+    // ENG-1136: the notice is in x-dl-notice only; the answer is the provider's own.
+    assert.equal(served.headers.get("x-dl-notice"), autoTopupNotice(50_000_000));
+    assert.equal(await content(served), "hi");
     await service.settle();
 
     const view = await personView(service, adminToken, account);

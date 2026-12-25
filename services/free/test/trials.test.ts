@@ -245,7 +245,8 @@ describe("trials: a card trial in use", () => {
     const kimi = await chat(service, key, KIMI);
     assert.equal(kimi.status, 200, await kimi.clone().text());
     assert.match(kimi.headers.get("x-dl-notice") ?? "", /Kimi K3\.1 starts when your plan starts\. Now using DeepSeek V4\.1 Flash 1214\./);
-    assert.match(await content(kimi), /^\[dl\.new\] Kimi K3\.1 starts when your plan starts\./);
+    // ENG-1136: the notice is in x-dl-notice only; the answer is the provider's own.
+    assert.equal(await content(kimi), "hi");
     assert.equal(kimi.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, not the Kimi asked for");
     const me = await account(service, token);
     assert.equal(me.trial.countedUsed, 286);
@@ -264,7 +265,8 @@ describe("trials: a card trial in use", () => {
     assert.equal((await chat(service, key)).status, 200);
     const second = await chat(service, key);
     assert.equal(second.status, 200);
-    assert.match(await content(second), /^\[dl\.new\] Free trial: 89% used \(~4\.5K of 5K at 95\.5% caching\)\. Your Plus plan starts at 5K, ~545 left\./);
+    assert.match(second.headers.get("x-dl-notice") ?? "", /^Free trial: 89% used \(~4\.5K of 5K at 95\.5% caching\)\. Your Plus plan starts at 5K, ~545 left\./);
+    assert.equal(await content(second), "hi");
     await service.settle();
     const ends = trialEnds(stripe);
     assert.equal(ends.length, 1, "Stripe ends the trial once");
@@ -509,7 +511,8 @@ describe("trials: the no-card trial", () => {
     const key = ((await (await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL })).json()) as { key: string }).key;
     assert.equal((await chat(service, key)).status, 200);
     const second = await chat(service, key);
-    assert.match(await content(second), /^\[dl\.new\] Free trial: 89% used \(~4\.5K of 5K at 95\.5% caching\), ~545 left\. Pick a plan at dl\.new to keep going\./);
+    assert.match(second.headers.get("x-dl-notice") ?? "", /^Free trial: 89% used \(~4\.5K of 5K at 95\.5% caching\), ~545 left\. Pick a plan at dl\.new to keep going\./);
+    assert.equal(await content(second), "hi");
     await service.settle();
     const third = await chat(service, key);
     assert.equal(third.status, 402);

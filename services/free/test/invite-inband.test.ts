@@ -7,9 +7,9 @@ import { WEEK_MS, weekStart } from "../src/week.js";
 import { realisticPromptTokens } from "../src/quota.js";
 
 /**
- * ENG-687: old dl clients never call POST /v1/invite/shown, so the router puts the invite line
- * in the answer itself, once a week per account, for every client version. Same wording as the
- * Free cap message (no days suffix), only on a 200 answer.
+ * ENG-1136: the invite line is never put in a 200 answer (ENG-687's in-answer line, both as the
+ * first content of a JSON answer and as a leading SSE chunk, is gone). It stays on the Free
+ * cap-hit refusal, which is a 402 message, not a model answer.
  */
 
 const OLD = "2015-01-01T00:00:00Z";
@@ -52,7 +52,9 @@ async function setConfig(service: Service, admin: string, body: Record<string, u
 const chat = (service: Service, key: string, extra: Record<string, unknown> = {}) =>
   service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }], ...extra } });
 
-const inviteLine = (login: string) => `invite a friend: https://dl.new/r/${login}. you both get 100M tokens.`;
+/** The Free cap-hit refusal (402) is not a model answer: it still carries the invite line (ENG-1136). */
+const freeChat = (service: Service, key: string) =>
+  service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
 
 function db(service: Service): DatabaseSync {
   service.directory();
@@ -71,59 +73,58 @@ function firstStreamContent(text: string): string {
   return "";
 }
 
-describe("ENG-687: the invite line in the answer", () => {
-  it("puts the invite line in a JSON 200 answer once a week, then again the next week", async () => {
+describe("ENG-1136: no invite line in any 200 answer", () => {
+  it("never puts the invite line in a JSON 200 answer or its headers, in the first week or the next", async () => {
     const { service, admin } = await openService();
     await setConfig(service, admin, { referralRewardRealTokens: REWARD });
     const { token } = await signUp(service, { id: 9201, login: "inband", ip: "198.51.100.201" });
-    const line = inviteLine("inband");
 
-    const first = await chat(service, token);
-    assert.equal(first.status, 200, await first.clone().text());
-    const firstBody = (await first.json()) as { choices: Array<{ message: { content: string } }> };
-    assert.ok(firstBody.choices[0]!.message.content.startsWith(`[dl.new] ${line}\n\n`), firstBody.choices[0]!.message.content);
-    assert.equal(first.headers.get("x-dl-notice"), line);
-
-    const second = await chat(service, token);
-    assert.equal(second.status, 200, await second.clone().text());
-    const secondBody = (await second.json()) as { choices: Array<{ message: { content: string } }> };
-    assert.equal(secondBody.choices[0]!.message.content, "hi");
-    assert.ok(!secondBody.choices[0]!.message.content.includes("invite a friend"));
-    assert.ok(!(second.headers.get("x-dl-notice") ?? "").includes("invite a friend"));
-
-    service.clock.now = weekStart(service.clock.now) + WEEK_MS;
-    const nextWeek = await chat(service, token);
-    assert.equal(nextWeek.status, 200, await nextWeek.clone().text());
-    const nextBody = (await nextWeek.json()) as { choices: Array<{ message: { content: string } }> };
-    assert.ok(nextBody.choices[0]!.message.content.startsWith(`[dl.new] ${line}\n\n`), nextBody.choices[0]!.message.content);
-    assert.equal(nextWeek.headers.get("x-dl-notice"), line);
+    for (const week of [0, 1]) {
+      service.clock.now = weekStart(service.clock.now) + week * WEEK_MS + 60_000;
+      const response = await chat(service, token);
+      assert.equal(response.status, 200, await response.clone().text());
+      const body = (await response.json()) as { choices: Array<{ message: { content: string } }> };
+      assert.equal(body.choices[0]!.message.content, "hi", "the answer is the provider's own");
+      assert.equal(JSON.stringify(body).includes("invite a friend"), false, JSON.stringify(body));
+      assert.equal(response.headers.get("x-dl-notice"), null, "the invite line is not in a header either");
+    }
   });
 
-  it("puts the invite line in the first SSE chunk of a stream 200 answer, once a week", async () => {
+  it("keeps the stream answer's first chunk the provider's own, with no invite lead", async () => {
     const { service, admin } = await openService();
     await setConfig(service, admin, { referralRewardRealTokens: REWARD });
     const { token } = await signUp(service, { id: 9211, login: "streaminvite", ip: "198.51.100.211" });
-    const line = inviteLine("streaminvite");
     service.setOpenRouter(() =>
       sse([
-        JSON.stringify({ choices: [{ index: 0, delta: { content: "hi" } }] }),
+        JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] }),
         JSON.stringify({ choices: [], usage: usage(10, 10) }),
       ]),
     );
 
-    const first = await chat(service, token, { stream: true });
-    assert.equal(first.status, 200, await first.clone().text());
-    assert.match(first.headers.get("content-type") ?? "", /text\/event-stream/);
-    assert.equal(first.headers.get("x-dl-notice"), line);
-    const firstText = await first.text();
-    assert.equal(firstStreamContent(firstText), `[dl.new] ${line}\n\n`);
+    const response = await chat(service, token, { stream: true });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.equal(response.headers.get("x-dl-notice"), null);
+    const text = await response.text();
+    assert.equal(firstStreamContent(text), "hi");
+    assert.equal(text.includes("invite a friend"), false, text);
+    assert.equal(text.includes("[dl.new]"), false, text);
+  });
 
-    const second = await chat(service, token, { stream: true });
-    assert.equal(second.status, 200, await second.clone().text());
-    const secondText = await second.text();
-    assert.equal(firstStreamContent(secondText), "hi");
-    assert.ok(!secondText.includes("invite a friend"));
-    assert.ok(!(second.headers.get("x-dl-notice") ?? "").includes("invite a friend"));
+  it("keeps the invite line on the Free cap-hit refusal (a 402, not a model answer)", async () => {
+    // A Free account past its week's cap (ENG-1136): the refusal still carries the invite line,
+    // and the 402 body is not a model answer, so it is the one place the line stays.
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { freePlan: "on", freePlanWeeklyRealTokens: 5000, referralRewardRealTokens: REWARD });
+    const { token } = await signUp(service, { id: 9251, login: "caprefusal", ip: "198.51.100.252" });
+    assert.equal(await service.account(9251).startFreePlan(service.clock.now), true);
+    // Fill the week's 321 counted tokens (5,000 real at the plan mix) directly on the account's meter.
+    const account = (service.namespaces.ACCOUNT!.instances.get("gh:9251") as { state: { db: DatabaseSync } }).state;
+    account.db.prepare("INSERT OR REPLACE INTO model_usage (week_start, model, counted, prompt, cached, output) VALUES (?, ?, ?, ?, ?, ?)").run(weekStart(service.clock.now), MODEL, 400, 0, 0, 0);
+    const refused = await freeChat(service, token);
+    assert.equal(refused.status, 402, await refused.clone().text());
+    const error = ((await refused.json()) as { error: { message: string } }).error;
+    assert.match(error.message, new RegExp(`invite a friend: https://dl\\.new/r/caprefusal\\. you both get 100M tokens\\.$`), error.message);
   });
 
   it("leaves the invite line out when the reward is off", async () => {
@@ -149,11 +150,10 @@ describe("ENG-687: the invite line in the answer", () => {
     assert.ok(!(response.headers.get("x-dl-notice") ?? "").includes("invite a friend"));
   });
 
-  it("does not put the invite line on a non-200 answer and does not consume the weekly claim", async () => {
+  it("does not put the invite line on a non-200 answer and still serves the next request clean", async () => {
     const { service, admin } = await openService();
     await setConfig(service, admin, { referralRewardRealTokens: REWARD });
     const { token } = await signUp(service, { id: 9231, login: "upstreamfail", ip: "198.51.100.241" });
-    const line = inviteLine("upstreamfail");
     service.setOpenRouter(() => new Response(JSON.stringify({ error: { message: "upstream down" } }), { status: 500, headers: { "content-type": "application/json" } }));
 
     const failed = await chat(service, token);
@@ -166,21 +166,21 @@ describe("ENG-687: the invite line in the answer", () => {
     const served = await chat(service, token);
     assert.equal(served.status, 200, await served.clone().text());
     const body = (await served.json()) as { choices: Array<{ message: { content: string } }> };
-    assert.ok(body.choices[0]!.message.content.startsWith(`[dl.new] ${line}\n\n`), body.choices[0]!.message.content);
-    assert.equal(served.headers.get("x-dl-notice"), line);
+    assert.equal(body.choices[0]!.message.content, "hi");
+    assert.equal(served.headers.get("x-dl-notice"), null);
   });
 
-  it("settles and bills the prompt estimate when a notice-wrapped stream is cancelled after headers (ENG-1098)", async () => {
+  it("settles and bills the prompt estimate when a stream is cancelled after headers, with the provider's chunk first (ENG-1098, ENG-1136)", async () => {
     const { service, admin } = await openService();
     await setConfig(service, admin, { referralRewardRealTokens: REWARD });
     const { token } = await signUp(service, { id: 9241, login: "cancelinvite", ip: "198.51.100.251" });
-    const line = inviteLine("cancelinvite");
     const encoder = new TextEncoder();
+    const providerChunk = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "" } }] })}\n\n`;
     service.setOpenRouter(() =>
       new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "" } }] })}\n\n`));
+            controller.enqueue(encoder.encode(providerChunk));
           },
         }),
         { status: 200, headers: { "content-type": "text/event-stream" } },
@@ -189,12 +189,13 @@ describe("ENG-687: the invite line in the answer", () => {
     const body = { model: MODEL, messages: [{ role: "user", content: "x".repeat(40000) }], stream: true };
     const response = await service.request("POST", "/v1/chat/completions", { token, body });
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get("x-dl-notice"), line);
+    assert.equal(response.headers.get("x-dl-notice"), null);
     const reader = response.body!.getReader();
     const first = await reader.read();
     assert.equal(first.done, false);
     const firstText = new TextDecoder().decode(first.value);
-    assert.ok(firstText.includes("[dl.new] invite a friend"), firstText);
+    assert.equal(firstText, providerChunk, "the first chunk is the provider's own");
+    assert.equal(firstText.includes("invite a friend"), false, firstText);
     await reader.cancel();
 
     const promptTokens = realisticPromptTokens(Math.ceil(new TextEncoder().encode(JSON.stringify(body)).length / 2));
