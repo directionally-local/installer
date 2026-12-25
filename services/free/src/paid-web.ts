@@ -68,7 +68,7 @@ import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freeP
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { renewalPaidEmail, renewalPaymentFailedEmail } from "./renewal-emails.js";
-import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, invoicePaidCents, invoicePositivePrices, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
@@ -3678,7 +3678,24 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       }
       const prior = (await person.listSubscriptions()).find((sub) => sub.subscriptionId === subscriptionId);
       const wasDunning = prior !== undefined && (prior.state === "past_due" || prior.paymentFailed);
-      const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(tier ? { tier } : {}) });
+      // ENG-1130 follow-up: a $0 invoice (zero-net proration, or a 100% coupon/credit) must not
+      // confirm a held portal upgrade or raise the tier without money paid for the new price.
+      const pendingTier = prior && prior.state !== "canceled" && isPlanId(prior.pendingTier) ? prior.pendingTier : null;
+      const prevTier = prior && (prior.state === "active" || prior.state === "past_due") && isPlanId(prior.tier) ? prior.tier : null;
+      const paidCents = invoicePaidCents(object);
+      const positivePrices = invoicePositivePrices(object);
+      let upgradeHeld = false;
+      let confirmedTier: PlanId | undefined;
+      if (pendingTier !== null) {
+        const pendingPrice = prices[pendingTier];
+        if (paidCents > 0 && pendingPrice !== undefined && positivePrices.includes(pendingPrice)) confirmedTier = pendingTier;
+        else upgradeHeld = true;
+      } else if (tier !== undefined && prevTier !== null && isPriceUpgrade(prevTier, tier) && !(paidCents > 0 && prices[tier] !== undefined && positivePrices.includes(prices[tier]!))) {
+        upgradeHeld = true;
+      } else {
+        confirmedTier = tier;
+      }
+      const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(confirmedTier ? { tier: confirmedTier } : {}) });
       // The first money taken (a trial's $0 invoice isn't a payment): it starts the refund window.
       if (amount > 0 && typeof object.id === "string") await person.noteFirstPayment({ invoiceId: object.id, at: event.created * 1000 });
       // Money taken while a card trial is open: the trial is over and the plan started (trials.ts).
@@ -3701,7 +3718,22 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         // ENG-1003: the renewal paid email, after the state is applied (flag-gated inside).
         if (amount > 0) await renewalPaidEmail(c, owner, object, tier, wasDunning);
       }
+      // ENG-1130 follow-up: a discounted/credited $0 upgrade invoice is kept pending for the owner
+      // to review. A plain zero-net proration invoice (subtotal 0, no discount) doesn't alert.
+      if (upgradeHeld && applied && (invoiceDiscountPercent(object) > 0 || (Number(object.subtotal ?? 0) > 0 && paidCents === 0))) {
+        const oldTier = prevTier;
+        const newTier = pendingTier ?? tier;
+        const subtotalUsd = Number(object.subtotal ?? 0) / 100;
+        const discountCents = ((object.total_discount_amounts ?? []) as Array<{ amount?: number }>).reduce((sum, entry) => sum + (typeof entry.amount === "number" ? entry.amount : 0), 0);
+        await alert(c, [
+          {
+            subject: `dl.new: $0 upgrade invoice kept pending for review (${accountIdOf(owner)})`,
+            text: `Account ${accountIdOf(owner)}: a $0 upgrade invoice ${String(object.id)} (${oldTier ? PLANS[oldTier].name : "unknown"} -> ${newTier ? PLANS[newTier].name : "unknown"}) was not applied. Subtotal ${usd(subtotalUsd)}, discount ${usd(discountCents / 100)}. The upgrade stays pending until a positive payment for the new price.`,
+          },
+        ]);
+      }
       const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0);
+      if (upgradeHeld) return applied ? "plan_upgrade_unpaid_zero" : "stale";
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";
     }
     case "customer.subscription.trial_will_end":
