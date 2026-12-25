@@ -993,8 +993,9 @@ The HTTP contract the site calls is [docs/web-api-paid.md](docs/web-api-paid.md)
    subscriptions (at period end) and updating payment methods, then save.
 5. **Webhook endpoint** (if not made by the script): `https://free.directionallylocal.com/v1/billing/webhook`
    with the events `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`,
-   `customer.subscription.updated`, `customer.subscription.deleted` and (for dl.new's card
-   trials) `customer.subscription.trial_will_end`.
+   `payment_intent.payment_failed`, `customer.subscription.updated`,
+   `customer.subscription.deleted` and (for dl.new's card trials)
+   `customer.subscription.trial_will_end`.
 6. **Secrets and vars:** `wrangler secret put STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`;
    vars `STRIPE_PRICE_TOPUP` and dl.new's plans `STRIPE_PRICE_STARTER`, `STRIPE_PRICE_PLUS`,
    `STRIPE_PRICE_MAX` (`STRIPE_PRICE_PRO` is no longer read). Without the secret key, the billing endpoints

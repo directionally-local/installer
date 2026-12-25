@@ -72,6 +72,7 @@ import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheck
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
+import { blocklistView, CHECKOUT_BLOCK_MS, CHECKOUT_FAIL_LIMIT, CHECKOUT_FAIL_WINDOW_MS, checkoutFailKeys, cleanBlockEmail } from "./checkout-blocklist.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign, parseTouch, touchFromCampaign, touchFromFlat, type Touch } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
@@ -345,6 +346,37 @@ async function optionalAccount(c: Ctx): Promise<number | undefined> {
 }
 
 /**
+ * ENG-1135: the page's first-party visitor id (the dl_vid cookie, ENG-151), read only when the
+ * request names a dl.new origin (the same guard the web session cookie uses). The site's checkout
+ * call sends no visitor id in the body and fetches cross-origin without credentials, so the
+ * cookie never reaches us otherwise.
+ */
+function visitorIdFromCookie(c: Ctx): string | undefined {
+  const origin = c.request.headers.get("origin");
+  if (origin === null || !webOrigins(c).includes(origin)) return undefined;
+  return cleanVisitorId(readCookie(c.request, "dl_vid"));
+}
+
+/**
+ * ENG-1135: the refusal for a signed-out Checkout whose email or visitor id is blocked after 3
+ * failed payments in the last hour, or undefined when it isn't.
+ */
+async function checkoutBlock(c: Ctx, email: unknown, visitorId: string | null): Promise<Response | undefined> {
+  const keys = checkoutFailKeys({ email: cleanBlockEmail(email), visitorId }).start;
+  if (keys.length === 0) return undefined;
+  const blocked = await directory(c).checkoutBlockedUntil(keys, c.now());
+  if (!blocked) return undefined;
+  const retryAfter = Math.max(1, Math.ceil(blocked.retryAfterMs / 1000));
+  return apiError(
+    429,
+    "checkout_blocked",
+    "Too many failed payments for this checkout. Try again later, or sign in to your dl.new account.",
+    { retryAfter, retryable: true },
+    { "retry-after": String(retryAfter) },
+  );
+}
+
+/**
  * POST /web/checkout/plan {plan, quantity?, campaign?} → {url, sessionId, trial, seats}: Stripe
  * Checkout, no account needed. With a web session (Authorization: Bearer), an account that had a
  * card trial gets none, and one already on an active paid plan gets no card trial and no launch
@@ -391,7 +423,10 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const lastTouch = parseTouch(body.lastTouch, c.now());
   // ENG-988: the page's first-party visitor id (dl_vid): carried on the Checkout's metadata so
   // the claim and the webhooks can join the payment to the visit and the account.
-  const visitorId = cleanVisitorId(body.visitorId) ?? null;
+  // ENG-1135: the page's checkout call sends no visitor id and no cookies cross-origin, so when
+  // the request comes from dl.new itself (Origin, like the session cookie) the dl_vid cookie is
+  // read here; the block can then key on it even when a tester types no email.
+  const visitorId = cleanVisitorId(body.visitorId) ?? visitorIdFromCookie(c) ?? null;
   const attribution = {
     ...(campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : {}),
     ...(firstTouch ? { first_touch: JSON.stringify(firstTouch) } : {}),
@@ -420,6 +455,14 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       if (added) return added;
     }
   }
+  // ENG-1135: a signed-out buyer whose email or visitor id just failed to pay 3 times in the last
+  // hour can't open a new Checkout for 24h (card testers rotate IPs, not Stripe customers).
+  // Signed-in accounts are never refused here: an account paying on another plan (ENG-753) still
+  // opens its second Checkout.
+  if (signedIn === undefined) {
+    const blocked = await checkoutBlock(c, body.email, visitorId);
+    if (blocked !== undefined) return blocked;
+  }
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
   // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
   // price at full use, so 50% off loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is
@@ -445,6 +488,10 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const trial = trialOn
     ? { days: config.cardTrialDays, ...(coupon ? { promoEligible: coupon, offerText: trialOfferText(PLANS[plan].priceUsd, config.promoPercentOff, config.cardTrialTokens, config.cardTrialDays) } : {}) }
     : undefined;
+  // ENG-1135: the buyer's email, when they typed one, goes on the Checkout's metadata so a failed
+  // payment can be blocked by it if Stripe made no customer for the session.
+  const checkoutEmail = cleanBlockEmail(body.email) ?? null;
+  const checkoutAttribution = checkoutEmail ? { ...attribution, checkout_email: checkoutEmail } : attribution;
   const create = (termsConsent: string | undefined, withCoupon: string | undefined) =>
     createPlanCheckout(c.fetch, {
       secretKey: c.config.stripe.secretKey!,
@@ -453,7 +500,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       quantity,
       successUrl: `${site}/account?session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: `${site}/?plan=${plan}`,
-      ...(hasAttribution ? { attribution } : {}),
+      ...(Object.keys(checkoutAttribution).length > 0 ? { attribution: checkoutAttribution } : {}),
       ...(referralMarker ? { referralPath: referralMarker } : {}),
       ...(termsConsent ? { termsConsent } : {}),
       ...(withCoupon ? { coupon: withCoupon } : {}),
@@ -2991,6 +3038,8 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     return json({ checkouts: (await directory(c).paidCheckouts(status)).map((row) => checkoutAdminView(row, c.now())) });
   }
   if (method === "GET" && rest === "reconcile") return paidReconcile(c);
+  // ENG-1135: who is blocked from starting a signed-out Checkout (read-only).
+  if (method === "GET" && rest === "checkout-blocklist") return json(blocklistView(await directory(c).checkoutBlocks(c.now()), c.now()));
   if (method === "GET" && rest === "subscriptions") return paidSubscriptions(c);
   if (method === "GET" && rest === "refund-requests") {
     return json({
@@ -3404,6 +3453,63 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
   return "ignored";
 }
 
+/**
+ * ENG-1135: a failed first payment at a plan Checkout arrives as `payment_intent.payment_failed`
+ * with description "Subscription creation" (not invoice.payment_failed: Stripe sent none in the
+ * 48h of the card-testing wave). The PaymentIntent carries the Stripe customer, no metadata and,
+ * since Stripe API 2025-03-31, no invoice; the buyer's email and visitor id are on the customer's
+ * Checkout session metadata (our attribution). 3 failures in an hour block the buyer's email /
+ * visitor id / customer from a signed-out Checkout for 24h, and the customer's open Checkout
+ * session is expired too: a tester retries up to 10 cards inside one session.
+ * Fails closed: when the session or its metadata can't be read the failure isn't counted.
+ * Returns the webhook outcome.
+ */
+async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string> {
+  const intent = event.data.object;
+  const key = c.config.stripe.secretKey;
+  const customerId = idOf(intent.customer);
+  if (!key || !customerId) return "ignored";
+  // Only the first payment of a new subscription (at Checkout): a renewal ("Subscription cycle")
+  // or an update is not card testing. Fails closed: anything else is not counted.
+  if (intent.description !== "Subscription creation") return "ignored";
+  const sessions = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, limit: 10 }).catch(() => undefined);
+  const list = Array.isArray(sessions?.data) ? (sessions.data as Array<Record<string, any>>) : [];
+  // The customer's most recent plan Checkout (metadata.product === "plan"); not one of ours -> ignore.
+  const session = list.find((row) => row?.metadata?.product === "plan");
+  if (!session) return "ignored";
+  const metadata = (session.metadata ?? {}) as Record<string, unknown>;
+  const email = cleanBlockEmail(metadata.checkout_email) ?? cleanBlockEmail(session.customer_details?.email);
+  const keys = checkoutFailKeys({ customerId, email, visitorId: cleanVisitorId(metadata.visitor_id) }).fail;
+  if (keys.length === 0) return "ignored";
+  const tripped = await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
+  if (tripped.length === 0) return "checkout_failure_counted";
+  await expireOpenCheckoutSessions(c, customerId);
+  return "plan_card_testing_blocked";
+}
+
+/**
+ * ENG-1135: when a key trips, expire the customer's open Checkout session(s) so the tester can't
+ * keep retrying cards in the session they already have open (`POST /v1/checkout/sessions/:id/expire`;
+ * Checkout only allows expiring an open session). Best effort: the webhook never fails on it.
+ */
+async function expireOpenCheckoutSessions(c: Ctx, customerId: string): Promise<number> {
+  const key = c.config.stripe.secretKey;
+  if (!key) return 0;
+  const open = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, status: "open", limit: 10 }).catch(() => undefined);
+  const data = Array.isArray(open?.data) ? (open.data as Array<Record<string, any>>) : [];
+  let expired = 0;
+  for (const session of data) {
+    if (typeof session?.id !== "string" || !session.id.startsWith("cs_")) continue;
+    try {
+      await stripeRequest(c.fetch, key, "POST", `/v1/checkout/sessions/${encodeURIComponent(session.id)}/expire`);
+      expired += 1;
+    } catch (error) {
+      console.error("paid: expiring a blocked Checkout session failed", error instanceof StripeError ? error.status : "error");
+    }
+  }
+  return expired;
+}
+
 /** Whether an event is about a dl.new plan (its metadata, or one of the plans' prices). */
 function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
   const object = event.data.object;
@@ -3411,6 +3517,9 @@ function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
   // A delayed payment method (Pay by Bank, Pix, some SEPA) completes the Checkout unpaid and
   // settles later as checkout.session.async_payment_succeeded: both are the same plan purchase.
   if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") return object.metadata?.product === "plan";
+  // ENG-1135: a failed payment attempt at a plan Checkout (the PaymentIntent carries no plan
+  // metadata: the Checkout session lookup in recordCheckoutFailure decides whether it is ours).
+  if (event.type === "payment_intent.payment_failed") return true;
   if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
     return invoiceSubscription(object).metadata.product === "plan" || invoicePrices(object).some((price) => prices.includes(price));
   }
@@ -3685,6 +3794,11 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // The owner's email about it is owner-payment-alerts.ts's (one per event, claimed or not).
       return "plan_unclaimed";
     }
+    case "payment_intent.payment_failed":
+      // ENG-1135: a failed first payment at a plan Checkout (its PaymentIntent, description
+      // "Subscription creation"). Nothing else on the account changes: the plan is unclaimed
+      // until paid, and the block lives in the Directory (recordCheckoutFailure).
+      return recordCheckoutFailure(c, event);
     case "invoice.paid":
     case "invoice.payment_failed": {
       const { subscriptionId, metadata: invoiceMetadata } = invoiceSubscription(object);

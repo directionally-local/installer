@@ -182,6 +182,15 @@ error (treated as signed out).
   another plan; no Checkout, no charge); 402 `payment_failed` (same-plan seat bump, card
   declined); 503 `billing_unavailable`; 502 `billing_error`; 429 `rate_limited` (20 an hour per
   network).
+- **Card-testing block (ENG-1135)**: a signed-out Checkout whose email or `dl_vid` visitor id (from
+  the cookie, only with a dl.new Origin) has 3 failed first payments in the last hour is refused
+  for 24h: 429 `checkout_blocked`, `retryAfter` (seconds) and a `retry-after` header, no Stripe
+  call. A failed first payment counts from Stripe's `payment_intent.payment_failed` event
+  (description "Subscription creation") of the customer's plan Checkout; a renewal ("Subscription
+  cycle") never does. When a key trips, the customer's open Checkout Session is expired too
+  (`POST /v1/checkout/sessions/:id/expire`), so cards can't be retried inside the session. Signed-in
+  accounts are never refused. `GET /admin/paid/checkout-blocklist` lists the blocked keys and how
+  long each has left.
 
 ### GET /web/checkout/:sessionId
 
