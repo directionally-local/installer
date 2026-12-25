@@ -2152,16 +2152,50 @@ async function billingUpgrade(c: Ctx): Promise<Response> {
       key,
       "POST",
       `/v1/subscriptions/${subscriptionId}`,
-      { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan } },
+      { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan }, expand: ["latest_invoice"] },
       `upgrade-${subscriptionId}-${plan}-${Math.floor(c.now() / 60_000)}`,
     );
+    // ENG-1130: raise the plan only when this upgrade's invoice actually collected money for the
+    // new price. A $0 invoice (older pending proration credits netting the charge to nothing, or
+    // a full discount/credit) must not grant the plan; it stays pending on the old tier, as a
+    // portal upgrade does, until a paid invoice confirms it.
+    const invoice = await planChangeInvoice(c, key, updated.latest_invoice);
+    const paidCents = invoice !== undefined ? invoicePaidCents(invoice) : 0;
+    const positivePrices = invoice !== undefined ? invoicePositivePrices(invoice) : [];
+    if (!(paidCents > 0 && positivePrices.includes(price))) {
+      // The subscription.updated and invoice.paid webhooks hold the upgrade as pending; the tier
+      // rises once an invoice actually paid for the new price confirms it.
+      console.error("billing: in-app upgrade invoice took no payment", { subscriptionId, plan, paidCents });
+      return apiError(402, "upgrade_pending", "We couldn't confirm the payment for this upgrade yet. Your plan switches as soon as it goes through; nothing extra is charged until then.");
+    }
     await person.setTier(plan, c.now(), subscriptionId);
-    const due = typeof updated.latest_invoice === "object" && updated.latest_invoice !== null && typeof updated.latest_invoice.amount_paid === "number" ? updated.latest_invoice.amount_paid / 100 : null;
-    return json({ plan, status: "upgraded", amountDueUsd: due });
+    return json({ plan, status: "upgraded", amountDueUsd: paidCents / 100 });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the plan. Try again in a minute.");
     throw error;
+  }
+}
+
+/** The invoice a subscription update just made: the expanded `latest_invoice`, else fetched by id. */
+async function planChangeInvoice(c: Ctx, key: string, latest: unknown): Promise<Record<string, any> | undefined> {
+  if (typeof latest === "object" && latest !== null) {
+    const invoice = latest as Record<string, any>;
+    if (Array.isArray(invoice.lines?.data)) return invoice;
+    const id = idOf(invoice);
+    if (!id) return undefined;
+    try {
+      return await stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(id)}`);
+    } catch {
+      return undefined;
+    }
+  }
+  const id = idOf(latest);
+  if (!id) return undefined;
+  try {
+    return await stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(id)}`);
+  } catch {
+    return undefined;
   }
 }
 

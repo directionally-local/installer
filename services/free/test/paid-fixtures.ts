@@ -107,6 +107,8 @@ export class FakeStripe {
   refuseTermsConsent = false;
   /** Set to make the next subscription update fail as a declined card. */
   declineNext = false;
+  /** Set to make the next price change return a $0 proration invoice (-X/+X on the new price), as older pending credits netting the charge do. */
+  zeroUpgradeInvoice = false;
   /** Set to make the next subscription quantity update fail with a Stripe API error (500). */
   failNextUpdate = false;
   /** Set to make ending a trial now (the first real charge) fail as a declined card. */
@@ -251,12 +253,47 @@ export class FakeStripe {
           const meta = /^metadata\[(\w+)\]$/.exec(key);
           if (meta) subscription.metadata[meta[1]!] = value;
         }
-        if (form.get("items[0][price]")) subscription.price = form.get("items[0][price]")!;
+        if (form.get("items[0][price]")) {
+          const previous = subscription.price;
+          const next = form.get("items[0][price]")!;
+          subscription.price = next;
+          const oldCents = this.priceAmount(previous);
+          const newCents = this.priceAmount(next);
+          const zero = this.zeroUpgradeInvoice;
+          this.zeroUpgradeInvoice = false;
+          const paid = zero ? 0 : newCents - oldCents;
+          const invoice = {
+            id: "in_upgrade",
+            object: "invoice",
+            customer: subscription.customer,
+            subscription: subscription.id,
+            status: "paid",
+            amount_paid: paid,
+            subtotal: paid,
+            total: paid,
+            total_discount_amounts: [],
+            created: this.now,
+            parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+            lines: {
+              data: zero
+                ? [
+                    { price: { id: next }, amount: -newCents, proration: true, period: { end: subscription.current_period_end } },
+                    { price: { id: next }, amount: newCents, proration: true, period: { end: subscription.current_period_end } },
+                  ]
+                : [
+                    { price: { id: previous }, amount: -oldCents, proration: true, period: { end: subscription.current_period_end } },
+                    { price: { id: next }, amount: newCents, proration: true, period: { end: subscription.current_period_end } },
+                  ],
+            },
+          };
+          this.invoices.set(invoice.id, invoice as unknown as FakeInvoice);
+          return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: invoice });
+        }
         if (form.get("items[0][quantity]")) {
           const quantity = Number(form.get("items[0][quantity]"));
           if (Number.isSafeInteger(quantity) && quantity >= 1) subscription.quantity = quantity;
         }
-        return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: form.get("items[0][price]") ? { id: "in_upgrade", amount_paid: 1300 } : { id: "in_seats", amount_paid: 0 } });
+        return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: { id: "in_seats", amount_paid: 0 } });
       }
       if (method === "DELETE") {
         subscription.status = "canceled";
