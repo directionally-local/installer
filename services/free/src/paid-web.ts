@@ -1062,9 +1062,15 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
   const visitor = cleanVisitorId(visitorId) ?? null;
   let accountNumber = await dir.resolveIdentity(identity.kind, identity.subject, c.now());
   // ENG-1138: a verified address links an identity with no account to the account that already
-  // signs in with it by another method (email code <-> Google; GitHub -> email code or Google).
+  // signs in with it by another method (email code, Google, or a GitHub account's verified sign-up
+  // address). A GitHub identity finds the account made with the same verified email.
   if (accountNumber === undefined) {
     accountNumber = await dir.resolveIdentityByVerifiedEmail({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now() });
+  }
+  // ENG-1138: a GitHub account made before its verified sign-up address was recorded: record it
+  // now, from the email GitHub verified on this very sign-in (never people.email_norm).
+  if (identity.kind === "github" && accountNumber !== undefined && (await dir.githubVerifiedEmailUnrecorded(accountNumber))) {
+    await dir.noteGithubVerifiedEmail(identity.email, accountNumber, c.now());
   }
   let checkout: VerifiedCheckout | undefined;
   if (sessionId !== undefined && sessionId !== null && sessionId !== "") {
@@ -1120,7 +1126,8 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
         }
         created = false;
       } else {
-        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(visitor ? { visitorId: visitor } : {}), now: c.now() });
+        // ENG-1138: a GitHub sign-up records its verified sign-up address for cross-method sign-in links.
+        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, ...(identity.kind === "github" ? { githubVerifiedEmail: identity.email } : {}), touch: touches?.firstTouch ?? touches?.lastTouch, ...(visitor ? { visitorId: visitor } : {}), now: c.now() });
         accountNumber = started.account;
         created = started.created;
         if (created) {
@@ -1137,7 +1144,7 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
       // A card trial's Checkout took no money: its account is an unpaid web sign-up ("web"), and
       // only a paid Checkout admits as "paid".
       const signupVisitor = visitor ?? checkout.visitorId ?? undefined;
-      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(signupVisitor ? { visitorId: signupVisitor } : {}), now: c.now(), via: checkout.trial ? "web" : "paid", ...(referralCode ? { referralCode } : {}) });
+      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, ...(identity.kind === "github" ? { githubVerifiedEmail: identity.email } : {}), touch: touches?.firstTouch ?? touches?.lastTouch, ...(signupVisitor ? { visitorId: signupVisitor } : {}), now: c.now(), via: checkout.trial ? "web" : "paid", ...(referralCode ? { referralCode } : {}) });
       accountNumber = made.account;
       created = made.created;
       if (created) {
@@ -1203,12 +1210,18 @@ async function noAccountOffer(c: Ctx): Promise<NoAccountOffer> {
  * The welcome after a GitHub or Google sign-in found no account (no-account-emails.ts): at most
  * once per address per 7 days and a few per network an hour, from the transactional budget,
  * through the same transport as codes. Never throws; the HTTP answer never says whether it went.
+ * ENG-1138: skipped when the address already has an account (its contact email, or a verified identity).
  */
+
 async function sendNoAccountWelcome(c: Ctx, via: "github" | "google", email: string): Promise<void> {
   if (!plausibleEmail(email)) return;
   const norm = normalizeEmail(email);
   const { config } = await runtime(c);
   if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return;
+  // ENG-1138: an address that already has an account (its contact email) gets no "no account"
+  // welcome: the person signed in with a method the account does not know yet, it is not a new
+  // user. Never the HTTP answer: the 403 stays the same.
+  if (await directory(c).emailInUse(norm, 0)) return;
   const transport = userEmailVia(c);
   if (!transport) return;
   if ((await limited(c, `paid:welcome:ip:${c.ipNet}`, PAID_LIMITS.welcomeIp)) !== undefined) return;
@@ -1346,7 +1359,11 @@ async function emailStart(c: Ctx): Promise<Response> {
   }
   const known = (await directory(c).verifiedEmailAccount(checked.email)) !== undefined;
   const waiting = !known && (await directory(c).unclaimedCheckoutsForEmail(checked.email, c.now(), CLAIM_DAYS)).length > 0;
-  const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
+  // ENG-1138: an address that already is an account's contact email (an account from before GitHub
+  // verified sign-up addresses were recorded, say) is no new user either: the plain code email
+  // with no "pick a plan" welcome. The verify answer is the same for every address.
+  const existing = !known && !waiting && (await directory(c).emailInUse(checked.norm, 0));
+  const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : existing ? plainCodeEmail("Your dl.new sign-in code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
   return sendCode(c, checked.email, checked.norm, "signin", compose, signinLimits);
 }
 
@@ -1453,7 +1470,8 @@ async function githubSession(c: Ctx): Promise<Response> {
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
   if (!body.sessionId && !hasBought && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
-    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches, ...(visitor ? { visitorId: visitor } : {}) };
+    // ENG-1138: handoff.email is GitHub's primary verified email, recorded on the new Free account.
+    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, githubVerifiedEmail: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches, ...(visitor ? { visitorId: visitor } : {}) };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;
@@ -1486,7 +1504,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   }
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
   if (body.trial === true && !body.sessionId && !hasBought) {
-    const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), ...(visitor ? { visitorId: visitor } : {}) });
+    const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, githubVerifiedEmail: handoff.email, check: parseTrialCheck(handoff.details), ...(visitor ? { visitorId: visitor } : {}) });
     if (started instanceof Response) return started;
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);

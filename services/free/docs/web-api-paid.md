@@ -248,6 +248,9 @@ should say so). Errors common to all of them:
   answers 403 `no_account` with `pending` (see the pending session below), like GitHub and Google.
   Sign-in codes have stricter limits, the same for every address: per address 3 an hour and 10 a
   day, per network 10 an hour (on top of the ones below).
+- ENG-1138: an address that already has an account gets the plain code email instead of the
+  "pick a plan" welcome (any email identity, Google identity label, recorded GitHub verified
+  email, or contact email). The HTTP answer is the same either way.
 - Errors: 400 `invalid_email`; 400 `email_disposable` (the vendored disposable-domain list or the
   admin blocklist); 429 `resend_too_soon` (`retryAfter`, under 30 s since the last code to this
   address); 429 `rate_limited` (per address: 5 an hour; per network: 20 an hour); 503
@@ -256,10 +259,11 @@ should say so). Errors common to all of them:
 **POST /web/auth/email/verify {email, code, sessionId?}** → the session response.
 
 - Codes expire after 10 minutes and allow 5 wrong tries, then the code is dead.
-- An address with no email identity that matches a Google identity's verified address signs into
-  that account and links the email identity to it (ENG-1138); the start sends the plain sign-in
-  code email for such an address. An email identity already linked to another account is never
-  moved.
+- An address with no email identity that matches a Google identity's verified address, or a
+  GitHub account's verified sign-up address, signs into that account and links the email identity
+  to it (ENG-1138); the start sends the plain sign-in code email for such an address. An email
+  identity already linked to another account is never moved. `people.email_norm` (the contact
+  email) is never matched.
 - Errors: 400 `invalid_code` (`attemptsLeft`); 400 `code_expired` (also after 5 wrong tries:
   ask for a new code); plus the common ones.
 
@@ -280,8 +284,11 @@ should say so). Errors common to all of them:
 - `code` from the fragment, `state` the page's. The one-time code lives 5 minutes.
 - An existing free-tier GitHub account signs straight in (its identity is linked on first use).
 - A GitHub identity with no account whose **primary verified email** matches an email-code
-  identity or a Google identity's verified address signs into that account and links the GitHub
-  identity to it (ENG-1138), before the Free plan or new-user flow. `people.email_norm` is never
+  identity, a Google identity's verified address, or a GitHub account made with that verified
+  email signs into that account and links the GitHub identity to it (ENG-1138), before the Free
+  plan or new-user flow. A GitHub account made records that verified sign-up email once
+  (`people.github_verified_email_norm`, never changed by a contact-email edit); an account from
+  before it was recorded records it at its next GitHub sign-in. `people.email_norm` is never
   matched (it is not verified), and an identity already linked to another account is never moved.
 - Errors: 400 `invalid_grant`; plus the common ones.
 
@@ -310,9 +317,10 @@ endpoint below is a 404, and `GET /web/plans` says `"signIn": {"google": false}`
 - The identity is `google:<sub>` (stable per Google account; the name from `profile` is not kept), shown on `/web/account` as
   `{"kind": "google", "email": "<the Google email at link time>"}`. A new account's contact email
   is the verified Google email.
-- The account: the Google identity's; else the account that already signs in with the **same
-  verified address by email code** (the Google identity is linked to it now); else a new account,
-  only with a paid unclaimed `sessionId` (card trials included), as for email and GitHub.
+- The account: the Google identity's; else the account that already holds the **same verified
+  address** (an email-code identity, a GitHub account's verified sign-up address, or another
+  Google identity's address; the Google identity is linked to it now); else a new account, only
+  with a paid unclaimed `sessionId` (card trials included), as for email and GitHub.
 - Errors: 400 `invalid_grant`; plus the common ones.
 
 ### POST /web/auth/pending/session {token, sessionId} → the session response
@@ -327,7 +335,9 @@ asking them to sign in again. It then works exactly like that provider's session
 After a GitHub or Google sign-in with no account, the verified address also gets one welcome
 email ("Welcome to dl.new", pick a plan at https://dl.new, Starter's price and the card trial line):
 at most once per address per 7 days and 10 per network an hour, from the transactional budget.
-The HTTP answer never says whether it went.
+It is not sent when the address already has an account (its contact email, or any verified
+identity or recorded GitHub verified email), so a person signing in with a method their account
+does not know yet gets no "pick a plan" welcome (ENG-1138). The HTTP answer never says whether it went.
 
 - Errors: 400 `invalid_grant` (bad, tampered or expired token; sign in again); 400
   `checkout_required` (no `sessionId`: the token alone signs no one in); plus the common ones.

@@ -525,10 +525,13 @@ describe("trials: the no-card trial", () => {
     const again = (await (await noCard(service, { id: 7003, login: "one", email: "one@example.com" })).json()) as any;
     assert.equal(again.account.accountId, first.account.accountId);
     assert.equal(again.created, false);
-    // Another GitHub account with the same verified email.
+    // Another GitHub account with the same verified email signs into the first account (ENG-1138):
+    // its account, no second trial, no refusal.
     const other = await noCard(service, { id: 7004, login: "two", email: "one@example.com" });
-    assert.equal(other.status, 403);
-    assert.deepEqual([((await other.json()) as any).error.code], ["trial_unavailable"]);
+    assert.equal(other.status, 200, await other.clone().text());
+    const linked = (await other.json()) as any;
+    assert.equal(linked.account.accountId, first.account.accountId);
+    assert.equal(linked.created, false);
   });
 
   it("keeps the free tier's account checks: below the bar, disposable email", async () => {
