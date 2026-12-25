@@ -366,7 +366,7 @@ export const TRIAL_OFF_MESSAGE = "The no-card trial isn't available right now. P
  * budget). Returns the new account, the existing account for a GitHub sign-in that has one
  * (signed in as usual, no trial), or the refusal (403 trial_unavailable, with `reason`).
  */
-export async function noCardTrialSignIn(c: Ctx, input: { githubId: number; login: string; email: string; check: TrialCheck | undefined; visitorId?: string }): Promise<{ account: number; created: boolean } | Response> {
+export async function noCardTrialSignIn(c: Ctx, input: { githubId: number; login: string; email: string; githubVerifiedEmail?: string; check: TrialCheck | undefined; visitorId?: string }): Promise<{ account: number; created: boolean } | Response> {
   const { config } = await runtime(c);
   const refuse = (reason: string, message: string) => apiError(403, "trial_unavailable", message, { reason, plansUrl: "https://dl.new" });
   const dir = directory(c);
@@ -381,7 +381,7 @@ export async function noCardTrialSignIn(c: Ctx, input: { githubId: number; login
   if (await dir.emailInUse(norm, 0)) return refuse("used", TRIAL_USED_MESSAGE);
   const domain = emailDomain(norm);
   if (!PUBLIC_EMAIL_DOMAINS.has(domain) && input.check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", TRIAL_NOT_ELIGIBLE_MESSAGE);
-  const started = await dir.startNoCardTrial({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, config, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
+  const started = await dir.startNoCardTrial({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.githubVerifiedEmail ? { githubVerifiedEmail: input.githubVerifiedEmail } : {}), config, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
   if (!started.ok) {
     if (started.reason === "existing") return { account: started.account, created: false };
     if (started.reason === "fully_claimed") return refuse("fully_claimed", TRIAL_CLAIMED_MESSAGE);
@@ -436,7 +436,7 @@ export function freePlanSignalReason(check: TrialCheck | undefined, config: Pick
  * free_plan_unavailable with `reason` and `plansUrl`). Moderation and blocks apply to its requests
  * as to everyone's.
  */
-export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: string; email: string; check: TrialCheck | undefined; referralCode?: string; signupCampaign?: Campaign; signupSource?: string; firstTouch?: Touch; lastTouch?: Touch; visitorId?: string }): Promise<{ account: number; created: boolean } | Response> {
+export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: string; email: string; githubVerifiedEmail?: string; check: TrialCheck | undefined; referralCode?: string; signupCampaign?: Campaign; signupSource?: string; firstTouch?: Touch; lastTouch?: Touch; visitorId?: string }): Promise<{ account: number; created: boolean } | Response> {
   const { config } = await runtime(c);
   const dir = directory(c);
   // Same refusals as before; each one also writes its reason to the funnel (funnel-events.ts), once per GitHub id a day.
@@ -485,7 +485,7 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE, "email_used");
   const domain = emailDomain(norm);
   if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check !== undefined && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
-  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
+  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.githubVerifiedEmail ? { githubVerifiedEmail: input.githubVerifiedEmail } : {}), ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
   if (!started.created) return started;
   const person = account(c, started.account);
   const stored = await dir.getPerson(started.account);

@@ -120,7 +120,8 @@ export function resolveIdentity(sql: Sql, kind: IdentityKind, subject: string, n
  * A new dl.new account: a random free account number, its people row (Full, with the verified
  * contact email) and its first identity. Run inside a transaction. `admittedVia` says how it was
  * created: "paid" only when a payment did, "web" for the unpaid web/Free sign-ups.
- * Callers record account_created (funnel-events.ts) with their own via.
+ * Callers record account_created (funnel-events.ts) with their own via. A GitHub sign-up's
+ * verified email is recorded by the caller (noteGithubVerifiedEmail, ENG-1138).
  */
 export function createPaidAccount(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; login: (account: number) => string; email: string; now: number; admittedVia: "paid" | "web" }): number {
   let account = randomAccountNumber();
@@ -141,6 +142,72 @@ export function createPaidAccount(sql: Sql, input: { kind: IdentityKind; subject
   );
   sql.exec("INSERT INTO identities (kind, subject, account, label, created_at) VALUES (?, ?, ?, ?, ?)", input.kind, input.subject, account, input.label, input.now);
   return account;
+}
+
+/**
+ * ENG-1138: records, once, the GitHub primary verified email of a GitHub account
+ * (people.github_verified_email_norm): at the account's creation for a GitHub-made account, or at
+ * its next GitHub sign-in for an account made before this was recorded. The caller passes the very
+ * address GitHub verified for this GitHub user on that sign-in. `account` is the people.github_id
+ * of the account (the GitHub id on the CLI path). Never touched by a contact-email edit.
+ */
+export function noteGithubVerifiedEmail(sql: Sql, input: { account: number; email: string; now: number }): void {
+  sql.exec("UPDATE people SET github_verified_email_norm = ?, github_verified_email_at = ? WHERE github_id = ? AND github_verified_email_norm IS NULL", normalizeEmail(input.email), input.now, input.account);
+}
+
+/**
+ * Whether an account predates recorded GitHub verified emails (people.github_verified_email_at
+ * NULL): its verified email was not kept at sign-up and can only be learned from the GitHub API at
+ * its next GitHub sign-in, never from the unverified people.email_norm.
+ */
+export function githubVerifiedEmailUnrecorded(sql: Sql, account: number): boolean {
+  const row = sql.exec<{ github_verified_email_at: number | null }>("SELECT github_verified_email_at FROM people WHERE github_id = ?", account).toArray()[0];
+  return row !== undefined && row.github_verified_email_at === null;
+}
+
+/**
+ * The account that already has this verified address, by whatever proof of it the account has:
+ * an email-code identity for the address, a Google identity whose verified address is it, or a
+ * GitHub account whose primary verified email at sign-up was it (people.github_verified_email_norm,
+ * written once when a GitHub account is made). people.email_norm is never matched: it is writable
+ * without verification, so it is no proof of ownership. Run inside a transaction.
+ */
+export function verifiedEmailAccount(sql: Sql, email: string): number | undefined {
+  const norm = normalizeEmail(email);
+  const byEmail = sql.exec<{ account: number }>("SELECT account FROM identities WHERE kind = 'email' AND subject = ?", norm).toArray()[0];
+  if (byEmail) return byEmail.account;
+  for (const row of sql.exec<{ account: number; label: string | null }>("SELECT account, label FROM identities WHERE kind = 'google' AND label IS NOT NULL ORDER BY created_at").toArray()) {
+    if (normalizeEmail(row.label ?? "") === norm) return row.account;
+  }
+  const byGithub = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE github_verified_email_norm = ? ORDER BY github_id LIMIT 1", norm).toArray()[0];
+  return byGithub?.github_id;
+}
+
+/**
+ * ENG-1138: links an identity with no account to the one that already has its verified address,
+ * so a sign-in by another method than the account was created with lands on the same account.
+ * - An email-code identity finds an account whose Google identity's verified address or GitHub
+ *   sign-up address (the primary verified email GitHub reported, people.github_verified_email_norm)
+ *   is the address, and links the email identity to it.
+ * - A GitHub identity (primary verified email) finds an email-code or Google identity, or a
+ *   GitHub account made with that verified address, and links itself to that account.
+ * - A Google identity finds any of the three and links itself to it.
+ * people.email_norm is never matched. An identity that already belongs to a different account is
+ * never moved: "taken" returns the identity's own account, or no account (a refusal, as before).
+ * Run inside a transaction.
+ */
+export function resolveIdentityByVerifiedEmail(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): number | undefined {
+  const own = resolveIdentity(sql, input.kind, input.subject, input.now);
+  if (own !== undefined) return own;
+  const target = verifiedEmailAccount(sql, input.email);
+  if (target === undefined) return undefined;
+  const linked = linkIdentity(sql, { kind: input.kind, subject: input.subject, account: target, label: input.label, now: input.now });
+  if (linked === "taken") {
+    // The identity already points at a different account: never sign into the account whose link
+    // did not happen. Its own account if it has one; else none (a refusal, as before).
+    return resolveIdentity(sql, input.kind, input.subject, input.now);
+  }
+  return target;
 }
 
 export function linkIdentity(sql: Sql, input: { kind: IdentityKind; subject: string; account: number; label: string | null; now: number }): "linked" | "taken" {
@@ -184,46 +251,6 @@ export function resolveGoogleIdentity(sql: Sql, input: { subject: string; email:
   if (!byEmail) return undefined;
   sql.exec("INSERT INTO identities (kind, subject, account, label, created_at) VALUES ('google', ?, ?, ?, ?) ON CONFLICT DO NOTHING", input.subject, byEmail.account, input.email.trim(), input.now);
   return byEmail.account;
-}
-
-/**
- * The account that already signs in with this verified address: an email-code identity for the
- * address, else a Google identity whose verified address is it. people.email_norm is never
- * matched: it is writable without verification, so it is no proof of ownership. Run inside a
- * transaction.
- */
-export function verifiedEmailAccount(sql: Sql, email: string): number | undefined {
-  const norm = normalizeEmail(email);
-  const byEmail = sql.exec<{ account: number }>("SELECT account FROM identities WHERE kind = 'email' AND subject = ?", norm).toArray()[0];
-  if (byEmail) return byEmail.account;
-  for (const row of sql.exec<{ account: number; label: string | null }>("SELECT account, label FROM identities WHERE kind = 'google' AND label IS NOT NULL ORDER BY created_at").toArray()) {
-    if (normalizeEmail(row.label ?? "") === norm) return row.account;
-  }
-  return undefined;
-}
-
-/**
- * ENG-1138: links an identity with no account to the one that already signs in with its verified
- * address, so a sign-in by another method than the account was created with lands on the same
- * account. An email-code identity finds an account whose Google identity carries the address; a
- * GitHub identity (primary verified email) finds an email-code or Google identity. Google sign-ins
- * keep resolveGoogleIdentity. An identity already linked to a different account is never moved:
- * "taken" keeps the identity's own account, or no account (refused), as before. Run inside a
- * transaction.
- */
-export function resolveIdentityByVerifiedEmail(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): number | undefined {
-  const own = resolveIdentity(sql, input.kind, input.subject, input.now);
-  if (own !== undefined) return own;
-  if (input.kind === "google") return undefined;
-  const target = verifiedEmailAccount(sql, input.email);
-  if (target === undefined) return undefined;
-  const linked = linkIdentity(sql, { kind: input.kind, subject: input.subject, account: target, label: input.label, now: input.now });
-  if (linked === "taken") {
-    // The identity already points at a different account: never sign into the account whose link
-    // did not happen. Its own account if it has one; else none (a refusal, as before).
-    return resolveIdentity(sql, input.kind, input.subject, input.now);
-  }
-  return target;
 }
 
 /** Whether another account signs in with this address. */

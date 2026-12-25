@@ -139,7 +139,7 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.match(String(slack.body.text), /No automatic block was applied/);
     assert.doesNotMatch(JSON.stringify(slack.body), /abnormal burn/i);
     assert.doesNotMatch(JSON.stringify(slack.body), /203\.0\.113\.7|198\.51\.100\.9/, "never the raw IP");
-    assert.doesNotMatch(JSON.stringify(slack.body), new RegExp(key.split("_").pop()!), "never the secret");
+    assert.equal(JSON.stringify(slack.body).includes(key.split("_").pop()!), false, "never the secret");
     // The day is now used: another network change the same day does not alert again.
     assert.equal((await chat(service, key, "192.0.2.55")).status, 200);
     await service.settle();

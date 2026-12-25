@@ -561,11 +561,14 @@ describe("the Free plan: switched on", () => {
     // A disposable email.
     const disposable = await github(service, { id: 8021, login: "temp", email: "temp@mailinator.com" }, "/trial", { trial: true });
     assert.equal(disposable.status, 403);
-    // One account per verified email.
-    await freeAccount(service, { id: 8022, login: "one", email: "one@example.com" });
+    // One account per verified email: a second GitHub account on the same address links to the
+    // first account instead of making another one (ENG-1138).
+    const one = await freeAccount(service, { id: 8022, login: "one", email: "one@example.com" });
     const other = await github(service, { id: 8023, login: "two", email: "one@example.com" }, "/trial", { trial: true });
-    assert.equal(other.status, 403);
-    assert.equal(((await other.json()) as any).error.reason, "used");
+    assert.equal(other.status, 200, await other.clone().text());
+    const linked = (await other.json()) as any;
+    assert.equal(linked.created, false);
+    assert.equal(linked.account.accountId, one.body.account.accountId);
     // The default 90 days lets it in.
     await setConfig(service, { freePlanMinAccountAgeDays: 90 });
     const ok = await github(service, { id: 8020, login: "young", email: "young@example.com", createdAt: "2026-05-01T00:00:00Z" });

@@ -86,6 +86,8 @@ import {
   markCheckoutExpired,
   markClaimEmail,
   markRefunded,
+  githubVerifiedEmailUnrecorded,
+  noteGithubVerifiedEmail,
   PAID_SCHEMA,
   paidCheckout,
   paidCheckoutBySubscription,
@@ -264,6 +266,8 @@ export interface PersonRow {
   social: number | null;
   /** The contact email given at sign-in (prefilled from GitHub's primary verified email). */
   email: string | null;
+  /** ENG-1138: the GitHub primary verified email (normalized) recorded at a GitHub account's first sign-in on this release (for a GitHub-made account, at its creation); NULL before it was recorded. */
+  github_verified_email_norm?: string | null;
   /** 1 when the person ticked "send me dl updates"; 0 when they didn't; null before they were asked. */
   email_updates: number | null;
   /** When the email was last given (Unix ms). */
@@ -1943,6 +1947,13 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   // ENG-988: the first-party visitor id (dl_vid) on people and funnel rows, and on try keys, so
   // visit → sign-up → install → key → first request → checkout → paid join by one id.
   ["people", "visitor_id", "TEXT"],
+  // ENG-1138: the GitHub primary verified email (normalized) of a GitHub sign-in, written once
+  // (at creation, or the first GitHub sign-in after this shipped) for cross-method sign-in linking;
+  // never changed by contact-email edits.
+  ["people", "github_verified_email_norm", "TEXT"],
+  // ENG-1138: when that verified sign-up address was recorded (Unix ms); NULL for GitHub accounts
+  // made before it was recorded, so an old account's check-on-sign-in runs once.
+  ["people", "github_verified_email_at", "INTEGER"],
   ["funnel_events", "visitor", "TEXT"],
   ["try_keys", "visitor_id", "TEXT"],
 ];
@@ -2103,6 +2114,8 @@ export class DirectoryObject extends DurableObject {
       // ENG-988: the visitor id's indexes on old and new databases alike.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
+      // ENG-1138: the column was just added to older databases above, so its index is made here.
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_github_verified_email ON people (github_verified_email_norm)");
       this.#migrateModelId();
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
@@ -2669,6 +2682,8 @@ export class DirectoryObject extends DurableObject {
     touch?: Touch | undefined;
     /** ENG-988: the first-party visitor id (dl_vid) a web sign-in came with, kept on the account. */
     visitorId?: string | undefined;
+    /** ENG-1138: the GitHub primary verified email GitHub reported for this sign-in, kept once on the account (at creation, or at the first sign-in after it was recorded). */
+    githubVerifiedEmail?: string | undefined;
     /** A keyed hash of the network the sign-in came from (referral anti-abuse). */
     networkHash?: string | undefined;
     /** The effective settings; without them nobody is queued. */
@@ -2713,6 +2728,9 @@ export class DirectoryObject extends DurableObject {
       const visitorId = cleanVisitorId(input.visitorId) ?? null;
       const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean, createdLevel: Level = level): AdmitResult => {
         if (created && visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, input.githubId);
+        // ENG-1138: the GitHub primary verified email a GitHub account was made with, once; for an
+        // account from before it was recorded, its next GitHub sign-in records it.
+        if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account: input.githubId, email: input.githubVerifiedEmail, now: input.now });
         if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via, level: createdLevel } });
         // ENG-88: where a new account came from, kept once and never overwritten by a later sign-in.
         if (created && input.signupCampaign) {
@@ -4914,7 +4932,7 @@ export class DirectoryObject extends DurableObject {
    * transaction, only if the GitHub id and the verified email never had one and the budget has
    * room. An identity that has an account already gets `existing` (no trial).
    */
-  async startNoCardTrial(input: { githubId: number; login: string; email: string; emailNorm: string; config: TrialSettingsConfig & { cachedTokenWeight: number }; visitorId?: string; now: number }): Promise<{ ok: true; account: number; limit: number } | { ok: false; reason: NoCardRefusal } | { ok: false; reason: "existing"; account: number }> {
+  async startNoCardTrial(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; config: TrialSettingsConfig & { cachedTokenWeight: number }; visitorId?: string; now: number }): Promise<{ ok: true; account: number; limit: number } | { ok: false; reason: NoCardRefusal } | { ok: false; reason: "existing"; account: number }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4925,6 +4943,7 @@ export class DirectoryObject extends DurableObject {
       const taken = takeNoCardTrial(sql, { githubId: input.githubId, emailNorm: input.emailNorm, config: input.config, now: input.now });
       if (!taken.ok) return taken;
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       insertNoCardTrial(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, limit: taken.limit, now: input.now });
       if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, account);
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: "trial" } });
@@ -4936,7 +4955,7 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4945,6 +4964,7 @@ export class DirectoryObject extends DurableObject {
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       if (input.signals) {
         sql.exec(
           "UPDATE people SET account_age_days = ?, public_repos = ?, followers = ?, contributions = ?, restricted_contributions = ?, signals_at = ? WHERE github_id = ?",
@@ -4985,7 +5005,7 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for an allowlisted pilot sign-in of any identity
    * kind, in one step with its record; the existing account when the identity already has one.
    */
-  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; githubVerifiedEmail?: string | undefined; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4994,6 +5014,7 @@ export class DirectoryObject extends DurableObject {
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
+      if (input.kind === "github" && input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
@@ -7058,7 +7079,7 @@ export class DirectoryObject extends DurableObject {
    * The identity's account, made now if there is none: a dl.new account (paid-store.ts
    * createPaidAccount). `created` is false when the identity already had one (a race).
    */
-  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
+  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; githubVerifiedEmail?: string | undefined; touch?: Touch; visitorId?: string; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -7067,6 +7088,7 @@ export class DirectoryObject extends DurableObject {
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
+      if (input.kind === "github" && input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       // A GitHub sign-up on an invite link (ENG-695, ENG-99): the pair, as the CLI's admit records it.
@@ -7087,6 +7109,16 @@ export class DirectoryObject extends DurableObject {
   /** The account that already signs in with this verified address, by email code or Google (paid-store.ts). */
   async verifiedEmailAccount(email: string): Promise<number | undefined> {
     return this.ctx.storage.transactionSync(() => verifiedEmailAccount(this.ctx.storage.sql, email));
+  }
+
+  /** Whether a GitHub account was made before verified sign-up addresses were recorded (paid-store.ts). */
+  async githubVerifiedEmailUnrecorded(account: number): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => githubVerifiedEmailUnrecorded(this.ctx.storage.sql, account));
+  }
+
+  /** ENG-1138: records, once, the GitHub primary verified email of a GitHub account made before it was recorded (paid-store.ts). */
+  async noteGithubVerifiedEmail(email: string, account: number, now: number): Promise<void> {
+    this.ctx.storage.transactionSync(() => noteGithubVerifiedEmail(this.ctx.storage.sql, { account, email, now }));
   }
 
   /** Links an identity with no account to the account that already signs in with its verified address (paid-store.ts, ENG-1138). */

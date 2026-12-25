@@ -3665,12 +3665,16 @@ async function deviceCallback(c: Ctx): Promise<Response> {
   // `githubPrimaryEmail` is undefined when GitHub has no verified email, so `!freeEmail` must
   // send that case to the details step: otherwise `context.detailsEmail` stays undefined and
   // finishDeviceSignIn admits the account with no contact email and no email validation.
-  const freeEmail = freePlan ? await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS) : null;
+  // ENG-1138: the GitHub primary verified email this sign-in came with, read once and recorded on
+  // a new account (finishDeviceSignIn), so email-code and Google sign-ins can find a GitHub-made
+  // account. Kept apart from the contact email the person may type at the details step.
+  const verifiedEmail = await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS);
+  const freeEmail = freePlan ? verifiedEmail : null;
   const details = !freeEmail && person?.status !== "blocked" && (!person?.email || effectiveLevel(person, level) !== "full");
-  const context: SignInContext = { level };
+  const context: SignInContext = { level, ...(verifiedEmail ? { verifiedEmail } : {}) };
   if (freeEmail) context.freePlan = { mail: freeEmail };
   if (details) {
-    const email = person?.email ?? (await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS));
+    const email = person?.email ?? verifiedEmail;
     context.detailsEmail = email ?? null;
     context.updates = person?.email_updates === 1;
   }
@@ -3691,6 +3695,8 @@ interface SignInContext {
   /** The details step's prefill, when the step follows consent. */
   detailsEmail?: string | null;
   updates?: boolean;
+  /** ENG-1138: the GitHub primary verified email this sign-in came with (recorded on a new account). */
+  verifiedEmail?: string;
 }
 
 /**
@@ -3714,6 +3720,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       githubId: identity.githubId,
       login: identity.login,
       email,
+      ...(context.verifiedEmail ? { githubVerifiedEmail: context.verifiedEmail } : {}),
       referralCode: target.referralCode ?? undefined,
       check: {
         trial: true,
@@ -3743,6 +3750,8 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       } catch (error) {
         console.error("touches: device sign-in", error instanceof Error ? error.name : "error");
       }
+      // ENG-1138: an account made before its GitHub verified sign-up address was recorded gets it now.
+      if (context.verifiedEmail) await directory(c).noteGithubVerifiedEmail(context.verifiedEmail, started.account, c.now());
     }
     await linkDeviceInstall(c, target.deviceRef, started.account);
     await auth(c).decide(target.deviceRef, "approved", identity, c.now());
@@ -3776,7 +3785,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       ...(below ? { starter: await levelDetails(c, person, level) } : {}),
     });
   }
-  return admitAndFinish(c, target.deviceRef, target.clientDeviceId, identity, undefined, undefined, undefined, target.referralCode ?? undefined, level);
+  return admitAndFinish(c, target.deviceRef, target.clientDeviceId, identity, undefined, undefined, undefined, target.referralCode ?? undefined, level, { ...(context.verifiedEmail ? { githubVerifiedEmail: context.verifiedEmail } : {}) });
 }
 
 /**
@@ -4127,7 +4136,7 @@ async function admitAndFinish(
   ticket?: string,
   referralCode?: string,
   signIn?: SignInLevel,
-  options: { onInvalidInvite?: () => Response; eventCodeId?: number; onInvalidEventCode?: () => Response } = {},
+  options: { onInvalidInvite?: () => Response; eventCodeId?: number; onInvalidEventCode?: () => Response; githubVerifiedEmail?: string } = {},
 ): Promise<Response> {
   const isAdmin = c.config.adminGithubIds.has(identity.githubId);
   const { config } = await runtime(c);
@@ -4163,6 +4172,7 @@ async function admitAndFinish(
     referralCode,
     ...(signupCampaign ? { signupCampaign } : {}),
     ...(visitorId ? { visitorId } : {}),
+    ...(options.githubVerifiedEmail ? { githubVerifiedEmail: options.githubVerifiedEmail } : {}),
     // ENG-607: the link's first-touch campaign as the new account's touch.
     touch: touchFromCampaign(signupCampaign, c.now()),
     networkHash: await networkHash(c),
