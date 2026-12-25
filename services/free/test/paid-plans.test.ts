@@ -400,7 +400,8 @@ describe("paid plans: through the API", () => {
     assert.equal(service.calls.luminal.length, 1);
     assert.equal(second.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal(second.headers.get("x-dl-fallback"), MODEL, "the model that answered, not the Kimi asked for");
-    assert.equal(await contentOf(second), "[dl.new] Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.\n\nhi");
+    // ENG-1136: the notice is in the header only; the answer is the model's own.
+    assert.equal(await contentOf(second), "hi");
     const view = await usageOf(service, token);
     assert.equal(view.models.find((model: Record<string, unknown>) => model.model === MODEL).failovers, 1);
     assert.equal(view.totals.failovers, 1);
@@ -425,7 +426,7 @@ describe("paid plans: through the API", () => {
     assert.equal(service.calls.luminal.length, 0);
   });
 
-  it("puts the notice first in a stream, as its own chunk, which Claude Code's translation shows as text", async () => {
+  it("carries the notice in x-dl-notice only, and the stream's first chunk is the provider's own (ENG-1136)", async () => {
     const { service, token } = await world({ PLAN_TOKENS_PLUS_KIMI: "100000" });
     await subscribe(service, "plus");
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(120_000, 10)));
@@ -433,16 +434,18 @@ describe("paid plans: through the API", () => {
     service.setLuminal(() => sse([JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" } }] }), JSON.stringify({ choices: [], usage: luminalUsage(100, 1) })]));
     const response = await chat(service, token, KIMI, { stream: true });
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-dl-notice"), "Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     const text = await response.text();
     const first = JSON.parse(text.split("\n\n")[0]!.slice("data: ".length));
-    assert.equal(first.choices[0].delta.content, "[dl.new] Kimi K3.1 used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.\n\n");
-    assert.match(text, /"content":"ok"/);
-    // The same stream through the Anthropic translation: a text block that starts with the notice.
+    assert.equal(first.choices[0].delta.content, "ok", "the provider's own first chunk, not a notice lead");
+    assert.equal(text.includes("[dl.new]"), false);
+    // Through the Anthropic translation the answer is the same provider text, with no notice block.
     const translated = await new Response(toAnthropicStream(new Response(text).body!, { model: "claude-sonnet-4", thinking: false, stopSequences: [] })).text();
-    assert.match(translated, /"text_delta","text":"\[dl\.new\] Kimi K3\.1 used up/);
+    assert.match(translated, /"text_delta","text":"ok"/);
+    assert.equal(translated.includes("[dl.new]"), false);
   });
 
-  it("warns once a week at 80% of the one budget, in the answer and by email", async () => {
+  it("warns once a week at 80% of the one budget, in the header and by email", async () => {
     const { service, token } = await world({ RESEND_API_KEY: "re_test" });
     await service.directory().setEmail(100, "alice@example.com", false, NOW);
     await subscribe(service, "starter");
@@ -452,8 +455,10 @@ describe("paid plans: through the API", () => {
     assert.equal(first.headers.get("x-dl-notice"), null, "0% when it was reserved");
     service.setLuminal(() => completion(luminalUsage(100, 10)));
     const second = await chat(service, token, MODEL);
-    const notice = await contentOf(second);
-    assert.equal(notice, "[dl.new] Weekly budget: 80% used. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. Resets Mon 00:00 UTC.\n\nhi");
+    // ENG-1136: the warning is in x-dl-notice only; the answer stays the model's own.
+    const notice = second.headers.get("x-dl-notice") ?? "";
+    assert.equal(notice, "Weekly budget: 80% used. 62M DeepSeek, or 100M Hy4, or 20M GLM a week. Resets Mon 00:00 UTC.");
+    assert.equal(await contentOf(second), "hi");
     await service.settle();
     const third = await chat(service, token, MODEL);
     assert.equal(await contentOf(third), "hi", "once a week");
@@ -874,15 +879,30 @@ describe("notices in a JSON answer", () => {
     const error = Response.json({ error: { message: "x" } }, { status: 402 });
     assert.equal(await withNotices(error, ["n"], MODEL), error);
   });
+
+  it("sets x-dl-notice and leaves the JSON body byte-for-byte unchanged (ENG-1136)", async () => {
+    const raw = '{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}';
+    const response = new Response(raw, { status: 200, headers: { "content-type": "application/json" } });
+    const wrapped = await withNotices(response, ["hello notice", "second"], MODEL);
+    assert.equal(wrapped.status, 200);
+    assert.equal(wrapped.headers.get("x-dl-notice"), "hello notice second");
+    assert.equal(await wrapped.text(), raw);
+    // The same when the message has no content at all (a tool-call answer).
+    const toolRaw = '{"id":"c2","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"t","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}';
+    const tool = await withNotices(new Response(toolRaw, { status: 200, headers: { "content-type": "application/json" } }), ["hello notice"], MODEL);
+    assert.equal(tool.headers.get("x-dl-notice"), "hello notice");
+    assert.equal(await tool.text(), toolRaw);
+  });
 });
 
 describe("notices in an SSE answer", () => {
-  it("propagates a client cancel to the inner stream and keeps the notice lead first (ENG-1098)", async () => {
+  it("propagates a client cancel to the inner stream and leaves the body byte-for-byte unchanged (ENG-1098, ENG-1136)", async () => {
     let cancelReason: unknown;
     const encoder = new TextEncoder();
+    const chunk = 'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n';
     const inner = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(encoder.encode('data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'));
+        controller.enqueue(encoder.encode(chunk));
       },
       cancel(reason) {
         cancelReason = reason;
@@ -896,7 +916,8 @@ describe("notices in an SSE answer", () => {
     const first = await reader.read();
     assert.equal(first.done, false);
     const firstText = new TextDecoder().decode(first.value);
-    assert.ok(firstText.includes("[dl.new] hello notice"), firstText);
+    assert.equal(firstText, chunk, "the first chunk is the provider's own, with no notice lead");
+    assert.equal(firstText.includes("[dl.new]"), false, firstText);
     await reader.cancel("client-gone");
     assert.equal(cancelReason, "client-gone");
   });
@@ -991,7 +1012,7 @@ describe("ENG-504: a serve notice names the model asked for and the model that s
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(response.headers.get("x-dl-notice"), "GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.");
     assert.equal(response.headers.get("x-dl-fallback"), MODEL, "DeepSeek answered, so it is named as the one that serves");
-    assert.equal(await contentOf(response), "[dl.new] GLM 5.3 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214.\n\nhi");
+    assert.equal(await contentOf(response), "hi");
   });
 
   it("one model's shown notice does not silence another's: Kimi then GLM in one session", async () => {

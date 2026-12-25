@@ -270,15 +270,19 @@ describe("the Free plan: the invite line", () => {
     assert.match(body.error.message, /invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 100M tokens\.$/);
   });
 
-  it("adds the invite line to the auto top-up notice", async () => {
+  it("keeps the invite line out of the auto top-up answer, which carries the top-up notice only (ENG-1136)", async () => {
     const { service, admin } = await freeWorld();
     await setConfig(service, admin, { freePlan: "on", autoTopupOn: true, referralRewardRealTokens: REWARD });
     const { key } = await pastTheWeek(service, { id: 9043, login: "topup", email: "topup@example.com" });
     const served = await chat(service, key);
     assert.equal(served.status, 200, await served.clone().text());
+    // No notice in the answer body any more: the top-up line is in x-dl-notice, and the invite
+    // line is not added to it (it stays on the 402 cap refusal).
+    const notice = served.headers.get("x-dl-notice") ?? "";
+    assert.match(notice, /^You hit this week's limit, so here's \+50M tokens on us\. Keep going\.$/);
+    assert.equal(notice.includes("invite a friend"), false, notice);
     const body = (await served.json()) as { choices: Array<{ message: { content: string } }> };
-    const first = body.choices[0]!.message.content.split("\n")[0]!;
-    assert.match(first, /You hit this week's limit.*invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 100M tokens\.$/);
+    assert.equal(body.choices[0]!.message.content, "hi");
   });
 
   it("leaves the line out while the reward is off", async () => {
