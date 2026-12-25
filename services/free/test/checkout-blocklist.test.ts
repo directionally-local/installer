@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, webhook } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { blocklistView, CHECKOUT_BLOCK_MS, CHECKOUT_FAIL_LIMIT, CHECKOUT_FAIL_WINDOW_MS, checkoutFailKeys } from "../src/checkout-blocklist.js";
 
@@ -27,7 +27,7 @@ async function failedPayment(service: Service, input: { customer: string; subscr
     subscription: { id: input.subscription, status: input.status ?? "incomplete" },
     ...(input.email ? { customer_email: input.email } : {}),
     parent: { subscription_details: { subscription: input.subscription, metadata: { product: "plan", plan: "plus", ...(input.email ? { checkout_email: input.email } : {}), visitor_id: input.vid ?? VID } } },
-    lines: { data: [{ price: { id: process.env.STRIPE_PRICE_PLUS! }, amount: 2000 }] },
+    lines: { data: [{ price: { id: PRICES.plus }, amount: 2000 }] },
   });
   assert.equal(res.status, 200, JSON.stringify(res.body));
 }
@@ -111,6 +111,36 @@ describe("ENG-1135: Checkout block after failed payments", () => {
     for (let i = 0; i < 5; i++) await failedPayment(service, { customer: "cus_Paying000001", subscription: "sub_Paying000001", email, status: "past_due" });
     const started = await startCheckout(service, stripe, { plan: "starter", email, visitorId: VID });
     assert.equal(started.status, 200, JSON.stringify(started.body));
+  });
+
+  it("a 3DS first payment (invoice.payment_action_required on an incomplete subscription) counts, and an unreadable status doesn't", async () => {
+    const { service, stripe } = await world();
+    const email = "3ds@example.com";
+    for (let i = 0; i < CHECKOUT_FAIL_LIMIT; i++) {
+      const res = await webhook(service, "invoice.payment_action_required", {
+        id: `in_3ds_${i}`,
+        customer: "cus_ThreeD0000001",
+        parent: { subscription_details: { subscription: "sub_ThreeD0000001", metadata: { product: "plan", plan: "plus", checkout_email: email } } },
+        lines: { data: [{ price: { id: PRICES.plus }, amount: 2000 }] },
+      });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      // The fake has no such subscription: the status lookup 404s, so nothing counts here.
+    }
+    assert.equal((await startCheckout(service, stripe, { plan: "plus", email, visitorId: VID })).status, 200, "unreadable subscription status never counts");
+    // With the subscription object on the event (status incomplete), the event counts.
+    for (let i = 0; i < CHECKOUT_FAIL_LIMIT; i++) {
+      const res = await webhook(service, "invoice.payment_action_required", {
+        id: `in_3ds_ok_${i}`,
+        customer: "cus_ThreeD0000002",
+        subscription: { id: "sub_ThreeD0000002", status: "incomplete" },
+        parent: { subscription_details: { subscription: "sub_ThreeD0000002", metadata: { product: "plan", plan: "plus", checkout_email: "3ds2@example.com" } } },
+        lines: { data: [{ price: { id: PRICES.plus }, amount: 2000 }] },
+      });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+    }
+    const refused = await startCheckout(service, stripe, { plan: "plus", email: "3ds2@example.com", visitorId: VID });
+    assert.equal(refused.status, 429);
+    assert.equal(refused.calls, 0);
   });
 
   it("signed-in paying accounts are never refused: a second plan Checkout still opens", async () => {
