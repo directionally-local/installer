@@ -1061,6 +1061,11 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
   const dir = directory(c);
   const visitor = cleanVisitorId(visitorId) ?? null;
   let accountNumber = await dir.resolveIdentity(identity.kind, identity.subject, c.now());
+  // ENG-1138: a verified address links an identity with no account to the account that already
+  // signs in with it by another method (email code <-> Google; GitHub -> email code or Google).
+  if (accountNumber === undefined) {
+    accountNumber = await dir.resolveIdentityByVerifiedEmail({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now() });
+  }
   let checkout: VerifiedCheckout | undefined;
   if (sessionId !== undefined && sessionId !== null && sessionId !== "") {
     const verified = await verifyCheckout(c, sessionId);
@@ -1339,7 +1344,7 @@ async function emailStart(c: Ctx): Promise<Response> {
     }
     return sendCode(c, checked.email, checked.norm, "signin", plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:"), signinLimits, true);
   }
-  const known = (await directory(c).resolveIdentity("email", checked.norm, c.now())) !== undefined;
+  const known = (await directory(c).verifiedEmailAccount(checked.email)) !== undefined;
   const waiting = !known && (await directory(c).unclaimedCheckoutsForEmail(checked.email, c.now(), CLAIM_DAYS)).length > 0;
   const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
   return sendCode(c, checked.email, checked.norm, "signin", compose, signinLimits);
@@ -1409,7 +1414,7 @@ export async function githubCallback(c: Ctx): Promise<Response> {
   // dl.new/trial, and any GitHub sign-in with no account while the Free plan is on (free-plan.ts):
   // the free tier's account check, read now while the GitHub token is at hand.
   const forTrial = new URL(claimed.returnUrl).pathname === "/trial";
-  const forFree = !forTrial && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(signedIn.user.id), c.now())) === undefined;
+  const forFree = !forTrial && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(signedIn.user.id), c.now())) === undefined && (await directory(c).verifiedEmailAccount(email)) === undefined;
   const details = forTrial || forFree ? JSON.stringify({ trial: true, ...(await trialAccountCheck(c, signedIn.user, signedIn.accessToken)) }) : null;
   const handoff = await auth(c).issueAccountHandoff({ pageStateHash: claimed.pageStateHash, githubId: signedIn.user.id, login: signedIn.user.login, email, details, referralCode: claimed.referralCode, pkceChallenge: claimed.pkceChallenge, now: c.now() });
   return back(`signin=${handoff}`);
@@ -1437,6 +1442,12 @@ async function githubSession(c: Ctx): Promise<Response> {
   // through signIn below, never a fresh Free account.
   const bought = !body.sessionId && handoff.email ? await directory(c).unclaimedCheckoutsForEmail(handoff.email, c.now(), CLAIM_DAYS) : [];
   const hasBought = bought.some((row) => row.claimed_by === null);
+  // ENG-1138: a GitHub sign-in whose primary verified email matches an existing email-code or
+  // Google identity signs into that account (linked now), not the Free or new-user flow. signIn
+  // does the same for a Checkout sign-in; doing it here keeps the Free plan branch from running.
+  if (!body.sessionId && !hasBought && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
+    await directory(c).resolveIdentityByVerifiedEmail({ kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email, now: c.now() });
+  }
   // The Free plan (free-plan.ts), while it is on: a GitHub sign-in with no account and no payment
   // makes a Free account instead of the pending "pick a plan" sign-in (and instead of the no-card
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other

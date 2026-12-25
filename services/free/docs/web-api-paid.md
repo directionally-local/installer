@@ -256,6 +256,10 @@ should say so). Errors common to all of them:
 **POST /web/auth/email/verify {email, code, sessionId?}** → the session response.
 
 - Codes expire after 10 minutes and allow 5 wrong tries, then the code is dead.
+- An address with no email identity that matches a Google identity's verified address signs into
+  that account and links the email identity to it (ENG-1138); the start sends the plain sign-in
+  code email for such an address. An email identity already linked to another account is never
+  moved.
 - Errors: 400 `invalid_code` (`attemptsLeft`); 400 `code_expired` (also after 5 wrong tries:
   ask for a new code); plus the common ones.
 
@@ -275,6 +279,10 @@ should say so). Errors common to all of them:
 
 - `code` from the fragment, `state` the page's. The one-time code lives 5 minutes.
 - An existing free-tier GitHub account signs straight in (its identity is linked on first use).
+- A GitHub identity with no account whose **primary verified email** matches an email-code
+  identity or a Google identity's verified address signs into that account and links the GitHub
+  identity to it (ENG-1138), before the Free plan or new-user flow. `people.email_norm` is never
+  matched (it is not verified), and an identity already linked to another account is never moved.
 - Errors: 400 `invalid_grant`; plus the common ones.
 
 ### Google (OpenID Connect)

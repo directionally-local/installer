@@ -186,6 +186,46 @@ export function resolveGoogleIdentity(sql: Sql, input: { subject: string; email:
   return byEmail.account;
 }
 
+/**
+ * The account that already signs in with this verified address: an email-code identity for the
+ * address, else a Google identity whose verified address is it. people.email_norm is never
+ * matched: it is writable without verification, so it is no proof of ownership. Run inside a
+ * transaction.
+ */
+export function verifiedEmailAccount(sql: Sql, email: string): number | undefined {
+  const norm = normalizeEmail(email);
+  const byEmail = sql.exec<{ account: number }>("SELECT account FROM identities WHERE kind = 'email' AND subject = ?", norm).toArray()[0];
+  if (byEmail) return byEmail.account;
+  for (const row of sql.exec<{ account: number; label: string | null }>("SELECT account, label FROM identities WHERE kind = 'google' AND label IS NOT NULL ORDER BY created_at").toArray()) {
+    if (normalizeEmail(row.label ?? "") === norm) return row.account;
+  }
+  return undefined;
+}
+
+/**
+ * ENG-1138: links an identity with no account to the one that already signs in with its verified
+ * address, so a sign-in by another method than the account was created with lands on the same
+ * account. An email-code identity finds an account whose Google identity carries the address; a
+ * GitHub identity (primary verified email) finds an email-code or Google identity. Google sign-ins
+ * keep resolveGoogleIdentity. An identity already linked to a different account is never moved:
+ * "taken" keeps the identity's own account, or no account (refused), as before. Run inside a
+ * transaction.
+ */
+export function resolveIdentityByVerifiedEmail(sql: Sql, input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): number | undefined {
+  const own = resolveIdentity(sql, input.kind, input.subject, input.now);
+  if (own !== undefined) return own;
+  if (input.kind === "google") return undefined;
+  const target = verifiedEmailAccount(sql, input.email);
+  if (target === undefined) return undefined;
+  const linked = linkIdentity(sql, { kind: input.kind, subject: input.subject, account: target, label: input.label, now: input.now });
+  if (linked === "taken") {
+    // The identity already points at a different account: never sign into the account whose link
+    // did not happen. Its own account if it has one; else none (a refusal, as before).
+    return resolveIdentity(sql, input.kind, input.subject, input.now);
+  }
+  return target;
+}
+
 /** Whether another account signs in with this address. */
 export function emailIdentityTaken(sql: Sql, email: string, account: number): boolean {
   return sql.exec("SELECT 1 FROM identities WHERE kind = 'email' AND subject = ? AND account != ?", normalizeEmail(email), account).toArray().length > 0;
