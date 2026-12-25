@@ -9,6 +9,9 @@
 //     [--email-domain=DOMAIN] [--existing-email=ADDR] [--state-file=PATH] [--log-file=PATH]
 //     [--webhook-file=PATH] [--dry-run] [--json]
 //
+// ENG-1115: each run also deletes the monitor's own @synthetic.dl.new accounts older than 7 days
+// via POST /admin/synthetic-accounts/cleanup, keeping SYNTHETIC_EXISTING_EMAIL (best effort).
+//
 // Never prints the admin credential, sign-in code, web session token, tool key or webhook URL.
 
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -400,6 +403,68 @@ export async function runCheck(options) {
   return { ok: true, detail: fresh.detail, poolFull: fresh.poolFull, existingAccount };
 }
 
+/**
+ * ENG-1115: best-effort cleanup of the monitor's own @synthetic.dl.new accounts older than 7 days
+ * via POST /admin/synthetic-accounts/cleanup. Never throws; returns { skipped, eligible, deleted,
+ * failed }.
+ */
+export async function runCleanup(options) {
+  const {
+    apiBase,
+    adminToken = "",
+    existingEmail = "",
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    fetchImpl = fetch,
+    log = () => {},
+    sleep = defaultSleep,
+    maxCalls = 4,
+    limit = 25,
+  } = options;
+  if (!adminToken) return { skipped: true, eligible: 0, deleted: 0, failed: 0 };
+  let eligible = 0;
+  let deleted = 0;
+  let failed = 0;
+  // Accounts that failed earlier in this run are excluded from the next call, so they cannot
+  // take up a batch slot again; they are retried on the next run.
+  const failedAccounts = [];
+  for (let call = 0; call < maxCalls; call++) {
+    let result;
+    try {
+      result = await fetchAdminJson(
+        fetchImpl,
+        joinUrl(apiBase, "/admin/synthetic-accounts/cleanup"),
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ keepEmails: existingEmail ? [existingEmail] : [], limit, exclude: failedAccounts }),
+        },
+        timeoutMs,
+        { sleep },
+      );
+    } catch (error) {
+      log(`warning: synthetic account cleanup failed: ${failureDetail(error, timeoutMs)}`);
+      break;
+    }
+    if (result.response.status !== 200) {
+      log(`warning: synthetic account cleanup ${result.response.status} ${errorSummary(result.body, result.text)}`.trim());
+      break;
+    }
+    const body = result.body ?? {};
+    if (call === 0 && Number.isFinite(body.eligible)) eligible = body.eligible;
+    if (Number.isFinite(body.deleted)) deleted += body.deleted;
+    const failures = Array.isArray(body.failures) ? body.failures : [];
+    failed += failures.length;
+    for (const failure of failures) {
+      if (failure && Number.isSafeInteger(failure.account)) failedAccounts.push(failure.account);
+    }
+    if (failures.length > 0) log(`warning: synthetic account cleanup failed to delete ${failures.length} account(s)`);
+    const remaining = Number.isFinite(body.remaining) ? body.remaining : 0;
+    if (remaining <= 0) break;
+  }
+  if (deleted > 0) log(`cleanup: deleted ${deleted} synthetic account(s) older than 7 days`);
+  return { skipped: false, eligible, deleted, failed };
+}
+
 function defaultState(now) {
   return { status: "green", since: now, consecutiveFailures: 0 };
 }
@@ -591,6 +656,7 @@ export async function runOnce(options) {
   }
 
   saveState(stateFile, savedState);
+  const cleanup = await runCleanup({ apiBase, adminToken: token, existingEmail, timeoutMs, fetchImpl, log, sleep });
   const durationMs = Math.max(0, Date.now() - started);
   appendLog(logFile, {
     at: iso,
@@ -599,8 +665,9 @@ export async function runOnce(options) {
     durationMs,
     poolFull: result.poolFull,
     existingAccount: result.existingAccount,
+    cleanup,
   });
-  return { result, prev, next: savedState, action: alerted, exitCode: result.ok ? 0 : 1, durationMs };
+  return { result, prev, next: savedState, action: alerted, exitCode: result.ok ? 0 : 1, durationMs, cleanup };
 }
 
 /** Read a credential from the env value or its *_FILE path (never echoed). */
@@ -710,6 +777,7 @@ export async function runCli(argv, env = process.env, io = {}, deps = {}) {
         poolFull: outcome.result.poolFull,
         alerted: outcome.action,
         durationMs: outcome.durationMs,
+        cleanup: outcome.cleanup,
       }));
     } else {
       stdout(`synthetic-new-user: ${outcome.result.ok ? "OK" : "FAIL"} ${outcome.result.detail} (status ${outcome.next.status})`);

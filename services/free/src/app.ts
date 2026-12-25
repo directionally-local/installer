@@ -19,7 +19,7 @@ import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE
 import { REFRESH_REUSE_GRACE_MS, type AuthObject, type Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, MANAGEMENT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
-import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
+import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYNTHETIC_ACCOUNT_RETENTION_DAYS, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
@@ -10420,7 +10420,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // control calls (config, e2e shortcuts, internal flag) get their own buckets, so a scan
   // sharing the CLI session cannot 429 a broadcast dry run or a monitor either.
   const broadcast = rest === "emails/broadcast";
-  const control = !broadcast && (rest === "config" || rest.startsWith("e2e/") || /^people\/[^/]+\/internal$/.test(rest));
+  const control = !broadcast && (rest === "config" || rest.startsWith("e2e/") || rest === "synthetic-accounts/cleanup" || /^people\/[^/]+\/internal$/.test(rest));
   const prefix = broadcast ? "admin:broadcast" : control ? "admin:ctl" : "admin";
   const sessionKey = `${prefix}:sid:${session.sid}`;
   const accountKey = `${prefix}:gh:${identity.githubId}`;
@@ -10939,6 +10939,46 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ ended: true });
   }
   if (method === "POST" && rest === "internal-accounts") return ensureInternalAccount(c, (await readJson(c)) ?? {}, actor);
+  if (rest === "synthetic-accounts/cleanup") {
+    if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/synthetic-accounts/cleanup.");
+    const body = (await readJson(c)) ?? {};
+    if (body.keepEmails !== undefined && (!Array.isArray(body.keepEmails) || !body.keepEmails.every((email) => typeof email === "string"))) {
+      return apiError(400, "invalid_request", "keepEmails must be an array of strings.");
+    }
+    if (body.exclude !== undefined && (!Array.isArray(body.exclude) || !body.exclude.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0))) {
+      return apiError(400, "invalid_request", "exclude must be an array of account numbers.");
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "dryRun must be a boolean.");
+    const limit = body.limit === undefined ? 25 : body.limit;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50) return apiError(400, "invalid_request", "limit must be an integer from 1 to 50.");
+    const keepEmails = (body.keepEmails as string[] | undefined) ?? [];
+    const excluded = new Set<number>((body.exclude as number[] | undefined) ?? []);
+    const all = await directory(c).syntheticAccountsToClean({ now, keepEmails });
+    // Accounts excluded by the caller (ones that already failed this run) are not retried or
+    // counted in remaining, so persistent failures cannot block newer accounts in the batch.
+    const candidates = all.filter((row) => !excluded.has(row.account));
+    const slice = candidates.slice(0, limit);
+    const base = { olderThanDays: SYNTHETIC_ACCOUNT_RETENTION_DAYS, eligible: all.length, attempted: slice.length, remaining: candidates.length - slice.length };
+    if (body.dryRun === true) {
+      return json({ ...base, deleted: 0, accounts: [], failures: [], dryRun: true });
+    }
+    const deletedIds: number[] = [];
+    const failures: Array<{ account: number; status: number; code: string }> = [];
+    for (const row of slice) {
+      const response = await deletePerson(c, row.account, { confirmLogin: row.login }, actor, false, keepEmails);
+      if (response.ok) {
+        deletedIds.push(row.account);
+      } else {
+        let code = "";
+        try {
+          const parsed = (await response.clone().json()) as { error?: { code?: unknown } };
+          if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+        } catch {}
+        failures.push({ account: row.account, status: response.status, code });
+      }
+    }
+    return json({ ...base, deleted: deletedIds.length, accounts: deletedIds, failures });
+  }
   if (method === "POST" && rest === "reset-week") {
     const body = (await readJson(c)) ?? {};
     if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "Send {dryRun: true} to count first, or {} to reset.");
@@ -11825,17 +11865,25 @@ async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ se
  * above, plus their payments, customer mappings, paid Checkouts and refund requests. A Stripe
  * refusal stops it (502, with what was done) before any data is deleted; run it again to finish.
  *
- * Both refuse an internal service account (409 internal_account, internal-accounts.ts) first.
+ * Both refuse an internal service account (409 internal_account, internal-accounts.ts) first,
+ * except that delete (not reset) allows the synthetic new-user monitor's own accounts older than
+ * 7 days (ENG-1115); `keepEmails` (the monitor's existing-account address) is never deleted.
  */
-async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false): Promise<Response> {
+async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false, keepEmails: readonly string[] = []): Promise<Response> {
   const nothing = reset ? "Nothing was reset." : "Nothing was deleted.";
   const confirmLogin = typeof body.confirmLogin === "string" ? body.confirmLogin.trim().replace(/^@/, "") : "";
   if (confirmLogin === "") return apiError(400, "invalid_request", `Send {confirmLogin: "<their GitHub login>"} to confirm who is ${reset ? "reset" : "deleted"}.`);
   const found = await directory(c).personToDelete(githubId);
   if (!found) return apiError(404, "not_found", "No such person.");
   // An internal service account (internal-accounts.ts) is never reset or deleted: refused before
-  // any Stripe or data work, whatever confirmLogin says. Not retryable.
-  if (found.internal.length > 0) return apiError(409, INTERNAL_ACCOUNT_CODE, `${INTERNAL_ACCOUNT_MESSAGE} ${nothing}`, { accounts: found.internal });
+  // any Stripe or data work, whatever confirmLogin says. Not retryable. ENG-1115: delete allows
+  // only the synthetic new-user monitor's own accounts older than 7 days.
+  let syntheticDelete = false;
+  if (found.internal.length > 0) {
+    const cleanable = reset ? [] : await directory(c).syntheticInternalAmong(found.internal, actor.now, keepEmails);
+    syntheticDelete = found.internal.length > 0 && found.internal.every((id) => cleanable.includes(id));
+    if (!syntheticDelete) return apiError(409, INTERNAL_ACCOUNT_CODE, `${INTERNAL_ACCOUNT_MESSAGE} ${nothing}`, { accounts: found.internal });
+  }
   if (!found.logins.some((login) => login.toLowerCase() === confirmLogin.toLowerCase())) {
     return apiError(400, "login_mismatch", `confirmLogin isn't the login of GitHub id ${githubId}; check it with GET /admin/people/${githubId}. ${nothing}`);
   }
@@ -11886,11 +11934,17 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
   const ids = [...new Set([githubId, ...found.accounts])];
   const signIn = await auth(c).purgePerson(ids);
   const removed: Record<string, number> = { ...prefixedCounts("auth", signIn.removed) };
+  const syntheticIds = new Set(found.internal);
   for (const id of found.accounts) {
-    const purged = await account(c, id).purge({ sids: signIn.sids, until: actor.now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(actor.now / 1000) });
+    const purged = await account(c, id).purge({
+      sids: signIn.sids,
+      until: actor.now + REVOKED_SESSION_TTL_MS,
+      notBefore: Math.floor(actor.now / 1000),
+      ...(syntheticDelete && syntheticIds.has(id) ? { synthetic: true } : {}),
+    });
     for (const [table, n] of Object.entries(prefixedCounts("account", purged))) removed[table] = (removed[table] ?? 0) + n;
   }
-  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor, ...(money ? { money: { ...money, stripe: { ...money.stripe } } } : {}) });
+  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor, ...(money ? { money: { ...money, stripe: { ...money.stripe } } } : {}), ...(syntheticDelete ? { synthetic: true, ...(keepEmails.length > 0 ? { keepEmails: [...keepEmails] } : {}) } : {}) });
   const all = { ...removed, ...prefixedCounts("directory", directoryRemoved) };
   if (money) return json({ reset: true, githubId, login, stripe: money.stripe, removed: all });
   return json({ deleted: true, githubId, login, removed: all });

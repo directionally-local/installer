@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, MODEL, type Service } from "./harness.js";
 import { ConfigError, readFreeConfig } from "../src/config.js";
 import { modelById } from "../src/models.js";
-import { measureKey, recentMeasures, type SpeedMeasure } from "../src/provider-store.js";
+import { measureKey, modelMeasures, recentMeasures, type SpeedMeasure } from "../src/provider-store.js";
 import { type ProviderId, type ProviderSpend } from "../src/providers.js";
 import { applyOverrides, parseSettingsUpdate, readOverrides } from "../src/runtime-config.js";
 import {
@@ -514,12 +514,12 @@ function dbOf(service: Service): DatabaseSync {
   return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
 }
 
-function insertRequest(db: DatabaseSync, rows: { at: number; provider: string; completion?: number; ttft?: number | null; latency?: number | null; error?: number; status?: string; model?: string }[]): void {
+function insertRequest(db: DatabaseSync, rows: { at: number; provider: string; completion?: number; ttft?: number | null; latency?: number | null; error?: number; status?: string; model?: string; admin?: boolean }[]): void {
   const insert = db.prepare(
     `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, upstream, ttft_ms, upstream_error)
-     VALUES (100, 0, ?, ?, 1000, ?, 0, ?, 0.001, ?, ?, ?, ?, ?)`,
+     VALUES (100, ?, ?, ?, 1000, ?, 0, ?, 0.001, ?, ?, ?, ?, ?)`,
   );
-  for (const row of rows) insert.run(row.at, row.model ?? MODEL, row.completion ?? 30, row.completion ?? 30, row.status ?? "ok", row.latency === undefined ? 1000 : row.latency, row.provider, row.ttft === undefined ? 200 : row.ttft, row.error ?? 0);
+  for (const row of rows) insert.run(row.admin === true ? 1 : 0, row.at, row.model ?? MODEL, row.completion ?? 30, row.completion ?? 30, row.status ?? "ok", row.latency === undefined ? 1000 : row.latency, row.provider, row.ttft === undefined ? 200 : row.ttft, row.error ?? 0);
 }
 
 describe("Tiered speed routing: recent measures", () => {
@@ -694,6 +694,75 @@ describe("Tiered speed routing: recent measures", () => {
     assert.equal(openrelay.failing, false);
     assert.equal(openrelay.recentAttempts, 11);
     assert.equal(openrelay.recentFailures, 1);
+  });
+});
+
+describe("ENG-1115: speed measures exclude admin and internal-account traffic", () => {
+  it("recentMeasures ignores is_admin=1 rows in the window and the 24h TTFT baseline", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    // 10 external completed rows: 30 tokens in 800 ms = 37.5 tok/s, TTFT 200.
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "deepinfra", completion: 30, ttft: 200, latency: 1000 })));
+    // 12 admin/internal rows, newer and slower: must not count in samples, TTFT, attempts or baseline.
+    insertRequest(db, Array.from({ length: 12 }, (_, i) => ({ at: now - 30_000 + i * 1000, provider: "deepinfra", completion: 30, ttft: 900, latency: 5000, admin: true })));
+    insertRequest(db, Array.from({ length: 25 }, (_, i) => ({ at: now - 3 * 3_600_000 + i * 1000, provider: "deepinfra", completion: 30, ttft: 9000, latency: 20_000, admin: true })));
+    const measure = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "deepinfra", "luminal"))!;
+    assert.equal(measure.source, "traffic");
+    assert.equal(measure.sampleCount, 10);
+    assert.equal(measure.tokensPerSecond, 37.5);
+    assert.equal(measure.ttftMs, 200);
+    assert.equal(measure.trafficTtftSamples, 10);
+    assert.equal(measure.recentAttempts, 10);
+    assert.equal(measure.recentFailures, 0);
+    assert.equal(measure.failing, false);
+    assert.equal(measure.baselineTtftSamples, 0);
+    assert.equal(measure.baselineTtftMs, null);
+  });
+
+  it("recentMeasures: admin rows alone never measure traffic and admin failures never fail an upstream", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    const insertProbe = db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)");
+    for (const tps of [100, 140, 160]) insertProbe.run(now - 5 * 60_000, "deepinfra", MODEL, 1, 300, tps, 40);
+    // Only admin traffic in the window: the measure comes from the probes, with no traffic attempts.
+    insertRequest(db, Array.from({ length: 12 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "deepinfra", error: 1, status: "upstream_error", completion: 0, admin: true })));
+    const fromProbes = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "deepinfra", "luminal"))!;
+    assert.equal(fromProbes.source, "probes");
+    assert.equal(fromProbes.recentAttempts, 3);
+    assert.equal(fromProbes.recentFailures, 0);
+    assert.equal(fromProbes.failing, false);
+    assert.equal(fromProbes.trafficTtftSamples, 0);
+    // 10 good external rows + 12 admin failures: only the external rows count.
+    db.prepare("DELETE FROM requests").run();
+    insertRequest(db, Array.from({ length: 10 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "relace", completion: 30, ttft: 200, latency: 1000 })));
+    insertRequest(db, Array.from({ length: 12 }, (_, i) => ({ at: now - 50_000 + i * 1000, provider: "relace", error: 1, status: "upstream_error", completion: 0, admin: true })));
+    const relace = recentMeasures(sqlOf(db), now, 45 * 60_000).get(measureKey(MODEL, "relace", "luminal"))!;
+    assert.equal(relace.source, "traffic");
+    assert.equal(relace.recentAttempts, 10);
+    assert.equal(relace.recentFailures, 0);
+    assert.equal(relace.failing, false);
+  });
+
+  it("modelMeasures (24h /v1/providers) ignores is_admin=1 rows", async () => {
+    const service = await createService(BASE_ENV);
+    const db = dbOf(service);
+    db.prepare("DELETE FROM requests").run();
+    db.prepare("DELETE FROM provider_probes").run();
+    const now = service.clock.now;
+    insertRequest(db, Array.from({ length: 25 }, (_, i) => ({ at: now - 60_000 + i * 1000, provider: "luminal", completion: 30, ttft: 5000, latency: 6000, admin: true })));
+    assert.equal(modelMeasures(sqlOf(db), now).get(MODEL), undefined);
+    insertRequest(db, Array.from({ length: 20 }, (_, i) => ({ at: now - 120_000 + i * 1000, provider: "luminal", completion: 30, ttft: 300, latency: 1300 })));
+    const measure = modelMeasures(sqlOf(db), now).get(MODEL)!;
+    assert.equal(measure.source, "traffic");
+    assert.equal(measure.sampleCount, 20);
+    assert.equal(measure.ttftMs, 300);
+    assert.equal(measure.successRate24h, 1);
   });
 });
 

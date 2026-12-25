@@ -54,8 +54,19 @@ A systemd timer on dl-test runs the script every 15 minutes. Each run:
   logged to stderr the first time.
 - Appends one JSON line per run to the log file (`--log-file` / `SYNTHETIC_LOG_FILE`, default
   `/var/lib/dl-synthetic-new-user/runs.jsonl`): `{at, ok, detail, durationMs, poolFull?,
-  existingAccount?}`. Parent directories are created if missing.
+  existingAccount?, cleanup?}`. Parent directories are created if missing.
 - Writes the state file atomically (temp file in the same directory + rename, mode 0600).
+
+## ENG-1115: synthetic account cleanup
+
+Each run also deletes the monitor's own throwaway `@synthetic.dl.new` accounts older than 7 days
+via `POST /admin/synthetic-accounts/cleanup` (server-side delete through the admin delete path,
+narrowly allowed only for accounts flagged internal with a `synthetic-new-user-` name or unflagged
+`@synthetic.dl.new` accounts with no other identity). The existing-account address
+(`SYNTHETIC_EXISTING_EMAIL`) is kept. Cleanup runs after every check, is best effort (a failure
+only logs a warning and never changes the check result, alert, exit code or state), and loops
+while `remaining > 0` up to a small call cap. `runs.jsonl` gains an optional `cleanup` field
+(`{skipped, eligible, deleted, failed}`), and `--json` gains `cleanup`.
 
 The script never prints or logs the admin credential, sign-in code, web session token, tool key,
 email addresses or webhook URL. Details are truncated and redact `dl_sk_` keys and bearer
@@ -91,7 +102,7 @@ node services/free/scripts/synthetic-new-user.mjs --dry-run
 `--dry-run` prints the target URLs, email domain, state/log paths and whether the webhook,
 existing email and admin credential are configured (never their values), makes no network calls
 and writes no files. Add `--json` to a real run for one JSON summary line:
-`{ok, detail, status, poolFull, alerted, durationMs}`.
+`{ok, detail, status, poolFull, alerted, durationMs, cleanup}`.
 
 Exit codes: 0 run OK (including the expected `pool_full` branch), 1 check failed or
 config/credential error, 2 bad arguments.
