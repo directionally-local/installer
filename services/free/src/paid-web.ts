@@ -3454,31 +3454,60 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
 }
 
 /**
- * ENG-1135: counts a failed first payment (a plan Checkout's subscription invoice that failed) so
- * that 3 failures in an hour block the buyer's email / visitor id from a signed-out Checkout for
- * 24h. Only an `incomplete` / `incomplete_expired` subscription counts: a past_due or active one is
- * a renewal, and a paying account's card declines never block it. Fails closed: when the status
- * can't be read the failure isn't counted (the behaviour before ENG-1135).
+ * ENG-1135: a failed first payment at a plan Checkout arrives as `payment_intent.payment_failed`
+ * with description "Subscription creation" (not invoice.payment_failed: Stripe sent none in the
+ * 48h of the card-testing wave). The PaymentIntent carries the Stripe customer, no metadata and,
+ * since Stripe API 2025-03-31, no invoice; the buyer's email and visitor id are on the customer's
+ * Checkout session metadata (our attribution). 3 failures in an hour block the buyer's email /
+ * visitor id / customer from a signed-out Checkout for 24h, and the customer's open Checkout
+ * session is expired too: a tester retries up to 10 cards inside one session.
+ * Fails closed: when the session or its metadata can't be read the failure isn't counted.
+ * Returns the webhook outcome.
  */
-async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<void> {
-  const invoice = event.data.object;
-  const { subscriptionId, metadata } = invoiceSubscription(invoice);
+async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string> {
+  const intent = event.data.object;
   const key = c.config.stripe.secretKey;
-  // Newer API versions put the subscription in parent.subscription_details, as its id or object.
-  const parent = (invoice.parent as { subscription_details?: { subscription?: unknown } } | undefined)?.subscription_details?.subscription;
-  const embedded = typeof invoice.subscription === "object" && invoice.subscription !== null ? invoice.subscription : parent;
-  let status = typeof embedded === "object" && embedded !== null && typeof (embedded as { status?: unknown }).status === "string" ? ((embedded as { status: string }).status) : undefined;
-  // Not embedded: ask Stripe for the subscription's status (unreadable -> not counted).
-  if (status === undefined && subscriptionId && key) {
-    const subscription = await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`).catch(() => undefined);
-    status = typeof subscription?.status === "string" ? subscription.status : undefined;
-  }
-  if (status !== "incomplete" && status !== "incomplete_expired") return;
-  const customerId = idOf(invoice.customer);
-  const email = cleanBlockEmail(metadata.checkout_email) ?? cleanBlockEmail(invoice.customer_email);
+  const customerId = idOf(intent.customer);
+  if (!key || !customerId) return "ignored";
+  // Only the first payment of a new subscription (at Checkout): a renewal ("Subscription cycle")
+  // or an update is not card testing. Fails closed: anything else is not counted.
+  if (intent.description !== "Subscription creation") return "ignored";
+  const sessions = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, limit: 10 }).catch(() => undefined);
+  const list = Array.isArray(sessions?.data) ? (sessions.data as Array<Record<string, any>>) : [];
+  // The customer's most recent plan Checkout (metadata.product === "plan"); not one of ours -> ignore.
+  const session = list.find((row) => row?.metadata?.product === "plan");
+  if (!session) return "ignored";
+  const metadata = (session.metadata ?? {}) as Record<string, unknown>;
+  const email = cleanBlockEmail(metadata.checkout_email) ?? cleanBlockEmail(session.customer_details?.email);
   const keys = checkoutFailKeys({ customerId, email, visitorId: cleanVisitorId(metadata.visitor_id) }).fail;
-  if (keys.length === 0) return;
-  await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
+  if (keys.length === 0) return "ignored";
+  const tripped = await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
+  if (tripped.length === 0) return "checkout_failure_counted";
+  await expireOpenCheckoutSessions(c, customerId);
+  return "plan_card_testing_blocked";
+}
+
+/**
+ * ENG-1135: when a key trips, expire the customer's open Checkout session(s) so the tester can't
+ * keep retrying cards in the session they already have open (`POST /v1/checkout/sessions/:id/expire`;
+ * Checkout only allows expiring an open session). Best effort: the webhook never fails on it.
+ */
+async function expireOpenCheckoutSessions(c: Ctx, customerId: string): Promise<number> {
+  const key = c.config.stripe.secretKey;
+  if (!key) return 0;
+  const open = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, status: "open", limit: 10 }).catch(() => undefined);
+  const data = Array.isArray(open?.data) ? (open.data as Array<Record<string, any>>) : [];
+  let expired = 0;
+  for (const session of data) {
+    if (typeof session?.id !== "string" || !session.id.startsWith("cs_")) continue;
+    try {
+      await stripeRequest(c.fetch, key, "POST", `/v1/checkout/sessions/${encodeURIComponent(session.id)}/expire`);
+      expired += 1;
+    } catch (error) {
+      console.error("paid: expiring a blocked Checkout session failed", error instanceof StripeError ? error.status : "error");
+    }
+  }
+  return expired;
 }
 
 /** Whether an event is about a dl.new plan (its metadata, or one of the plans' prices). */
@@ -3488,7 +3517,10 @@ function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
   // A delayed payment method (Pay by Bank, Pix, some SEPA) completes the Checkout unpaid and
   // settles later as checkout.session.async_payment_succeeded: both are the same plan purchase.
   if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") return object.metadata?.product === "plan";
-  if (event.type === "invoice.paid" || event.type === "invoice.payment_failed" || event.type === "invoice.payment_action_required") {
+  // ENG-1135: a failed payment attempt at a plan Checkout (the PaymentIntent carries no plan
+  // metadata: the Checkout session lookup in recordCheckoutFailure decides whether it is ours).
+  if (event.type === "payment_intent.payment_failed") return true;
+  if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
     return invoiceSubscription(object).metadata.product === "plan" || invoicePrices(object).some((price) => prices.includes(price));
   }
   if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted" || event.type === "customer.subscription.trial_will_end") {
@@ -3762,10 +3794,13 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // The owner's email about it is owner-payment-alerts.ts's (one per event, claimed or not).
       return "plan_unclaimed";
     }
+    case "payment_intent.payment_failed":
+      // ENG-1135: a failed first payment at a plan Checkout (its PaymentIntent, description
+      // "Subscription creation"). Nothing else on the account changes: the plan is unclaimed
+      // until paid, and the block lives in the Directory (recordCheckoutFailure).
+      return recordCheckoutFailure(c, event);
     case "invoice.paid":
-    case "invoice.payment_failed":
-    case "invoice.payment_action_required": {
-      if (event.type !== "invoice.paid") await recordCheckoutFailure(c, event);
+    case "invoice.payment_failed": {
       const { subscriptionId, metadata: invoiceMetadata } = invoiceSubscription(object);
       if (!subscriptionId) return "ignored";
       // Money taken on a subscription whose Checkout can't be claimed any more (a renewal, or a
@@ -3788,9 +3823,6 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       }
       if (owner === undefined) return "plan_unclaimed";
       const person = account(c, owner);
-      // A failed renewal (the subscription was already active on its plan) is not card testing:
-      // only a first payment failing at Checkout counts toward the signed-out block (ENG-1135).
-      if (event.type === "invoice.payment_action_required") return "plan_payment_action_required";
       // The plan the invoice charges for: a prorated change's credit line for the old plan doesn't count.
       const tier = invoiceChargedPrices(object).map((price) => planOfPrice(prices, price)).find((plan): plan is PlanId => plan !== undefined);
       if (event.type === "invoice.payment_failed") {

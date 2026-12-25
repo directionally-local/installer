@@ -185,9 +185,12 @@ error (treated as signed out).
 - **Card-testing block (ENG-1135)**: a signed-out Checkout whose email or `dl_vid` visitor id (from
   the cookie, only with a dl.new Origin) has 3 failed first payments in the last hour is refused
   for 24h: 429 `checkout_blocked`, `retryAfter` (seconds) and a `retry-after` header, no Stripe
-  call. Only an `incomplete`/`incomplete_expired` subscription's failed invoice counts (a renewal
-  failure never does). Signed-in accounts are never refused. `GET /admin/paid/checkout-blocklist`
-  lists the blocked keys and how long each has left.
+  call. A failed first payment counts from Stripe's `payment_intent.payment_failed` event
+  (description "Subscription creation") of the customer's plan Checkout; a renewal ("Subscription
+  cycle") never does. When a key trips, the customer's open Checkout Session is expired too
+  (`POST /v1/checkout/sessions/:id/expire`), so cards can't be retried inside the session. Signed-in
+  accounts are never refused. `GET /admin/paid/checkout-blocklist` lists the blocked keys and how
+  long each has left.
 
 ### GET /web/checkout/:sessionId
 
