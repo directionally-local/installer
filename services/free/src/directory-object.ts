@@ -105,6 +105,14 @@ import {
   type CheckoutPromo,
   type UsageRow,
 } from "./paid-store.js";
+import {
+  checkoutFailRow,
+  checkoutFailsBlocked,
+  putCheckoutFail,
+  recentCheckoutFails,
+  pruneCheckoutFails,
+  CHECKOUT_BLOCKLIST_SCHEMA,
+} from "./checkout-blocklist-store.js";
 import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
@@ -2078,7 +2086,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -7183,6 +7191,41 @@ export class DirectoryObject extends DurableObject {
 
   async clearClaimEmailFailure(sessionId: string): Promise<void> {
     clearClaimEmailFailure(this.ctx.storage.sql, sessionId);
+  }
+
+  /**
+   * ENG-1135: one more failed payment for each of `keys` at `at`. Each key's failures inside
+   * `windowMs` plus this one are kept (capped at `limit`); a key reaching `limit` while not blocked
+   * at `at` is blocked until `at + blockMs`. Returns the keys blocked by this payment.
+   */
+  async recordCheckoutFailure(input: { keys: string[]; at: number; windowMs: number; limit: number; blockMs: number }): Promise<string[]> {
+    const blocked: string[] = [];
+    for (const key of input.keys) {
+      const row = checkoutFailRow(this.ctx.storage.sql, key);
+      const recent = recentCheckoutFails(row, input.at, input.windowMs);
+      const blockedUntilExisting = row?.blocked_until ?? 0;
+      const next = [...recent, input.at].slice(-input.limit);
+      const trips = next.length >= input.limit && blockedUntilExisting <= input.at;
+      if (trips) blocked.push(key);
+      putCheckoutFail(this.ctx.storage.sql, { key, fails: next, blockedUntil: trips ? input.at + input.blockMs : blockedUntilExisting });
+    }
+    pruneCheckoutFails(this.ctx.storage.sql, input.at - input.windowMs, input.at);
+    return blocked;
+  }
+
+  /** ENG-1135: the first of `keys` blocked at `now` and the ms until its block ends, or undefined. */
+  async checkoutBlockedUntil(keys: string[], now: number): Promise<{ key: string; retryAfterMs: number } | undefined> {
+    let best: { key: string; retryAfterMs: number } | undefined;
+    for (const key of keys) {
+      const until = checkoutFailRow(this.ctx.storage.sql, key)?.blocked_until ?? 0;
+      if (until > now && (best === undefined || until - now > best.retryAfterMs)) best = { key, retryAfterMs: until - now };
+    }
+    return best;
+  }
+
+  /** ENG-1135: the keys blocked from Checkout at `now` (GET /admin/paid/checkout-blocklist). */
+  async checkoutBlocks(now: number): Promise<Array<{ key: string; blockedUntil: number }>> {
+    return checkoutFailsBlocked(this.ctx.storage.sql, now);
   }
 
   async paidCheckouts(status: "unclaimed" | "claimed" | "all"): Promise<PaidCheckoutRow[]> {
