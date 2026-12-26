@@ -33,7 +33,7 @@ import {
 import type { TrialEmailValues } from "./user-emails.js";
 import type { Campaign, Touch } from "./web-signup.js";
 import { DAY_MS, isoDay } from "./week.js";
-import { capacityFull, freeCapacityFullMessage, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
+import { capacityFull, freeCapacityFullMessage, freePlanRealTokens, FREE_PLAN_EMAIL_USED_MESSAGE, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, oldEnough, starterLine, type FreePlanRefusal, type FreePlanSettingsConfig } from "./free-plan.js";
 import { allowlisted } from "./moderation.js";
 import type { RefusalReason } from "./refusals.js";
 
@@ -485,18 +485,40 @@ export async function freePlanSignIn(c: Ctx, input: { githubId: number; login: s
   if (await dir.emailInUse(norm, 0)) return refuse("used", FREE_PLAN_EMAIL_USED_MESSAGE, "email_used");
   const domain = emailDomain(norm);
   if (!PUBLIC_EMAIL_DOMAINS.has(domain) && check !== undefined && check.level !== "full" && (await dir.domainSignupsSince(domain, c.now() - DAY_MS)) >= config.domainSignupsPerDay) return refuse("not_eligible", FREE_PLAN_NOT_ELIGIBLE_MESSAGE, "domain_limit");
-  const started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.githubVerifiedEmail ? { githubVerifiedEmail: input.githubVerifiedEmail } : {}), ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
+  // ENG-1146: every Free account admitted while the experiment runs is in it: its number's
+  // hash-split arm (full = 10M, half = 5M) is stored on its free_plans row in the same Directory
+  // transaction that draws the number, and recorded once as the funnel event free_arm_assigned
+  // (a branch event, like a1_assigned). The welcome email below says the arm's number (the row
+  // is read back, so it says the number the account is actually held to).
+  let started: { account: number; created: boolean };
+  try {
+    started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.githubVerifiedEmail ? { githubVerifiedEmail: input.githubVerifiedEmail } : {}), ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() }, { experiment: true });
+  } catch (error) {
+    // ENG-1146: a sign-in never fails over the experiment. If the arm write is what failed (older
+    // schema), admit the account as before: no arm, full allowance.
+    console.error("free plan: experiment arm write failed", error instanceof Error ? error.name : "error");
+    started = await dir.startFreePlan({ githubId: input.githubId, login: input.login, email: input.email, emailNorm: norm, ...(input.githubVerifiedEmail ? { githubVerifiedEmail: input.githubVerifiedEmail } : {}), ...(input.signupCampaign ? { signupCampaign: input.signupCampaign } : {}), ...(input.signupSource ? { signupSource: input.signupSource } : {}), ...(check?.signals ? { signals: check.signals } : {}), touch: input.firstTouch ?? input.lastTouch, ...(input.visitorId ? { visitorId: input.visitorId } : {}), now: c.now() });
+  }
   if (!started.created) return started;
   const person = account(c, started.account);
   const stored = await dir.getPerson(started.account);
   await person.activate({ githubId: started.account, login: stored?.login ?? input.login, isAdmin: false, now: c.now() });
   await person.startFreePlan(c.now());
+  const storedArm = await dir.freePlanArm(started.account);
+  if (storedArm !== null) {
+    try {
+      await dir.funnelEvent({ id: `free_arm:${started.account}`, at: c.now(), event: "free_arm_assigned", account: started.account, props: { arm: storedArm } });
+    } catch (error) {
+      console.error("funnel: free_arm_assigned write failed", error instanceof Error ? error.name : "error");
+    }
+  }
   // A dl.new/r/<code> link's invite code, carried through the GitHub round trip (ENG-111): only a
   // new account records it, with admission's rules (no self or unknown code, same-network check).
   // Keyed by the account number like every other referral row, not the GitHub id.
   await dir.recordFreePlanSignup({ githubId: started.account, login: input.login, code: input.referralCode, networkHash: await networkHash(c), now: c.now() });
   await spendTrialSignup(c);
-  const welcome = userEmail(c, config, "welcome_free", started.account, "", { trial: { tokens: countedText(config.freePlanWeeklyRealTokens), upgrade: starterLine(config) } }).catch(() => "failed");
+  const allowance = freePlanRealTokens(config, storedArm);
+  const welcome = userEmail(c, config, "welcome_free", started.account, "", { trial: { tokens: countedText(allowance), upgrade: starterLine(config) } }).catch(() => "failed");
   if (c.background) c.background(welcome);
   else await welcome;
   return started;

@@ -36,6 +36,11 @@ export type FreePlanSettingsConfig = {
   /** Real tokens a week (95.5% caching applied) of DeepSeek V4.1 Flash; enforced as counted. Default 10M. */
   freePlanWeeklyRealTokens: number;
   /**
+   * ENG-1146: the weekly DeepSeek allowance in real tokens for new Free sign-ups in the "half" arm
+   * of the 5M experiment (default 5M; never above freePlanWeeklyRealTokens).
+   */
+  freePlanExperimentRealTokens: number;
+  /**
    * The other models the Free plan serves (ENG-287), each with its own weekly cap in real tokens
    * (95.5% caching applied; enforced as counted): Hy4 Flash 16M, GLM 5.3 Flash 3M. DeepSeek
    * stays on `freePlanWeeklyRealTokens`.
@@ -93,6 +98,7 @@ export type FreePlanSettingsConfig = {
 export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   freePlan: "off",
   freePlanWeeklyRealTokens: 10_000_000,
+  freePlanExperimentRealTokens: 5_000_000,
   // ENG-287: each launch model's own Free cap, at about what the 10M DeepSeek cap costs us.
   "freePlanTokens.hy4": 16_000_000,
   "freePlanTokens.glm": 3_000_000,
@@ -112,6 +118,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
 export const FREE_PLAN_SETTING_ENV: Readonly<Record<keyof FreePlanSettingsConfig, string>> = {
   freePlan: "FREE_PLAN",
   freePlanWeeklyRealTokens: "FREE_PLAN_WEEKLY_REAL_TOKENS",
+  freePlanExperimentRealTokens: "FREE_PLAN_EXPERIMENT_REAL_TOKENS",
   "freePlanTokens.hy4": "FREE_PLAN_TOKENS_HY4",
   "freePlanTokens.glm": "FREE_PLAN_TOKENS_GLM",
   freePlanWeeklyUsdCap: "FREE_PLAN_WEEKLY_USD_CAP",
@@ -555,10 +562,12 @@ export function freePlanView(input: {
   /** This week's per-model meters (plan-meter.ts MeterSnapshot), for the user's own real tokens and cache share. */
   meters?: { models: ReadonlyArray<FreePlanMeterRow> };
   now: number;
+  /** ENG-1146: the account's allowance arm; "half" shows and meters the 5M week. */
+  arm?: FreeAllowanceArm | null;
 }) {
   const { config } = input;
-  const limit = freePlanCountedLimit(config);
-  const realLimit = config.freePlanWeeklyRealTokens;
+  const limit = freePlanCountedLimitForArm(config, input.arm);
+  const realLimit = freePlanRealTokens(config, input.arm);
   const used = freePlanRealUsed(input.counted, limit, realLimit);
   const own = freePlanOwnUsage(input.meters?.models.find((row) => row.model === DEEPSEEK_MODEL));
   const state = !input.on ? "off" : input.counted >= limit ? "used_up" : input.counted >= limit * FREE_PLAN_WARN_SHARE ? "warning" : "ok";
@@ -621,9 +630,11 @@ export function freePlanEmailValues(input: {
   realUsed?: number;
   cachedShare?: number | null;
   config: FreePlanSettingsConfig & PlanSettingsConfig & { cachedTokenWeight: number };
+  /** ENG-1146: the account's allowance arm; "half" uses the 5M week's limit and message. */
+  arm?: FreeAllowanceArm | null;
 }): Record<"realUsed" | "cachePct" | "tip" | "message", string> {
-  const limit = freePlanCountedLimit(input.config);
-  const realLimit = input.config.freePlanWeeklyRealTokens;
+  const limit = freePlanCountedLimitForArm(input.config, input.arm);
+  const realLimit = freePlanRealTokens(input.config, input.arm);
   const share = typeof input.cachedShare === "number" && Number.isFinite(input.cachedShare) ? input.cachedShare : null;
   const realUsed = input.realUsed !== undefined && input.realUsed > 0 ? input.realUsed : freePlanRealUsed(input.counted, limit, realLimit);
   return {
@@ -647,7 +658,8 @@ export const FREE_PLAN_SCHEMA = [
      account    INTEGER PRIMARY KEY,
      github_id  INTEGER NOT NULL UNIQUE,
      email_norm TEXT,
-     started_at INTEGER NOT NULL
+     started_at INTEGER NOT NULL,
+     arm        TEXT
    )`,
   // What Free accounts together cost us per week (OpenRouter's cash, else the provider's credit).
   `CREATE TABLE IF NOT EXISTS free_plan_spend (
@@ -678,8 +690,14 @@ export const FREE_PLAN_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS referral_months_referrer ON referral_months (referrer_id)`,
 ];
 
-export function insertFreePlan(sql: FreePlanSql, input: { account: number; githubId: number; emailNorm: string; now: number }): void {
-  sql.exec("INSERT OR IGNORE INTO free_plans (account, github_id, email_norm, started_at) VALUES (?, ?, ?, ?)", input.account, input.githubId, input.emailNorm, input.now);
+export function insertFreePlan(sql: FreePlanSql, input: { account: number; githubId: number; emailNorm: string; now: number; arm?: FreeAllowanceArm | null }): void {
+  sql.exec("INSERT OR IGNORE INTO free_plans (account, github_id, email_norm, started_at, arm) VALUES (?, ?, ?, ?, ?)", input.account, input.githubId, input.emailNorm, input.now, input.arm ?? null);
+}
+
+/** ENG-1146: one account's Free experiment arm ("full" or "half"), or null when it was admitted before the experiment. */
+export function freePlanArmOf(sql: FreePlanSql, account: number): FreeAllowanceArm | null {
+  const arm = sql.exec<{ arm: string | null }>("SELECT arm FROM free_plans WHERE account = ?", account).toArray()[0]?.arm;
+  return arm === "full" || arm === "half" ? arm : null;
 }
 
 /** ENG-980: hourly buckets used by freePlanBurn24h. */
@@ -825,3 +843,45 @@ export function freePlanBurn24h(sql: FreePlanSql, now: number): number {
   const row = sql.exec<{ usd: number | null }>("SELECT SUM(usd) AS usd FROM free_plan_spend_hourly WHERE hour >= ? AND hour <= ?", first, hour).toArray()[0];
   return row?.usd ?? 0;
 }
+
+// ─── ENG-1146: Free allowance experiment, 5M a week for new sign-ups ─────────
+
+/**
+ * ENG-1146 (Sina, 26 Dec): a 50/50 experiment cutting the Free weekly DeepSeek allowance from
+ * 10M to 5M real tokens for NEW Free sign-ups. A Free account admitted while the experiment runs
+ * is assigned by the same pure hash-split as experiments.ts r1Arm (armOfAccountNumber, in
+ * directory-object.ts): the first byte of sha256("free-5m:" + account) even is "half"
+ * (freePlanExperimentRealTokens, 5M), odd is "full"
+ * (the configured freePlanWeeklyRealTokens, 10M). The arm is stored on the account's free_plans
+ * row (column arm) in the transaction that admits it, and recorded once as the funnel event
+ * free_arm_assigned (props.arm). Every allowance read (the request path, /usage, the 80% notice,
+ * the cap-hit message and the free_80/free_100 emails) goes through freePlanRealTokens with that
+ * row's arm, so the number a person is held to is the number they see. Existing Free accounts
+ * (rows before the experiment, arm NULL) and pilot sign-ups keep the full allowance. Amos owns
+ * the readout. Turning the experiment off: new sign-ups admitted after it get the full
+ * allowance again and the row keeps its arm for the readout; that cutover is a follow-up.
+ */
+export type FreeAllowanceArm = "full" | "half";
+
+/** The weekly DeepSeek allowance in real tokens for an arm (no arm = admitted before the experiment, full). */
+export function freePlanRealTokens(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens"> & Partial<Pick<FreePlanSettingsConfig, "freePlanExperimentRealTokens">>, arm?: FreeAllowanceArm | null): number {
+  const base = config.freePlanWeeklyRealTokens;
+  return arm === "half" ? Math.min(base, config.freePlanExperimentRealTokens ?? FREE_PLAN_DEFAULTS.freePlanExperimentRealTokens) : base;
+}
+
+/** The weekly DeepSeek cap as counted tokens for an arm. */
+export function freePlanCountedLimitForArm(config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens"> & Partial<Pick<FreePlanSettingsConfig, "freePlanExperimentRealTokens">> & { cachedTokenWeight: number }, arm?: FreeAllowanceArm | null): number {
+  return countedLimit(freePlanRealTokens(config, arm), config.cachedTokenWeight);
+}
+
+/** Every model the Free plan serves for an arm, DeepSeek first (its weekly cap for the arm), with counted caps. */
+export function freePlanModelLimitsForArm(config: FreePlanSettingsConfig & { cachedTokenWeight: number }, arm?: FreeAllowanceArm | null): Array<{ model: string; realTokens: number; countedTokens: number }> {
+  return freePlanModelLimits(config).map((entry) => {
+    if (entry.model !== DEEPSEEK_MODEL) return entry;
+    const realTokens = freePlanRealTokens(config, arm);
+    return { model: entry.model, realTokens, countedTokens: countedLimit(realTokens, config.cachedTokenWeight) };
+  });
+}
+
+/** One account's Free arm from the Directory. */
+export type FreeArmLookup = (accountNumber: number) => Promise<FreeAllowanceArm | null> | FreeAllowanceArm | null;

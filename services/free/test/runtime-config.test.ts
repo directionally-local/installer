@@ -298,6 +298,7 @@ describe("runtime settings (units)", () => {
       pilotEmails: [],
       e2eAllowlist: [],
       freePlanWeeklyRealTokens: 10_000_000,
+      freePlanExperimentRealTokens: 5_000_000,
       "freePlanTokens.hy4": 16_000_000,
       "freePlanTokens.glm": 3_000_000,
       freePlanWeeklyUsdCap: 150,

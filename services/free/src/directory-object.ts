@@ -121,7 +121,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool } from "./free-plan.js";
+import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanArmOf, freePlanBurn24h, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreeAllowanceArm, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -1964,6 +1964,9 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "github_verified_email_at", "INTEGER"],
   ["funnel_events", "visitor", "TEXT"],
   ["try_keys", "visitor_id", "TEXT"],
+  // ENG-1146: the Free allowance experiment's arm ("full" | "half") for Free accounts admitted
+  // while it runs; NULL for existing Free accounts (and pilot sign-ups), which keep the full allowance.
+  ["free_plans", "arm", "TEXT"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -2073,6 +2076,55 @@ function lowCacheWindowsOf(blocks: ReadonlyArray<{ b: number; n: number; p: numb
     windows.push(block && block.n === window ? { promptTokens: Number(block.p), cachedTokens: Number(block.c) } : { promptTokens: 0, cachedTokens: 0 });
   }
   return windows;
+}
+
+/**
+ * ENG-1146: the allowance arm of a new Free account number: "half" when the first byte of
+ * sha256("free-5m:" + account) is even (the 5M week), "full" when odd (the 10M week). The same
+ * pure hash-split as experiments.ts r1Arm. Pure JS SHA-256, because the Directory's admission
+ * transaction is synchronous and Web Crypto's digest is async; the test checks it against Web
+ * Crypto on real numbers.
+ */
+export function armOfAccountNumber(account: number): FreeAllowanceArm {
+  const data = new TextEncoder().encode(`free-5m:${account}`);
+  const k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const bitLen = data.length * 8;
+  const padded = new Uint8Array((((data.length + 9 + 63) >> 6) << 6));
+  padded.set(data);
+  padded[data.length] = 0x80;
+  padded[padded.length - 4] = (bitLen >>> 24) & 0xff;
+  padded[padded.length - 3] = (bitLen >>> 16) & 0xff;
+  padded[padded.length - 2] = (bitLen >>> 8) & 0xff;
+  padded[padded.length - 1] = bitLen & 0xff;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = ((padded[off + i * 4]! << 24) | (padded[off + i * 4 + 1]! << 16) | (padded[off + i * 4 + 2]! << 8) | padded[off + i * 4 + 3]!) >>> 0;
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15]! >>> 7) | (w[i - 15]! << 25)) ^ ((w[i - 15]! >>> 18) | (w[i - 15]! << 14)) ^ (w[i - 15]! >>> 3);
+      const s1 = ((w[i - 2]! >>> 17) | (w[i - 2]! << 15)) ^ ((w[i - 2]! >>> 19) | (w[i - 2]! << 13)) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h as [number, number, number, number, number, number, number, number];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + k[i]! + w[i]!) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] = (h[0]! + a) >>> 0; h[1] = (h[1]! + b) >>> 0; h[2] = (h[2]! + c) >>> 0; h[3] = (h[3]! + d) >>> 0;
+    h[4] = (h[4]! + e) >>> 0; h[5] = (h[5]! + f) >>> 0; h[6] = (h[6]! + g) >>> 0; h[7] = (h[7]! + hh) >>> 0;
+  }
+  const first = (h[0]! >>> 24) & 0xff;
+  return first % 2 === 0 ? "half" : "full";
 }
 
 export class DirectoryObject extends DurableObject {
@@ -4963,15 +5015,19 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }, experiment?: { experiment: true }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
+    // ENG-1146: the allowance experiment's arm is a 50/50 hash of the new account number
+    // (armOfAccountNumber), computed inside the transaction so the number and its arm are one
+    // fact; a race that links an existing account returns before the arm column is written.
     return this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) {
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      const arm = experiment !== undefined ? armOfAccountNumber(account) : undefined;
       if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       if (input.signals) {
         sql.exec(
@@ -4988,7 +5044,7 @@ export class DirectoryObject extends DurableObject {
       }
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.login, input.now);
-      insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now });
+      insertFreePlan(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, now: input.now, arm });
       // ENG-607: the sign-in's touch, alongside the flat columns below.
       writeTouch(sql, account, input.touch);
       // ENG-477: where the sign-up came from, kept once like the device path does: the link's
@@ -5037,6 +5093,11 @@ export class DirectoryObject extends DurableObject {
   /** This week's Free plan totals (the global cap's spend) and how many Free accounts there are. */
   async freePlanWeek(now: number): Promise<{ usd: number; counted: number; requests: number; accounts: number }> {
     return freePlanWeek(this.ctx.storage.sql, now);
+  }
+
+  /** ENG-1146: a Free account's allowance arm ("full" | "half"), or null for one admitted before the experiment. */
+  async freePlanArm(account: number): Promise<FreeAllowanceArm | null> {
+    return freePlanArmOf(this.ctx.storage.sql, account);
   }
 
   /**

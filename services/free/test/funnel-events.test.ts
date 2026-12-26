@@ -232,6 +232,7 @@ describe("funnel-events: the rows", () => {
       try_expired: null,
       try_claimed: null,
       try_refused: null, // ENG-723: one row per refused issue attempt, props.reason says why
+      free_arm_assigned: null, // ENG-1146: the Free allowance experiment's branch event (arm at admission)
       first_ok_request: null,
     });
   });

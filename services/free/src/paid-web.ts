@@ -64,7 +64,7 @@ import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from ".
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
-import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
+import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn, type FreeAllowanceArm } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { renewalPaidEmail, renewalPaymentFailedEmail } from "./renewal-emails.js";
@@ -322,7 +322,9 @@ async function freePlanUsage(c: Ctx, accountNumber: number, thisWeek: boolean) {
   if (!thisWeek) return null;
   const [{ config }, bars] = await Promise.all([runtime(c), planAccountFor(c, accountNumber)]);
   if (!bars.state.freePlan || bars.state.tier !== "none") return null;
-  return freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, meters: bars.meters, now: c.now() });
+  // ENG-1146: a "half" arm account's Free week is 5M, not the configured 10M, on /usage too.
+  const arm = await directory(c).freePlanArm(accountNumber);
+  return freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, meters: bars.meters, now: c.now(), arm });
 }
 
 /** A plan's line ("DeepSeek V4.1 Flash ~62M/week (95.5% caching applied). ...") at the live settings. */
@@ -1879,7 +1881,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
     // The Free plan's week (free-plan.ts), or null for an account not on it (or with a paid plan).
     // ENG-872: keyed on the effective plan state, so a paid account in its Free lapse (billing
     // still says past_due) shows the lapse meter here too, as /web/usage does.
-    freePlan: bars.state.tier === "none" && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, meters: bars.meters, now: c.now() }) : null,
+    freePlan: bars.state.tier === "none" && bars.state.freePlan ? freePlanView({ on: freePlanOn(gate.config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config: gate.config, meters: bars.meters, now: c.now(), arm: await directory(c).freePlanArm(accountNumber) }) : null,
     // The extra tokens still spendable past the week (admin grants and DeepSeek packs), in real
     // tokens, with the earliest expiry; null when there are none. No ids or per-row data.
     extraTokens,

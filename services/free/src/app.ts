@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimitForArm, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanRealTokens, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, type FreeAllowanceArm, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -2738,7 +2738,7 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
       period: "",
       now,
       ...(candidate.retry ? { retry: true } : {}),
-      tips: { planline: tipsPlanLine(plan, withSeats(config, (await env.ACCOUNT.getByName(accountObjectName(candidate.githubId)).billing()).seats)) },
+      tips: { planline: tipsPlanLine(plan, withSeats(config, (await env.ACCOUNT.getByName(accountObjectName(candidate.githubId)).billing()).seats), now, plan === "free" ? await store.freePlanArm(candidate.githubId) : null) },
     });
     outcomes.push(outcome);
     if (outcome !== "skipped" && gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs));
@@ -4701,7 +4701,7 @@ export async function runBurnAlert(env: Env, fetcher: Fetch, now: () => number, 
   const alerted = new Set(await directoryStub.burnAlertedToday(at));
   const accounts: BurnAccount[] = [];
   for (const reading of readings) {
-    const plan = await env.ACCOUNT.getByName(accountObjectName(reading.githubId)).burnInfo(at, config);
+    const plan = await env.ACCOUNT.getByName(accountObjectName(reading.githubId)).burnInfo(at, config, await directoryStub.freePlanArm(reading.githubId));
     const hint = reading.topKey ? await env.ACCOUNT.getByName(accountObjectName(reading.githubId)).keyHint(reading.topKey.id) : null;
     accounts.push({ ...reading, plan: { ...plan, ...(hint !== null ? { topKeyHint: hint } : {}) } });
   }
@@ -5440,7 +5440,8 @@ async function planWeek(c: Ctx, githubId: number) {
   // plan's full 10M would claim tokens that can't be used (ENG-478). Same guard as the request
   // path (`onFree` below), so the line shows exactly when requests would be served.
   if (bars.state.tier === "none" && bars.state.freePlan && freePlanOn(config)) {
-    const free = freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, meters: bars.meters, now: c.now() });
+    // ENG-1146: the account's allowance arm ("half" = 5M in the new-sign-up experiment).
+    const free = freePlanView({ on: freePlanOn(config), counted: bars.state.counted[DEEPSEEK_MODEL] ?? 0, config, meters: bars.meters, now: c.now(), arm: await directory(c).freePlanArm(githubId) });
     // `tokensPerWeek` / `usedAtMix` / `leftAtMix` stay the plan-mix week an installed dl already
     // prints (real tokens at 95.5% caching, clamped to the cap), so its line keeps its own frame and
     // never reads "1.7M of 1.5M". The user's own two numbers are additive (ENG-490): `realUsed` and
@@ -7273,17 +7274,17 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // The Free plan's week used up (the 402 with the upgrade line, and free_100 once a week), then
   // its global weekly dollar cap (every Free account together).
-  const freeRefusal = async (extraHeaders: Record<string, string>, counted: number, limit: number) => {
+  const freeRefusal = async (extraHeaders: Record<string, string>, counted: number, limit: number, arm: FreeAllowanceArm | null) => {
     await countLimitHit("free_plan_limit");
     // ENG-490: one message for the 402 and free_100, so the tool and the email cannot disagree at
     // the same cap hit. It shows the user's own real tokens and cache share, never the plan-mix
     // "10M of 10M". The meter row is this week's settled usage; a missing one falls back to the mix.
     const own = freePlanOwnUsage((await person.meters(c.now())).models.find((row) => row.model === DEEPSEEK_MODEL));
-    const message = freePlanLimitMessage({ counted, limit, realLimit: gate.config.freePlanWeeklyRealTokens, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config, referralLine });
+    const message = freePlanLimitMessage({ counted, limit, realLimit: freePlanRealTokens(gate.config, arm), realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config, referralLine });
     // ENG-702: the cap claim also takes the week's 80% warning slot, atomically, so a warning
     // can neither follow the cap nor be claimed by an in-flight request after it.
     if (await person.claimFreeNotice("free_100", c.now())) {
-      const values = { ...freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }), message };
+      const values = { ...freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config, arm }), message };
       const task = userEmail(c, gate.config, "free_100", identity.githubId, String(weekStart(c.now())), { trial: values, cooldownDays: 1 }).catch(() => "failed");
       if (c.background) c.background(task);
       else await task;
@@ -7297,11 +7298,15 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   };
   // ENG-872: `lapseStart` is set when the account is on Free because a failed renewal is being
   // retried; the meter then reads and writes the lapse counter, never the paid week.
-  let freeMeter: { limit: number; counted: number; lapseStart: number | null } | undefined;
+  let freeMeter: { limit: number; counted: number; lapseStart: number | null; arm: FreeAllowanceArm | null } | undefined;
   // Set when this request's automatic top-up serves it (Path E, ENG-104): the notice below.
   let freeAutoTopupNotice: string | undefined;
   if (onFree && planState) {
-    const limit = freePlanCountedLimit(gate.config);
+    // ENG-1146: the account's allowance arm ("half" = the 5M week of the new-sign-up experiment,
+    // null = an existing Free account admitted before it, the configured 10M). Every number
+    // below (the cap, the 80% notice, the 402 and its emails) is this arm's number.
+    const arm = await directory(c).freePlanArm(identity.githubId);
+    const limit = freePlanCountedLimitForArm(gate.config, arm);
     const counted = planState.counted[DEEPSEEK_MODEL] ?? 0;
     // An admin's token grant (POST /admin/people/:id/grant {id, realTokens, days}) is what a
     // grantee's requests fall back to once the plan's own limits stop them (AccountObject's
@@ -7336,14 +7341,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           grantLeft = await person.grantTokensLeft(c.now());
         }
       }
-      if (grantLeft <= 0) return freeRefusal(await headers(), counted, limit);
+      if (grantLeft <= 0) return freeRefusal(await headers(), counted, limit, arm);
     } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
       if ((await person.grantTokensLeft(c.now())) <= 0) {
         await countLimitHit("free_capacity_full");
         return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
       }
     }
-    freeMeter = { limit, counted, lapseStart: planState.lapseStart };
+    freeMeter = { limit, counted, lapseStart: planState.lapseStart, arm };
   }
   if (tool && identity.keyId && !internal) {
     const retry = await limited(c, `api:key:${identity.githubId}:${identity.keyId}`, perMinute(Math.max(1, gate.config.toolKeyRequestsPerMinute)));
@@ -7926,7 +7931,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       await countLimitHit("plan_limit:cost");
       return planRefusalResponse(refusal, quota);
     }
-    if (freeMeter) return freeRefusal(quota, freeMeter.counted, freeMeter.limit);
+    if (freeMeter) return freeRefusal(quota, freeMeter.counted, freeMeter.limit, freeMeter.arm);
     if (trialMeter?.kind === "nocard") {
       await countLimitHit("trial_used_up");
       return apiError(402, "trial_used_up", noCardUsedUpMessage(trialMeter.realLimit), { reason: "trial_used_up", plansUrl: "https://dl.new" }, quota);
@@ -7967,7 +7972,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     return apiError(503, "trial_converting", TRIAL_CONVERTING_MESSAGE, { retryable: true }, { ...quotaHeaders(reservation.allowance), "retry-after": "30" });
   }
   // The Free plan's week filled up between the read and the reservation (requests in parallel).
-  if (!reservation.ok && reservation.code === "plan_limit" && freeMeter) return freeRefusal(quotaHeaders(reservation.allowance), freeMeter.counted, freeMeter.limit);
+  if (!reservation.ok && reservation.code === "plan_limit" && freeMeter) return freeRefusal(quotaHeaders(reservation.allowance), freeMeter.counted, freeMeter.limit, freeMeter.arm);
   // ENG-317: the plan's week reached its real-token cap between the read and the reservation.
   // Every model draws on the same plan week, so there is no fallback to try. Standard plans only:
   // a team tier's caps are its own per-model meters, not this guard.
@@ -8558,7 +8563,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
         if (tip !== null) notices.push(freeCacheTipText(tip));
         const task = tip !== null
           ? userEmail(c, gate.config, "free_tip", identity.githubId, String(weekStart(c.now())), { trial: freeTipEmailValues({ counted, limit: freeMeter.limit, cachedShare: tip, cachedTokenWeight: gate.config.cachedTokenWeight }), cooldownDays: 1 }).catch(() => "failed")
-          : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config }), cooldownDays: 1 }).catch(() => "failed");
+          : userEmail(c, gate.config, "free_80", identity.githubId, String(weekStart(c.now())), { trial: freePlanEmailValues({ counted, realUsed: own.realUsed, cachedShare: own.cachedShare, config: gate.config, arm: freeMeter.arm }), cooldownDays: 1 }).catch(() => "failed");
         if (c.background) c.background(task);
         else await task;
       }
@@ -11068,7 +11073,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const people = (await directory(c).listPeople()).sort((a, b) => a.admitted_at - b.admitted_at || a.github_id - b.github_id);
     const slice = people.slice(0, limit);
     const rows = await mapLimited(slice, ADMIN_PEOPLE_CONCURRENCY, async (person) => {
-      const usage = await account(c, person.github_id).weekUsageSummary(now, config);
+      const usage = await account(c, person.github_id).weekUsageSummary(now, config, await directory(c).freePlanArm(person.github_id));
       return { githubId: person.github_id, login: person.login, isAdmin: c.config.adminGithubIds.has(person.github_id), ...usage };
     });
     const capHits = await directory(c).capHitHistory({
@@ -12145,7 +12150,7 @@ async function adminQueries(c: Ctx, name: string | undefined, method: string, no
     login: person.login,
     isAdmin: c.config.adminGithubIds.has(person.github_id),
     status: person.status,
-    ...(await account(c, person.github_id).querySnapshot(now, config)),
+    ...(await account(c, person.github_id).querySnapshot(now, config, await directory(c).freePlanArm(person.github_id))),
   }));
   const factor = countedFactor(config.cachedTokenWeight);
   const meta = {

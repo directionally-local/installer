@@ -594,6 +594,8 @@ export const RUNTIME_SETTINGS = {
   freePlan: { kind: "freePlanMode", env: "FREE_PLAN" },
   /** Real tokens a week (95.5% caching applied) of DeepSeek V4.1 Flash on Free (default 10M; enforced as counted). */
   freePlanWeeklyRealTokens: { kind: "tokens", env: "FREE_PLAN_WEEKLY_REAL_TOKENS" },
+  /** ENG-1146: the weekly DeepSeek allowance for new Free sign-ups in the "half" arm of the 5M experiment (default 5M; never above freePlanWeeklyRealTokens). */
+  freePlanExperimentRealTokens: { kind: "tokens", env: "FREE_PLAN_EXPERIMENT_REAL_TOKENS" },
   /** Free's Hy4 Flash a week (default 16M; enforced as counted; ENG-287). */
   "freePlanTokens.hy4": { kind: "tokens", env: "FREE_PLAN_TOKENS_HY4" },
   /** Free's GLM 5.3 Flash a week (default 3M; ENG-287). */

@@ -90,6 +90,9 @@ export const FUNNEL_EVENTS = [
   "try_claimed",
   // ENG-723: an issue attempt refused, with props.reason = datacenter | blocked | ip | device | daily_cap (anonymous: one row per refusal).
   "try_refused",
+  // ENG-1146 (the Free allowance experiment, 5M a week for new sign-ups): the arm every new Free
+  // account is admitted to (props.arm "full" | "half"). A branch event, not a path step.
+  "free_arm_assigned",
   // ENG-890: the account's first successful (status ok) request, separately from first_request
   // (the first recorded attempt, which can be a failed or abandoned request). A branch event:
   // its own count and the account's first_ok_at are what's read; it is not in the path.

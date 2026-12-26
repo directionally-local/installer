@@ -52,7 +52,7 @@ import { PLAN_EXTRA_SCHEMA, planExtraFor, readPlanExtra, recordPlanUpgrade } fro
 import { KEY_SAFETY_SCHEMA, claimKeySafetyAlert, keySafetyAlert, recordKeyNetwork } from "./key-safety.js";
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
-import { freePlanCountedLimit } from "./free-plan.js";
+import { freePlanCountedLimitForArm, freePlanRealTokens, type FreeAllowanceArm } from "./free-plan.js";
 
 /**
  * One person's allowance: `getByName("gh:<githubId>")`. The single serialization point for
@@ -3150,7 +3150,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * week's real tokens on the plan meter (prompt + output) and the weekly budget in real tokens
    * it is held to (0 when it has none: no plan). Read-only; counts only.
    */
-  async burnInfo(now: number, config: FreeConfig): Promise<{ plan: string; label: string; weekRealTokens: number; weeklyBudgetTokens: number }> {
+  async burnInfo(now: number, config: FreeConfig, arm?: FreeAllowanceArm | null): Promise<{ plan: string; label: string; weekRealTokens: number; weeklyBudgetTokens: number }> {
     const state = await this.planState(now, [], config);
     const week = this.ctx.storage.sql.exec<{ real: number | null }>("SELECT SUM(prompt + output) AS real FROM model_usage WHERE week_start = ?", weekStart(now)).toArray()[0]?.real ?? 0;
     if (state.tier !== "none") {
@@ -3160,7 +3160,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       const fast = capacityLimits(state, config, state.extra, now).find((limit) => limit.model === ULTRAFAST_MODEL)?.realTokens ?? 0;
       return { plan: state.tier, label, weekRealTokens: week, weeklyBudgetTokens: standard + fast };
     }
-    if (state.freePlan) return { plan: "free", label: "Free", weekRealTokens: week, weeklyBudgetTokens: config.freePlanWeeklyRealTokens };
+    // ENG-1146: a "half" arm account's week is 5M (freePlanRealTokens), the same cap the request path holds it to.
+    if (state.freePlan) return { plan: "free", label: "Free", weekRealTokens: week, weeklyBudgetTokens: freePlanRealTokens(config, arm) };
     return { plan: "none", label: "no plan", weekRealTokens: week, weeklyBudgetTokens: 0 };
   }
 
@@ -3171,12 +3172,13 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * (prompt + output) the meter settled this week, its request count, and whether they reached a
    * weekly cap (Free: DeepSeek's own weekly cap; a plan: any model at its limit).
    */
-  async weekUsageSummary(now: number, config: FreeConfig): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean }> {
+  async weekUsageSummary(now: number, config: FreeConfig, arm?: FreeAllowanceArm | null): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean }> {
     const state = await this.planState(now);
     const meters = await this.meters(now);
     const view = planUsageView({ state, meters, config, bonus: { granted: false, fullyClaimed: false }, now });
     const deepseek = view.models.find((row) => row.model === DEEPSEEK_MODEL);
-    const capped = state.freePlan ? (deepseek?.countedUsed ?? 0) >= freePlanCountedLimit(config) : view.models.some((row) => row.usedShare !== null && row.usedShare !== undefined && row.usedShare >= 1);
+    // ENG-1146: a Free account in the "half" arm is capped at its 5M week, not the 10M one.
+    const capped = state.freePlan ? (deepseek?.countedUsed ?? 0) >= freePlanCountedLimitForArm(config, arm) : view.models.some((row) => row.usedShare !== null && row.usedShare !== undefined && row.usedShare >= 1);
     return { plan: state.freePlan ? "free" : state.tier, realTokens: view.totals.realTokens, requests: view.totals.requests, capped };
   }
 
@@ -3185,8 +3187,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
    * plan, real tokens and requests, whether it hit a cap, and the active token grants (packs left
    * out). Counts only, no content.
    */
-  async querySnapshot(now: number, config: FreeConfig): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean; grants: Array<{ id: string; tokens: number; used: number; left: number; expiresAt: number }> }> {
-    const usage = await this.weekUsageSummary(now, config);
+  async querySnapshot(now: number, config: FreeConfig, arm?: FreeAllowanceArm | null): Promise<{ plan: string; realTokens: number; requests: number; capped: boolean; grants: Array<{ id: string; tokens: number; used: number; left: number; expiresAt: number }> }> {
+    const usage = await this.weekUsageSummary(now, config, arm);
     // Only grants (topup-pack.ts bonusKinds): admin grants, claim bonuses and referrals. Packs are
     // purchases and legacy bare-id rows are old dollar top-ups, not grants.
     const grants = (await this.tokenGrants(now))

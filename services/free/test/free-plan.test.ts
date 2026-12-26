@@ -84,6 +84,12 @@ async function content(response: Response): Promise<string> {
   return ((await response.json()) as any).choices[0].message.content as string;
 }
 
+async function armOf(accountId: string): Promise<"full" | "half"> {
+  const account = parseAccountId(accountId)!;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`free-5m:${account}`));
+  return (new Uint8Array(digest)[0] ?? 0) % 2 === 0 ? "half" : "full";
+}
+
 function emailsTo(service: Service, to: string): Array<{ subject: string; text: string; from: unknown; replyTo: unknown }> {
   return service.calls.userEmail.filter((entry) => entry.to === to).map((entry) => ({ subject: String(entry.subject), text: String(entry.text), from: entry.from, replyTo: entry.replyTo }));
 }
@@ -103,6 +109,7 @@ describe("the Free plan: settings, math and copy", () => {
     assert.deepEqual(FREE_PLAN_DEFAULTS, {
       freePlan: "off",
       freePlanWeeklyRealTokens: 10_000_000,
+      freePlanExperimentRealTokens: 5_000_000,
       "freePlanTokens.hy4": 16_000_000,
       "freePlanTokens.glm": 3_000_000,
       freePlanWeeklyUsdCap: 150,
@@ -422,8 +429,12 @@ describe("the Free plan: switched on", () => {
 
   it("writes the live weekly allowance in the free welcome, not a hardcoded 10M", async () => {
     const service = await world();
+    // ENG-1146: a new sign-up is in the 5M experiment; an existing Free account (admitted before
+    // it: arm NULL) is the one that keeps the plain configured week.
     await setConfig(service, { freePlan: "on", freePlanWeeklyRealTokens: 12_000_000 });
     await freeAccount(service, { id: 8011, login: "twelve", email: "twelve@example.com" });
+    const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+    db.prepare("UPDATE free_plans SET arm = NULL WHERE email_norm = ?").run("twelve@example.com");
     await service.settle();
     const welcome = emailsTo(service, "twelve@example.com").find((m) => m.subject === "welcome to dl");
     assert.ok(welcome, JSON.stringify(emailsTo(service, "twelve@example.com")));
@@ -443,8 +454,13 @@ describe("the Free plan: switched on", () => {
     assert.equal(body.account.plan, null);
     assert.equal(body.account.trial, null);
     assert.equal(body.account.freePlan.plan, "free");
-    assert.equal(body.account.freePlan.tokensPerWeek, 10_000_000);
+    // ENG-1146: a new sign-up is in the 5M experiment arm its account number hashes to.
+    assert.equal(body.account.freePlan.tokensPerWeek, (await armOf(body.account.accountId)) === "half" ? 5_000_000 : 10_000_000);
     assert.equal(body.account.freePlan.state, "ok");
+    // The rest of this test is about the plan itself (the full 10M week), not the experiment:
+    // pin the account to the pre-experiment allowance (no arm).
+    const armDb = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+    armDb.prepare("UPDATE free_plans SET arm = NULL WHERE email_norm = ?").run("freebie@example.com");
     await service.settle();
     const welcome = emailsTo(service, "freebie@example.com").find((m) => m.subject === "welcome to dl");
     assert.ok(welcome, JSON.stringify(emailsTo(service, "freebie@example.com")));
@@ -494,6 +510,11 @@ describe("the Free plan: switched on", () => {
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as any;
     assert.equal(body.created, true);
+    // ENG-1146: pin the account to the pre-experiment allowance (no arm), so the week below is the
+    // configured 10M whatever arm its number hashes to; the arm's own numbers are in
+    // free-allowance-experiment.test.ts.
+    const pinDb = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+    pinDb.prepare("UPDATE free_plans SET arm = NULL WHERE email_norm = ?").run("fromcli@example.com");
     const approved = await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token: body.token, headers: DL });
     assert.equal(approved.status, 200, await approved.clone().text());
     const poll = await service.request("POST", "/v1/cli-login/poll", { body: { loginId: started.loginId } });

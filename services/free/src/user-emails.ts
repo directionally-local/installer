@@ -695,8 +695,9 @@ export interface TipsEmailValues {
  * caching label; Kimi K3.1 follows as its own weekly allowance (ENG-310). Built from the live
  * settings so it never drifts from the plans, and a paid account never reads the Free line.
  */
-export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number }, now: number = Date.now()): string {
-  if (plan === "free") return `your free plan has ${shortTokens(config.freePlanWeeklyRealTokens)} tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.`;
+export function tipsPlanLine(plan: TipsPlan, config: PlanSettingsConfig & { cachedTokenWeight: number; freePlanWeeklyRealTokens: number; freePlanExperimentRealTokens?: number }, now: number = Date.now(), freeArm?: "full" | "half" | null): string {
+  // ENG-1146: a Free account in the experiment's "half" arm is told its 5M week, not the 10M default.
+  if (plan === "free") return `your free plan has ${shortTokens(freeArm === "half" ? Math.min(config.freePlanWeeklyRealTokens, config.freePlanExperimentRealTokens ?? 5_000_000) : config.freePlanWeeklyRealTokens)} tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.`;
   const limits = planLimits(plan, config, undefined, now);
   if (limits.length === 0) return `your ${plan} plan is active, and your weekly tokens reset every week.`;
   if (limits.length === 1) return `your ${plan} plan has ${approxTokens(limits[0]!.realTokens)} tokens of ${limits[0]!.name.toLowerCase()} a week (95.5% caching applied), and it resets every week.`;
