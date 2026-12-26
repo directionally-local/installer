@@ -10717,7 +10717,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     }
     const by = c.url.searchParams.get("by");
     if (by !== null && by !== "account") return apiError(400, "invalid_request", "Use ?by=account for per-account rows.");
-    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}) }));
+    const githubIdRaw = c.url.searchParams.get("githubId");
+    const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
+    if (githubIdRaw !== null && (!Number.isSafeInteger(githubId) || !(githubId! > 0))) return apiError(400, "invalid_request", "Use ?githubId=<positive integer>.");
+    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}), ...(githubId !== undefined ? { githubId } : {}) }));
   }
   if (method === "GET" && rest === "price-drift") {
     // ENG-912: per upstream+model billed vs models.ts creditPrices over the last ?minutes= (1 to 1440, default 60).
@@ -12181,7 +12184,7 @@ async function adminMetrics(c: Ctx): Promise<Response> {
   const from = parse("from") ?? to - 27 * DAY_MS;
   if (Number.isNaN(to) || Number.isNaN(from) || from > to) return apiError(400, "invalid_request", "from and to must be ISO dates with from <= to.");
   if (to - from > 366 * DAY_MS) return apiError(400, "invalid_request", "The range can't be longer than 366 days.");
-  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset, freePlanSpendDaily] = await Promise.all([
+  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset, freePlanSpendDaily, supplierCost] = await Promise.all([
     directory(c).metrics({ from, to, now, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays }),
     directory(c).refusals(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS)),
     // ENG-615: the accounts a provider keeps refusing, by login (no emails).
@@ -12197,6 +12200,9 @@ async function adminMetrics(c: Ctx): Promise<Response> {
     directory(c).weeklyResetCounts(from, to),
     // ENG-1148: the Free plan pool's spend per UTC day (free_plan_spend_daily, kept unpruned).
     directory(c).freePlanDaily(Math.floor(to) - 1, Math.min(366, Math.ceil((to - from) / DAY_MS) + 1)),
+    // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, kept 60 days), the
+    // whole days the range covers, excluding admins.
+    directory(c).supplierCostDaily({ fromDay: Math.floor(from / DAY_MS), untilDay: Math.floor(to / DAY_MS) + 1, adminIds: [...c.config.adminGithubIds] }),
   ]);
   return json({
     ...metrics,
@@ -12212,6 +12218,9 @@ async function adminMetrics(c: Ctx): Promise<Response> {
     },
     weeklyResetEmails: weeklyReset.map((row) => ({ week: isoDay(row.week), sent: row.sent, failed: row.failed })),
     freePlanDaily: freePlanSpendDaily,
+    // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, 60 days kept); rows are
+    // {date, githubId, isAdmin:false, upstream, model, requests, usd, attempts, attemptsUsd}.
+    supplierCostDaily: supplierCost,
     // ENG-1148: what this endpoint's dollar figures are. costUsd, daily[].costUsd and the
     // per-account costUsd are the allowance charge (our plans.ts price table, per user), NOT what
     // suppliers billed; person_daily has no provider or model dimension. Supplier cost lives in
