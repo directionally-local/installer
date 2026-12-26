@@ -93,6 +93,9 @@ export const FUNNEL_EVENTS = [
   // ENG-1146 (the Free allowance experiment, 5M a week for new sign-ups): the arm every new Free
   // account is admitted to (props.arm "full" | "half"). A branch event, not a path step.
   "free_arm_assigned",
+  // ENG-1146 (Amos): the first time an account passed 5M real tokens in a Free week, in either
+  // arm (props.arm "full" | "half"; props.week the week's start, ISO date). A branch event.
+  "f5_crossed_5m",
   // ENG-890: the account's first successful (status ok) request, separately from first_request
   // (the first recorded attempt, which can be a failed or abandoned request). A branch event:
   // its own count and the account's first_ok_at are what's read; it is not in the path.
@@ -127,7 +130,7 @@ export function cleanVisitorId(raw: unknown): string | undefined {
  * checkout steps' (ENG-658): the browser's own user-agent string, whether the page had a dl.new
  * session, and Stripe's opaque Checkout session id.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_medium", "utm_campaign", "utm_content", "referrer", "dl_version", "client", "country", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "index", "w1", "w2", "sent", "ua", "signedIn", "session"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_medium", "utm_campaign", "utm_content", "referrer", "dl_version", "client", "country", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "index", "w1", "w2", "sent", "ua", "signedIn", "session", "week"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 
@@ -1225,6 +1228,8 @@ export interface FreeCapacityFullDay {
   refusals: number;
   /** Distinct accounts refused that day. */
   accounts: number;
+  /** ENG-1146: the same counts by the refusing account's Free allowance arm ("half" = 5M experiment; accounts before it are "full"). */
+  byArm?: { half: number; full: number };
 }
 
 /**
@@ -1238,10 +1243,11 @@ export function freeCapacityFullByDay(sql: Sql, window: { days: number; now: num
   const dayMs = 86_400_000;
   const today = Math.floor(window.now / dayMs);
   const from = today - window.days + 1;
-  const counts = new Map<number, { refusals: number; accounts: number }>();
+  const counts = new Map<number, { refusals: number; accounts: number; byArm: { half: number; full: number } }>();
   for (const row of sql
-    .exec<{ day: number; refusals: number; accounts: number }>(
-      `SELECT CAST(at / ${dayMs} AS INTEGER) AS day, COUNT(*) AS refusals, COUNT(DISTINCT account) AS accounts
+    .exec<{ day: number; refusals: number; accounts: number; half: number }>(
+      `SELECT CAST(at / ${dayMs} AS INTEGER) AS day, COUNT(*) AS refusals, COUNT(DISTINCT account) AS accounts,
+              SUM(CASE WHEN json_extract(props, '$.arm') = 'half' THEN 1 ELSE 0 END) AS half
          FROM funnel_events
         WHERE event = 'limit_hit' AND at >= ? AND at < ?
           AND json_extract(props, '$.limit') = 'free_capacity_full'
@@ -1251,12 +1257,13 @@ export function freeCapacityFullByDay(sql: Sql, window: { days: number; now: num
       (today + 1) * dayMs,
     )
     .toArray()) {
-    counts.set(row.day, { refusals: row.refusals, accounts: row.accounts });
+    const half = Number(row.half) || 0;
+    counts.set(row.day, { refusals: row.refusals, accounts: row.accounts, byArm: { half, full: row.refusals - half } });
   }
   const out: FreeCapacityFullDay[] = [];
   for (let day = from; day <= today; day++) {
     const count = counts.get(day);
-    out.push({ day: new Date(day * dayMs).toISOString().slice(0, 10), refusals: count?.refusals ?? 0, accounts: count?.accounts ?? 0 });
+    out.push({ day: new Date(day * dayMs).toISOString().slice(0, 10), refusals: count?.refusals ?? 0, accounts: count?.accounts ?? 0, byArm: count?.byArm ?? { half: 0, full: 0 } });
   }
   return out;
 }

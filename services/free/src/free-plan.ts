@@ -883,5 +883,14 @@ export function freePlanModelLimitsForArm(config: FreePlanSettingsConfig & { cac
   });
 }
 
-/** One account's Free arm from the Directory. */
-export type FreeArmLookup = (accountNumber: number) => Promise<FreeAllowanceArm | null> | FreeAllowanceArm | null;
+/** ENG-1146: the real-token threshold of the crossing event (5M a week in DeepSeek real tokens; 95.5% caching applied). */
+export const FREE_PLAN_CROSSING_REAL_TOKENS = 5_000_000;
+
+/**
+ * ENG-1146 (Amos, 26 Dec): whether this week's real tokens on the meter row (prompt + output,
+ * what /usage calls realUsed) have reached 5M: the first time an account passes 5M in a week,
+ * in either arm, f5_crossed_5m is recorded. `realUsed` is the row's own prompt + output.
+ */
+export function freePlanCrossed5m(realUsed: number): boolean {
+  return Number.isFinite(realUsed) && realUsed >= FREE_PLAN_CROSSING_REAL_TOKENS;
+}

@@ -84,10 +84,11 @@ async function content(response: Response): Promise<string> {
   return ((await response.json()) as any).choices[0].message.content as string;
 }
 
-async function armOf(accountId: string): Promise<"full" | "half"> {
-  const account = parseAccountId(accountId)!;
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`free-5m:${account}`));
-  return (new Uint8Array(digest)[0] ?? 0) % 2 === 0 ? "half" : "full";
+/** ENG-1146: the Free allowance arm the Directory stored for a Free account (by email). */
+function armOfAccount(service: Service, email: string): "half" | "full" {
+  const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+  const row = db.prepare("SELECT arm FROM free_plans WHERE email_norm = ?").get(email) as { arm: string } | undefined;
+  return row?.arm === "half" ? "half" : "full";
 }
 
 function emailsTo(service: Service, to: string): Array<{ subject: string; text: string; from: unknown; replyTo: unknown }> {
@@ -428,18 +429,18 @@ describe("the Free plan: switched on", () => {
   });
 
   it("writes the live weekly allowance in the free welcome, not a hardcoded 10M", async () => {
+    // ENG-1146: a new sign-up is in the 5M-vs-10M experiment: its welcome says its arm's number
+    // (5M on the half arm, the configured week on the full arm). The base is 12M here to prove
+    // the number is the live setting, not a hardcoded 10M; 6M for the arm so the two differ.
     const service = await world();
-    // ENG-1146: a new sign-up is in the 5M experiment; an existing Free account (admitted before
-    // it: arm NULL) is the one that keeps the plain configured week.
-    await setConfig(service, { freePlan: "on", freePlanWeeklyRealTokens: 12_000_000 });
+    await setConfig(service, { freePlan: "on", freePlanWeeklyRealTokens: 12_000_000, freePlanExperimentRealTokens: 6_000_000 });
     await freeAccount(service, { id: 8011, login: "twelve", email: "twelve@example.com" });
-    const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: import("node:sqlite").DatabaseSync }).db;
-    db.prepare("UPDATE free_plans SET arm = NULL WHERE email_norm = ?").run("twelve@example.com");
+    const arm = armOfAccount(service, "twelve@example.com");
     await service.settle();
     const welcome = emailsTo(service, "twelve@example.com").find((m) => m.subject === "welcome to dl");
     assert.ok(welcome, JSON.stringify(emailsTo(service, "twelve@example.com")));
-    assert.match(welcome!.text, /you get 12M tokens a week \(95\.5% caching applied\)/);
-    assert.doesNotMatch(welcome!.text, /10M/);
+    assert.match(welcome!.text, new RegExp(`you get ${arm === "half" ? "6M" : "12M"} tokens a week \\(95\\.5% caching applied\\)`));
+    assert.doesNotMatch(welcome!.text, arm === "half" ? /12M/ : /6M/);
     // From Sina, replies to him.
     assert.deepEqual(welcome!.from, { email: "sina.m@directionallylocal.com", name: "Sina" });
     assert.equal(welcome!.replyTo, "sina.m@directionallylocal.com");
@@ -454,17 +455,20 @@ describe("the Free plan: switched on", () => {
     assert.equal(body.account.plan, null);
     assert.equal(body.account.trial, null);
     assert.equal(body.account.freePlan.plan, "free");
-    // ENG-1146: a new sign-up is in the 5M experiment arm its account number hashes to.
-    assert.equal(body.account.freePlan.tokensPerWeek, (await armOf(body.account.accountId)) === "half" ? 5_000_000 : 10_000_000);
+    // ENG-1146: a new sign-up is in the 5M experiment arm the Directory stored on its free_plans
+    // row (its account number's hash split).
+    const arm = armOfAccount(service, "freebie@example.com");
+    assert.equal(body.account.freePlan.tokensPerWeek, arm === "half" ? 5_000_000 : 10_000_000);
     assert.equal(body.account.freePlan.state, "ok");
+    // The welcome says the arm's number (5M on the half arm, 10M on the full arm).
+    await service.settle();
+    const welcome = emailsTo(service, "freebie@example.com").find((m) => m.subject === "welcome to dl");
+    assert.ok(welcome, JSON.stringify(emailsTo(service, "freebie@example.com")));
+    assert.match(welcome!.text, new RegExp(`you get ${arm === "half" ? "5M" : "10M"} tokens a week \\(95\\.5% caching applied\\) and it resets every week`));
     // The rest of this test is about the plan itself (the full 10M week), not the experiment:
     // pin the account to the pre-experiment allowance (no arm).
     const armDb = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: import("node:sqlite").DatabaseSync }).db;
     armDb.prepare("UPDATE free_plans SET arm = NULL WHERE email_norm = ?").run("freebie@example.com");
-    await service.settle();
-    const welcome = emailsTo(service, "freebie@example.com").find((m) => m.subject === "welcome to dl");
-    assert.ok(welcome, JSON.stringify(emailsTo(service, "freebie@example.com")));
-    assert.match(welcome!.text, /you get 10M tokens a week \(95\.5% caching applied\) and it resets every week/);
     assert.doesNotMatch(welcome!.text, /kimi|starter/i, "the free welcome never promises a paid model or plan");
 
     const kimi = await chat(service, key, KIMI);
@@ -1431,25 +1435,29 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "0.0000001" });
     await setConfig(service, { freePlan: "on" });
     const { key } = await freeAccount(service, { id: 8090, login: "capday", email: "capday@example.com" });
+    // ENG-1146: the refusal rows carry the account's Free allowance arm (a new sign-up is in the
+    // 5M experiment: its account number's hash split decides "half" or "full").
+    const arm = armOfAccount(service, "capday@example.com");
+    const byArm = arm === "half" ? { half: 1, full: 0 } : { half: 0, full: 1 };
     // The first request fills the $0.0000001 pool; the next two are refused and count once that day.
     assert.equal((await chat(service, key)).status, 200);
     await service.settle();
     assert.equal((await chat(service, key)).status, 402);
     assert.equal((await chat(service, key)).status, 402);
     const today = new Date(service.clock.now).toISOString().slice(0, 10);
-    const read = async () => (await (await service.request("GET", "/admin/funnel/free-capacity-full?days=3", { headers: { cookie: await adminCookie(service) } })).json()) as { days: number; byDay: Array<{ day: string; refusals: number; accounts: number }> };
+    const read = async () => (await (await service.request("GET", "/admin/funnel/free-capacity-full?days=3", { headers: { cookie: await adminCookie(service) } })).json()) as { days: number; byDay: Array<{ day: string; refusals: number; accounts: number; byArm: { half: number; full: number } }> };
     let body = await read();
     assert.equal(body.days, 3);
     assert.equal(body.byDay.length, 3);
-    assert.deepEqual(body.byDay[2], { day: today, refusals: 1, accounts: 1 });
-    assert.deepEqual(body.byDay[0], { day: new Date(service.clock.now - 2 * DAY_MS).toISOString().slice(0, 10), refusals: 0, accounts: 0 });
+    assert.deepEqual(body.byDay[2], { day: today, refusals: 1, accounts: 1, byArm });
+    assert.deepEqual(body.byDay[0], { day: new Date(service.clock.now - 2 * DAY_MS).toISOString().slice(0, 10), refusals: 0, accounts: 0, byArm: { half: 0, full: 0 } });
     // The next UTC day: refused again, a new day's row.
     service.clock.now += DAY_MS;
     assert.equal((await chat(service, key)).status, 402);
     body = await read();
     const tomorrow = new Date(service.clock.now).toISOString().slice(0, 10);
-    assert.deepEqual(body.byDay[2], { day: tomorrow, refusals: 1, accounts: 1 });
-    assert.deepEqual(body.byDay[1], { day: today, refusals: 1, accounts: 1 });
+    assert.deepEqual(body.byDay[2], { day: tomorrow, refusals: 1, accounts: 1, byArm });
+    assert.deepEqual(body.byDay[1], { day: today, refusals: 1, accounts: 1, byArm });
     // days is validated 1 to 90.
     assert.equal((await service.request("GET", "/admin/funnel/free-capacity-full?days=0", { headers: { cookie: await adminCookie(service) } })).status, 400);
     assert.equal((await service.request("GET", "/admin/funnel/free-capacity-full", { headers: { cookie: await adminCookie(service) } })).status, 200);

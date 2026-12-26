@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimitForArm, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanRealTokens, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, type FreeAllowanceArm, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimitForArm, freePlanCrossed5m, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanRealTokens, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, type FreeAllowanceArm, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -7221,8 +7221,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
    * An allowance or plan limit refused this request: one funnel row per account, limit and UTC
    * day, so a person hammering a used-up week counts once a day. Never fails the refusal.
    */
-  const countLimitHit = async (limit: string) => {
-    await recordFunnel(c, { id: `limit:${identity.githubId}:${limit}:${Math.floor(c.now() / DAY_MS)}`, at: c.now(), event: "limit_hit", account: identity.githubId, props: { limit } });
+  const countLimitHit = async (limit: string, arm?: FreeAllowanceArm | null) => {
+    // ENG-1146 (Amos): a Free pool refusal (free_capacity_full) carries the account's arm
+    // ("half" | "full"; existing accounts full), so the readout can drop the days the pool was full per arm.
+    await recordFunnel(c, { id: `limit:${identity.githubId}:${limit}:${Math.floor(c.now() / DAY_MS)}`, at: c.now(), event: "limit_hit", account: identity.githubId, props: { limit, ...(limit === "free_capacity_full" ? { arm: arm ?? "full" } : {}) } });
   };
 
   const guarded = await apiGuard(c, identity, headers, internal);
@@ -7344,7 +7346,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (grantLeft <= 0) return freeRefusal(await headers(), counted, limit, arm);
     } else if (capacityFull((await directory(c).freePlanWeek(c.now())).usd, gate.config)) {
       if ((await person.grantTokensLeft(c.now())) <= 0) {
-        await countLimitHit("free_capacity_full");
+        await countLimitHit("free_capacity_full", arm ?? "full");
         return apiError(402, "free_capacity_full", freeCapacityFullMessage(gate.config), { reason: "free_capacity_full", plansUrl: FREE_PLAN_URL, upgrade: { url: FREE_PLAN_URL, line: freeStarterLine(gate.config) }, resetsAt: new Date(weekEnd(c.now())).toISOString() }, await headers());
       }
     }
@@ -8554,6 +8556,11 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const row = (await person.meters(c.now())).models.find((entry) => entry.model === DEEPSEEK_MODEL);
     const own = freePlanOwnUsage(row);
     const counted = row?.counted ?? freeMeter.counted;
+    // ENG-1146 (Amos): the first time this week's real tokens pass 5M (in either arm), record
+    // f5_crossed_5m. The funnel row id is per account, week and event, so it lands once a week.
+    if (freePlanCrossed5m(own.realUsed)) {
+      await recordFunnel(c, { id: `f5_crossed_5m:${identity.githubId}:${weekStart(c.now())}`, at: c.now(), event: "f5_crossed_5m", account: identity.githubId, props: { arm: freeMeter.arm ?? "full", week: new Date(weekStart(c.now())).toISOString().slice(0, 10) } });
+    }
     if (counted >= freeMeter.limit * FREE_PLAN_WARN_SHARE && counted < freeMeter.limit) {
       const tip = own.cachedShare !== null && freeTipDue(own.cachedShare) ? own.cachedShare : null;
       if (tip !== null && (await directory(c).lowCacheEmailSince(identity.githubId, c.now() - C1_COOLDOWN_DAYS * DAY_MS))) {

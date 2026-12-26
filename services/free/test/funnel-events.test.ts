@@ -233,6 +233,7 @@ describe("funnel-events: the rows", () => {
       try_claimed: null,
       try_refused: null, // ENG-723: one row per refused issue attempt, props.reason says why
       free_arm_assigned: null, // ENG-1146: the Free allowance experiment's branch event (arm at admission)
+      f5_crossed_5m: null, // ENG-1146: branch event, the first 5M real-token week in either arm
       first_ok_request: null,
     });
   });
@@ -1244,9 +1245,21 @@ describe("funnel-events: free_capacity_full refusals by day (ENG-980)", () => {
     state.storage.sql.exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", 104, "team", NOW, ADMIN_ID);
     const byDay = freeCapacityFullByDay(state.storage.sql, { days: 4, now: NOW + DAY });
     assert.deepEqual(byDay.map((row) => row.day), ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"]);
-    assert.deepEqual(byDay[0], { day: "2026-11-24", refusals: 0, accounts: 0 }, "a day with none is still reported");
-    assert.deepEqual(byDay[1], { day: "2026-11-25", refusals: 0, accounts: 0 });
-    assert.deepEqual(byDay[2], { day: "2026-11-26", refusals: 2, accounts: 2 });
-    assert.deepEqual(byDay[3], { day: "2026-11-27", refusals: 1, accounts: 1 });
+    assert.deepEqual(byDay[0], { day: "2026-11-24", refusals: 0, accounts: 0, byArm: { half: 0, full: 0 } }, "a day with none is still reported");
+    assert.deepEqual(byDay[1], { day: "2026-11-25", refusals: 0, accounts: 0, byArm: { half: 0, full: 0 } });
+    // Rows from before the experiment carry no arm: they count as full.
+    assert.deepEqual(byDay[2], { day: "2026-11-26", refusals: 2, accounts: 2, byArm: { half: 0, full: 2 } });
+    assert.deepEqual(byDay[3], { day: "2026-11-27", refusals: 1, accounts: 1, byArm: { half: 0, full: 1 } });
+  });
+
+  it("ENG-1146: counts free_capacity_full refusals per arm (the arm on the refusal row, half vs full)", () => {
+    const state = funnelState();
+    recordFunnelEvent(state.storage.sql, { id: "limit:200:free_capacity_full:20807", at: NOW, event: "limit_hit", account: 200, props: { limit: "free_capacity_full", arm: "half" } });
+    recordFunnelEvent(state.storage.sql, { id: "limit:201:free_capacity_full:20807", at: NOW + 60_000, event: "limit_hit", account: 201, props: { limit: "free_capacity_full", arm: "full" } });
+    recordFunnelEvent(state.storage.sql, { id: "limit:202:free_capacity_full:20807", at: NOW + 120_000, event: "limit_hit", account: 202, props: { limit: "free_capacity_full", arm: "half" } });
+    // A free_plan_limit hit (the account's own week) is not a pool refusal and is not counted here.
+    recordFunnelEvent(state.storage.sql, { id: "limit:203:free_plan_limit:20807", at: NOW + 180_000, event: "limit_hit", account: 203, props: { limit: "free_plan_limit", arm: "half" } });
+    const byDay = freeCapacityFullByDay(state.storage.sql, { days: 1, now: NOW });
+    assert.deepEqual(byDay, [{ day: "2026-11-26", refusals: 3, accounts: 3, byArm: { half: 2, full: 1 } }]);
   });
 });
