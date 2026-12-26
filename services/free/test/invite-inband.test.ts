@@ -124,7 +124,7 @@ describe("ENG-1136: no invite line in any 200 answer", () => {
     const refused = await freeChat(service, token);
     assert.equal(refused.status, 402, await refused.clone().text());
     const error = ((await refused.json()) as { error: { message: string } }).error;
-    assert.match(error.message, new RegExp(`invite a friend: https://dl\\.new/r/caprefusal\\. you both get 10M tokens, up to 3 friends\\.$`), error.message);
+    assert.match(error.message, new RegExp(`invite a friend: https://dl\\.new/r/caprefusal\\. you both get 10M tokens, valid for 30 days, up to 3 friends\\.$`), error.message);
   });
 
   it("leaves the invite line out when the reward is off", async () => {

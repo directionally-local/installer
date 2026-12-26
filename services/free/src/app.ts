@@ -7214,7 +7214,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const link = linkFor(gate.config, gate.person);
   // Path E (ENG-99): the invite line a Free limit message adds, when the reward is on and this
   // person has their own link. The amount is the configured reward, never a hardcoded one.
-  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens, undefined, gate.config.referralRewardMax) : undefined;
+  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, gate.config.referralRewardMax) : undefined;
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
   /**
    * An allowance or plan limit refused this request: one funnel row per account, limit and UTC

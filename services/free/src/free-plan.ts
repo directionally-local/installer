@@ -224,8 +224,9 @@ export const REFERRAL_REWARD_DAYS = 30;
  * The invite line: "invite a friend: <link>. you both get 10M tokens." (the amount is the
  * configured reward, e.g. 10M at the 10M config, never a hardcoded figure). With `days`, the
  * reward's expiry is named too: "… you both get 10M tokens, valid for 30 days." With a positive
- * `max`, the per-friend cap is named after it: "…, up to 3 friends." (ENG-479's CLI and /usage
- * lines say it; the Free limit message keeps the shorter form.)
+ * `max`, the per-friend cap is named after it: "…, up to 3 friends." Every surface (CLI, /usage,
+ * /invite, /r landing, Free limit message) passes REFERRAL_REWARD_DAYS and the cap, so the same
+ * reward reads the same way everywhere (Joe, ENG-1150).
  */
 export function referralInviteLine(link: string, realTokens: number, days?: number, max?: number): string {
   const cap = max !== undefined && max > 0 ? `, up to ${max} ${max === 1 ? "friend" : "friends"}` : "";

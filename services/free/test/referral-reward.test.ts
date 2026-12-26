@@ -279,7 +279,7 @@ describe("the Free plan: the invite line", () => {
     assert.equal(refused.status, 402, await refused.clone().text());
     assert.equal(await errorCode(refused.clone()), "free_plan_limit");
     const body = (await refused.json()) as { error: { message: string } };
-    assert.match(body.error.message, /invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 10M tokens, up to 3 friends\.$/);
+    assert.match(body.error.message, /invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 10M tokens, valid for 30 days, up to 3 friends\.$/);
   });
 
   it("keeps the invite line out of the auto top-up answer, which carries the top-up notice only (ENG-1136)", async () => {
