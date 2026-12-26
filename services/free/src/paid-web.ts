@@ -64,7 +64,8 @@ import { CLI_LOGIN_INTERVAL_S, EMAIL_CODE_RESEND_MS, EMAIL_CODE_TTL_MS } from ".
 import { normalizeUserCode } from "./codes.js";
 import { normalizeReferralCode, referralLink } from "./referrals.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
-import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
+import { capacityFull, freeCapacityFullMessage, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn } from "./free-plan.js";
+import { referredRewardDecision, referralSideEligible } from "./referral-reward.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
 import { renewalPaidEmail, renewalPaymentFailedEmail } from "./renewal-emails.js";
@@ -891,7 +892,8 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       await dir.recordPayment({ id: invoiceId, githubId: accountNumber, kind: "pro", amountCents: checkout.amountCents, at: checkout.paidAt, product: PLANS[checkout.plan].name });
       // ENG-695: a signed-out Checkout whose invoice.paid arrived before the claim was credited
       // nowhere then; the ledger makes this a no-op when the webhook got there first.
-      await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents, checkout.referralPath, checkout.promo !== null);
+      // ENG-1147: the token reward also fires here (first successful payment), refunded never (a claim only takes a paid, unrefunded Checkout).
+      await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents, checkout.referralPath, checkout.promo !== null, { paidCents: checkout.amountCents, refunded: false });
     }
   }
   // Stripe's customer gets the verified email; the subscription and customer carry the account id.
@@ -3636,7 +3638,10 @@ async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<strin
  * reads as active. Never throws and never blocks the last step of the handler that records the
  * payment: a Stripe failure here is logged (counts and ids only) and the invoice stands unspent.
  */
-async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: number, tier: PlanId | undefined, amount: number, referralPath: boolean, discounted: boolean): Promise<boolean> {
+async function referralFreeMonth(c: Ctx, invoiceId: string | undefined, owner: number, tier: PlanId | undefined, amount: number, referralPath: boolean, discounted: boolean, reward?: { paidCents: number; refunded: boolean }): Promise<boolean> {
+  // ENG-1147: the token reward rides the same paid-invoice hook, in its own try/catch: a free
+  // month that is off or skipped never stops it, and its failure never stops the free month.
+  if (reward !== undefined) await paidReferralReward(c, invoiceId, owner, tier, reward.paidCents, reward.refunded);
   try {
     const { config } = await runtime(c);
     const key = c.config.stripe.secretKey;
@@ -3715,6 +3720,50 @@ async function referrerSubscription(c: Ctx, key: string, row: SubscriptionState,
   } catch (error) {
     if (error instanceof StripeError) return from;
     throw error;
+  }
+}
+
+/**
+ * ENG-1147 (Sina, 26 Dec 10:32), the referral token reward on the paid-invoice hook: a referred
+ * user's FIRST successful subscription payment pays both sides `referralRewardRealTokens` in real
+ * DeepSeek tokens (stored as counted at the plan mix, valid `REFERRAL_REWARD_DAYS` days). Free
+ * sign-ups and a card trial's $0 start pay nothing; a renewal is not the first payment; nothing
+ * is paid once the payment was refunded; at most `referralRewardMax` rewarded referrals per
+ * referrer. The ledger row is the idempotency key (one per referred account), and the grants are
+ * insert-once by id (`ref-<referredId>` to the referrer, `ref-welcome-<referredId>` to the
+ * referred user), so a redelivered event or the Checkout claim after the webhook pays nothing.
+ * Existing grants keep their rows (no clawback). Never throws: a failure is logged and the
+ * invoice still stands.
+ */
+async function paidReferralReward(c: Ctx, invoiceId: string | undefined, owner: number, tier: PlanId | undefined, paidCents: number, refunded: boolean, earlierPayment?: boolean): Promise<boolean> {
+  try {
+    const { config } = await runtime(c);
+    if (!referralRewardOn(config) || invoiceId === undefined || invoiceId.length === 0) return false;
+    const dir = directory(c);
+    // The first payment only: the Checkout's claim records this invoice as a payment before the
+    // webhook writes the rest, so the current invoice's own row is left out of "earlier".
+    const earlier = earlierPayment ?? (await dir.paidPlanPayments(owner, [invoiceId, (await account(c, owner).billing()).firstInvoiceId ?? ""])) > 0;
+    const decision = referredRewardDecision({ paidCents, invoiceId, tier, earlierPayment: earlier, refunded });
+    if (!decision.reward) return false;
+    const inviter = await dir.referralInviter(owner);
+    if (!inviter) return false;
+    if (!referralSideEligible({ status: await dir.accountStatus(owner), internal: await dir.isInternalAccount(owner) })) return false;
+    if (!referralSideEligible({ status: await dir.accountStatus(inviter.referrerId), internal: inviter.referrerInternal })) return false;
+    const claimed = await dir.referralRewardCredit({ referred: owner, referrer: inviter.referrerId, invoiceId: decision.invoiceId, max: config.referralRewardMax, now: c.now() });
+    if (claimed !== "credited") {
+      console.log(`referral reward: invoice ${decision.invoiceId} for ${owner}: ${claimed} (referrer ${inviter.referrerId})`);
+      return false;
+    }
+    const tokens = referralRewardCounted(config);
+    const createdAt = c.now();
+    const expiresAt = createdAt + REFERRAL_REWARD_DAYS * DAY_MS;
+    await account(c, inviter.referrerId).grantTopup({ id: `ref-${owner}`, tokens, createdAt, expiresAt, model: DEEPSEEK_MODEL });
+    await account(c, owner).grantTopup({ id: `ref-welcome-${owner}`, tokens, createdAt, expiresAt, model: DEEPSEEK_MODEL });
+    console.log(`referral reward: invoice ${decision.invoiceId}: github ${owner} referred by ${inviter.referrerId}: ${tokens} counted tokens (${config.referralRewardRealTokens} real) each, until ${new Date(expiresAt).toISOString()}`);
+    return true;
+  } catch (error) {
+    console.error("referral reward: could not grant", error instanceof StripeError ? `stripe ${error.status}` : error instanceof Error ? error.message : "error");
+    return false;
   }
 }
 
@@ -3909,7 +3958,11 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           },
         ]);
       }
-      const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0);
+      // ENG-1147: the referral token reward's "first successful payment": what Stripe collected on
+      // this invoice (amount paid, above zero; a $0 trial start or a credit-covered invoice pays
+      // nothing) on a Standard plan, with the account's first payment not refunded.
+      const refunded = (await person.billing()).refundedAt !== null;
+      const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0, { paidCents: paidCents, refunded });
       if (upgradeHeld) return applied ? "plan_upgrade_unpaid_zero" : "stale";
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";
     }

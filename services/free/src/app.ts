@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -8286,30 +8286,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, weekStart: weekStart(started), now: c.now() }), { settled: false });
       else await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
     }
-    // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
-    // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
-    // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
-    // when DeepSeek's family budget is exactly zero (ENG-52: off, a scoped grant can't serve it).
-    if (!chargeNothing && referralRewardOn(gate.config) && !unmetered && gate.person) {
-      await bestEffort("referral reward", async () => {
-        const forId = identity.githubId;
-        const pending = await directory(c).pendingReferralReward({ forId, max: gate.config.referralRewardMax });
-        const referredOff = settled.allowance.status === "blocked" || settled.allowance.status === "suspended" || (settled.allowance.budgets.deepseek.usdPerWeek !== null && settled.allowance.budgets.deepseek.usdPerWeek <= 0);
-        if (pending && !referredOff) {
-          const referrerLimits = await personLimits(c, gate.config, pending.referrerId, c.now());
-          const referrer = await account(c, pending.referrerId).allowance(c.now(), referrerLimits.limits);
-          const referrerOff = referrer.status === "blocked" || referrer.status === "suspended" || (referrer.budgets.deepseek.usdPerWeek !== null && referrer.budgets.deepseek.usdPerWeek <= 0);
-          if (!referrerOff && (await directory(c).claimReferralReward({ forId, referrerId: pending.referrerId, now: c.now(), max: gate.config.referralRewardMax }))) {
-            const tokens = referralRewardCounted(gate.config);
-            const createdAt = c.now();
-            const expiresAt = createdAt + REFERRAL_REWARD_DAYS * DAY_MS;
-            await account(c, pending.referrerId).grantTopup({ id: `ref-${forId}`, tokens, createdAt, expiresAt, model: DEEPSEEK_MODEL });
-            await account(c, forId).grantTopup({ id: `ref-welcome-${forId}`, tokens, createdAt, expiresAt, model: DEEPSEEK_MODEL });
-            console.log(`referral reward: github ${forId} referred by ${pending.referrerId}: ${tokens} counted tokens each, until ${new Date(expiresAt).toISOString()}`);
-          }
-        }
-      });
-    }
+    // ENG-1147 (Sina, 26 Dec 10:32): the referral token reward no longer pays on the referred
+    // account's first served request. It pays both sides only after the referred user's first
+    // successful subscription payment (paidWeb.ts paidReferralReward, on the paid-invoice hook).
+    // Free sign-ups earn nothing.
     // A card trial just used up: its plan starts now (Stripe's first real charge), beside the request.
     if (trialMeter?.kind === "card" && settled.trial?.active && settled.trial.usedUp) {
       const task = convertTrial(c, identity.githubId).catch(() => "failed");

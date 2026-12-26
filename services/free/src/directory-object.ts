@@ -3001,8 +3001,9 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * ENG-172: the friends who signed up with `referrerId`'s invite code (`ok` pairs), newest first:
-   * their GitHub login, when they joined, and whether the one-time first-request reward has been
-   * credited for them. Never an email, account number or network data.
+   * their GitHub login, when they joined, and whether their referral reward has been paid (a
+   * `referral_rewards` row: ENG-1147, the referred user's first successful subscription payment).
+   * Never an email, account number or network data.
    */
   async referralJoined(referrerId: number): Promise<Array<{ referredId: number; login: string; at: number; rewarded: boolean }>> {
     const rows = this.ctx.storage.sql
@@ -3019,46 +3020,38 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * The referrer a first-request reward would pay right now (ENG-99), without claiming it:
-   * `forId` has made no request yet, signed up with an `ok` referral, the referrer is not
-   * blocked, suspended or internal (nor is `forId`), and the referrer is under `max` rewards.
-   * `undefined` when there is nothing to reward. The caller checks the budgets and then claims
-   * with `claimReferralReward`, which is what records it once.
+   * ENG-1147 (Sina, 26 Dec 10:32): the referral token reward ledger. Records that `referred`'s
+   * first successful subscription payment was taken and earns both sides' token reward, once per
+   * referred account and at most `max` rewarded referrals per referrer (one INSERT ... SELECT,
+   * the cap checked in the same statement). `credited` only for the call that wrote the row:
+   * the grants happen then, after this returns, so a replay pays nothing. `already` when the
+   * referred account already has a row (paid once, under this rule or the old first-request one,
+   * which keeps its row and its grants); `capped` when the referrer's `max` left it unpaid (no
+   * row, it never counts).
    */
-  async pendingReferralReward(input: { forId: number; max: number }): Promise<{ referrerId: number } | undefined> {
+  async referralRewardCredit(input: { referred: number; referrer: number; invoiceId: string; max: number; now: number }): Promise<"credited" | "capped" | "already"> {
     const sql = this.ctx.storage.sql;
-    if (input.max <= 0) return undefined;
-    // Its first recorded request: the settle writes the request row (and person_totals with it) before
-    // the reward is decided (ENG-142), so "no row yet" became "at most this one request".
-    if ((sql.exec<{ requests: number }>("SELECT requests FROM person_totals WHERE github_id = ?", input.forId).toArray()[0]?.requests ?? 0) > 1) return undefined;
-    if (sql.exec("SELECT 1 FROM referral_rewards WHERE referred_id = ?", input.forId).toArray().length > 0) return undefined;
-    const row = sql.exec<{ referrer_id: number }>("SELECT referrer_id FROM referrals WHERE referred_id = ? AND outcome = 'ok' AND referrer_id IS NOT NULL", input.forId).toArray()[0];
-    if (!row) return undefined;
-    const referrer = sql.exec<{ status: string }>("SELECT status FROM people WHERE github_id = ?", row.referrer_id).toArray()[0];
-    if (!referrer || referrer.status === "blocked" || referrer.status === "suspended") return undefined;
-    if (internalAmong(sql, [row.referrer_id]).length > 0 || internalAmong(sql, [input.forId]).length > 0) return undefined;
-    const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", row.referrer_id).toArray()[0]?.n ?? 0;
-    return rewards >= input.max ? undefined : { referrerId: row.referrer_id };
+    if (sql.exec("SELECT 1 FROM referral_rewards WHERE referred_id = ?", input.referred).toArray().length > 0) return "already";
+    const row = sql
+      .exec<{ referred_id: number }>(
+        `INSERT INTO referral_rewards (referred_id, referrer_id, at)
+         SELECT ?, ?, ?
+          WHERE ? > 0 AND (SELECT COUNT(*) FROM referral_rewards WHERE referrer_id = ?) < ?
+         ON CONFLICT(referred_id) DO NOTHING RETURNING referred_id`,
+        input.referred,
+        input.referrer,
+        input.now,
+        input.max,
+        input.referrer,
+        input.max,
+      )
+      .toArray()[0];
+    return row !== undefined ? "credited" : "capped";
   }
 
-  /**
-   * Claims the first-request referral reward once (ENG-99): true only for the call that recorded
-   * it, so the grant happens once even on a retry. Re-checks the first request and the cap.
-   */
-  async claimReferralReward(input: { forId: number; referrerId: number; now: number; max: number }): Promise<boolean> {
-    if (input.max <= 0) return false;
-    let won = false;
-    this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      if ((sql.exec<{ requests: number }>("SELECT requests FROM person_totals WHERE github_id = ?", input.forId).toArray()[0]?.requests ?? 0) > 1) return;
-      const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", input.referrerId).toArray()[0]?.n ?? 0;
-      if (rewards >= input.max) return;
-      won =
-        sql
-          .exec("INSERT INTO referral_rewards (referred_id, referrer_id, at) VALUES (?, ?, ?) ON CONFLICT(referred_id) DO NOTHING RETURNING referred_id", input.forId, input.referrerId, input.now)
-          .toArray().length > 0;
-    });
-    return won;
+  /** ENG-1147: an account's status (`ok`, `blocked`, `suspended`, ...); `unknown` without a people row. */
+  async accountStatus(githubId: number): Promise<string> {
+    return this.ctx.storage.sql.exec<{ status: string }>("SELECT status FROM people WHERE github_id = ?", githubId).toArray()[0]?.status ?? "unknown";
   }
 
   /**
