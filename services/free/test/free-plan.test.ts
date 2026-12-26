@@ -1250,7 +1250,7 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
   async function recordPoolSpend(service: Service, usd: number, at = service.clock.now, chargedTokens = 1000): Promise<Alert[]> {
     const policy = policyOf(readFreeConfig(service.env as unknown as Record<string, unknown>));
     return service.directory().recordRequest(
-      { githubId: 9000, isAdmin: false, at, model: MODEL, promptTokens: 10, completionTokens: 10, cachedTokens: 0, chargedTokens, costUsd: usd, status: "ok", latencyMs: 1, freePlan: true },
+      { githubId: 9000, isAdmin: false, at, model: MODEL, promptTokens: 10, completionTokens: 10, cachedTokens: 0, chargedTokens, costUsd: usd, creditUsd: usd, upstream: "openrelay", status: "ok", latencyMs: 1, freePlan: true },
       policy,
     );
   }
@@ -1278,7 +1278,34 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
       burn24hUsd: 60,
       // $80 left at $60/day: from Thu 09:00 UTC to Fri 20:00 UTC on 27 Nov, before Monday's reset.
       projectedFullAt: new Date(now + (80 / 60) * DAY_MS).toISOString(),
+      // ENG-1148: the daily series, oldest first; the 25-hour-old $10 is yesterday's (UTC).
+      daily: [
+        { date: new Date(now - DAY_MS).toISOString().slice(0, 10), usd: 10, countedTokens: 500, requests: 1 },
+        { date: new Date(now).toISOString().slice(0, 10), usd: 60, countedTokens: 1000, requests: 1 },
+      ],
     });
+  });
+
+  it("keeps the Free pool's daily dollars after the 48-hour hourly buckets are pruned (ENG-1148)", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "150" });
+    await setConfig(service, { freePlan: "on" });
+    const t0 = service.clock.now;
+    await recordPoolSpend(service, 1.5, t0, 100);
+    await recordPoolSpend(service, 2.25, t0 + 3_600_000, 200);
+    // Three days later: the hourly buckets (48h) are long gone, the day row stays.
+    service.clock.now = t0 + 3 * DAY_MS;
+    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { daily: Array<{ date: string; usd: number; countedTokens: number; requests: number }> } }).freePlanPool;
+    const view = await pool();
+    const day = new Date(t0).toISOString().slice(0, 10);
+    const row = view.daily.find((d) => d.date === day);
+    assert.deepEqual(row, { date: day, usd: 3.75, countedTokens: 300, requests: 2 });
+    // The same series on GET /v1/admin/metrics, for the days the range covers.
+    const metrics = (await (await service.request("GET", `/v1/admin/metrics?from=${new Date(t0).toISOString()}&to=${new Date(service.clock.now).toISOString()}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: Array<{ date: string; usd: number; countedTokens: number; requests: number }>; costBasis: string };
+    assert.deepEqual(metrics.freePlanDaily, [{ date: day, usd: 3.75, countedTokens: 300, requests: 2 }]);
+    assert.equal(metrics.costBasis, "allowance");
+    // A range before the spend returns no rows (not zeros).
+    const earlier = (await (await service.request("GET", `/v1/admin/metrics?from=${new Date(t0 - 5 * DAY_MS).toISOString()}&to=${new Date(t0 - DAY_MS).toISOString()}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: unknown[] };
+    assert.deepEqual(earlier.freePlanDaily, []);
   });
 
   it("alerts the owner once per threshold per week at 80% and at full (100%) of the Free pool", async () => {
@@ -1392,10 +1419,15 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     service.clock.now = monday;
     await recordPoolSpend(service, 40, Date.UTC(2026, 11, 20, 23, 0), 1000); // Sun 23:00 UTC, last week
     await recordPoolSpend(service, 10, Date.UTC(2026, 11, 21, 0, 10), 1000); // Mon 00:10 UTC, this week
-    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { spentUsd: number; burn24hUsd: number; projectedFullAt: string | null } }).freePlanPool;
+    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { spentUsd: number; burn24hUsd: number; projectedFullAt: string | null; daily: unknown[] } }).freePlanPool;
     let view = await pool();
     assert.equal(view.spentUsd, 10);
     assert.equal(view.burn24hUsd, 10, "Sunday's $40 from the previous week does not count in Monday's burn");
+    // ENG-1148: the daily series keeps Sunday's $40 (last week) beside Monday's $10.
+    assert.deepEqual((view as unknown as { daily: unknown[] }).daily, [
+      { date: "2026-12-20", usd: 40, countedTokens: 1000, requests: 1 },
+      { date: "2026-12-21", usd: 10, countedTokens: 1000, requests: 1 },
+    ]);
     // $140 left at $10/day fills in 14 days, after the Monday reset: no projection.
     assert.equal(view.projectedFullAt, null);
     // Crossing 80% ($130): the alert's forecast uses the clipped burn ($130/day), not $170/day.

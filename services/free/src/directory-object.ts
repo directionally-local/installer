@@ -121,7 +121,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool } from "./free-plan.js";
+import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -5037,6 +5037,15 @@ export class DirectoryObject extends DurableObject {
   /** This week's Free plan totals (the global cap's spend) and how many Free accounts there are. */
   async freePlanWeek(now: number): Promise<{ usd: number; counted: number; requests: number; accounts: number }> {
     return freePlanWeek(this.ctx.storage.sql, now);
+  }
+
+  /**
+   * ENG-1148: the Free pool's spend per UTC day (free_plan_spend_daily): the last `days` days up
+   * to and including `now`'s UTC day, oldest first. Days before the table existed have no rows.
+   */
+  async freePlanDaily(now: number, days: number): Promise<FreePlanDailySpend[]> {
+    const today = Math.floor(now / DAY_MS);
+    return freePlanDailySpend(this.ctx.storage.sql, today - Math.max(1, days) + 1, today + 1);
   }
 
   /**
