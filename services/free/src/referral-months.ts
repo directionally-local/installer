@@ -2,8 +2,8 @@
  * Referral free months (ENG-695, GROWTH-265; Sina, 16 Dec 10:51 in #growth). A new person who
  * arrives on someone's invite link and pays their plan in full gets their SECOND month free; the
  * inviter gets one month of their own plan free once that first payment lands. Both are Stripe
- * customer balance credits on the next invoice, never a new coupon, and the 100M-token reward
- * (ENG-99) is untouched.
+ * customer balance credits on the next invoice, never a new coupon, and the token reward
+ * (ENG-99, the configured referralRewardRealTokens) is untouched.
  *
  * No stacking (ENG-932): a buyer arriving on an invite link chooses ONE offer. The 50%-off
  * launch offer ("promo path") puts the coupon on the Checkout and carries no referralPath marker;

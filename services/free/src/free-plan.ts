@@ -72,7 +72,7 @@ export type FreePlanSettingsConfig = {
    * makes its first request (default 0 = off; ENG-99).
    */
   referralRewardRealTokens: number;
-  /** The most referral rewards one referrer gets (default 10). */
+  /** The most referral rewards one referrer gets (default 3). */
   referralRewardMax: number;
   /**
    * Paid referrals that earn free months (ENG-695, GROWTH-265; default 3). When a referred
@@ -104,7 +104,7 @@ export const FREE_PLAN_DEFAULTS: FreePlanSettingsConfig = {
   autoTopupOn: false,
   autoTopupRealTokens: 50_000_000,
   referralRewardRealTokens: 0,
-  referralRewardMax: 10,
+  referralRewardMax: 3,
   referralMonthsMax: 3,
   referralInviterOnPromoPath: false,
 };
@@ -221,20 +221,25 @@ export function referralRewardCounted(config: Pick<FreePlanSettingsConfig, "refe
 export const REFERRAL_REWARD_DAYS = 30;
 
 /**
- * The invite line: "invite a friend: <link>. you both get 100M tokens." With `days`, the reward's
- * expiry is named too: "… you both get 100M tokens, valid for 30 days." (ENG-479's CLI and /usage
+ * The invite line: "invite a friend: <link>. you both get 10M tokens." (the amount is the
+ * configured reward, e.g. 10M at the 10M config, never a hardcoded figure). With `days`, the
+ * reward's expiry is named too: "… you both get 10M tokens, valid for 30 days." With a positive
+ * `max`, the per-friend cap is named after it: "…, up to 3 friends." (ENG-479's CLI and /usage
  * lines say it; the Free limit message keeps the shorter form.)
  */
-export function referralInviteLine(link: string, realTokens: number, days?: number): string {
-  return `invite a friend: ${link}. you both get ${exact(realTokens)} tokens${days === undefined ? "" : `, valid for ${days} days`}.`;
+export function referralInviteLine(link: string, realTokens: number, days?: number, max?: number): string {
+  const cap = max !== undefined && max > 0 ? `, up to ${max} ${max === 1 ? "friend" : "friends"}` : "";
+  return `invite a friend: ${link}. you both get ${exact(realTokens)} tokens${days === undefined ? "" : `, valid for ${days} days`}${cap}.`;
 }
 
 /**
  * ENG-172: what an invitee is told their side of the reward is (no link), for the named landing:
- * "you both get 100M tokens, valid for 30 days." The amount and days come from the config/code.
+ * "you both get 10M tokens, valid for 30 days." The amount and days come from the config/code
+ * (10M at the 10M config, not a hardcoded figure); a positive `max` adds ", up to 3 friends".
  */
-export function referralRewardTerms(realTokens: number, days: number = REFERRAL_REWARD_DAYS): string {
-  return `you both get ${exact(realTokens)} tokens, valid for ${days} days.`;
+export function referralRewardTerms(realTokens: number, days: number = REFERRAL_REWARD_DAYS, max?: number): string {
+  const cap = max !== undefined && max > 0 ? `, up to ${max} ${max === 1 ? "friend" : "friends"}` : "";
+  return `you both get ${exact(realTokens)} tokens, valid for ${days} days${cap}.`;
 }
 
 /** Counted tokens used as real tokens at the plan mix, scaled to the week's real cap. */

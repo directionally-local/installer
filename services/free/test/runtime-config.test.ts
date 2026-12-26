@@ -305,7 +305,7 @@ describe("runtime settings (units)", () => {
       autoTopupOn: false,
       autoTopupRealTokens: 50_000_000,
       referralRewardRealTokens: 0,
-      referralRewardMax: 10,
+      referralRewardMax: 3,
       referralMonthsMax: 3,
       referralInviterOnPromoPath: false,
       tryKeyOn: false,

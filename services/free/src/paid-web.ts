@@ -1765,7 +1765,7 @@ export async function accountView(c: Ctx, accountNumber: number) {
   const referralLine = referralUrl
     ? {
         link: referralUrl,
-        line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS),
+        line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, gate.config.referralRewardMax),
         joined: (await directory(c).referralJoined(accountNumber)).map((friend) => ({
           login: friend.login,
           joinedAt: new Date(friend.at).toISOString(),
