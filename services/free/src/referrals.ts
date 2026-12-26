@@ -40,6 +40,46 @@ import { DAY_MS, weekStart } from "./week.js";
 export const ACTIVE_DAYS = 3;
 export type ReferralOutcome = "ok" | "self" | "unknown_code" | "same_network";
 
+/**
+ * ENG-1147: a referral reward pays out only once the referred account is really active in its
+ * first two weeks. The bar (Ash's default, 26 Dec): at least `realTokens` real tokens served
+ * (prompt + completion, cached included) on at least `days` distinct UTC days within `windowDays`
+ * days of sign-up (the sign-up UTC day counts as day 0, so the window is day 0 to
+ * day + windowDays - 1). A single heavy day is not enough.
+ */
+export const DEFAULT_REFERRAL_ACTIVATION_BAR = { realTokens: 1_000_000, days: 2, windowDays: 14 } as const;
+export interface ReferralActivationBar {
+  realTokens: number;
+  days: number;
+  windowDays: number;
+}
+
+/** The UTC day number (days since 1970-01-01) of a moment in ms. */
+export function utcDay(at: number): number {
+  return Math.floor(at / DAY_MS);
+}
+
+/**
+ * Whether a referred account has reached the activation bar (ENG-1147): at least `bar.days`
+ * UTC days inside its sign-up window (day 0 = `admittedAt`'s UTC day, through day
+ * `windowDays - 1`) on each of which it served at least `bar.realTokens` real tokens. Days
+ * before sign-up and days past the window never count; a day under the threshold does not count.
+ */
+export function referralActivated(
+  activity: ReadonlyArray<{ day: number; realTokens: number }>,
+  admittedAt: number,
+  bar: ReferralActivationBar = DEFAULT_REFERRAL_ACTIVATION_BAR,
+): boolean {
+  if (!(bar.realTokens > 0) || !(bar.days > 0) || !(bar.windowDays > 0)) return false;
+  const first = utcDay(admittedAt);
+  const last = first + bar.windowDays - 1;
+  const qualifying = new Set<number>();
+  for (const row of activity) {
+    if (row.day >= first && row.day <= last && row.realTokens >= bar.realTokens) qualifying.add(row.day);
+  }
+  return qualifying.size >= bar.days;
+}
+
 const CODE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?(?:-[a-z0-9]{1,12})?$/;
 
 /** A code from a client or a link: `Foo`, `foo`, `https://dl.new/r/foo`. Undefined when it isn't one. */

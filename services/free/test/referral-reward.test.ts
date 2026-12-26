@@ -7,14 +7,16 @@ import { FREE_PLAN_DEFAULTS, FREE_SPEED_LINE, freePlanLimitMessage, referralInvi
 import { parseSettingsUpdate } from "../src/runtime-config.js";
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
-import { isoDay, weekStart } from "../src/week.js";
+import { isoDay, weekStart, DAY_MS } from "../src/week.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
- * Path E (ENG-99): "give a friend 100M, you get 100M". A referred account's first request grants
+ * Path E (ENG-99, ENG-1147): "give a friend 100M, you get 100M". A referred account that reaches
+ * the activation bar (>= 1M real tokens served on >= 2 UTC days within 14 days of sign-up) grants
  * the referrer 100M real tokens (id `ref-<referredId>`) and the new account 100M (`ref-welcome-
- * <referredId>`), once each, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off while
+ * <referredId>`), once each, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Not on the
+ * first request any more. Off while
  * `referralRewardRealTokens` is 0; capped at `referralRewardMax` per referrer; skipped when either
  * side is blocked, suspended or internal, or when DeepSeek's family budget is exactly zero
  * (ENG-52 stays). The Free limit refusal and the auto top-up notice carry the invite line.
@@ -68,6 +70,23 @@ async function setConfig(service: Service, admin: string, body: Record<string, u
 
 const chat = (service: Service, key: string) => service.request("POST", "/v1/chat/completions", { token: key, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
 
+/** ENG-1147: a day of 1M real tokens (prompt + completion, cached included) on the mock upstream. */
+const ACTIVE_DAY = () => completion(usage(600_000, 400_000));
+
+/**
+ * ENG-1147: drives a referred account to the activation bar, one request per UTC day: on the
+ * clock's day and the next day, each serving 1M real tokens. Returns the two chat responses.
+ */
+async function reachActivationBar(service: Service, key: string, chatOnce: (key: string) => Promise<Response> = (k) => chat(service, k)): Promise<Response[]> {
+  service.setOpenRouter(ACTIVE_DAY);
+  const first = await chatOnce(key);
+  await service.settle();
+  service.clock.now += DAY_MS;
+  const second = await chatOnce(key);
+  await service.settle();
+  return [first, second];
+}
+
 const grants = async (service: Service, githubId: number) => service.account(githubId).tokenGrants(service.clock.now) as Array<{ id: string; tokens: number; left: number; model: string | null }>;
 
 const adminView = async (service: Service, admin: string, githubId: number) =>
@@ -103,8 +122,8 @@ describe("the referral reward: settings and copy", () => {
   });
 });
 
-describe("the referral reward: first request", () => {
-  it("grants both sides once on the referred account's first request, and not again", async () => {
+describe("the referral reward: activation bar (ENG-1147)", () => {
+  it("does not pay on the first request; pays both sides once when the activation bar is met", async () => {
     const { service, admin } = await openService();
     await setConfig(service, admin, { referralRewardRealTokens: REWARD });
     await signUp(service, { id: 9001, login: "ref", ip: "198.51.100.1" });
@@ -113,7 +132,17 @@ describe("the referral reward: first request", () => {
     assert.equal((await grants(service, 9001)).length, 0);
     assert.equal((await grants(service, 9002)).length, 0);
 
+    // Day 0: one big request (1M real tokens) is below the bar (needs 2 UTC days).
+    service.setOpenRouter(ACTIVE_DAY);
     assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
+    assert.equal((await grants(service, 9001)).length, 0, "one active day is not enough");
+    assert.equal((await grants(service, 9002)).length, 0);
+
+    // Day 1: the second active day reaches the bar and pays both sides.
+    service.clock.now += DAY_MS;
+    assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
     const toReferrer = await grants(service, 9001);
     const toReferred = await grants(service, 9002);
     assert.deepEqual(toReferrer.map((grant) => grant.id), ["ref-9002"]);
@@ -124,8 +153,9 @@ describe("the referral reward: first request", () => {
       assert.equal(grant.left, REWARD_COUNTED);
     }
 
-    // A second request grants nothing more.
+    // Another request grants nothing more.
     assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
     assert.equal((await grants(service, 9001)).length, 1);
     assert.equal((await grants(service, 9002)).length, 1);
     // The admin view shows the link and the rewards earned.
@@ -135,11 +165,43 @@ describe("the referral reward: first request", () => {
     assert.equal(view.referral.rewards, 1);
   });
 
+  it("does not count two days each under 1M real tokens", async () => {
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { referralRewardRealTokens: REWARD });
+    await signUp(service, { id: 9003, login: "ref2", ip: "198.51.100.3" });
+    const referred = await signUp(service, { id: 9004, login: "pal2", ip: "198.51.100.4", referral: "ref2" });
+    // 600k real tokens a day (cached included) on two days: each day is under the 1M bar.
+    service.setOpenRouter(() => completion(usage(360_000, 240_000)));
+    assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
+    service.clock.now += DAY_MS;
+    assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
+    assert.equal((await grants(service, 9003)).length, 0);
+    assert.equal((await grants(service, 9004)).length, 0);
+  });
+
+  it("does not count an active day past the 14-day window", async () => {
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { referralRewardRealTokens: REWARD });
+    await signUp(service, { id: 9005, login: "ref3", ip: "198.51.100.5" });
+    const referred = await signUp(service, { id: 9006, login: "pal3", ip: "198.51.100.6", referral: "ref3" });
+    service.setOpenRouter(ACTIVE_DAY);
+    assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
+    // Day 14 is the first day out of the window: the pair never reaches 2 qualifying days.
+    service.clock.now += 14 * DAY_MS;
+    assert.equal((await chat(service, referred.token)).status, 200);
+    await service.settle();
+    assert.equal((await grants(service, 9005)).length, 0);
+    assert.equal((await grants(service, 9006)).length, 0);
+  });
+
   it("pays nothing when the reward is off", async () => {
     const { service } = await openService();
     await signUp(service, { id: 9011, login: "refoff", ip: "198.51.100.11" });
     const pal = await signUp(service, { id: 9012, login: "paloff", ip: "198.51.100.12", referral: "refoff" });
-    assert.equal((await chat(service, pal.token)).status, 200);
+    await reachActivationBar(service, pal.token);
     assert.equal((await grants(service, 9011)).length, 0);
     assert.equal((await grants(service, 9012)).length, 0);
   });
@@ -150,8 +212,8 @@ describe("the referral reward: first request", () => {
     await signUp(service, { id: 9021, login: "capref", ip: "198.51.100.21" });
     const first = await signUp(service, { id: 9022, login: "capfirst", ip: "198.51.100.22", referral: "capref" });
     const second = await signUp(service, { id: 9023, login: "capsecond", ip: "198.51.100.23", referral: "capref" });
-    assert.equal((await chat(service, first.token)).status, 200);
-    assert.equal((await chat(service, second.token)).status, 200);
+    await reachActivationBar(service, first.token);
+    await reachActivationBar(service, second.token);
     const toReferrer = await grants(service, 9021);
     assert.equal(toReferrer.length, 1, JSON.stringify(toReferrer));
     assert.equal(toReferrer[0]!.id, "ref-9022");
@@ -166,11 +228,25 @@ describe("the referral reward: first request", () => {
     const pal = await signUp(service, { id: 9032, login: "blockedpal", ip: "198.51.100.32", referral: "blockedref" });
     const blocked = await service.request("POST", "/admin/people/9031/block", { headers: { cookie: await adminCookie(service) } });
     assert.equal(blocked.status, 200, await blocked.clone().text());
-    assert.equal((await chat(service, pal.token)).status, 200);
+    await reachActivationBar(service, pal.token);
     assert.equal((await grants(service, 9031)).length, 0);
     assert.equal((await grants(service, 9032)).length, 0);
   });
 
+  it("pays nothing when the referred account is blocked", async () => {
+    const { service, admin } = await openService();
+    await setConfig(service, admin, { referralRewardRealTokens: REWARD });
+    await signUp(service, { id: 9033, login: "refblk", ip: "198.51.100.33" });
+    const pal = await signUp(service, { id: 9034, login: "palblk", ip: "198.51.100.34", referral: "refblk" });
+    const blocked = await service.request("POST", "/admin/people/9034/block", { headers: { cookie: await adminCookie(service) } });
+    assert.equal(blocked.status, 200, await blocked.clone().text());
+    await reachActivationBar(service, pal.token);
+    assert.equal((await grants(service, 9033)).length, 0);
+    assert.equal((await grants(service, 9034)).length, 0);
+  });
+});
+
+describe("the referral report", () => {
   it("reports referrals per UTC week and the latest rows for a hand check (ENG-477)", async () => {
     const { service, admin } = await openService();
     await signUp(service, { id: 7201, login: "alice" });
@@ -231,8 +307,13 @@ const KEYS = { LUMINAL_API_KEY: "lum-test" };
 // One request of luminalUsage(4000, 10, 3800) counts 286; a 5,000 real-token week is 321 counted.
 const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
 
-async function freeWorld(): Promise<{ service: Service; admin: string }> {
-  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...SMALL }, { userEmail: true, email: true });
+// ENG-1147: the activation tests serve 1M real tokens on each of two UTC days, so the Free week
+// is sized for that (10M real) in the worlds that reach the bar. The SMALL world stays the default
+// for the invite-line tests.
+const WIDE = { FREE_PLAN_WEEKLY_REAL_TOKENS: "10000000" };
+
+async function freeWorld(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...SMALL, ...vars }, { userEmail: true, email: true });
   service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
   const admin = await adminCookie(service);
   return { service, admin };
@@ -327,9 +408,12 @@ const freeGrants = async (service: Service, accountNumber: number) =>
   ((service.namespaces as any).ACCOUNT.getByName(`acct:${accountNumber}`).tokenGrants(service.clock.now)) as Promise<Array<{ id: string; tokens: number; model: string | null; left: number }>>;
 
 describe("the Free plan: an invite link in the browser (ENG-111)", () => {
-  it("records the invite and pays both sides on the friend's first request; the new link is the GitHub login", async () => {
-    const { service, admin } = await freeWorld();
+  it("records the invite and pays both sides when the friend reaches the activation bar; the new link is the GitHub login", async () => {
+    const { service, admin } = await freeWorld(WIDE);
     await setConfig(service, admin, { freePlan: "on", referralRewardRealTokens: REWARD });
+    // ENG-1147: a Free world sized so the friend can serve 1M real tokens on each of two UTC days
+    // (cached-heavy like real usage: 600K prompt, 570K cached, 400K output = 1M real, 451K counted).
+    service.setLuminal(() => completion(luminalUsage(600_000, 400_000, 570_000)));
     const referrer = await webFree(service, { id: 9051, login: "webref", email: "webref@example.com" }, { ip: "198.51.100.51" });
     assert.equal(referrer.body.created, true);
     // No acct… code for a Free account any more: the invite link is the GitHub login.
@@ -339,12 +423,20 @@ describe("the Free plan: an invite link in the browser (ENG-111)", () => {
 
     const friend = await webFree(service, { id: 9052, login: "webpal", email: "webpal@example.com" }, { ref: "webref", ip: "198.51.100.52" });
     assert.equal(friend.body.created, true);
-    // The referral row is there at once; the rewards wait for the friend's first request.
+    // The referral row is there at once; the rewards wait for the friend's activation.
     assert.equal((await adminView(service, admin, referrer.account)).referral.joined, 1);
     assert.equal((await freeGrants(service, referrer.account)).length, 0);
     assert.equal((await freeGrants(service, friend.account)).length, 0);
 
+    // Day 0: a big first request, under the bar (needs 2 UTC days). Nothing is paid yet.
     assert.equal((await chat(service, friend.key)).status, 200);
+    await service.settle();
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, friend.account)).length, 0);
+    // Day 1: the second active day reaches the bar and pays both sides once.
+    service.clock.now += DAY_MS;
+    assert.equal((await chat(service, friend.key)).status, 200);
+    await service.settle();
     assert.deepEqual((await freeGrants(service, referrer.account)).map((grant) => grant.id), [`ref-${friend.account}`]);
     assert.deepEqual((await freeGrants(service, friend.account)).map((grant) => grant.id), [`ref-welcome-${friend.account}`]);
     const paid = await adminView(service, admin, referrer.account);
@@ -431,8 +523,8 @@ async function deviceFree(
 }
 
 /** A Free world with the terminal sign-in on and the default 10M week (two chats fit). */
-async function freeDeviceWorld(): Promise<{ service: Service; admin: string }> {
-  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true" }, { userEmail: true, email: true });
+async function freeDeviceWorld(vars: Record<string, string> = {}): Promise<{ service: Service; admin: string }> {
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true", ...vars }, { userEmail: true, email: true });
   service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
   const admin = await adminCookie(service);
   return { service, admin };
@@ -445,8 +537,8 @@ function rewardRows(service: Service, account: number): unknown[] {
 }
 
 describe("the Free plan: a terminal sign-up through an invite link (ENG-792)", () => {
-  it("records the invite and pays both sides on the friend's first request, once", async () => {
-    const { service, admin } = await freeDeviceWorld();
+  it("records the invite and pays both sides once the friend reaches the activation bar", async () => {
+    const { service, admin } = await freeDeviceWorld(WIDE);
     await setConfig(service, admin, { freePlan: "on", freePlanDeviceSignIn: true, referralRewardRealTokens: REWARD });
     const referrer = await deviceFree(service, { id: 9201, login: "termref", email: "termref@example.com" }, { ip: "198.51.100.101" });
     const code = await service.directory().referralCode(referrer.account);
@@ -457,16 +549,30 @@ describe("the Free plan: a terminal sign-up through an invite link (ENG-792)", (
     assert.equal(joined.length, 1, JSON.stringify(joined));
     assert.equal(joined[0]!.referredId, friend.account);
     assert.equal(joined[0]!.rewarded, false);
+    assert.equal(joined[0]!.activated, false);
     assert.equal((await freeGrants(service, referrer.account)).length, 0);
     assert.equal((await freeGrants(service, friend.account)).length, 0);
 
-    // The friend's first request, through a dl.new key for the same account (the terminal's
-    // access token is the GitHub id's, so the account's own key is what chats).
+    // The friend's requests, through a dl.new key for the same account (the terminal's access
+    // token is the GitHub id's, so the account's own key is what chats).
     const web = await webFree(service, { id: 9202, login: "termpal", email: "termpal@example.com" }, { ref: code, ip: "198.51.100.102" });
     assert.equal(web.account, friend.account);
     assert.equal(web.body.created, false, "the repeat sign-in made no second account");
     assert.equal((await service.directory().referralJoined(referrer.account)).length, 1, "and no second referral");
+    // The activation bar (ENG-1147) is not met on a low-usage day: nothing is paid.
     assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
+    assert.equal((await freeGrants(service, referrer.account)).length, 0);
+    assert.equal((await freeGrants(service, friend.account)).length, 0);
+
+    // Two UTC days of >= 1M real tokens each (cached-heavy, like real usage): the bar is met and
+    // both sides are paid once.
+    service.setLuminal(() => completion(luminalUsage(600_000, 400_000, 570_000)));
+    assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
+    service.clock.now += DAY_MS;
+    assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
     const toReferrer = await freeGrants(service, referrer.account);
     const toReferred = await freeGrants(service, friend.account);
     assert.deepEqual(toReferrer.map((grant) => grant.id), [`ref-${friend.account}`]);
@@ -477,8 +583,9 @@ describe("the Free plan: a terminal sign-up through an invite link (ENG-792)", (
       assert.equal(grant.left, REWARD_COUNTED);
     }
 
-    // A second request grants nothing more.
+    // Another request grants nothing more.
     assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
     assert.equal((await freeGrants(service, referrer.account)).length, 1);
     assert.equal((await freeGrants(service, friend.account)).length, 1);
     const view = await adminView(service, admin, referrer.account);
@@ -508,8 +615,8 @@ describe("the Free plan: a terminal sign-up through an invite link (ENG-792)", (
     assert.equal((await freeGrants(service, referrer.account)).length, 0);
   });
 
-  it("does not pay a referral row recorded after the first request", async () => {
-    const { service, admin } = await freeDeviceWorld();
+  it("does not pay a referral row recorded late, before the referral was attached", async () => {
+    const { service, admin } = await freeDeviceWorld(WIDE);
     await setConfig(service, admin, { freePlan: "on", freePlanDeviceSignIn: true, referralRewardRealTokens: REWARD });
     const referrer = await deviceFree(service, { id: 9221, login: "lateref", email: "lateref@example.com" }, { ip: "198.51.100.121" });
     const code = await service.directory().referralCode(referrer.account);
@@ -518,18 +625,25 @@ describe("the Free plan: a terminal sign-up through an invite link (ENG-792)", (
     const web = await webFree(service, { id: 9222, login: "latepal", email: "latepal@example.com" }, { ip: "198.51.100.122" });
     // The first request is served with no referral row: nothing is paid.
     assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
     assert.equal((await freeGrants(service, referrer.account)).length, 0);
     assert.equal((await freeGrants(service, late.account)).length, 0);
-    // The row arrives late, after the first request. With requests = 1 it is still eligible...
+    // The row arrives late, after the first request (ENG-1147: activity is only recorded for
+    // accounts already referred, so that early request does not count toward the bar).
     await service.directory().recordFreePlanSignup({ githubId: late.account, login: "latepal", code, now: service.clock.now });
     assert.equal((await service.directory().referralJoined(referrer.account)).length, 1);
-    assert.deepEqual(await service.directory().pendingReferralReward({ forId: late.account, max: 10 }), { referrerId: referrer.account });
-    // ...but the second settled request raises requests to 2, so it must not auto-pay.
-    assert.equal((await chat(service, web.key)).status, 200);
     assert.equal(await service.directory().pendingReferralReward({ forId: late.account, max: 10 }), undefined);
-    assert.equal((await freeGrants(service, referrer.account)).length, 0);
-    assert.equal((await freeGrants(service, late.account)).length, 0);
-    assert.equal(rewardRows(service, late.account).length, 0);
-    assert.equal((await service.directory().referralJoined(referrer.account))[0]!.rewarded, false);
+    // Reaching the bar afterwards with two more active days pays both sides once.
+    service.setLuminal(() => completion(luminalUsage(600_000, 400_000, 570_000)));
+    assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
+    assert.equal((await freeGrants(service, referrer.account)).length, 0, "the pre-referral request does not count");
+    service.clock.now += DAY_MS;
+    assert.equal((await chat(service, web.key)).status, 200);
+    await service.settle();
+    assert.deepEqual((await freeGrants(service, referrer.account)).map((grant) => grant.id), [`ref-${late.account}`]);
+    assert.deepEqual((await freeGrants(service, late.account)).map((grant) => grant.id), [`ref-welcome-${late.account}`]);
+    assert.equal(rewardRows(service, late.account).length, 1);
+    assert.equal((await service.directory().referralJoined(referrer.account))[0]!.rewarded, true);
   });
 });

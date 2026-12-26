@@ -69,7 +69,8 @@ export type FreePlanSettingsConfig = {
   autoTopupRealTokens: number;
   /**
    * Real tokens (95.5% caching applied) a referral gives each side once, when a referred account
-   * makes its first request (default 0 = off; ENG-99).
+   * reaches the activation bar (>= 1M real tokens on >= 2 UTC days within 14 days of sign-up;
+   * referrals.ts referralActivated, ENG-1147). Default 0 = off; ENG-99.
    */
   referralRewardRealTokens: number;
   /** The most referral rewards one referrer gets (default 10). */

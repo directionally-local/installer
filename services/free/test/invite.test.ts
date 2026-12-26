@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { allowServerKeys, authorize, completion, createService, finishGitHub, MODEL, submitDetails, usage, type Service, type Tokens } from "./harness.js";
+import { allowServerKeys, authorize, completion, createService, finishGitHub, luminalUsage, MODEL, submitDetails, usage, type Service, type Tokens } from "./harness.js";
 import { referralInviteLine } from "../src/free-plan.js";
 import { DAY_MS } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
@@ -225,13 +225,27 @@ describe("ENG-172: the referral page's joined friends, credit earned and named l
     const joined = await referral();
     assert.equal(joined.joined.length, 1);
     assert.equal(joined.joined[0].login, "pagepal");
-    assert.equal(joined.joined[0].rewarded, false, "the reward is paid on the friend's first request");
+    assert.equal(joined.joined[0].rewarded, false, "the reward waits for the friend's activation (ENG-1147)");
+    assert.equal(joined.joined[0].pending, true, "shown as pending on /usage until the bar is met");
+    assert.equal(joined.pendingRewards, 1);
     assert.ok(!Number.isNaN(Date.parse(joined.joined[0].joinedAt)));
     assert.equal(joined.earnedRealTokens, 0);
 
+    // ENG-1147: a light first request does not pay; two UTC days of >= 1M real tokens do.
     assert.equal((await chat(service, friend.token)).status, 200);
+    const light = await referral();
+    assert.equal(light.joined[0].rewarded, false);
+    assert.equal(light.joined[0].pending, true);
+    service.setLuminal(() => completion(luminalUsage(600_000, 400_000)));
+    assert.equal((await chat(service, friend.token)).status, 200);
+    await service.settle();
+    service.clock.now += 86_400_000;
+    assert.equal((await chat(service, friend.token)).status, 200);
+    await service.settle();
     const credited = await referral();
     assert.equal(credited.joined[0].rewarded, true);
+    assert.equal(credited.joined[0].pending, false);
+    assert.equal(credited.pendingRewards, 0);
     assert.equal(credited.earnedRealTokens, REWARD);
   });
 

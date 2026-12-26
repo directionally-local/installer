@@ -1759,20 +1759,29 @@ export async function accountView(c: Ctx, accountNumber: number) {
   ]);
   // ENG-479: the /usage page's invite line, for any account with a code while the reward is on.
   // ENG-172: alongside it, the /invite page's referral history: who joined with the code, whether
-  // each friend's first-request reward is credited, and the real tokens earned as a referrer.
+  // each friend's reward is credited, and the real tokens earned as a referrer. ENG-1147: a friend
+  // is pending until they reach the activation bar; the /usage invite card shows that.
   const referralCode = await directory(c).referralCode(accountNumber);
   const referralUrl = referralCode && referralRewardOn(gate.config) ? referralLink(gate.config.referralLinkBase, referralCode) : null;
   const referralLine = referralUrl
-    ? {
-        link: referralUrl,
-        line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS),
-        joined: (await directory(c).referralJoined(accountNumber)).map((friend) => ({
+    ? await (async () => {
+        const friends = await directory(c).referralJoined(accountNumber);
+        const joined = friends.map((friend) => ({
           login: friend.login,
           joinedAt: new Date(friend.at).toISOString(),
           rewarded: friend.rewarded,
-        })),
-        earnedRealTokens: Math.round((await person.referralRewardEarned()) / countedFactor(gate.config.cachedTokenWeight)),
-      }
+          // ENG-1147: the friend has not reached the activation bar yet (reward pending).
+          pending: !friend.rewarded && !friend.activated,
+        }));
+        return {
+          link: referralUrl,
+          line: referralInviteLine(referralUrl, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS),
+          joined,
+          // ENG-1147: friends whose reward is still pending activation, for the /usage invite card.
+          pendingRewards: joined.filter((friend) => friend.pending).length,
+          earnedRealTokens: Math.round((await person.referralRewardEarned()) / countedFactor(gate.config.cachedTokenWeight)),
+        };
+      })()
     : null;
   const trial = trialView(bars.state.trial, gate.config, c.now());
   // ENG-514: the effective state is the account's guard AND the global coordinator (activated,

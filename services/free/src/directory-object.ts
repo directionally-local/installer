@@ -40,7 +40,7 @@ import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_M
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
-import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
+import { bonuses, codeFor, countingPairs, DEFAULT_REFERRAL_ACTIVATION_BAR, everActiveFriends, referralActivated, trialBonuses, type Pair, type ReferralActivationBar, type ReferralOutcome } from "./referrals.js";
 import { ALIASES, applyOverrides, readOverrides, type Overrides, type SettingChange } from "./runtime-config.js";
 import { ALLOCATOR_MODEL, ALLOCATOR_REASON_CHARS, type AllocatorFacts, type AllocatorOutcome, type AllocatorState, type FinishInput } from "./allocator.js";
 import { allocatorCounts, allocatorDaily, allocatorDecisions, allocatorFacts, allocatorGrace, allocatorState, allocatorStates, allocatorStatus, claimAllocation, ensureAllocatorSchema, finishAllocation, type AllocatorCounts, type AllocatorRow } from "./allocator-store.js";
@@ -1311,14 +1311,25 @@ const SCHEMA = [
      outcome     TEXT NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS referrals_referrer ON referrals (referrer_id)`,
-  // Referral rewards already paid (ENG-99): one row per referred account, so each friend's first
-  // request pays out once, and a referrer's total is capped at `referralRewardMax`.
+  // Referral rewards already paid (ENG-99): one row per referred account, so each friend is paid
+  // at most once, and a referrer's total is capped at `referralRewardMax`. ENG-1147: a row is
+  // written when the friend reaches the activation bar (referrals.ts referralActivated).
   `CREATE TABLE IF NOT EXISTS referral_rewards (
      referred_id INTEGER PRIMARY KEY,
      referrer_id INTEGER NOT NULL,
      at          INTEGER NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS referral_rewards_referrer ON referral_rewards (referrer_id)`,
+  // ENG-1147: real tokens a referred account served per UTC day (ok, non-admin requests only),
+  // recorded in recordRequest for every referred account (outcome = 'ok'): the activation bar the
+  // referral reward is paid on. A referred account's requests before this shipped are not
+  // backfilled; those accounts simply never reach the bar on old usage.
+  `CREATE TABLE IF NOT EXISTS referral_activity (
+     github_id   INTEGER NOT NULL,
+     day         INTEGER NOT NULL,
+     real_tokens INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (github_id, day)
+   ) WITHOUT ROWID`,
   // Keyed hashes of the networks each person signed in from, for referral anti-abuse only.
   `CREATE TABLE IF NOT EXISTS person_networks (
      github_id INTEGER NOT NULL,
@@ -3001,11 +3012,13 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * ENG-172: the friends who signed up with `referrerId`'s invite code (`ok` pairs), newest first:
-   * their GitHub login, when they joined, and whether the one-time first-request reward has been
-   * credited for them. Never an email, account number or network data.
+   * their GitHub login, when they joined, whether the reward has been credited for them, and
+   * (ENG-1147) whether they have reached the activation bar yet. Never an email, account number
+   * or network data.
    */
-  async referralJoined(referrerId: number): Promise<Array<{ referredId: number; login: string; at: number; rewarded: boolean }>> {
-    const rows = this.ctx.storage.sql
+  async referralJoined(referrerId: number): Promise<Array<{ referredId: number; login: string; at: number; rewarded: boolean; activated: boolean }>> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql
       .exec<{ referred_id: number; login: string; at: number; rewarded: number }>(
         `SELECT r.referred_id AS referred_id, p.login AS login, r.at AS at,
                 EXISTS(SELECT 1 FROM referral_rewards rr WHERE rr.referred_id = r.referred_id) AS rewarded
@@ -3015,42 +3028,56 @@ export class DirectoryObject extends DurableObject {
         referrerId,
       )
       .toArray();
-    return rows.map((row) => ({ referredId: row.referred_id, login: row.login, at: row.at, rewarded: row.rewarded === 1 }));
+    return rows.map((row) => ({ referredId: row.referred_id, login: row.login, at: row.at, rewarded: row.rewarded === 1, activated: this.#referralActivated(row.referred_id) }));
+  }
+
+  /** ENG-1147: whether the referred account `forId` has reached the activation bar (referrals.ts). */
+  #referralActivated(forId: number, bar: ReferralActivationBar = DEFAULT_REFERRAL_ACTIVATION_BAR): boolean {
+    const sql = this.ctx.storage.sql;
+    const admitted = sql.exec<{ admitted_at: number }>("SELECT admitted_at FROM people WHERE github_id = ?", forId).toArray()[0];
+    if (!admitted) return false;
+    const activity = sql
+      .exec<{ day: number; real_tokens: number }>("SELECT day, real_tokens FROM referral_activity WHERE github_id = ?", forId)
+      .toArray()
+      .map((row) => ({ day: row.day, realTokens: row.real_tokens }));
+    return referralActivated(activity, admitted.admitted_at, bar);
   }
 
   /**
-   * The referrer a first-request reward would pay right now (ENG-99), without claiming it:
-   * `forId` has made no request yet, signed up with an `ok` referral, the referrer is not
-   * blocked, suspended or internal (nor is `forId`), and the referrer is under `max` rewards.
-   * `undefined` when there is nothing to reward. The caller checks the budgets and then claims
-   * with `claimReferralReward`, which is what records it once.
+   * The referrer an activation reward would pay right now (ENG-99, ENG-1147), without claiming
+   * it: `forId` signed up with an `ok` referral, has NOT been rewarded yet, has reached the
+   * activation bar (>= bar.realTokens real tokens on >= bar.days UTC days within bar.windowDays of
+   * sign-up), the referrer and `forId` are not blocked, suspended or internal, and the referrer is
+   * under `max` rewards. `undefined` when there is nothing to reward. The caller checks the
+   * budgets and then claims with `claimReferralReward`, which is what records it once.
    */
-  async pendingReferralReward(input: { forId: number; max: number }): Promise<{ referrerId: number } | undefined> {
+  async pendingReferralReward(input: { forId: number; max: number; bar?: ReferralActivationBar }): Promise<{ referrerId: number } | undefined> {
     const sql = this.ctx.storage.sql;
     if (input.max <= 0) return undefined;
-    // Its first recorded request: the settle writes the request row (and person_totals with it) before
-    // the reward is decided (ENG-142), so "no row yet" became "at most this one request".
-    if ((sql.exec<{ requests: number }>("SELECT requests FROM person_totals WHERE github_id = ?", input.forId).toArray()[0]?.requests ?? 0) > 1) return undefined;
     if (sql.exec("SELECT 1 FROM referral_rewards WHERE referred_id = ?", input.forId).toArray().length > 0) return undefined;
     const row = sql.exec<{ referrer_id: number }>("SELECT referrer_id FROM referrals WHERE referred_id = ? AND outcome = 'ok' AND referrer_id IS NOT NULL", input.forId).toArray()[0];
     if (!row) return undefined;
     const referrer = sql.exec<{ status: string }>("SELECT status FROM people WHERE github_id = ?", row.referrer_id).toArray()[0];
     if (!referrer || referrer.status === "blocked" || referrer.status === "suspended") return undefined;
+    const referred = sql.exec<{ status: string }>("SELECT status FROM people WHERE github_id = ?", input.forId).toArray()[0];
+    if (!referred || referred.status === "blocked" || referred.status === "suspended") return undefined;
     if (internalAmong(sql, [row.referrer_id]).length > 0 || internalAmong(sql, [input.forId]).length > 0) return undefined;
+    if (!this.#referralActivated(input.forId, input.bar ?? DEFAULT_REFERRAL_ACTIVATION_BAR)) return undefined;
     const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", row.referrer_id).toArray()[0]?.n ?? 0;
     return rewards >= input.max ? undefined : { referrerId: row.referrer_id };
   }
 
   /**
-   * Claims the first-request referral reward once (ENG-99): true only for the call that recorded
-   * it, so the grant happens once even on a retry. Re-checks the first request and the cap.
+   * Claims the activation referral reward once (ENG-99, ENG-1147): true only for the call that
+   * recorded it, so the grant happens once even on a retry. Re-checks the activation bar, the
+   * already-paid row and the cap.
    */
-  async claimReferralReward(input: { forId: number; referrerId: number; now: number; max: number }): Promise<boolean> {
+  async claimReferralReward(input: { forId: number; referrerId: number; now: number; max: number; bar?: ReferralActivationBar }): Promise<boolean> {
     if (input.max <= 0) return false;
     let won = false;
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      if ((sql.exec<{ requests: number }>("SELECT requests FROM person_totals WHERE github_id = ?", input.forId).toArray()[0]?.requests ?? 0) > 1) return;
+      if (!this.#referralActivated(input.forId, input.bar ?? DEFAULT_REFERRAL_ACTIVATION_BAR)) return;
       const rewards = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM referral_rewards WHERE referrer_id = ?", input.referrerId).toArray()[0]?.n ?? 0;
       if (rewards >= input.max) return;
       won =
@@ -7716,6 +7743,22 @@ export class DirectoryObject extends DurableObject {
           // hot path: only the first ok request runs this.
           this.ctx.storage.sql.exec("UPDATE funnel_events SET visitor = (SELECT visitor_id FROM people WHERE github_id = ?) WHERE id = ? AND visitor IS NULL AND (SELECT visitor_id FROM people WHERE github_id = ?) IS NOT NULL", record.githubId, `first_ok:${record.githubId}`, record.githubId);
           this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
+        }
+        // ENG-1147: a served (ok) non-admin request by a referred account adds its real tokens
+        // (prompt + completion, cached included) to the account's per-UTC-day activity, which the
+        // referral reward's activation bar is read from. Other accounts cost one indexed lookup.
+        if (!record.isAdmin && record.status === "ok") {
+          const referred = this.ctx.storage.sql.exec("SELECT 1 FROM referrals WHERE referred_id = ? AND outcome = 'ok'", record.githubId).toArray().length > 0;
+          if (referred) {
+            const real = Math.max(0, record.promptTokens) + Math.max(0, record.completionTokens);
+            this.ctx.storage.sql.exec(
+              `INSERT INTO referral_activity (github_id, day, real_tokens) VALUES (?, ?, ?)
+               ON CONFLICT (github_id, day) DO UPDATE SET real_tokens = real_tokens + excluded.real_tokens`,
+              record.githubId,
+              Math.floor(record.at / DAY_MS),
+              real,
+            );
+          }
         }
       }
       this.ctx.storage.sql.exec(

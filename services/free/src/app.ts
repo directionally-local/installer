@@ -8286,8 +8286,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, weekStart: weekStart(started), now: c.now() }), { settled: false });
       else await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
     }
-    // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
-    // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
+    // Path E (ENG-99, ENG-1147): a referred account that reaches the activation bar (>= 1M real
+    // tokens served on >= 2 UTC days within 14 days of sign-up; referrals.ts referralActivated)
+    // pays the referrer and the new account `referralRewardRealTokens` each, once, through the
+    // ENG-95 grant path (DeepSeek-scoped, 30 days). Not on the first request any more. Off unless
     // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
     // when DeepSeek's family budget is exactly zero (ENG-52: off, a scoped grant can't serve it).
     if (!chargeNothing && referralRewardOn(gate.config) && !unmetered && gate.person) {
