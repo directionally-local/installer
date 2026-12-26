@@ -5999,7 +5999,7 @@ async function referralLookup(c: Ctx, raw: string): Promise<Response> {
       valid: true,
       login: owner.login,
       bonusTokensPerWeek: config.referralBonusTokens,
-      ...(referralRewardOn(config) ? { rewardLine: referralRewardTerms(config.referralRewardRealTokens, REFERRAL_REWARD_DAYS) } : {}),
+      ...(referralRewardOn(config) ? { rewardLine: referralRewardTerms(config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, config.referralRewardMax) } : {}),
     },
     200,
     cache,
@@ -6227,7 +6227,7 @@ async function inviteShown(c: Ctx): Promise<Response> {
     if (await directory(c).inviteShownSince(identity.githubId, now - INVITE_WEEKLY_MS, "cli")) return json({ show: false });
   }
   const link = referralLink(config.referralLinkBase, code);
-  const line = referralInviteLine(link, config.referralRewardRealTokens, REFERRAL_REWARD_DAYS);
+  const line = referralInviteLine(link, config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, config.referralRewardMax);
   const surface = explicit ? "cli-invite" : "cli";
   const id = explicit ? `invite:${surface}:${identity.githubId}:${crypto.randomUUID()}` : `invite:${surface}:${identity.githubId}:${now}`;
   await recordFunnel(c, { id, at: now, event: "invite_shown", account: identity.githubId, props: { surface } });
@@ -7214,7 +7214,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const link = linkFor(gate.config, gate.person);
   // Path E (ENG-99): the invite line a Free limit message adds, when the reward is on and this
   // person has their own link. The amount is the configured reward, never a hardcoded one.
-  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens) : undefined;
+  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, gate.config.referralRewardMax) : undefined;
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
   /**
    * An allowance or plan limit refused this request: one funnel row per account, limit and UTC
@@ -8286,8 +8286,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, weekStart: weekStart(started), now: c.now() }), { settled: false });
       else await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
     }
-    // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
-    // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
+    // Path E (ENG-99): a referred account's first served request pays the referrer and the new
+    // account the configured reward (10M each at the 10M config), once, through the ENG-95 grant
+    // path (DeepSeek-scoped, 30 days), up to referralRewardMax friends. Off unless
     // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
     // when DeepSeek's family budget is exactly zero (ENG-52: off, a scoped grant can't serve it).
     if (!chargeNothing && referralRewardOn(gate.config) && !unmetered && gate.person) {

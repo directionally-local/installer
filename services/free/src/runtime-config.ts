@@ -620,7 +620,7 @@ export const RUNTIME_SETTINGS = {
   autoTopupRealTokens: { kind: "tokens", env: "AUTO_TOPUP_REAL_TOKENS" },
   /** Real tokens (95.5% caching applied) a referral gives each side, once (default 0 = off; enforced as counted; ENG-99). */
   referralRewardRealTokens: { kind: "tokens", env: "REFERRAL_REWARD_REAL_TOKENS" },
-  /** The most referral rewards one referrer gets (default 10). */
+  /** The most referral rewards one referrer gets (default 3). */
   referralRewardMax: { kind: "count", env: "REFERRAL_REWARD_MAX" },
   /** Referral free months (ENG-695): a referred person's first paid invoice gives them their 2nd month and the inviter 1 month free, at most this many paid referrals per inviter (default 3). */
   referralMonthsMax: { kind: "count", env: "REFERRAL_MONTHS_MAX" },

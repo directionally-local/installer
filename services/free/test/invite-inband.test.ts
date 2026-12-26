@@ -13,7 +13,7 @@ import { realisticPromptTokens } from "../src/quota.js";
  */
 
 const OLD = "2015-01-01T00:00:00Z";
-const REWARD = 100_000_000;
+const REWARD = 10_000_000;
 
 type Request = Service["request"];
 const from = (service: Service, ip: string): Request => (method, path, options = {}) => service.request(method, path, { ...options, ip });
@@ -124,7 +124,7 @@ describe("ENG-1136: no invite line in any 200 answer", () => {
     const refused = await freeChat(service, token);
     assert.equal(refused.status, 402, await refused.clone().text());
     const error = ((await refused.json()) as { error: { message: string } }).error;
-    assert.match(error.message, new RegExp(`invite a friend: https://dl\\.new/r/caprefusal\\. you both get 100M tokens\\.$`), error.message);
+    assert.match(error.message, new RegExp(`invite a friend: https://dl\\.new/r/caprefusal\\. you both get 10M tokens, valid for 30 days, up to 3 friends\\.$`), error.message);
   });
 
   it("leaves the invite line out when the reward is off", async () => {

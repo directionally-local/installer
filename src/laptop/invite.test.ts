@@ -9,7 +9,7 @@ import type { UsageDeps } from "./usage.js";
  * ask is best effort (a rejection or a 500 prints nothing and never throws).
  */
 
-const LINE = "invite a friend: https://dl.new/r/me. you both get 100M tokens.";
+const LINE = "invite a friend: https://dl.new/r/me. you both get 10M tokens.";
 
 function offer(overrides: Partial<InviteOffer> = {}): InviteOffer {
   return {

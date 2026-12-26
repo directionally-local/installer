@@ -12,17 +12,18 @@ import { isoDay, weekStart } from "../src/week.js";
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
 /**
- * Path E (ENG-99): "give a friend 100M, you get 100M". A referred account's first request grants
- * the referrer 100M real tokens (id `ref-<referredId>`) and the new account 100M (`ref-welcome-
- * <referredId>`), once each, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off while
+ * Path E (ENG-99): "give a friend 10M, you get 10M" (the configured reward). A referred account's
+ * first request grants the referrer the reward (id `ref-<referredId>`) and the new account the
+ * reward (`ref-welcome-<referredId>`), once each, through the ENG-95 grant path (DeepSeek-scoped,
+ * 30 days). Off while
  * `referralRewardRealTokens` is 0; capped at `referralRewardMax` per referrer; skipped when either
  * side is blocked, suspended or internal, or when DeepSeek's family budget is exactly zero
  * (ENG-52 stays). The Free limit refusal and the auto top-up notice carry the invite line.
  */
 
 const OLD = "2015-01-01T00:00:00Z";
-const REWARD = 100_000_000;
-// 100M real at the plan mix (95.5% cached, 3.8% fresh, 0.7% output): 100M x 0.0641 counted.
+const REWARD = 10_000_000;
+// 10M real at the plan mix (95.5% cached, 3.8% fresh, 0.7% output): 10M x 0.0641 counted.
 const REWARD_COUNTED = countedLimit(REWARD, 0.02);
 
 type Request = Service["request"];
@@ -74,20 +75,31 @@ const adminView = async (service: Service, admin: string, githubId: number) =>
   (await (await service.request("GET", `/admin/people/${githubId}`, { headers: { cookie: await adminCookie(service) } })).json()) as Record<string, any>;
 
 describe("the referral reward: settings and copy", () => {
-  it("is off by default, 100M a side and 10 rewards, both runtime settings", () => {
+  it("is off by default, 10M a side and 3 rewards, both runtime settings", () => {
     assert.equal(FREE_PLAN_DEFAULTS.referralRewardRealTokens, 0);
-    assert.equal(FREE_PLAN_DEFAULTS.referralRewardMax, 10);
-    assert.deepEqual(parseSettingsUpdate({ referralRewardRealTokens: REWARD, referralRewardMax: 10 }), {
+    assert.equal(FREE_PLAN_DEFAULTS.referralRewardMax, 3);
+    assert.deepEqual(parseSettingsUpdate({ referralRewardRealTokens: REWARD, referralRewardMax: 3 }), {
       changes: [
         { key: "referralRewardRealTokens", value: REWARD },
-        { key: "referralRewardMax", value: 10 },
+        { key: "referralRewardMax", value: 3 },
       ],
     });
     assert.ok("error" in parseSettingsUpdate({ referralRewardRealTokens: -1 }));
     assert.equal(referralRewardOn({ referralRewardRealTokens: 0 }), false);
     assert.equal(referralRewardOn({ referralRewardRealTokens: REWARD }), true);
     assert.equal(referralRewardCounted({ referralRewardRealTokens: REWARD, cachedTokenWeight: 0.02 }), REWARD_COUNTED);
-    assert.equal(referralInviteLine("https://dl.new/r/ref", REWARD), "invite a friend: https://dl.new/r/ref. you both get 100M tokens.");
+    assert.equal(referralInviteLine("https://dl.new/r/ref", REWARD), "invite a friend: https://dl.new/r/ref. you both get 10M tokens.");
+    // The amount is the configured reward, not a hardcoded figure: a 100M config still renders 100M.
+    assert.equal(referralInviteLine("https://dl.new/r/ref", 100_000_000), "invite a friend: https://dl.new/r/ref. you both get 100M tokens.");
+  });
+
+  it("names the per-friend cap when max is set, and leaves the line unchanged otherwise", () => {
+    const link = "https://dl.new/r/ref";
+    assert.equal(referralInviteLine(link, 10_000_000, 30, 3), "invite a friend: https://dl.new/r/ref. you both get 10M tokens, valid for 30 days, up to 3 friends.");
+    assert.equal(referralInviteLine(link, 10_000_000, 30, 1), "invite a friend: https://dl.new/r/ref. you both get 10M tokens, valid for 30 days, up to 1 friend.");
+    assert.equal(referralInviteLine(link, 10_000_000, 30), "invite a friend: https://dl.new/r/ref. you both get 10M tokens, valid for 30 days.");
+    assert.equal(referralInviteLine(link, 10_000_000, 30, 0), "invite a friend: https://dl.new/r/ref. you both get 10M tokens, valid for 30 days.");
+    assert.equal(referralInviteLine(link, 10_000_000, undefined, 3), "invite a friend: https://dl.new/r/ref. you both get 10M tokens, up to 3 friends.");
   });
 
   it("adds the invite line to the Free limit message only when given one", () => {
@@ -267,7 +279,7 @@ describe("the Free plan: the invite line", () => {
     assert.equal(refused.status, 402, await refused.clone().text());
     assert.equal(await errorCode(refused.clone()), "free_plan_limit");
     const body = (await refused.json()) as { error: { message: string } };
-    assert.match(body.error.message, /invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 100M tokens\.$/);
+    assert.match(body.error.message, /invite a friend: https:\/\/dl\.new\/r\/\S+\. you both get 10M tokens, valid for 30 days, up to 3 friends\.$/);
   });
 
   it("keeps the invite line out of the auto top-up answer, which carries the top-up notice only (ENG-1136)", async () => {
