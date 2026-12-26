@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_DAILY_DAYS, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -10717,7 +10717,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     }
     const by = c.url.searchParams.get("by");
     if (by !== null && by !== "account") return apiError(400, "invalid_request", "Use ?by=account for per-account rows.");
-    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}) }));
+    const githubIdRaw = c.url.searchParams.get("githubId");
+    const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
+    if (githubIdRaw !== null && (!Number.isSafeInteger(githubId) || !(githubId! > 0))) return apiError(400, "invalid_request", "Use ?githubId=<positive integer>.");
+    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}), ...(githubId !== undefined ? { githubId } : {}) }));
   }
   if (method === "GET" && rest === "price-drift") {
     // ENG-912: per upstream+model billed vs models.ts creditPrices over the last ?minutes= (1 to 1440, default 60).
@@ -10804,7 +10807,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       ...spend,
       // ENG-980: the Free plan's weekly global pool (freePlanWeeklyUsdCap, free_plan_spend): the
       // per-account caps above are a different thing; this is what fills and refuses Free requests.
-      freePlanPool: await directory(c).freePlanPool(now, policyOf(config)),
+      // ENG-1148: the pool's daily dollar series (free_plan_spend_daily, kept without pruning), the
+      // last FREE_PLAN_DAILY_DAYS UTC days up to and including today.
+      freePlanPool: { ...(await directory(c).freePlanPool(now, policyOf(config))), daily: await directory(c).freePlanDaily(now, FREE_PLAN_DAILY_DAYS) },
       weekStart: new Date(spend.weekStart).toISOString(),
       resetsAt: new Date(spend.resetsAt).toISOString(),
       paid: { usd: spend.paidUsd, tokens: spend.paidTokens, requests: spend.paidRequests },
@@ -12179,7 +12184,7 @@ async function adminMetrics(c: Ctx): Promise<Response> {
   const from = parse("from") ?? to - 27 * DAY_MS;
   if (Number.isNaN(to) || Number.isNaN(from) || from > to) return apiError(400, "invalid_request", "from and to must be ISO dates with from <= to.");
   if (to - from > 366 * DAY_MS) return apiError(400, "invalid_request", "The range can't be longer than 366 days.");
-  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset] = await Promise.all([
+  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset, freePlanSpendDaily, supplierCost] = await Promise.all([
     directory(c).metrics({ from, to, now, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays }),
     directory(c).refusals(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS)),
     // ENG-615: the accounts a provider keeps refusing, by login (no emails).
@@ -12193,6 +12198,11 @@ async function adminMetrics(c: Ctx): Promise<Response> {
     directory(c).campaignRows(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS)),
     // The Monday "tokens reset" email per week (its Monday): sent and failed.
     directory(c).weeklyResetCounts(from, to),
+    // ENG-1148: the Free plan pool's spend per UTC day (free_plan_spend_daily, kept unpruned).
+    directory(c).freePlanDaily(Math.floor(to) - 1, Math.min(366, Math.ceil((to - from) / DAY_MS) + 1)),
+    // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, kept 60 days), the
+    // whole days the range covers, excluding admins.
+    directory(c).supplierCostDaily({ fromDay: Math.floor(from / DAY_MS), untilDay: Math.floor(to / DAY_MS) + 1, adminIds: [...c.config.adminGithubIds] }),
   ]);
   return json({
     ...metrics,
@@ -12207,6 +12217,16 @@ async function adminMetrics(c: Ctx): Promise<Response> {
       totals: campaignTotals(campaigns),
     },
     weeklyResetEmails: weeklyReset.map((row) => ({ week: isoDay(row.week), sent: row.sent, failed: row.failed })),
+    freePlanDaily: freePlanSpendDaily,
+    // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, 60 days kept); rows are
+    // {date, githubId, isAdmin:false, upstream, model, requests, usd, attempts, attemptsUsd}.
+    supplierCostDaily: supplierCost,
+    // ENG-1148: what this endpoint's dollar figures are. costUsd, daily[].costUsd and the
+    // per-account costUsd are the allowance charge (our plans.ts price table, per user), NOT what
+    // suppliers billed; person_daily has no provider or model dimension. Supplier cost lives in
+    // /v1/admin/customer-supplier-cost.json (request log, rawLogKeepDays) and, for the Free pool,
+    // in freePlanDaily / GET /admin/spend freePlanPool (daily from deploy, weekly since 21 Dec).
+    costBasis: "allowance",
     generatedAt: new Date(now).toISOString(),
     today: isoDay(now),
   });

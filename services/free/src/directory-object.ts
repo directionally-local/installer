@@ -38,6 +38,7 @@ import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedR
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
+import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals } from "./supplier-cost-daily.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -121,7 +122,7 @@ import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudg
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool } from "./free-plan.js";
+import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -2086,7 +2087,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -5040,6 +5041,15 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-1148: the Free pool's spend per UTC day (free_plan_spend_daily): the last `days` days up
+   * to and including `now`'s UTC day, oldest first. Days before the table existed have no rows.
+   */
+  async freePlanDaily(now: number, days: number): Promise<FreePlanDailySpend[]> {
+    const today = Math.floor(now / DAY_MS);
+    return freePlanDailySpend(this.ctx.storage.sql, today - Math.max(1, days) + 1, today + 1);
+  }
+
+  /**
    * ENG-980: the Free plan's global weekly pool as GET /admin/spend shows it: this week's
    * free_plan_spend, the effective cap (`freePlanWeeklyUsdCap`, runtime overrides applied), and
    * the projected fill time at the last 24 hours' burn rate. Read-only.
@@ -6710,9 +6720,37 @@ export class DirectoryObject extends DurableObject {
     return { rows, totals, attempts };
   }
 
-  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number; by?: "account" }) {
+  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number; by?: "account"; githubId?: number }) {
     const report = readCustomerSupplierCost(this.ctx.storage.sql, input);
-    return { ...report, coverage: { ...report.coverage, rawLogKeepDays: this.#keepDays(input.rawLogKeepDays), pruned: this.#pruned() } };
+    // ENG-1148: the per-account supplier cost kept past the raw log's pruning (supplier_cost_daily,
+    // SUPPLIER_COST_KEEP_DAYS UTC days). Same figures as the raw-log rows for the days both cover.
+    const fromDay = Math.floor(input.since / DAY_MS);
+    const untilDay = Math.floor(input.until / DAY_MS) + 1;
+    const kept = supplierCostDailyRows(this.ctx.storage.sql, { fromDay, untilDay, ...(input.githubId !== undefined ? { githubId: input.githubId } : {}), excludeAdmins: input.adminIds });
+    const keptOldest = supplierCostDailyOldestDay(this.ctx.storage.sql);
+    return {
+      ...report,
+      coverage: {
+        ...report.coverage,
+        rawLogKeepDays: this.#keepDays(input.rawLogKeepDays),
+        pruned: this.#pruned(),
+        // ENG-1148: the kept rollup (supplier_cost_daily) beside the raw-log rows above.
+        kept: {
+          days: SUPPLIER_COST_KEEP_DAYS,
+          oldestDay: keptOldest === null ? null : new Date(keptOldest).toISOString(),
+          rows: kept,
+          source: "supplier_cost_daily (per account, provider and model per UTC day; same supplier figure as the raw-log rows)",
+        },
+      },
+    };
+  }
+
+  /** ENG-1148: the kept per-account supplier cost per UTC day in [fromDay, untilDay) for GET /v1/admin/metrics. */
+  async supplierCostDaily(input: { fromDay: number; untilDay: number; adminIds: number[] }): Promise<{ rows: ReturnType<typeof supplierCostDailyRows>; totals: ReturnType<typeof supplierCostDailyTotals> }> {
+    return {
+      rows: supplierCostDailyRows(this.ctx.storage.sql, { ...input, excludeAdmins: input.adminIds }),
+      totals: supplierCostDailyTotals(this.ctx.storage.sql, { ...input, excludeAdmins: input.adminIds }),
+    };
   }
 
   async priceDrift(since: number, until: number): Promise<PriceDriftRow[]> {
@@ -7588,6 +7626,29 @@ export class DirectoryObject extends DurableObject {
       );
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
+      // ENG-1148: per-account supplier cost per UTC day, kept SUPPLIER_COST_KEEP_DAYS days past the
+      // raw log's pruning. The same supplier figure the Free pool and customerSupplierCost sum:
+      // OpenRouter cash for OpenRouter, else requests.credit_usd. The attempt ledger's actual_usd
+      // is kept beside it.
+      recordSupplierCostDaily(this.ctx.storage.sql, {
+        at: record.at,
+        githubId: record.githubId,
+        isAdmin: record.isAdmin === true,
+        upstream: financeProvider,
+        model: record.model,
+        costUsd: record.costUsd,
+        creditUsd: record.creditUsd,
+      });
+      if (record.providerAttempt) {
+        addSupplierCostDailyAttempt(this.ctx.storage.sql, {
+          at: record.at,
+          githubId: record.githubId,
+          isAdmin: record.isAdmin === true,
+          upstream: financeProvider,
+          model: record.model,
+          actualUsd: record.providerAttempt.actualUsd,
+        });
+      }
       const admin = record.isAdmin ? 1 : 0;
       // Three buckets: admins; paid usage (Pro, top-ups); and free usage, the only one the caps count.
       const paid = !admin && record.paid === true;
@@ -8994,6 +9055,14 @@ export class DirectoryObject extends DurableObject {
           DL_ONLY_MIN_REQUESTS,
         );
       }
+      // ENG-1148: the per-account supplier cost rollup (supplier_cost_daily) keeps
+      // SUPPLIER_COST_KEEP_DAYS UTC days (60), longer than the raw log. Requests recorded before
+      // the rollup counted them (e.g. before the table existed) are added once, by request id,
+      // before the batch's `requests` rows go (their raw rows are gone once deleted, so this runs
+      // on every batch, ahead of the delete). Whole days older than the keep window are dropped
+      // here too, independent of keepDays.
+      this.#fillSupplierCostDailyFromRawLog(now);
+      pruneSupplierCostDaily(sql, now);
       if (rows.length > 0) {
         // ENG-902: preserve the selected rows' financial detail before deleting them. The selected
         // ids are copied and verified; if any row is not preserved, throw so the transaction rolls
@@ -9023,6 +9092,7 @@ export class DirectoryObject extends DurableObject {
       // ENG-514: the provider-attempt ledger is raw log too, with no rollup to fall back on.
       const attempts = sql.exec("DELETE FROM provider_attempts WHERE id IN (SELECT id FROM provider_attempts WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
       const events = sql.exec("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
+      const more = rows.length === PRUNE_BATCH_ROWS || attempts === PRUNE_BATCH_ROWS || events === PRUNE_BATCH_ROWS;
       if (rows.length > 0 || events > 0) {
         const before = this.#pruned();
         sql.exec(
@@ -9030,7 +9100,7 @@ export class DirectoryObject extends DurableObject {
           JSON.stringify({ at: now, requests: before.requests + rows.length, events: before.events + events }),
         );
       }
-      return { keepDays, requests: rows.length, attempts, events, more: rows.length === PRUNE_BATCH_ROWS || attempts === PRUNE_BATCH_ROWS || events === PRUNE_BATCH_ROWS };
+      return { keepDays, requests: rows.length, attempts, events, more };
     });
   }
 
@@ -9093,6 +9163,49 @@ export class DirectoryObject extends DurableObject {
       days,
       accounts,
     };
+  }
+
+  /**
+   * ENG-1148: adds, once per request id, the supplier cost of raw `requests` rows the
+   * supplier_cost_daily rollup has not counted and still keeps (at or after the keep cutoff, UTC
+   * day). A row is "counted" when a supplier_cost_daily row for its day, account and provider
+   * already has a request count at or above the rollup's own count of `requests` rows up to and
+   * including that id; request ids are assigned in `at` order, so `id <= MAX(id)` is the same
+   * "up to and including that id". The first run (the deploy that adds the table) copies the
+   * retained log; pruneRawLogs runs it again on its last batch so rows recoded before the table
+   * existed never disappear uncounted. Idempotent; bounded by the retained log (rawLogKeepDays).
+   */
+  #fillSupplierCostDailyFromRawLog(now: number): void {
+    const cutoffDay = Math.floor(now / DAY_MS) - SUPPLIER_COST_KEEP_DAYS;
+    const rows = this.ctx.storage.sql
+      .exec<{ id: number; at: number; github_id: number; is_admin: number; model: string; cost_usd: number; credit_usd: number | null; upstream: string }>(
+        `SELECT id, at, github_id, is_admin, model, cost_usd, credit_usd, COALESCE(upstream, 'openrouter') AS upstream
+           FROM requests r
+          WHERE r.at >= ?
+            AND NOT EXISTS (
+              SELECT 1 FROM supplier_cost_daily d
+               WHERE d.day = r.at / ${DAY_MS} AND d.github_id = r.github_id AND d.upstream = COALESCE(r.upstream, 'openrouter')
+                 AND d.requests >= (SELECT COUNT(*) FROM requests r2
+                                     WHERE r2.at >= d.day * ${DAY_MS} AND r2.at < (d.day + 1) * ${DAY_MS}
+                                       AND r2.github_id = r.github_id AND r2.is_admin = r.is_admin
+                                       AND COALESCE(r2.upstream, 'openrouter') = d.upstream AND r2.id <= r.id)
+            )
+          ORDER BY r.id`,
+        cutoffDay * DAY_MS,
+      )
+      .toArray();
+    if (rows.length === 0) return;
+    for (const row of rows) {
+      recordSupplierCostDaily(this.ctx.storage.sql, {
+        at: row.at,
+        githubId: row.github_id,
+        isAdmin: row.is_admin !== 0,
+        upstream: row.upstream,
+        model: row.model,
+        costUsd: row.cost_usd,
+        creditUsd: row.credit_usd,
+      });
+    }
   }
 
   /** Raw log rows pruned so far, and when the last were. */

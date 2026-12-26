@@ -25,7 +25,7 @@
 import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
 import { DEEPSEEK_MODEL } from "./models.js";
 import { PLANS, PLAN_GUIDE_URL } from "./plan-prices.js";
-import { weekEnd, weekStart } from "./week.js";
+import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
 export const FREE_PLAN_MODES = ["off", "on"] as const;
 export type FreePlanMode = (typeof FREE_PLAN_MODES)[number];
@@ -662,6 +662,15 @@ export const FREE_PLAN_SCHEMA = [
      hour  INTEGER PRIMARY KEY,
      usd   REAL NOT NULL DEFAULT 0
    )`,
+  // ENG-1148: the same spend by UTC day, kept without pruning, so the Free pool's daily dollar
+  // series outlives the 48-hour hourly buckets and the 35-day raw request log.
+  // GET /admin/spend freePlanPool.daily and /v1/admin/metrics freePlanDaily.
+  `CREATE TABLE IF NOT EXISTS free_plan_spend_daily (
+     day       INTEGER PRIMARY KEY,
+     usd       REAL NOT NULL DEFAULT 0,
+     counted   INTEGER NOT NULL DEFAULT 0,
+     requests  INTEGER NOT NULL DEFAULT 0
+   )`,
   // Referral free months (ENG-695): one row per referred person whose FIRST paid plan invoice was
   // credited, so a retried or replayed webhook credits once (UNIQUE referred_id). The inviter's cap
   // counts these rows (referral_months_referrer).
@@ -708,6 +717,48 @@ export function noteFreePlanSpend(sql: FreePlanSql, input: { at: number; usd: nu
     usd,
   );
   sql.exec("DELETE FROM free_plan_spend_hourly WHERE hour < ?", hour - FREE_PLAN_BUCKET_KEEP_HOURS);
+  // ENG-1148: the UTC day's bucket, never pruned.
+  sql.exec(
+    `INSERT INTO free_plan_spend_daily (day, usd, counted, requests) VALUES (?, ?, ?, 1)
+     ON CONFLICT (day) DO UPDATE SET usd = usd + excluded.usd, counted = counted + excluded.counted, requests = requests + 1`,
+    Math.floor(input.at / DAY_MS),
+    usd,
+    Math.max(0, Math.round(input.counted)),
+  );
+}
+
+/** ENG-1148: how many UTC days of the Free pool's daily series GET /admin/spend and /v1/admin/metrics return. */
+export const FREE_PLAN_DAILY_DAYS = 60;
+
+/** ENG-1148: one UTC day of the Free pool's spend (free_plan_spend_daily). */
+export interface FreePlanDailySpend {
+  /** YYYY-MM-DD (UTC). */
+  date: string;
+  usd: number;
+  countedTokens: number;
+  requests: number;
+}
+
+/**
+ * ENG-1148: the Free pool's spend per UTC day in [fromDay, untilDay) (day numbers, the same as
+ * `Math.floor(at / DAY_MS)`), oldest first. Only days with a recorded row are returned; an empty
+ * array means no Free spend was recorded in the window (rows start with the first deploy that
+ * kept them; earlier days are not reconstructed).
+ */
+export function freePlanDailySpend(sql: FreePlanSql, fromDay: number, untilDay: number): FreePlanDailySpend[] {
+  return sql
+    .exec<{ day: number; usd: number; counted: number; requests: number }>(
+      "SELECT day, usd, counted, requests FROM free_plan_spend_daily WHERE day >= ? AND day < ? ORDER BY day",
+      fromDay,
+      untilDay,
+    )
+    .toArray()
+    .map((row) => ({
+      date: new Date(row.day * DAY_MS).toISOString().slice(0, 10),
+      usd: roundUsd(row.usd),
+      countedTokens: Math.max(0, Math.round(row.counted)),
+      requests: Math.max(0, Math.round(row.requests)),
+    }));
 }
 
 export function freePlanWeek(sql: FreePlanSql, now: number): { usd: number; counted: number; requests: number; accounts: number } {
@@ -743,6 +794,11 @@ function roundUsd(value: number): number {
 }
 
 export interface FreePlanPool {
+  /**
+   * ENG-1148: only on GET /admin/spend's freePlanPool (spread in there): the pool's spend per UTC
+   * day, oldest first, at most FREE_PLAN_DAILY_DAYS days. Not part of the Directory's view.
+   */
+  daily?: FreePlanDailySpend[];
   /** The Free plan switch (freePlan) is on; when off the pool is not offered or spent. */
   enabled: boolean;
   /** This week's Monday 00:00 UTC (ISO) and the next one (the reset). */
