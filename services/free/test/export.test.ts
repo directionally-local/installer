@@ -165,6 +165,8 @@ describe("POST /admin/export/durable-objects", () => {
     assert.ok(telemetry.includes("requests") && telemetry.includes("events") && telemetry.includes("upstream_timings"), telemetry.join(","));
     assert.ok(telemetry.includes("provider_attempts"), telemetry.join(","));
     assert.ok(telemetry.includes("dashboard_csv_cache"), telemetry.join(","));
+    // ENG-1148: the per-account supplier cost rollup (kept 60 days, admin-only) stays out too.
+    assert.ok(telemetry.includes("supplier_cost_daily"), telemetry.join(","));
     assert.ok(
       telemetry.every(
         (table) =>
@@ -173,6 +175,7 @@ describe("POST /admin/export/durable-objects", () => {
           table === "upstream_timings" ||
           table === "provider_attempts" ||
           table === "dashboard_csv_cache" ||
+          table === "supplier_cost_daily" ||
           table.startsWith("host_"),
       ),
       telemetry.join(","),
@@ -180,6 +183,7 @@ describe("POST /admin/export/durable-objects", () => {
     for (const entry of tableEntries) {
       const table = entry.class.slice("table:".length);
       if (table === "dashboard_csv_cache") assert.equal(entry.reason, "derived cache, rebuilt by the 10-minute tick");
+      else if (table === "supplier_cost_daily") assert.equal(entry.reason, "derived cache, rebuilt by the 10-minute tick");
       else assert.equal(entry.reason, "raw telemetry, pruned at 35 days", table);
     }
 
