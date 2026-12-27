@@ -149,6 +149,12 @@ export const FUNNEL_EVENT_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS funnel_events_at ON funnel_events (at)`,
   `CREATE INDEX IF NOT EXISTS funnel_events_event_at ON funnel_events (event, at)`,
+  // ENG-1156: the per-account lookups (newAccounts' key_created / first_request / first_ok_request /
+  // visitor / install subqueries, funnelJoins' per-account joins) were full scans of the event's
+  // rows on every account_created row (O(accounts x events)); at ~3.3k accounts one 24h
+  // /admin/funnel call spent ~30s CPU on the Directory DO and reset it. `account` is in the
+  // original table (ENG-138), so this index is safe to create before ADDED_COLUMNS runs.
+  `CREATE INDEX IF NOT EXISTS funnel_events_account_event_at ON funnel_events (account, event, at)`,
 ];
 
 /** The part of Durable Object SQL storage used here. */
@@ -251,6 +257,14 @@ const UNKNOWN_SOURCE = "unknown";
 const DIRECT_SOURCE = "direct";
 /** ENG-995: one UTC day in milliseconds (person_daily.day is a UTC day number). */
 const DAY_MS = 86_400_000;
+/**
+ * ENG-1156: the longest window GET /admin/funnel reads in one call. A wider window (since=0, a
+ * multi-day range) is clamped to the last 24h ending at `until`: the report's per-account joins
+ * are O(accounts), and an all-time read on the busy Directory DO was taking ~30s CPU a call and
+ * the DO's 32s CPU limit reset it (1101s on api.dl.new, ENG-1156). One UTC day is the window
+ * every caller actually needs (the funnel reads a day at a time).
+ */
+export const FUNNEL_REPORT_MAX_WINDOW_MS = DAY_MS;
 /** "visit:<visitorId>:<utc-day>", written before the visitor column existed (ENG-151). */
 const VISIT_ROW = /^visit:([A-Za-z0-9][A-Za-z0-9_-]{7,63}):\d+$/;
 const COPY_ROW = /^copy:([A-Za-z0-9][A-Za-z0-9_-]{7,63}):\d+$/;
@@ -1013,6 +1027,9 @@ export function funnelJoins(sql: Sql, window: { since: number; until: number; ex
 }
 
 export interface FunnelReport {
+  /** ENG-1156: the window actually read (the request's [since, until] clamped to at most 24h ending at `until`). */
+  since: number;
+  until: number;
   events: Record<FunnelEvent, FunnelEventCount>;
   /** Per step, its distinct accounts / the previous step's distinct accounts, in FUNNEL_EVENTS order. */
   conversion: Record<FunnelEvent, number | null>;
@@ -1039,12 +1056,20 @@ function prop(props: string | null, key: FunnelPropKey): string | null {
  * service accounts (internal-accounts.ts) are unmetered and drop out of every funnel number on
  * read: their rows stay, but no count, distinct-account figure or new account includes them. Rows
  * with no account (web_visit, install_copied) are unaffected.
+ *
+ * ENG-1156: the window is clamped to the last FUNNEL_REPORT_MAX_WINDOW_MS (24h) ending at `until`
+ * before any query runs: `since: 0` (or a multi-day range) reads the last 24h, never all-time,
+ * because an all-time read on the Directory DO took ~30s CPU a call and reset the DO. The
+ * response reports the window actually read (`since`, `until`).
  */
 export function funnelReport(sql: Sql, window: { since: number; until: number; excludeAccounts?: readonly number[]; excludeLogins?: readonly string[] }): FunnelReport {
+  const until = window.until;
+  const since = Math.max(window.since, until - FUNNEL_REPORT_MAX_WINDOW_MS);
+  const windowed = { ...window, since, until };
   const events = Object.fromEntries(FUNNEL_EVENTS.map((event) => [event, { count: 0, accounts: 0 }])) as Record<FunnelEvent, FunnelEventCount>;
   const skipInternal = hasTable(sql, "internal_accounts");
   const internal = skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = funnel_events.account)" : "";
-  for (const row of sql.exec<{ event: string; n: number; accounts: number }>(`SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? ${internal} GROUP BY event`, window.since, window.until).toArray()) {
+  for (const row of sql.exec<{ event: string; n: number; accounts: number }>(`SELECT event, COUNT(*) AS n, COUNT(DISTINCT account) AS accounts FROM funnel_events WHERE at >= ? AND at <= ? ${internal} GROUP BY event`, windowed.since, windowed.until).toArray()) {
     if (row.event in events) events[row.event as FunnelEvent] = { count: row.n, accounts: row.accounts };
   }
   // Step-to-step conversion over distinct accounts: the first step (and a step after one that no
@@ -1072,8 +1097,8 @@ export function funnelReport(sql: Sql, window: { since: number; until: number; e
         WHERE c.event = 'account_created' AND c.at >= ? AND c.at <= ? AND c.account IS NOT NULL
           ${skipInternal ? "AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = c.account)" : ""}
         ORDER BY c.at, c.account`,
-      window.since,
-      window.until,
+      windowed.since,
+      windowed.until,
     )
     .toArray()
     .map((row) => ({
@@ -1087,7 +1112,7 @@ export function funnelReport(sql: Sql, window: { since: number; until: number; e
       visitor: row.visitor_col ?? row.visitor_row ?? null,
       install: row.install,
     }));
-  return { events, conversion, newAccounts, terminal: terminalReport(sql, window), joined: joinedFunnel(sql, window), joins: funnelJoins(sql, window) };
+  return { since: windowed.since, until: windowed.until, events, conversion, newAccounts, terminal: terminalReport(sql, windowed), joined: joinedFunnel(sql, windowed), joins: funnelJoins(sql, windowed) };
 }
 
 /**
