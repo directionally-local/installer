@@ -1249,3 +1249,72 @@ describe("funnel-events: free_capacity_full refusals by day (ENG-980)", () => {
     assert.deepEqual(byDay[3], { day: "2026-11-27", refusals: 1, accounts: 1 });
   });
 });
+
+describe("funnel-events: the window is clamped to 24h and the account index (ENG-1156)", () => {
+  // A widening all-time read (since=0) on the Directory DO spent ~30s CPU per call and the DO's
+  // 32s CPU limit reset it; these pin the clamp and the funnel_events(account, event, at) index.
+  const UNTIL = NOW + 10 * DAY;
+
+  it("clamps since=0 to the last 24h ending at until, and reports the window actually read", () => {
+    const state = funnelState();
+    recordFunnelEvent(state.storage.sql, { id: "old", at: UNTIL - 2 * DAY, event: "account_created", account: 50 });
+    recordFunnelEvent(state.storage.sql, { id: "in", at: UNTIL - 60_000, event: "account_created", account: 51 });
+    const report = funnelReport(state.storage.sql, { since: 0, until: UNTIL });
+    assert.equal(report.since, UNTIL - DAY, "since=0 reads the last 24h, never all-time");
+    assert.equal(report.until, UNTIL);
+    assert.deepEqual(report.newAccounts.map((entry) => entry.account), [51]);
+    assert.deepEqual(report.events.account_created, { count: 1, accounts: 1 });
+  });
+
+  it("clamps a wider explicit window (multi-day since..until) to the last 24h ending at until", () => {
+    const state = funnelState();
+    recordFunnelEvent(state.storage.sql, { id: "old", at: UNTIL - 3 * DAY, event: "key_created", account: 60 });
+    recordFunnelEvent(state.storage.sql, { id: "in", at: UNTIL - 3_600_000, event: "key_created", account: 61 });
+    const report = funnelReport(state.storage.sql, { since: UNTIL - 7 * DAY, until: UNTIL });
+    assert.equal(report.since, UNTIL - DAY);
+    assert.deepEqual(report.events.key_created, { count: 1, accounts: 1 });
+  });
+
+  it("keeps a window that is already within 24h exactly as asked", () => {
+    const state = funnelState();
+    recordFunnelEvent(state.storage.sql, { id: "in", at: UNTIL - 3_600_000, event: "key_created", account: 70 });
+    const since = UNTIL - 2 * 3_600_000;
+    const report = funnelReport(state.storage.sql, { since, until: UNTIL });
+    assert.equal(report.since, since);
+    assert.equal(report.until, UNTIL);
+    assert.deepEqual(report.events.key_created, { count: 1, accounts: 1 });
+  });
+
+  it("the schema carries funnel_events(account, event, at) and the report's per-account lookups use it", () => {
+    const state = funnelState();
+    const names = state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'funnel_events'").toArray().map((row) => row.name);
+    assert.ok(names.includes("funnel_events_account_event_at"), `indexes: ${names.join(", ")}`);
+    const plan = state.storage.sql
+      .exec<{ detail: string }>("EXPLAIN QUERY PLAN SELECT (SELECT COUNT(*) FROM funnel_events k WHERE k.event = 'key_created' AND k.account = c.account) FROM funnel_events c WHERE c.event = 'account_created'")
+      .toArray()
+      .map((row) => row.detail)
+      .join("\n");
+    assert.match(plan, /funnel_events_account_event_at/, plan);
+  });
+
+  it("GET /admin/funnel?days=N honours days up to the 24h cap and rejects an invalid days", async () => {
+    const service = await world();
+    await funnel(service); // first request creates the Directory DO instance
+    const dir = service.namespaces.DIRECTORY!.instances.get("directory")!.state;
+    const seed = (id: string, at: number, event: FunnelEvent, account: number, props: FunnelProps | null = null) =>
+      dir.storage.sql.exec("INSERT INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, ?)", id, at, event, account, props ? JSON.stringify(props) : null);
+    seed("in", NOW - 60_000, "key_created", 80);
+    // ?days=6 asks for 6 days back; it is clamped to the last 24h and the response says so.
+    const six = await funnel(service, "?days=6");
+    assert.equal(six.since, NOW - DAY);
+    assert.equal(six.until, NOW);
+    assert.deepEqual(six.events.key_created, { count: 1, accounts: 1 });
+    // A within-24h days=1 is the default window.
+    const one = await funnel(service, "?days=1");
+    assert.equal(one.since, NOW - DAY);
+    for (const bad of ["days=0", "days=-1", "days=91", "days=abc"]) {
+      const response = await service.request("GET", `/admin/funnel?${bad}`, { headers: { cookie: await adminCookie(service) } });
+      assert.equal(response.status, 400, bad);
+    }
+  });
+});

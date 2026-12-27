@@ -11991,14 +11991,27 @@ async function adminFunnelTrace(c: Ctx): Promise<Response> {
   return json({ since: "0", ...trace });
 }
 
-/** GET /admin/funnel?since=<ms>&until=<ms>: the funnel's counts per event and the accounts created in the window. since defaults to 24h ago, until to now. */
+/**
+ * GET /admin/funnel?since=<ms>&until=<ms> (or ?days=<n>&until=<ms>): the funnel's counts per
+ * event and the accounts created in the window. `until` defaults to now; `since` defaults to
+ * `until - days` (days 1 to 90) or 24h ago. ENG-1156: the window read is clamped to at most 24h
+ * ending at `until` (since=0 reads the last 24h, never all-time) — the response's `since`/`until`
+ * say what was actually read. `days` is honoured (since = until - days) up to that 24h cap.
+ */
 async function adminFunnel(c: Ctx): Promise<Response> {
   const now = c.now();
   const sinceRaw = c.url.searchParams.get("since");
   const untilRaw = c.url.searchParams.get("until");
-  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const daysRaw = c.url.searchParams.get("days");
   const until = untilRaw === null ? now : Number(untilRaw);
-  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  if (!Number.isSafeInteger(until)) return apiError(400, "invalid_request", "until must be Unix milliseconds.");
+  let days: number | null = null;
+  if (daysRaw !== null && daysRaw !== "") {
+    days = Number(daysRaw);
+    if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
+  }
+  const since = sinceRaw === null ? (days === null ? until - DAY_MS : until - days * DAY_MS) : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json(await directory(c).funnelReport(since, until));
 }
 

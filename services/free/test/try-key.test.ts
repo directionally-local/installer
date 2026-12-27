@@ -574,7 +574,10 @@ describe("try keys: the funnel", () => {
     service.setLuminal(() => completion(luminalUsage(70_000, 1, 0)));
     assert.equal((await chat(service, key.key)).status, 200);
     await me(service, key.key);
-    service.clock.now = NOW + 24 * HOUR + 1;
+    // ENG-1156: /admin/funnel reads at most the last 24h ending at until, so land the expiry
+    // exactly 24h after issue (tryKeyHours = 24) and read [NOW - HOUR, NOW + 24h]: the clamp puts
+    // since at NOW and both the issue and the expiry fall inside it.
+    service.clock.now = NOW + 24 * HOUR;
     await me(service, key.key);
     const report = await (await service.request("GET", `/admin/funnel?since=${NOW - HOUR}&until=${service.clock.now}`, { headers: { cookie: await adminCookie(service) } })).json() as any;
     assert.equal(report.events.try_issued.count, 1);
