@@ -965,6 +965,13 @@ export interface EarlyAccessLead {
  */
 const PROVIDER_WEEK_ANCHOR_MS = 4 * 86_400_000;
 const PROVIDER_WEEK_MS = 7 * 86_400_000;
+/**
+ * ENG-1161: the longest window GET /admin/provider-report.json reads in one call. A wider window
+ * is clamped to the last 24h ending at `until` (the same clamp as GET /admin/funnel, ENG-1156):
+ * the report scans the `requests` log (8 passes, ~95k rows/day), and the 3-hourly stats-feed tick
+ * asking for 60 days held the Directory DO ~12s CPU and overloaded every queued request.
+ */
+export const PROVIDER_REPORT_MAX_WINDOW_MS = 86_400_000;
 
 /** Week key for the provider report: the number of weeks since Monday 1970-01-05 00:00 UTC (integer). */
 export function weekKeyOf(at: number): number {
@@ -1052,6 +1059,9 @@ export interface AccountRequestRow {
 }
 
 export interface ProviderReport {
+  /** ENG-1161: the window actually read (the request's [since, until] clamped to at most 24h ending at `until`). */
+  since: number;
+  until: number;
   weeks: string[];
   providers: {
     upstream: string;
@@ -6233,28 +6243,17 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * GET /admin/provider-report.json: per-upstream, per-week aggregates for a provider report.
-   * Admins and internal accounts are excluded. Window is at most 60 days.
+   * Admins and internal accounts are excluded. ENG-1161: the window is clamped to the last
+   * PROVIDER_REPORT_MAX_WINDOW_MS (24h) ending at `until` — the same clamp as GET /admin/funnel
+   * (ENG-1156). Before the clamp, a 60-day call (the 3-hourly stats-feed tick) scanned the whole
+   * `requests` log in 8 passes and held the Directory DO ~12s CPU, overloading every queued
+   * request. The response reports the window actually read (`since`, `until`).
    */
   async providerReport(input: { since: number; until: number; extraExcludedGithubIds: number[] }): Promise<ProviderReport> {
     const sql = this.ctx.storage.sql;
     const excluded = JSON.stringify(input.extraExcludedGithubIds);
-    const since = input.since;
     const until = input.until;
-
-    const weekRows = sql
-      .exec<{ week_key: number }>(
-        `SELECT DISTINCT CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key
-         FROM requests
-         WHERE at >= ? AND at < ? AND is_admin = 0
-           AND github_id NOT IN (SELECT account FROM internal_accounts)
-           AND github_id NOT IN (SELECT value FROM json_each(?))
-         ORDER BY week_key`,
-        since,
-        until,
-        excluded,
-      )
-      .toArray();
-    const weeks = weekRows.map((r) => providerWeekStartUtc(r.week_key));
+    const since = Math.max(input.since, until - PROVIDER_REPORT_MAX_WINDOW_MS);
 
     const aggRows = sql
       .exec<{
@@ -6288,72 +6287,52 @@ export class DirectoryObject extends DurableObject {
         excluded,
       )
       .toArray();
+    // ENG-1161: the weeks are the distinct week_key values the aggregate pass already grouped by
+    // (same filtered rows), so the separate DISTINCT pass is gone; the old query spent 8 passes
+    // over `requests` per call.
+    const weekKeys = [...new Set(aggRows.map((r) => r.week_key))].sort((a, b) => a - b);
+    const weeks = weekKeys.map((key) => providerWeekStartUtc(key));
 
-    const ttftRows = sql
-      .exec<{ upstream: string; week_key: number; ttft_ms: number }>(
-        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, ttft_ms
+    // One pass for the ttft and the speed samples (was two): every ok row with a ttft_ms is a
+    // ttft sample; the speed sample is the subset with completion_tokens >= 100 and
+    // latency_ms > ttft_ms. The ttft arrays are sorted here (nearestRankPercentile needs a
+    // sorted array); median() sorts its own copy.
+    const sampleRows = sql
+      .exec<{ upstream: string; week_key: number; ttft_ms: number; completion_tokens: number; latency_ms: number | null }>(
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, ttft_ms, completion_tokens, latency_ms
          FROM requests
          WHERE at >= ? AND at < ? AND is_admin = 0
            AND github_id NOT IN (SELECT account FROM internal_accounts)
            AND github_id NOT IN (SELECT value FROM json_each(?))
-           AND status = 'ok' AND ttft_ms IS NOT NULL
-         ORDER BY upstream, week_key, ttft_ms`,
+           AND status = 'ok' AND ttft_ms IS NOT NULL`,
         since,
         until,
         excluded,
       )
       .toArray();
     const ttftByKey = new Map<string, number[]>();
-    for (const row of ttftRows) {
-      const key = `${row.upstream}:${row.week_key}`;
-      let arr = ttftByKey.get(key);
-      if (!arr) {
-        arr = [];
-        ttftByKey.set(key, arr);
-      }
-      arr.push(row.ttft_ms);
-    }
-
-    const speedRows = sql
-      .exec<{ upstream: string; week_key: number; speed: number }>(
-        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
-          completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed
-         FROM requests
-         WHERE at >= ? AND at < ? AND is_admin = 0
-           AND github_id NOT IN (SELECT account FROM internal_accounts)
-           AND github_id NOT IN (SELECT value FROM json_each(?))
-           AND completion_tokens >= 100 AND status = 'ok'
-           AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms`,
-        since,
-        until,
-        excluded,
-      )
-      .toArray();
     const speedByKey = new Map<string, number[]>();
-    for (const row of speedRows) {
+    for (const row of sampleRows) {
       const key = `${row.upstream}:${row.week_key}`;
-      let arr = speedByKey.get(key);
-      if (!arr) {
-        arr = [];
-        speedByKey.set(key, arr);
+      let ttft = ttftByKey.get(key);
+      if (!ttft) {
+        ttft = [];
+        ttftByKey.set(key, ttft);
       }
-      arr.push(row.speed);
+      ttft.push(row.ttft_ms);
+      if (row.completion_tokens >= 100 && row.latency_ms !== null && row.latency_ms > row.ttft_ms) {
+        let speeds = speedByKey.get(key);
+        if (!speeds) {
+          speeds = [];
+          speedByKey.set(key, speeds);
+        }
+        speeds.push((row.completion_tokens * 1.0) / ((row.latency_ms - row.ttft_ms) / 1000.0));
+      }
     }
+    for (const arr of ttftByKey.values()) arr.sort((a, b) => a - b);
 
-    const userRows = sql
-      .exec<{ upstream: string; users: number }>(
-        `SELECT upstream, COUNT(DISTINCT github_id) AS users
-         FROM requests
-         WHERE at >= ? AND at < ? AND is_admin = 0
-           AND github_id NOT IN (SELECT account FROM internal_accounts)
-           AND github_id NOT IN (SELECT value FROM json_each(?))
-         GROUP BY upstream`,
-        since,
-        until,
-        excluded,
-      )
-      .toArray();
-
+    // Per-account prompt totals: also gives the distinct users per upstream (one row per
+    // upstream + github_id), so the separate COUNT(DISTINCT github_id) pass is gone.
     const heavyRows = sql
       .exec<{ upstream: string; github_id: number; total_prompt: number }>(
         `SELECT upstream, github_id, SUM(prompt_tokens) AS total_prompt
@@ -6421,7 +6400,7 @@ export class DirectoryObject extends DurableObject {
     const providers: ProviderReport["providers"] = [];
     for (const upstream of UPSTREAM_NAMES) {
       const upstreamAgg = aggRows.filter((r) => r.upstream === upstream);
-      const upstreamUsers = userRows.find((r) => r.upstream === upstream)?.users ?? 0;
+      const upstreamUsers = heavyRows.filter((r) => r.upstream === upstream).length;
       const heavy100M = heavyRows.filter((r) => r.upstream === upstream && r.total_prompt >= 100_000_000).length;
       const heavy300M = heavyRows.filter((r) => r.upstream === upstream && r.total_prompt >= 300_000_000).length;
 
@@ -6489,7 +6468,7 @@ export class DirectoryObject extends DurableObject {
       });
     }
 
-    return { weeks, providers };
+    return { since, until, weeks, providers };
   }
 
   /**

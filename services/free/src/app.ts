@@ -28,7 +28,7 @@ import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
-import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
+import { PROVIDER_REPORT_MAX_WINDOW_MS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
@@ -10730,15 +10730,19 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   }
   if (method === "GET" && rest === "provider-report.json") {
     // Per-upstream, per-week aggregates for a provider report. ?since= and ?until= are epoch ms,
-    // required, integers, until > since, window <= 60 days.
+    // required, integers, until > since. ENG-1161: the window read is clamped to at most 24h
+    // ending at until (the same clamp as GET /admin/funnel, ENG-1156) — the report scans the
+    // requests log, and a 60-day call held the Directory DO ~12s CPU and overloaded queued
+    // requests. The response's since/until say what was actually read.
     const sinceRaw = c.url.searchParams.get("since");
     const untilRaw = c.url.searchParams.get("until");
     if (sinceRaw === null || untilRaw === null) return apiError(400, "invalid_request", "Use ?since=<ms>&until=<ms>.");
-    const since = Number(sinceRaw);
+    const sinceReq = Number(sinceRaw);
     const until = Number(untilRaw);
-    if (!Number.isInteger(since) || !Number.isInteger(until) || since >= until || until - since > 60 * DAY_MS) {
+    if (!Number.isInteger(sinceReq) || !Number.isInteger(until) || sinceReq >= until || until - sinceReq > 60 * DAY_MS) {
       return apiError(400, "invalid_request", "Use integer epoch ms, until > since, window <= 60 days.");
     }
+    const since = Math.max(sinceReq, until - PROVIDER_REPORT_MAX_WINDOW_MS);
     const report = await directory(c).providerReport({ since, until, extraExcludedGithubIds: [...c.config.adminGithubIds] });
     return json({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), weeks: report.weeks, providers: report.providers });
   }
