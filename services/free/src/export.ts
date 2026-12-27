@@ -139,6 +139,9 @@ interface ExportObjectRef {
 interface ExportPageCursor {
   object: ExportObjectRef;
   chunk: ExportChunkCursor | null;
+  /** ENG-574: the account ids frozen on the first page; later pages walk this list, never a fresh read. */
+  ids?: number[];
+  /** ENG-975: legacy frozen account count, accepted for cursors minted before `ids` existed. */
   accounts?: number;
 }
 
@@ -184,7 +187,15 @@ function parsePageRequest(body: string): { cursor: ExportPageCursor | null; maxB
     if (accounts !== undefined) {
       if (typeof accounts !== "number" || !Number.isSafeInteger(accounts) || accounts < 0) return null;
     }
+    const ids = rawCursor.ids;
+    if (ids !== undefined) {
+      if (!Array.isArray(ids)) return null;
+      for (const id of ids) {
+        if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0) return null;
+      }
+    }
     cursor = { object: { kind: object.kind, name: object.name }, chunk: chunk as ExportChunkCursor | null };
+    if (ids !== undefined) cursor.ids = ids as number[];
     if (accounts !== undefined) cursor.accounts = accounts;
   }
   const defaultBytes = 8 * 1024 * 1024;
@@ -242,11 +253,28 @@ async function buildExportPage(
   cursor: ExportPageCursor | null,
   maxBytes: number,
 ): Promise<ExportPageResult> {
+  // ENG-574: freeze the account id list itself on the first page (carried in the cursor), so a
+  // person deleted during the multi-page walk cannot shrink the list and leave the header's
+  // counts.objects larger than the object lines the stream emits. A signup mid-walk (ENG-975)
+  // adds nothing to the frozen list either. Old cursors carry only `accounts` (a count): keep
+  // their frozen behaviour by slicing the live list to that count.
+  let ids: number[];
   const liveIds = await directory.backupAccountIds();
-  // ENG-975: freeze the account list to the header count (carried in the cursor) so a signup
-  // during the multi-page walk cannot add an object the header does not count.
-  const accounts = cursor?.accounts ?? exportHeader.counts.accounts;
-  const ids = liveIds.slice(0, accounts);
+  if (cursor === null) {
+    ids = liveIds;
+  } else if (cursor.ids !== undefined) {
+    ids = cursor.ids;
+  } else {
+    const accounts = cursor.accounts ?? exportHeader.counts.accounts;
+    ids = liveIds.slice(0, accounts);
+  }
+  // ENG-1157: every frozen id must produce a line. An id still in `people` is exported as an
+  // account object; one deleted during the walk (no longer in `people`) is named in an `absent`
+  // line instead, so the header's counts.objects stays true and nothing is silently dropped.
+  const live = new Set(liveIds);
+  // ENG-975: the frozen count stays on the cursor beside the id list, so a cursor minted before
+  // `ids` existed (and any reader of `next.accounts`) still sees the frozen count.
+  const accounts = ids.length;
   const refs: ExportObjectRef[] = [
     { kind: "directory", name: "directory" },
     ...ids.map((id) => ({ kind: "account", name: accountObjectName(id) })),
@@ -272,8 +300,21 @@ async function buildExportPage(
     chunk = cursor.chunk;
   }
 
+  // ENG-1157: an account whose person was deleted mid-walk is named in an `absent` line instead
+  // of being dropped: the header's counts.objects still counts it, and the stream stays
+  // consistent because every frozen id is either an object line or an absent line.
   while (index < refs.length) {
     const ref = refs[index]!;
+    if (ref.kind === "account") {
+      const id = ids[index - 1]!;
+      if (!live.has(id)) {
+        emit(`${JSON.stringify({ type: "absent", kind: "account", name: ref.name })}\n`);
+        index++;
+        if (index >= refs.length) return { fragments, next: null };
+        if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null, ids, accounts } };
+        continue;
+      }
+    }
     const source = objectSource(c, directory, ref);
     let currentTable: string | null = null;
     let rowsInTable = 0;
@@ -323,7 +364,7 @@ async function buildExportPage(
 
       if (result.next !== null) {
         if (chars >= maxBytes) {
-          return { fragments, next: { object: ref, chunk: result.next, accounts } };
+          return { fragments, next: { object: ref, chunk: result.next, ids, accounts } };
         }
         resumeCursor = result.next;
         continue;
@@ -333,7 +374,7 @@ async function buildExportPage(
       emit("}}\n");
       index++;
       if (index >= refs.length) return { fragments, next: null };
-      if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null, accounts } };
+      if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null, ids, accounts } };
       break;
     }
   }

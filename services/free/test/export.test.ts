@@ -487,6 +487,15 @@ describe("POST /admin/export/durable-objects", () => {
     });
     assert.equal(stringAccounts.status, 400);
     assert.deepEqual(await stringAccounts.json(), { error: "bad_cursor" });
+
+    // ENG-574: the frozen id list in the cursor must be an array of non-negative safe integers.
+    for (const ids of ["501", [501, "502"], [501, -1], [501, 1.5], { 0: 501 }]) {
+      const badIds = await export_(target, {
+        body: { cursor: { object: { kind: "directory", name: "directory" }, chunk: null, ids } },
+      });
+      assert.equal(badIds.status, 400, JSON.stringify(ids));
+      assert.deepEqual(await badIds.json(), { error: "bad_cursor" });
+    }
   });
 
   it("paged first page carries the same header fields (ENG-937)", async () => {
@@ -552,5 +561,97 @@ describe("POST /admin/export/durable-objects", () => {
     assert.ok(!fragments.join("").includes('"name":"gh:503"'), "the account created mid-walk is not exported");
     const accountNames = objects.filter((line) => line.kind === "account").map((line) => line.name as string).sort();
     assert.deepEqual(accountNames, ["gh:501", "gh:502"]);
+  });
+
+  it("paged export names a person deleted mid-walk in an absent line instead of dropping it", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 503, login: "person503", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+
+    const firstResponse = await export_(target, { body: { cursor: null, maxBytes: 32 } });
+    assert.equal(firstResponse.status, 200);
+    const page = (await firstResponse.json()) as { fragments: string[]; next: { ids?: number[] } | null };
+    const header = JSON.parse(page.fragments[0]!.trimEnd()) as { counts: { people: number; accounts: number; objects: number } };
+    assert.deepEqual(header.counts, { people: 3, accounts: 3, objects: 6 });
+    assert.notEqual(page.next, null, "the first page is not the whole export");
+    assert.deepEqual(page.next!.ids, [501, 502, 503], "the cursor freezes the account id list");
+
+    // A person is deleted mid-walk: the Directory no longer lists 502.
+    await target.directory().deletePerson({
+      githubId: 502,
+      accounts: [502],
+      login: "person502",
+      audit: {},
+      actor: { githubId: 1, login: "owner", now: target.clock.now },
+    });
+    assert.deepEqual(await (target.directory().backupAccountIds() as Promise<number[]>), [501, 503], "502 is gone from people");
+
+    const fragments: string[] = [...page.fragments];
+    let cursor: unknown = page.next;
+    let pages = 1;
+    for (;;) {
+      const response = await export_(target, { body: { cursor, maxBytes: 32 } });
+      assert.equal(response.status, 200);
+      const next = (await response.json()) as { fragments: string[]; next: { ids?: number[] } | null };
+      fragments.push(...next.fragments);
+      pages++;
+      assert.ok(pages < 10_000, "paged walk terminates");
+      if (next.next === null) break;
+      assert.deepEqual(next.next.ids, [501, 502, 503], "every later cursor keeps the frozen id list");
+      cursor = next.next;
+    }
+
+    const parsed = fragments
+      .join("")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const exportedHeader = parsed[0]!;
+    assert.equal(exportedHeader.type, "header");
+    assert.equal((exportedHeader.counts as { objects: number }).objects, 6);
+    const objects = parsed.filter((line) => line.type === "object");
+    const absent = parsed.filter((line) => line.type === "absent");
+    assert.equal(objects.length, 5, "1 directory + 2 accounts + auth + status");
+    assert.equal(absent.length, 1, "the deleted person is named once");
+    assert.deepEqual(absent[0], { type: "absent", kind: "account", name: "gh:502" });
+    const accountNames = objects.filter((line) => line.kind === "account").map((line) => line.name as string).sort();
+    assert.deepEqual(accountNames, ["gh:501", "gh:503"], "the deleted id is not exported as an object");
+    assert.ok(!fragments.join("").includes('"type":"object","kind":"account","name":"gh:502"'), "no object line for the deleted person");
+    assert.equal(objects.length + absent.length, 3 + (exportedHeader.counts as { accounts: number }).accounts, "every frozen id is an object or an absent line");
+  });
+
+  it("paged export never ends with next: null while a frozen id is unvisited", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 502, login: "person502", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    await target.signIn({ id: 503, login: "person503", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+
+    // A cursor whose frozen list names an id the walk has not reached yet must not be the end.
+    const midWalk = await export_(target, {
+      body: { cursor: { object: { kind: "account", name: "gh:501" }, chunk: null, ids: [501, 502, 503] }, maxBytes: 32 },
+    });
+    assert.equal(midWalk.status, 200);
+    const midPage = (await midWalk.json()) as { fragments: string[]; next: { ids?: number[] } | null };
+    assert.notEqual(midPage.next, null, "a page that stops before the last frozen id is not the end");
+    assert.deepEqual(midPage.next!.ids, [501, 502, 503]);
+
+    // A cursor that resumes at the last frozen id (status) is the end only after it is emitted.
+    const last = await export_(target, {
+      body: { cursor: { object: { kind: "status", name: "status" }, chunk: null, ids: [501, 502, 503] }, maxBytes: 32 },
+    });
+    assert.equal(last.status, 200);
+    const lastPage = (await last.json()) as { fragments: string[]; next: unknown };
+    assert.equal(lastPage.next, null);
+    assert.ok(lastPage.fragments.join("").includes('"kind":"status"'), "the last frozen object is emitted before next: null");
+
+    // A legacy cursor (count only) still freezes the count and never emits next: null early.
+    const legacy = await export_(target, {
+      body: { cursor: { object: { kind: "account", name: "gh:501" }, chunk: null, accounts: 3 }, maxBytes: 32 },
+    });
+    assert.equal(legacy.status, 200);
+    const legacyPage = (await legacy.json()) as { fragments: string[]; next: { accounts?: number } | null };
+    assert.notEqual(legacyPage.next, null);
+    assert.equal(legacyPage.next!.accounts, 3);
   });
 });
