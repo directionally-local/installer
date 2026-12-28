@@ -130,7 +130,7 @@ function fakeApi(overrides: FakeOptions = {}) {
         return json(next.body ?? {}, next.status, next.headers);
       }
       if (overrides.cleanupStatus !== undefined) return json({ error: { code: "boom", message: "cleanup failed" } }, overrides.cleanupStatus);
-      return json({ olderThanDays: 7, eligible: 0, attempted: 0, deleted: 0, remaining: 0, accounts: [], failures: [] });
+      return json({ olderThanDays: 3, eligible: 0, attempted: 0, deleted: 0, remaining: 0, accounts: [], failures: [] });
     }
     return json({ error: { code: "not_found", message: "no route" } }, 404);
   };
@@ -743,9 +743,9 @@ describe("ENG-1115 synthetic new-user: account cleanup", () => {
   it("runCleanup loops while remaining > 0, caps at maxCalls, and skips without an admin token", async () => {
     const fake = fakeApi({
       cleanupResponses: [
-        { status: 200, body: { olderThanDays: 7, eligible: 27, attempted: 25, deleted: 25, remaining: 2, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 27, attempted: 25, deleted: 25, remaining: 2, accounts: [], failures: [] } },
         // The second call sees only the 2 left; eligible stays the first call's total.
-        { status: 200, body: { olderThanDays: 7, eligible: 2, attempted: 2, deleted: 2, remaining: 0, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 2, attempted: 2, deleted: 2, remaining: 0, accounts: [], failures: [] } },
       ],
     });
     const logs: string[] = [];
@@ -753,13 +753,13 @@ describe("ENG-1115 synthetic new-user: account cleanup", () => {
     assert.deepEqual(result, { skipped: false, eligible: 27, deleted: 27, failed: 0 });
     assert.equal(fake.cleanupCalls().length, 2);
     assert.deepEqual(fake.cleanupCalls()[1]!.body, { keepEmails: [], limit: 25, exclude: [] });
-    assert.ok(logs.some((l) => l.includes("cleanup: deleted 27 synthetic account(s) older than 7 days")));
+    assert.ok(logs.some((l) => l.includes("cleanup: deleted 27 synthetic account(s) older than 3 days")));
 
     const capped = fakeApi({
       cleanupResponses: [
-        { status: 200, body: { olderThanDays: 7, eligible: 100, attempted: 25, deleted: 25, remaining: 75, accounts: [], failures: [] } },
-        { status: 200, body: { olderThanDays: 7, eligible: 100, attempted: 25, deleted: 25, remaining: 50, accounts: [], failures: [] } },
-        { status: 200, body: { olderThanDays: 7, eligible: 100, attempted: 25, deleted: 25, remaining: 25, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 100, attempted: 25, deleted: 25, remaining: 75, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 100, attempted: 25, deleted: 25, remaining: 50, accounts: [], failures: [] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 100, attempted: 25, deleted: 25, remaining: 25, accounts: [], failures: [] } },
       ],
     });
     const cappedResult = await runCleanup({ apiBase: API, adminToken: ADMIN, fetchImpl: capped.fetchImpl, maxCalls: 2 });
@@ -775,8 +775,8 @@ describe("ENG-1115 synthetic new-user: account cleanup", () => {
   it("counts failures, logs a warning without throwing, and excludes failed accounts from the next call", async () => {
     const fake = fakeApi({
       cleanupResponses: [
-        { status: 200, body: { olderThanDays: 7, eligible: 3, attempted: 2, deleted: 1, remaining: 1, accounts: [1], failures: [{ account: 2, status: 409, code: "internal_account" }] } },
-        { status: 200, body: { olderThanDays: 7, eligible: 2, attempted: 1, deleted: 1, remaining: 0, accounts: [3], failures: [] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 3, attempted: 2, deleted: 1, remaining: 1, accounts: [1], failures: [{ account: 2, status: 409, code: "internal_account" }] } },
+        { status: 200, body: { olderThanDays: 3, eligible: 2, attempted: 1, deleted: 1, remaining: 0, accounts: [3], failures: [] } },
       ],
     });
     const logs: string[] = [];

@@ -347,7 +347,7 @@ describe("ENG-1115 synthetic new-user account cleanup", () => {
     const response = await cleanup(service, admin);
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as { olderThanDays: number; eligible: number; attempted: number; deleted: number; remaining: number; accounts: number[]; failures: unknown[] };
-    assert.equal(body.olderThanDays, 7);
+    assert.equal(body.olderThanDays, 3);
     assert.equal(body.eligible, 1);
     assert.equal(body.attempted, 1);
     assert.equal(body.deleted, 1);
@@ -390,13 +390,24 @@ describe("ENG-1115 synthetic new-user account cleanup", () => {
     assert.equal(kept.status, 200);
     assert.equal(((await kept.json()) as { eligible: number }).eligible, 0);
 
-    const fresh = await syntheticInternal(service, admin, { admittedAt: service.clock.now - 6 * DAY });
+    const fresh = await syntheticInternal(service, admin, { admittedAt: service.clock.now - 2 * DAY });
     const freshCleanup = await cleanup(service, admin, { keepEmails: [old.email] });
     assert.equal(freshCleanup.status, 200);
     const freshBody = (await freshCleanup.json()) as { eligible: number; deleted: number };
     assert.equal(freshBody.eligible, 0);
     assert.equal(freshBody.deleted, 0);
     assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(fresh.accountNumber)!.n, 1);
+
+    // 3-day retention: 2 days stays, 4 days is cleaned. The base world() may already hold an
+    // eligible account, so look only at the boundary account in the returned list.
+    const boundary = await syntheticInternal(service, admin, { admittedAt: service.clock.now - 4 * DAY });
+    const boundaryCleanup = await cleanup(service, admin, { keepEmails: [old.email] });
+    assert.equal(boundaryCleanup.status, 200);
+    const boundaryBody = (await boundaryCleanup.json()) as { deleted: number; olderThanDays: number; accounts: number[] };
+    assert.equal(boundaryBody.olderThanDays, 3);
+    assert.ok(boundaryBody.accounts.includes(boundary.accountNumber));
+    assert.ok(boundaryBody.deleted >= 1);
+    assert.equal(db(service).prepare("SELECT COUNT(*) AS n FROM people WHERE github_id = ?").get(boundary.accountNumber)!.n, 0);
   });
 
   it("never returns a normal internal account, and delete still refuses it", async () => {

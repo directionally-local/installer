@@ -9,7 +9,7 @@
 //     [--email-domain=DOMAIN] [--existing-email=ADDR] [--state-file=PATH] [--log-file=PATH]
 //     [--webhook-file=PATH] [--dry-run] [--json]
 //
-// ENG-1115: each run also deletes the monitor's own @synthetic.dl.new accounts older than 7 days
+// ENG-1115: each run also deletes the monitor's own @synthetic.dl.new accounts older than 3 days
 // via POST /admin/synthetic-accounts/cleanup, keeping SYNTHETIC_EXISTING_EMAIL (best effort).
 //
 // Never prints the admin credential, sign-in code, web session token, tool key or webhook URL.
@@ -443,7 +443,7 @@ export async function runCheck(options) {
 }
 
 /**
- * ENG-1115: best-effort cleanup of the monitor's own @synthetic.dl.new accounts older than 7 days
+ * ENG-1115: best-effort cleanup of the monitor's own @synthetic.dl.new accounts older than 3 days
  * via POST /admin/synthetic-accounts/cleanup. Never throws; returns { skipped, eligible, deleted,
  * failed }.
  */
@@ -461,6 +461,7 @@ export async function runCleanup(options) {
   } = options;
   if (!adminToken) return { skipped: true, eligible: 0, deleted: 0, failed: 0 };
   let eligible = 0;
+  let olderThanDays = 3;
   let deleted = 0;
   let failed = 0;
   // Accounts that failed earlier in this run are excluded from the next call, so they cannot
@@ -490,6 +491,7 @@ export async function runCleanup(options) {
     }
     const body = result.body ?? {};
     if (call === 0 && Number.isFinite(body.eligible)) eligible = body.eligible;
+    if (call === 0 && Number.isFinite(body.olderThanDays)) olderThanDays = body.olderThanDays;
     if (Number.isFinite(body.deleted)) deleted += body.deleted;
     const failures = Array.isArray(body.failures) ? body.failures : [];
     failed += failures.length;
@@ -500,7 +502,7 @@ export async function runCleanup(options) {
     const remaining = Number.isFinite(body.remaining) ? body.remaining : 0;
     if (remaining <= 0) break;
   }
-  if (deleted > 0) log(`cleanup: deleted ${deleted} synthetic account(s) older than 7 days`);
+  if (deleted > 0) log(`cleanup: deleted ${deleted} synthetic account(s) older than ${olderThanDays} days`);
   return { skipped: false, eligible, deleted, failed };
 }
 

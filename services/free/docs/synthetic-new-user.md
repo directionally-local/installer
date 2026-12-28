@@ -57,7 +57,7 @@ A systemd timer on dl-test runs the script every 15 minutes. Each run:
 
 ## ENG-1115: synthetic account cleanup
 
-Each run also deletes the monitor's own throwaway `@synthetic.dl.new` accounts older than 7 days
+Each run also deletes the monitor's own throwaway `@synthetic.dl.new` accounts older than 3 days
 via `POST /admin/synthetic-accounts/cleanup` (server-side delete through the admin delete path,
 narrowly allowed only for accounts flagged internal with a `synthetic-new-user-` name or unflagged
 `@synthetic.dl.new` accounts with no other identity). The existing-account address

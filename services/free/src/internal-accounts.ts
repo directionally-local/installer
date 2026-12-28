@@ -79,7 +79,7 @@ export const SYNTHETIC_ACCOUNT_PREFIX = "synthetic-new-user-";
 /** A synthetic monitor internal name: the monitor's `synthetic-new-user-<base36 timestamp>`. */
 export const SYNTHETIC_ACCOUNT_NAME = /^synthetic-new-user-[0-9a-z]+$/;
 export const SYNTHETIC_ACCOUNT_EMAIL_DOMAIN = "synthetic.dl.new";
-export const SYNTHETIC_ACCOUNT_RETENTION_DAYS = 7;
+export const SYNTHETIC_ACCOUNT_RETENTION_DAYS = 3;
 export const SYNTHETIC_ACCOUNT_RETENTION_MS = SYNTHETIC_ACCOUNT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 export interface SyntheticAccountRow {
@@ -92,7 +92,7 @@ export interface SyntheticAccountRow {
 
 /**
  * ENG-1115: the synthetic new-user monitor's accounts old enough to clean (people.admitted_at <=
- * now - 7 days): contact email identity (kind='email') in @synthetic.dl.new, no github/google
+ * now - 3 days): contact email identity (kind='email') in @synthetic.dl.new, no github/google
  * identity, and either not flagged internal or flagged internal with a name matching
  * synthetic-new-user-<base36> (any other internal service account is never returned).
  * keepEmails (the monitor's existing-account address) are never returned. `accounts` narrows to

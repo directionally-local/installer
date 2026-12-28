@@ -11806,7 +11806,7 @@ async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ se
  *
  * Both refuse an internal service account (409 internal_account, internal-accounts.ts) first,
  * except that delete (not reset) allows the synthetic new-user monitor's own accounts older than
- * 7 days (ENG-1115); `keepEmails` (the monitor's existing-account address) is never deleted.
+ * 3 days (ENG-1115); `keepEmails` (the monitor's existing-account address) is never deleted.
  */
 async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false, keepEmails: readonly string[] = []): Promise<Response> {
   const nothing = reset ? "Nothing was reset." : "Nothing was deleted.";
@@ -11816,7 +11816,7 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
   if (!found) return apiError(404, "not_found", "No such person.");
   // An internal service account (internal-accounts.ts) is never reset or deleted: refused before
   // any Stripe or data work, whatever confirmLogin says. Not retryable. ENG-1115: delete allows
-  // only the synthetic new-user monitor's own accounts older than 7 days.
+  // only the synthetic new-user monitor's own accounts older than 3 days.
   let syntheticDelete = false;
   if (found.internal.length > 0) {
     const cleanable = reset ? [] : await directory(c).syntheticInternalAmong(found.internal, actor.now, keepEmails);
