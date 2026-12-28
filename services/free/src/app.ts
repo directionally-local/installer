@@ -404,6 +404,8 @@ export interface Env {
   OPENROUTER_HOST_COOLDOWN_MINUTES?: string;
   PAUSED?: string;
   PUBLIC_URL?: string;
+  /** ENG-1171: comma-separated customers' API hostnames (each served as /v1/* and /anthropic/* only). */
+  CUSTOM_API_HOSTS?: string;
   QUEUE_THRESHOLD?: string;
   QUEUE_REFERRAL_PLACES?: string;
   REFERRAL_BONUS_TOKENS?: string;
@@ -561,6 +563,11 @@ export interface Ctx {
   config: FreeConfig;
   /** This request's runtime view, read once (see `runtime`). */
   runtimeState?: Promise<Runtime>;
+  /**
+   * ENG-1171: whether the request's host is one of `customApiHosts` (checked once per request,
+   * with the admin override applied): only /v1/* and /anthropic/*; everything else is 404.
+   */
+  customApiHost?: boolean;
   /** The signed-in caller, set before `runtime` so it also reads their queue place and bonus. */
   callerId?: number;
   now: () => number;
@@ -585,6 +592,41 @@ export interface Ctx {
 export const DIGEST_CRON = "0 1 * * *";
 /** Where the digest's dashboard link points when PUBLIC_URL isn't set (a cron run has no request URL). */
 const DEFAULT_PUBLIC_URL = "https://free.directionallylocal.com";
+
+/**
+ * The origin links made from a request use (`c.base`): PUBLIC_URL when set; the service's own
+ * web address on api.dl.new (Cloudflare routes only its API paths here; its other paths are
+ * dl.new's key page); ENG-1171: the service's own API origin (`webApiUrl`'s origin) on a
+ * customer's custom API host, so sign-in and device links never leak the customer's domain; the
+ * request's own origin anywhere else (local and test setups).
+ */
+export function baseForRequest(origin: string, publicUrl: string | undefined, webApiUrl: string, customApiHost: boolean): string {
+  if (publicUrl !== undefined) return publicUrl;
+  const apiOrigin = new URL(webApiUrl).origin;
+  if (origin === apiOrigin) return DEFAULT_PUBLIC_URL;
+  if (customApiHost) return apiOrigin;
+  return origin;
+}
+
+/**
+ * ENG-1171: whether `hostname` is one of the customer API hosts (`customApiHosts`); compared
+ * lowercased, since Host headers and URL.hostname are case-insensitive.
+ */
+export function isCustomApiHostName(customApiHosts: readonly string[], hostname: string): boolean {
+  return customApiHosts.includes(hostname.toLowerCase());
+}
+
+/**
+ * ENG-1171: on a custom API host only the API (/v1/* and /anthropic/*) is served, OPTIONS
+ * preflights included; every other path is a plain 404. /v1/admin/* is the admin API (route()
+ * sends it to admin() alongside /admin/*), so it is not a customer's API either. The check runs
+ * on the normalised pathname of the parsed URL (which resolves "..").
+ */
+export function isCustomApiHostPath(pathname: string): boolean {
+  const path = pathname.replace(/\/+$/, "");
+  if (path === "/v1/admin" || path.startsWith("/v1/admin/")) return false;
+  return path.startsWith("/v1/") || path.startsWith("/anthropic/");
+}
 
 /** What a cron trigger hands the Worker: the cron expression that fired and when it was due. */
 export interface ScheduledController {
@@ -843,10 +885,19 @@ export function createHandler(options: HandlerOptions = {}): {
       const url = new URL(request.url);
       const ip = clientIp(request, config.trustForwardedFor);
       const background = options.background ?? backgroundOf(execution);
-      // api.dl.new serves only the API (Cloudflare routes its /v1/* and /anthropic/* here; its
-      // other paths are dl.new's key page), so links made from a request there use the service's own address.
-      const base = config.publicUrl ?? (url.origin === new URL(config.webApiUrl).origin ? DEFAULT_PUBLIC_URL : url.origin);
-      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(background ? { background } : {}) };
+      // ENG-1171: a custom API host (customApiHosts) is API-only; admins may add or remove one
+      // through /admin/config, so the override, when present, decides both the path restriction
+      // and the base on every request (the env list alone is read without touching the Directory).
+      let customApiHost = isCustomApiHostName(config.customApiHosts, url.hostname);
+      let base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
+      if (customApiHost || (await directory(ctx).overrides()).customApiHosts !== undefined) {
+        const effective = (await runtime(ctx)).config;
+        customApiHost = isCustomApiHostName(effective.customApiHosts, url.hostname);
+        base = baseForRequest(url.origin, effective.publicUrl, effective.webApiUrl, customApiHost);
+        ctx.customApiHost = customApiHost;
+        ctx.base = base;
+      }
       const response = await route(ctx);
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
@@ -867,6 +918,13 @@ export default createHandler();
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
+  // ENG-1171: a customer's custom API host (Cloudflare for SaaS in the dl.new zone) sends every
+  // path to this Worker: serve only the API (/v1/* and /anthropic/*, OPTIONS included), and a
+  // plain 404 everywhere else. Checked on the normalised pathname of the URL itself (it already
+  // resolves ".."), so /v1/../admin/... can't reach another host's routes.
+  if (c.customApiHost && !isCustomApiHostPath(c.url.pathname)) {
+    return apiError(404, "not_found", `${method} ${c.url.pathname} isn't a route.`);
+  }
   if (c.url.hostname === ADMIN_HOST && path === "/" && (method === "GET" || method === "HEAD")) {
     return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
   }

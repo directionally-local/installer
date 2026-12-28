@@ -98,6 +98,7 @@ describe("runtime settings (units)", () => {
       proOpenModelsMultiplier: 4,
       networkSignupsPerDay: 3,
       blockedEmails: [],
+      customApiHosts: [],
       domainSignupsPerDay: 10,
       domainLimitRefuse: false,
       cachedTokenWeight: 0.02,
