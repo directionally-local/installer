@@ -216,6 +216,13 @@ export function deriveHealthBase(wranglerConfig) {
       if (host) customHosts.push(host);
       continue;
     }
+    const routeZone = typeof route?.zone_name === "string" ? route.zone_name.trim().toLowerCase() : "";
+    const routePattern = pattern.toLowerCase();
+    // ENG-1171: only dl.new's own API routes are health candidates in zone dl.new (staging's
+    // api-staging.dl.new/health included). The Cloudflare for SaaS CNAME target fallback.dl.new/*
+    // and a customer host dl-api.<their-domain>/* only carry proxied custom-hostname traffic:
+    // they are not a health base for this Worker.
+    if (routeZone === "dl.new" && !routePattern.startsWith("api.dl.new/") && !routePattern.startsWith("api-staging.dl.new/")) continue;
     const match = /^([^/]+)(\/.*)?$/.exec(pattern);
     if (!match) continue;
     const host = match[1].toLowerCase();

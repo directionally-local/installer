@@ -101,6 +101,17 @@ and that totals and grant spendability recover. Re-run this proof on the
 exact candidate head. This is isolated SQLite evidence, not a completed
 Cloudflare staging downgrade check; that deployed check remains a release gate.
 
+## Customer API hostnames (Cloudflare for SaaS, ENG-1171)
+
+A paying customer's own hostname (`dl-api.senna.works` for Kevin Lee) is a Cloudflare for SaaS custom hostname in the `dl.new` zone. Setup, all via the Cloudflare API (never `wrangler versions deploy`, which does not create routes — ENG-977):
+1. Fallback origin `fallback.dl.new` (proxied originless `AAAA 100::` on dl.new), set with `PUT /zones/<z>/custom_hostnames/fallback_origin`; wait for status `active`.
+2. `POST /zones/<z>/custom_hostnames {"hostname":"<host>","ssl":{"method":"http","type":"dv"}}`. The response carries `ownership_verification` (TXT `_cf-custom-hostname.<host>`), and the customer adds `CNAME <sub> -> fallback.dl.new`. Their zone is on Cloudflare too (O2O), so the CNAME is proxied. `custom_metadata` is not entitled on our plan (CF error 1413): send only hostname + ssl.
+3. Workers routes on zone dl.new to `directionallylocal-free`: `<host>/v1/*`, `<host>/anthropic/*`, `<host>/*` (the Worker 404s every path but `/v1/*` and `/anthropic/*` on a custom host). All four customer-host routes are declared in `wrangler.cloudflare.jsonc` so the canary's post-promote route sync keeps them.
+4. **O2O needs a route on the CNAME target.** When the customer's CNAME is proxied, Workers routes match the target (`fallback.dl.new/*`), not the customer hostname; without that route the host 522s. A DNS-only (grey) CNAME needs the opposite: only the `<host>/...` routes match. `fallback.dl.new/*` is declared in `wrangler.cloudflare.jsonc` for this reason; if the fallback target ever changes, update that route in the same change: the sync creates missing routes but never deletes the old one.
+5. `POST /admin/config {"customApiHosts": ["<host>"]}` (prod-only override; the staging seed strips `customApiHosts`). Until this is set, non-API paths on the host can reach normal routes.
+6. Extend the ENG-1154 skip-bic WAF rule (`eng1154_api_skip_bic`) to the host and to the fallback target: Browser Integrity Check is zone-wide and 403s `Python-urllib` clients. The rule matches `http.host`, and for a proxied O2O CNAME the request host at the edge is the target, so the rule's expression must include the hostnames the edge sees.
+7. Verify the accept: `GET https://<host>/v1/models` with the customer's key = 200 and the same body as api.dl.new; streamed chat; `/`, `/admin`, `/web/*`, `/mcp`, `/device`, `/health` = 404; TLS cert SAN is the host; usage on their account; api.dl.new unchanged. After any services/free deploy, check the host still answers and the routes are listed in `GET /zones/<z>/workers/routes`.
+
 ## Evidence required to close ENG-801 / ENG-827
 
 Link (1) the real deployment run with SHA, selected split/full path, version ids

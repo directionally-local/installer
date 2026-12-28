@@ -358,6 +358,9 @@ describe("parsing helpers", () => {
     assert.equal(deriveHealthBase({ routes: [{ pattern: "only.example.com", custom_domain: true }] }), "https://only.example.com");
     assert.equal(deriveHealthBase({ routes: [{ pattern: "worker.example.com/*", zone_name: "example.com" }] }), "https://worker.example.com");
     assert.equal(deriveHealthBase({ routes: [{ pattern: "api.dl.new/v1/*", zone_name: "dl.new" }] }), undefined);
+    // ENG-1171: the SaaS CNAME target and a customer host are never health bases in zone dl.new.
+    assert.equal(deriveHealthBase({ routes: [{ pattern: "fallback.dl.new/*", zone_name: "dl.new" }, { pattern: "api.dl.new/v1/*", zone_name: "dl.new" }] }), undefined);
+    assert.equal(deriveHealthBase({ routes: [{ pattern: "dl-api.senna.works/*", zone_name: "dl.new" }, { pattern: "api.dl.new/v1/*", zone_name: "dl.new" }] }), undefined);
     assert.equal(deriveHealthBase({}), undefined);
 
     const dir = mkdtempSync(join(tmpdir(), "canary-test-"));
@@ -1250,7 +1253,9 @@ describe("Workers route sync (ENG-977)", () => {
       { pattern: "api.dl.new/*", script: "dlnew-website" },
     ];
     const plan = planZoneRouteSync(prodZoneRoutes, existing, "directionallylocal-free");
-    assert.deepEqual(plan.create, ["api.dl.new/mcp"]);
+    // ENG-1171: prod's config also declares the Cloudflare for SaaS CNAME target and customer host
+    // routes; they are created alongside api.dl.new/mcp when missing.
+    assert.deepEqual(plan.create, ["api.dl.new/mcp", "fallback.dl.new/*", "dl-api.senna.works/v1/*", "dl-api.senna.works/anthropic/*", "dl-api.senna.works/*"]);
     assert.deepEqual(plan.unchanged, ["api.dl.new/v1/*", "api.dl.new/web/*", "api.dl.new/anthropic/*"]);
     assert.deepEqual(plan.conflicts, []);
     assert.deepEqual(plan.removed, []);
@@ -1379,7 +1384,10 @@ describe("Workers route sync (ENG-977)", () => {
           { pattern: "api.dl.new/web/*", script: "directionallylocal-free" },
           { pattern: "api.dl.new/anthropic/*", script: "directionallylocal-free" },
         ],
-        [{ pattern: "api.dl.new/mcp", script: "directionallylocal-free" }],
+        [
+          { pattern: "api.dl.new/mcp", script: "directionallylocal-free" },
+          ...prodZoneRoutes.filter((pattern) => pattern.startsWith("fallback.") || pattern.startsWith("dl-api.")).map((pattern) => ({ pattern, script: "directionallylocal-free" })),
+        ],
       ],
     }) as unknown as typeof fetch;
     const result = await syncWorkerRoutes({ config, fetchImpl });
