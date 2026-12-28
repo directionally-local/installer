@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
+import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { cardTrialLine, noCardTrialLine, noCardUsedUpMessage, trialCountedLimit, trialWarningNotice, TRIAL_DEFAULTS } from "../src/trials.js";
@@ -479,7 +479,7 @@ describe("trials: the no-card trial", () => {
   async function noCard(service: Service, user: { id: number; login: string; email?: string; createdAt?: string; publicRepos?: number }) {
     const fragment = await githubRoundTrip(service, user, "https://dl.new/trial");
     assert.match(fragment, /^signin=/);
-    return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, trial: true }, headers: DL });
+    return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, trial: true, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   }
 
   it("starts after GitHub: a dl.new account with 10M tokens of DeepSeek, its welcome, a key, and the meter", async () => {

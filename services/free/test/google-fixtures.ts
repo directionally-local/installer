@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { base64urlEncode, sha256 } from "../../shared/src/auth.js";
 import { resetGoogleKeys } from "../src/google.js";
 import type { Service } from "./harness.js";
-import { PAGE_STATE } from "./paid-fixtures.js";
+import { PAGE_STATE, TEST_PKCE_QUERY } from "./paid-fixtures.js";
 
 /**
  * A fake Google for "Continue with Google" (google.ts): its JWKS and token endpoint behind the
@@ -138,7 +138,7 @@ function newKeys(): Promise<CryptoKeyPair> {
 export async function googleRoundTrip(service: Service, google: FakeGoogle, account: GoogleAccount, options: { returnTo?: string; tweak?: TokenTweak; cancel?: boolean } = {}): Promise<string> {
   const returnTo = options.returnTo ?? "https://dl.new/account";
   google.nowSeconds = Math.floor(service.clock.now / 1000);
-  const start = await service.request("GET", `/web/auth/google?return=${encodeURIComponent(returnTo)}&state=${PAGE_STATE}`);
+  const start = await service.request("GET", `/web/auth/google?return=${encodeURIComponent(returnTo)}&state=${PAGE_STATE}${TEST_PKCE_QUERY}`);
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   assert.equal(location.searchParams.get("redirect_uri"), "https://free.test/web/auth/google/callback");

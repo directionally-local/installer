@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { cleanTrySource, parseTryKey, newTryKey, sameDigest, sha256Hex, tryNetworkRefusal, tryKeyState, carryCounted, trySettingsOf, isIpRule, parseIpRules } from "../src/try-key.js";
 import { readFreeConfig } from "../src/config.js";
@@ -65,7 +65,7 @@ async function me(service: Service, key: string): Promise<any> {
 async function github(service: Service, user: { id: number; login: string; email?: string; createdAt?: string }) {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 /** The CLI's half of a sign-in: start (carrying the try key), then the browser approves it. */
@@ -706,7 +706,7 @@ describe("try keys: the funnel", () => {
     assert.equal(first.status, 200, await first.clone().text());
     const started = (await (await service.request("POST", "/v1/cli-login/start", { body: { tool: "dl", tryKey: key.key } })).json()) as any;
     const fragment = await githubRoundTrip(service, { id: 8200, login: "visclaim", email: "visclaim@example.com", createdAt: new Date(NOW - 400 * DAY).toISOString() }, "https://dl.new/signin");
-    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(session.status, 200, await session.clone().text());
     const token = ((await session.json()) as any).token;
     const approved = await service.request("POST", `/web/cli-login/${started.userCode}/approve`, { token, headers: DL });

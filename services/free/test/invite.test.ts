@@ -4,7 +4,7 @@ import { allowServerKeys, authorize, completion, createService, finishGitHub, MO
 import { referralInviteLine } from "../src/free-plan.js";
 import { DAY_MS } from "../src/week.js";
 import { adminCookie } from "./admin-web.js";
-import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip, lastCode } from "./paid-fixtures.js";
+import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip, lastCode, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /**
  * ENG-479: the existing personal referral link, made visible. POST /v1/invite/shown answers
@@ -191,7 +191,7 @@ describe("ENG-699: dl invite and the /invite page surfaces", () => {
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const fragment = await githubRoundTrip(service, { id: 9412, login: "webinvite", email: "webinvite@example.com", createdAt: OLD }, "https://dl.new/signin");
     assert.match(fragment, /^signin=/);
-    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(session.status, 200, await session.clone().text());
     const token = ((await session.json()) as { token: string }).token;
     const page = await service.request("POST", "/web/invite/shown", { token, body: { surface: "invite" }, headers: DL });
@@ -211,7 +211,7 @@ describe("ENG-172: the referral page's joined friends, credit earned and named l
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const fragment = await githubRoundTrip(service, { id: 9420, login: "pagealice", email: "pagealice@example.com", createdAt: OLD }, "https://dl.new/signin");
     assert.match(fragment, /^signin=/);
-    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    const session = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(session.status, 200, await session.clone().text());
     const token = ((await session.json()) as { token: string }).token;
     const referral = async () => ((await (await service.request("GET", "/web/account", { token, headers: DL })).json()) as { referral: Record<string, any> }).referral;

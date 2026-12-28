@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
-import { buy, DL, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, webhook, type SessionResponse } from "./paid-fixtures.js";
+import { buy, DL, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, webhook, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -94,7 +94,7 @@ async function world() {
 async function paidGithubPerson(service: Service, stripe: ResetStripe) {
   const session = await buy(service, stripe, "starter", GH.email);
   const fragment = await githubRoundTrip(service, GH);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as SessionResponse;
   assert.equal(body.created, true);
@@ -280,12 +280,12 @@ describe("POST /admin/people/:githubId/reset", () => {
     assert.equal((await reset(service, admin, GH.id, { confirmLogin: GH.login })).status, 200);
 
     // Unknown again: GitHub alone doesn't sign in.
-    const unknown = await service.request("POST", "/web/auth/github/session", { body: { code: (await githubRoundTrip(service, GH)).slice(7), state: PAGE_STATE }, headers: DL });
+    const unknown = await service.request("POST", "/web/auth/github/session", { body: { code: (await githubRoundTrip(service, GH)).slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(await errorCode(unknown), "no_account");
 
     const session = await buy(service, stripe, "starter", GH.email);
     const fragment = await githubRoundTrip(service, GH);
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
     assert.equal(body.created, true);

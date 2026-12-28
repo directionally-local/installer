@@ -5,7 +5,7 @@ import { countedLimit } from "../src/plans.js";
 import { parseAccountId } from "../src/accounts.js";
 import { FREE_PLAN_DEFAULTS, FREE_SPEED_LINE, freePlanLimitMessage, referralInviteLine, referralRewardCounted, referralRewardOn } from "../src/free-plan.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { isoDay, weekStart } from "../src/week.js";
 
@@ -253,7 +253,7 @@ async function freeWorld(): Promise<{ service: Service; admin: string }> {
 async function freeAccount(service: Service, user: { id: number; login: string; email?: string }) {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as any;
   const made = await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL });
@@ -323,7 +323,7 @@ async function webFree(
 ): Promise<{ key: string; account: number; body: Record<string, any> }> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin", options);
   assert.match(fragment, /^signin=/);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL, ip: options.ip });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL, ip: options.ip });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as Record<string, any>;
   const made = await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL, ip: options.ip });
@@ -385,7 +385,7 @@ describe("the Free plan: an invite link in the browser (ENG-111)", () => {
 
     // The same GitHub account signs in a second time, this time through the referrer's link.
     const fragment = await githubRoundTrip(service, { id: 9072, login: "againpal", email: "againpal@example.com" }, "https://dl.new/signin", { ref: "againref", ip: "198.51.100.72" });
-    const again = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL, ip: "198.51.100.72" });
+    const again = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL, ip: "198.51.100.72" });
     assert.equal(again.status, 200, await again.clone().text());
     assert.equal(((await again.json()) as { created: boolean }).created, false);
     assert.equal((await adminView(service, admin, referrer.account)).referral.joined, 0);

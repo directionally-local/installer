@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, authorize, completion, createInvite, createService, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
@@ -66,7 +66,7 @@ type GithubUser = { id: number; login: string; email?: string; createdAt?: strin
 async function github(service: Service, user: GithubUser, page = "/signin", extra: Record<string, unknown> = {}) {
   const fragment = await githubRoundTrip(service, user, `https://dl.new${page}`);
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 async function freeAccount(service: Service, user: GithubUser) {

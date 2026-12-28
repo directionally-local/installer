@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, createService, finishGitHub, MODEL, NOW, type GitHubUserFixture, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
+import { TEST_PKCE_QUERY } from "./paid-fixtures.js";
 
 /**
  * ENG-88, the storage half: per sign-up, when the first request happened (`people.first_request_at`)
@@ -16,7 +17,7 @@ const STATE = "page-state-0123456789abcdef";
 
 /** /web/signin (with the link's utm tags) → GitHub → the callback and the details step. */
 async function webSignIn(service: Service, user: GitHubUserFixture, query = ""): Promise<Response> {
-  const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}${query}`);
+  const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}${query}${TEST_PKCE_QUERY}`);
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   const cookie = start.headers.get("set-cookie")!.split(";")[0]!;

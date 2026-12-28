@@ -6,6 +6,7 @@ import { proDigestLine } from "../src/pro-funnel.js";
 import { readFreeConfig } from "../src/config.js";
 import { policyOf } from "../src/queue.js";
 import { adminCookie } from "./admin-web.js";
+import { TEST_PKCE_QUERY, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -205,7 +206,7 @@ describe("dl Pro phase 1: Upgrade, payment and cancellation", () => {
 describe("dl Pro phase 1: dl.new/account", () => {
 
   async function webToken(service: Service, user: GitHubUserFixture): Promise<string> {
-    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`);
+    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}${TEST_PKCE_QUERY}`);
     const location = new URL(start.headers.get("location")!);
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
     const done = await finishGitHub(service.request, user, location.searchParams.get("state")!, cookie);
@@ -216,7 +217,7 @@ describe("dl Pro phase 1: dl.new/account", () => {
       response = await service.request("POST", "/device/details", { form: { ticket, email: "someone@example.com" } });
     }
     const code = response.headers.get("location")!.slice(`${PAGE}#signin=`.length);
-    const session = await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: { origin: ORIGIN } });
+    const session = await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: { origin: ORIGIN } });
     return ((await session.json()) as { token: string }).token;
   }
 

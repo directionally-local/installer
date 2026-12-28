@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, openRelayCompletion, openRelayUsage, type FakeState, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { ALLOWED_MODELS, DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, FREE_MODELS, modelById } from "../src/models.js";
 import { providerModels, providerSettings } from "../src/providers.js";
@@ -47,7 +47,7 @@ async function subscribe(service: Service, tier: "starter" | "plus" | "max", git
 async function webToken(service: Service, user: { id: number; login: string; email?: string }): Promise<string> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   return ((await response.json()) as { token: string }).token;
 }
@@ -55,7 +55,7 @@ async function webToken(service: Service, user: { id: number; login: string; ema
 async function freeAccount(service: Service, user: { id: number; login: string; email?: string }) {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as { token: string; account: { accountId: string } };
   const account = parseAccountId(body.account.accountId);

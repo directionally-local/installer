@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { allowServerKeys, authorize, createService, finishGitHub, submitDetails, type Service, type Tokens } from "./harness.js";
-import { DL, FakeStripe, PAID_VARS, PAGE_STATE, githubRoundTrip, webhook, type SessionResponse, type FakeSession, type FakeSubscription } from "./paid-fixtures.js";
+import { DL, FakeStripe, PAID_VARS, PAGE_STATE, githubRoundTrip, webhook, type SessionResponse, type FakeSession, type FakeSubscription, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "../src/referral-months.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -65,7 +65,7 @@ const credit = (call: StripeCall) => ({ customer: decodeURIComponent(call.path.s
 async function webSession(service: Service, user: { id: number; login: string; email: string }, extra: Record<string, unknown> = {}): Promise<SessionResponse> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/account", { ip: ipOf(user.id) });
   assert.match(fragment, /^signin=/, fragment);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   return (await response.json()) as SessionResponse;
 }
@@ -128,7 +128,7 @@ async function payingInviter(service: Service, stripe: CreditStripe, user = GH.b
 async function referredFriend(service: Service, stripe: CreditStripe, inviter: { id: number; login: string }, friend = GH.friend, plan: "lite" | "starter" | "plus" | "max" = "plus"): Promise<{ session: FakeSession; token: string }> {
   const fragment = await githubRoundTrip(service, friend, "https://dl.new/account", { ref: inviter.login, ip: ipOf(friend.id) });
   const session = await startPlan(service, stripe, plan, REFERRAL_BODY);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   const body = (await response.json()) as SessionResponse;
   assert.equal(body.created, true);
@@ -268,7 +268,7 @@ describe("referral months: the webhook", () => {
     assert.equal(started.status, 200, await started.clone().text());
     const { sessionId } = (await started.json()) as { sessionId: string };
     const session = stripe.startTrial(sessionId);
-    const claimed = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId }, headers: DL });
+    const claimed = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(claimed.status, 200, await claimed.clone().text());
     const delivered = await friendPays(service, stripe, session, 0);
     assert.equal(delivered.status, 200);
@@ -319,7 +319,7 @@ describe("referral months: the webhook", () => {
     const fragment = await githubRoundTrip(service, GH.friend, "https://dl.new/account", { ref: GH.buyer.login, ip: ipOf(GH.friend.id) });
     const session = await startPlan(service, stripe, "plus", REFERRAL_BODY);
     stripe.failCredits = true;
-    const claimed = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    const claimed = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(claimed.status, 200, await claimed.clone().text());
     const delivered = await friendPays(service, stripe, session);
     stripe.failCredits = false;
@@ -349,7 +349,7 @@ describe("referral months: the webhook", () => {
     assert.equal(early.body.outcome, "plan_unclaimed");
     assert.equal(credits(service).length, 0, "nothing credited before the account exists");
     // The buyer then signs in with the Checkout on the invite link: the claim credits both sides.
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(((await response.json()) as SessionResponse).created, true);
     const invoiceId = subscription.latest_invoice;
@@ -372,7 +372,7 @@ describe("referral months: the webhook", () => {
     const { sessionId, trial } = (await started.json()) as { sessionId: string; trial: boolean };
     assert.equal(trial, true);
     const session = stripe.startTrial(sessionId);
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId }, headers: DL });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(credits(service).length, 0, "the trial took no money");
     // The trial's $0 start invoice earns nothing.
@@ -546,7 +546,7 @@ describe("referral months: no stacking on the promo path (ENG-932)", () => {
   async function promoPathFriend(service: Service, stripe: CreditStripe, inviter: { id: number; login: string }, friend = GH.friend, plan: "plus" = "plus"): Promise<{ session: FakeSession; token: string }> {
     const fragment = await githubRoundTrip(service, friend, "https://dl.new/account", { ref: inviter.login, ip: ipOf(friend.id) });
     const session = await startPlan(service, stripe, plan, { firstTouch: REFERRAL_TOUCH, lastTouch: REFERRAL_TOUCH, referralOffer: "promo" });
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
     assert.equal(body.created, true);
@@ -619,7 +619,7 @@ describe("referral months: no stacking on the promo path (ENG-932)", () => {
     const session = await startPlan(service, stripe, "plus", { firstTouch: REFERRAL_TOUCH, lastTouch: REFERRAL_TOUCH, referralOffer: "promo" });
     const subscription = stripe.subscriptions.get(session.subscription!)!;
     subscription.metadata.referralPath = "month2";
-    const claimed = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    const claimed = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(claimed.status, 200, await claimed.clone().text());
     assert.equal(credits(service).length, 0, "the claim refuses a discounted referral-path subscription");
     const delivered = await webhook(service, "invoice.paid", invoice(stripe, subscription, 1000, { subtotal: 2000, total_discount_amounts: [{ amount: 1000 }], amount_paid: 1000 }));

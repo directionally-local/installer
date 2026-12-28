@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, MODEL, usage, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /**
  * dl.new's usage page for accounts without a paid plan (free tier, admins, legacy dl Pro): every
@@ -16,7 +16,7 @@ async function world() {
 /** A dl.new web session for an existing GitHub account. */
 async function webToken(service: Service, user: { id: number; login: string; email: string }): Promise<string> {
   const fragment = await githubRoundTrip(service, user);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   return ((await response.json()) as { token: string }).token;
 }

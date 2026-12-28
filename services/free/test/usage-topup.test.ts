@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 import { isoDay } from "../src/week.js";
@@ -32,7 +32,7 @@ async function world(vars: Record<string, string> = {}): Promise<Service> {
 async function github(service: Service, user: { id: number; login: string; email?: string }) {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 async function freeAccount(service: Service, user: { id: number; login: string; email: string }) {

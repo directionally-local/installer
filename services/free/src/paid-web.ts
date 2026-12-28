@@ -112,10 +112,11 @@ const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 const PKCE_VERIFIER = /^[A-Za-z0-9_-]{43,128}$/;
 
 /**
- * ENG-1065: flipped to true once the site sends the S256 challenge on every start (switch date in
- * ENG-1065); a start without one is then refused. Rollout: server (compat) -> site -> this flip.
+ * ENG-1065: true since 28 Dec (ENG-1097): the site sends the S256 challenge on every start
+ * (dlnew-website#512, live 23 Dec 20:03 SGT); a start without one is now refused. Rollout was:
+ * server (compat) -> site -> this flip.
  */
-export const WEB_PKCE_REQUIRED = false;
+export const WEB_PKCE_REQUIRED = true;
 
 /**
  * ENG-1065: the page's PKCE binding from a start's query. No challenge -> compat mode (null),

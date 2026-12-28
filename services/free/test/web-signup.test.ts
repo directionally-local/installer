@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, authorize, consentTicket, createService, errorCode, finishGitHub, ghCallbackQuery, NOW, submitDetails, type GitHubUserFixture, type Service } from "./harness.js";
 import { CAMPAIGN_KEYS_PER_DAY, campaignTotals, funnelTotals, parseCampaign, webFunnelCsv } from "../src/web-signup.js";
 import { adminCookie } from "./admin-web.js";
-import { PAID_VARS } from "./paid-fixtures.js";
+import { PAID_VARS, TEST_PKCE_QUERY, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /**
  * dl.new's web sign-up (web-signup.ts): the CLI's own browser sign-in, returned to dl.new with a
@@ -20,7 +20,7 @@ const BILLING = { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: "whs
 
 /** /web/signin → GitHub → the callback (and the details step when asked): the last response. */
 async function webSignIn(service: Service, user: GitHubUserFixture, options: { state?: string; ip?: string; ref?: string; query?: string } = {}): Promise<Response> {
-  const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${options.state ?? STATE}${options.ref ? `&ref=${options.ref}` : ""}${options.query ?? ""}`, options.ip ? { ip: options.ip } : {});
+  const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${options.state ?? STATE}${options.ref ? `&ref=${options.ref}` : ""}${options.query ?? ""}${TEST_PKCE_QUERY}`, options.ip ? { ip: options.ip } : {});
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   assert.equal(location.origin, "https://github.com");
@@ -46,7 +46,7 @@ const fromPage = (extra: Record<string, string> = {}) => ({ origin: ORIGIN, ...e
 
 async function webToken(service: Service, user: GitHubUserFixture): Promise<string> {
   const code = handoffCode(await webSignIn(service, user));
-  const response = await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() });
+  const response = await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() });
   assert.equal(response.status, 200);
   return ((await response.json()) as { token: string }).token;
 }
@@ -69,13 +69,13 @@ describe("web sign-in", () => {
     assert.equal(person.status, "active");
     assert.equal(person.email, "webby.501@example.com");
     // Another page's state can't use it, and it works once.
-    assert.equal((await service.request("POST", "/web/session", { body: { code, state: "someone-elses-state-000" }, headers: fromPage() })).status, 400);
-    assert.equal((await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() })).status, 400);
+    assert.equal((await service.request("POST", "/web/session", { body: { code, state: "someone-elses-state-000", code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() })).status, 400);
+    assert.equal((await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() })).status, 400);
   });
 
   it("ENG-410: finishes a web sign-in without the terminal consent step", async () => {
     const service = await createService(OPEN);
-    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`);
+    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}${TEST_PKCE_QUERY}`);
     assert.equal(start.status, 302);
     const location = new URL(start.headers.get("location")!);
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
@@ -97,13 +97,13 @@ describe("web sign-in", () => {
   it("exchanges the code once for a web session", async () => {
     const service = await createService(OPEN);
     const code = handoffCode(await webSignIn(service, { id: 502, login: "once" }));
-    const first = await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() });
+    const first = await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() });
     assert.equal(first.status, 200);
     assert.equal(first.headers.get("access-control-allow-origin"), ORIGIN);
     const body = (await first.json()) as { token: string; login: string; expires_in: number };
     assert.equal(body.login, "once");
     assert.equal(body.expires_in, 3600);
-    const again = await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() });
+    const again = await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() });
     assert.equal(again.status, 400);
     assert.equal(await errorCode(again), "invalid_grant");
   });
@@ -112,7 +112,7 @@ describe("web sign-in", () => {
     const service = await createService(OPEN);
     const code = handoffCode(await webSignIn(service, { id: 503, login: "slow" }));
     service.clock.now += 5 * 60_000 + 1;
-    assert.equal((await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() })).status, 400);
+    assert.equal((await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() })).status, 400);
   });
 
   it("only returns to the configured page (no open redirect) and needs the page's state", async () => {
@@ -127,7 +127,7 @@ describe("web sign-in", () => {
     // WEB_SIGNUP_URL moves it (a staging page), and then only there.
     const staging = await createService({ ...OPEN, WEB_SIGNUP_URL: "https://staging.dl.new/start" });
     assert.equal((await staging.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`)).status, 400);
-    assert.equal((await staging.request("GET", `/web/signin?return=${encodeURIComponent("https://staging.dl.new/start")}&state=${STATE}`)).status, 302);
+    assert.equal((await staging.request("GET", `/web/signin?return=${encodeURIComponent("https://staging.dl.new/start")}&state=${STATE}${TEST_PKCE_QUERY}`)).status, 302);
   });
 
   it("goes through the same admission: invite-only shows the invite step instead of returning", async () => {
@@ -403,7 +403,7 @@ describe("the web sign-up funnel", () => {
   it("ENG-445: a Free-plan web sign-in hands off to the page with a one-time code", async () => {
     const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", FREE_PLAN: "on", FREE_PLAN_DEVICE_SIGN_IN: "true" }, { userEmail: true, email: true });
     service.clock.now = NOW;
-    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`);
+    const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}${TEST_PKCE_QUERY}`);
     assert.equal(start.status, 302);
     const location = new URL(start.headers.get("location")!);
     const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
@@ -417,7 +417,7 @@ describe("the web sign-up funnel", () => {
     assert.equal(person.status, "active");
     const free = service.directory().ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM free_plans WHERE account = ?", account).toArray()[0] as { n: number };
     assert.equal(free.n, 1, "created on the Free plan");
-    const session = await service.request("POST", "/web/session", { body: { code, state: STATE }, headers: fromPage() });
+    const session = await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromPage() });
     assert.equal(session.status, 200, await session.clone().text());
     assert.equal(typeof ((await session.json()) as { token?: string }).token, "string");
   });

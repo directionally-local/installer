@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, errorCode, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, PAGE_STATE, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, PAGE_STATE, PAID_VARS, type SessionResponse, TEST_PKCE_VERIFIER , TEST_PKCE_QUERY } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
 
 /**
@@ -17,7 +17,7 @@ async function world(vars: Record<string, string> = GOOGLE_VARS): Promise<{ serv
 
 async function session(service: Service, fragment: string, extra: Record<string, unknown> = {}): Promise<Response> {
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  return service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 const ANA = { sub: "110169484474386276334", email: "ana@gmail.com", name: "Ana Example" };
@@ -40,7 +40,7 @@ describe("Continue with Google", () => {
   it("is on with both values; starts OIDC with PKCE, state and nonce; returns only to dl.new's sign-in pages", async () => {
     const { service } = await world();
     assert.deepEqual(((await (await service.request("GET", "/web/plans", { headers: DL })).json()) as any).signIn, { google: true });
-    const start = await service.request("GET", `/web/auth/google?return=${encodeURIComponent("https://dl.new/signin")}&state=${PAGE_STATE}`);
+    const start = await service.request("GET", `/web/auth/google?return=${encodeURIComponent("https://dl.new/signin")}&state=${PAGE_STATE}${TEST_PKCE_QUERY}`);
     assert.equal(start.status, 302);
     const location = new URL(start.headers.get("location")!);
     assert.equal(location.searchParams.get("redirect_uri"), "https://free.test/web/auth/google/callback");
@@ -152,7 +152,7 @@ describe("Continue with Google", () => {
   it("binds the round trip to the browser and the handoff to the page's state, once", async () => {
     const { service, stripe, google } = await world();
     // No cookie: back to /signin.
-    const start = await service.request("GET", `/web/auth/google?return=${encodeURIComponent("https://dl.new/account")}&state=${PAGE_STATE}`);
+    const start = await service.request("GET", `/web/auth/google?return=${encodeURIComponent("https://dl.new/account")}&state=${PAGE_STATE}${TEST_PKCE_QUERY}`);
     const location = new URL(start.headers.get("location")!);
     const code = google.authorize(location, ANA);
     const noCookie = await service.request("GET", `/web/auth/google/callback?code=${encodeURIComponent(code)}&state=${location.searchParams.get("state")}`);
@@ -160,7 +160,7 @@ describe("Continue with Google", () => {
     // The handoff only works with the page's own state.
     const paid = await buy(service, stripe);
     const fragment = await googleRoundTrip(service, google, ANA);
-    const wrongState = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice(7), state: "another-state-0123456789", sessionId: paid.id }, headers: DL });
+    const wrongState = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice(7), state: "another-state-0123456789", sessionId: paid.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(await errorCode(wrongState), "invalid_grant");
     // The code died with that try.
     assert.equal(await errorCode(await session(service, fragment, { sessionId: paid.id })), "invalid_grant");
