@@ -28,7 +28,7 @@ import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, PAID_FIRST_BYTE_BASE_SECONDS, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
-import { PROVIDER_REPORT_MAX_WINDOW_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
+import { PROVIDER_REPORT_MAX_WINDOW_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type ProvidersAdminView, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
@@ -1556,6 +1556,25 @@ export function account(c: Ctx, githubId: number) {
 
 export function directory(c: Ctx) {
   return c.env.DIRECTORY.getByName("directory");
+}
+
+/**
+ * ENG-1173: GET /admin/providers' view from the Directory DO. Two admin calls arriving while
+ * one is running share that call instead of queueing a second 13–15s RPC on the single DO. The
+ * map is per Worker isolate and only joins calls with the same arguments inside the call's
+ * own duration (each caller builds its own plain copy).
+ */
+const providersAdminInFlight = new Map<string, Promise<ProvidersAdminView>>();
+async function providersAdminView(c: Ctx, policy: Policy, since: number, days: number): Promise<ProvidersAdminView> {
+  const now = c.now();
+  const key = `${now}|${since}|${days}`;
+  const running = providersAdminInFlight.get(key);
+  if (running) return running.then((view) => ({ ...view }));
+  const call = directory(c).providersAdmin(now, policy, since, days).finally(() => {
+    if (providersAdminInFlight.get(key) === call) providersAdminInFlight.delete(key);
+  });
+  providersAdminInFlight.set(key, call);
+  return (await call) as ProvidersAdminView;
 }
 
 /**
@@ -10721,16 +10740,24 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     // never in the public /v1/providers.
     // `usage`: per upstream and model over the last ?days= UTC days (1 to 60, default 7, today
     // included): requests, fresh, cached and output tokens, the cache hit rate and the credit.
+    // ENG-1173: the view runs on the single Directory DO and cost 12.8–15.6s CPU per call; nine
+    // calls in a burst on 28 Dec overloaded it (500/1101 on api.dl.new). The DO now reads at
+    // most PROVIDERS_ADMIN_MAX_USAGE_DAYS (2) days and the last PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS
+    // (24h) of probes, memoises the whole view for PROVIDERS_ADMIN_CACHE_MS (60s), and two calls
+    // at once get one view (the second joins the first). The answer reports the window read.
     const raw = c.url.searchParams.get("hours");
     const hours = raw === null ? 24 : Number(raw);
     if (!Number.isInteger(hours) || hours < 1 || hours > 360) return apiError(400, "invalid_request", "Use ?hours=1 to 360.");
     const rawDays = c.url.searchParams.get("days");
     const days = rawDays === null ? 7 : Number(rawDays);
     if (!Number.isInteger(days) || days < 1 || days > 60) return apiError(400, "invalid_request", "Use ?days=1 to 60.");
-    const view = await directory(c).providersAdmin(now, policyOf(c.config), now - hours * 3_600_000, days);
+    const view = await providersAdminView(c, policyOf(c.config), now - hours * 3_600_000, days);
+    const readSince = view.since;
     return json({
       hours,
       days,
+      since: new Date(readSince).toISOString(),
+      usageDays: view.usageDays,
       providers: view.providers,
       usage: view.usage,
       probes: view.probes.map((probe) => ({ ...probe, at: new Date(probe.at).toISOString() })),
