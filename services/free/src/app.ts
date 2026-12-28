@@ -1948,10 +1948,11 @@ function routeRequest(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
+  client?: string,
 ): RoutedServing | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity, client), gate.cooledDown ?? []);
 }
 
 /**
@@ -1978,8 +1979,9 @@ function servingModel(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
+  client?: string,
 ): RoutedServing | undefined {
-  return routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
+  return routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity, client);
 }
 
 /**
@@ -2016,6 +2018,42 @@ export function routeServing(
   return { ...serving, backups: [...(serving.backups ?? []).filter((provider) => provider !== "openrouter"), "openrouter"], emergency: [...(serving.emergency ?? []), "openrouter"] };
 }
 
+/** ENG-1164: the client name recorded for GitHub Copilot requests. */
+export const RELACE_COPILOT_CLIENT = "tool:copilot";
+/** ENG-1164: above this estimated prompt size, Copilot skips Relace as the first choice (Relace stays a backup). */
+export const RELACE_COPILOT_MAX_PROMPT_TOKENS = 31_000;
+
+/**
+ * ENG-1164: Relace returns HTTP 400 to large GitHub Copilot prompts (estimated above
+ * RELACE_COPILOT_MAX_PROMPT_TOKENS), so Copilot skips Relace as the first choice and starts on the
+ * next non-Relace provider; Relace stays in the backups (and emergency list) as the failover.
+ * Only the first choice moves: the provider order is otherwise unchanged, and with no other
+ * provider Relace stays first. Every other client, and prompts at or below the cutoff, are
+ * returned unchanged.
+ */
+export function avoidRelaceFirstForCopilot<T extends { provider: string; backups?: string[]; emergency?: string[] }>(
+  serving: T,
+  client: string | undefined,
+  promptTokens: number | undefined,
+): T {
+  if (client !== RELACE_COPILOT_CLIENT) return serving;
+  if (promptTokens === undefined || promptTokens <= RELACE_COPILOT_MAX_PROMPT_TOKENS) return serving;
+  const backups = serving.backups ?? [];
+  if (serving.provider === "relace") {
+    const next = backups.find((provider) => provider !== "relace");
+    if (next === undefined) return serving;
+    const rest = backups.filter((provider) => provider !== next);
+    const emergency = serving.emergency === undefined ? undefined : serving.emergency.filter((provider) => provider !== next);
+    return {
+      ...serving,
+      provider: next,
+      backups: rest.includes("relace") ? rest : ["relace", ...rest],
+      ...(emergency !== undefined ? { emergency } : {}),
+    };
+  }
+  return serving;
+}
+
 /** servingModel before cooling-down upstreams are skipped or the last resort is appended. */
 function routeServingCore(
   requested: FreeModel,
@@ -2028,6 +2066,7 @@ function routeServingCore(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
+  client?: string,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; emergency?: Upstream[] } | undefined {
   // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
   // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
@@ -2089,7 +2128,9 @@ function routeServingCore(
         if (same && same.provider !== first && !backups.includes(same.provider)) backups.push(same.provider);
         const qualifying = new Set<string>(plan.qualifying);
         const emergency = backups.filter((provider) => !qualifying.has(provider));
-        return { model: onUpstream(requested, first), provider: first, fallback: false, backups, emergency };
+        // ENG-1164: large GitHub Copilot prompts skip Relace as the first choice (Relace stays a backup).
+        const serving = avoidRelaceFirstForCopilot({ model: onUpstream(requested, first), provider: first, fallback: false, backups, emergency }, client, promptTokens);
+        return serving.provider === first ? serving : { ...serving, model: onUpstream(requested, serving.provider) };
       }
       if (same) return ready.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...ready] } : same;
       const [nextFirst, ...afterFirst] = ready;
@@ -7787,7 +7828,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, recordedClient);
   if (!serving) {
     // ENG-898: say why no provider can serve instead of blaming a top-up whenever the credit
     // pool is at 0. The credit pause is only the answer when every configured provider is out of
@@ -8004,7 +8045,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       conversation = await conversationFor(nextModel.id);
       conversationModelId = nextModel.id;
     }
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, recordedClient);
     if (!nextServing) {
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     }
