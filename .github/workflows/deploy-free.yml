@@ -18,6 +18,10 @@
 #     split and do a full deploy at 100% with the 5-min forced-probe gate — the escape hatch for
 #     a new Durable Object method, which a split would break on version skew. `migrations` in the
 #     wrangler config changing also takes the full path automatically.
+# ENG-1148: deploy-target.mjs also takes the full path (`migrations=true`) automatically when the
+# commit adds, removes or changes a public RPC method on a Durable Object class bound in
+# wrangler.cloudflare.jsonc (or when that cannot be determined): a 5% split would run old and new
+# DO code side by side and fail with Cloudflare error 1101. No workflow behaviour changes here.
 #
 # Rollout switch (ENG-802): automatic deploys (workflow_run on main) only run when the repo
 # variable FREE_CI_DEPLOY is 'true'. A manual workflow_dispatch always runs the staging job, so
