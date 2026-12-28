@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, errorCode, luminalUsage, MODEL, usage, type OpenRouterHandler, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, webhook } from "./paid-fixtures.js";
 import { parseAccountId, PAID_ACCOUNT_BASE } from "../src/accounts.js";
-import { classOfKind, emailRoom, type EmailBudget } from "../src/email-budget.js";
+import { classOfKind, EMAIL_BUDGET_DEFAULTS, emailRoom, type EmailBudget } from "../src/email-budget.js";
 import { planResetValues } from "../src/plan-reset.js";
 import { PLAN_DEFAULTS } from "../src/plans.js";
 import { SAFEGUARD_MODEL } from "../src/presend-guard.js";
@@ -274,6 +274,10 @@ describe("the welcome email", () => {
 
 describe("the daily email budget", () => {
   const budget: EmailBudget = { dailyMax: 300, transactionalReserve: 100, codesMax: 300, resendBulkMax: 2000 };
+
+  it("defaults to 1500 user emails a UTC day", () => {
+    assert.equal(EMAIL_BUDGET_DEFAULTS.userEmailsDailyMax, 1500);
+  });
 
   it("keeps the reserve for transactional mail and gives codes their own ceiling", () => {
     assert.equal(emailRoom("bulk", { code: 0, transactional: 0, bulk: 0, resend_bulk: 0 }, budget), 200);

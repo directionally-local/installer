@@ -51,7 +51,11 @@ export const DASHBOARD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
     "outside_contributions",
     "oldest_repo_at",
     "social",
+    // Only to leave @synthetic.dl.new throwaway test accounts out of the sign-up counts.
+    "email_norm",
   ],
+  // Internal service accounts (internal-accounts.ts) are left out of the sign-up counts too.
+  internal_accounts: ["account"],
   grants: ["github_id", "weekly_tokens", "weekly_usd"],
   spend_weeks: ["week_start", "usd", "tokens", "requests", "admin_usd", "admin_tokens", "admin_requests", "paid_usd", "paid_tokens", "paid_requests", "credit_usd", "free_credit_usd", "openai_credit_usd", "openai_free_credit_usd", "internal_usd", "internal_credit_usd", "internal_tokens", "internal_requests"],
   upstream_daily: ["day", "upstream", "requests", "errors", "prompt_tokens", "cached_tokens", "completion_tokens", "cash_usd", "credit_usd"],
@@ -355,6 +359,15 @@ const WEEK_OF_DAY = "(day - ((day + 3) % 7))";
 /** Leaves out admins: by id (ADMIN_GITHUB_IDS, bound as a JSON array) and by how they were admitted. */
 export function notAdmin(column: string): string {
   return `${column} NOT IN (SELECT github_id FROM people WHERE admitted_via = 'admin') AND ${column} NOT IN (SELECT value FROM json_each(?))`;
+}
+
+/**
+ * Leaves out internal service accounts (`internal_accounts`) and throwaway @synthetic.dl.new test
+ * accounts (the synthetic new-user monitor, live checks): neither is a user in any statistic.
+ */
+export function notInternalOrSynthetic(column: string): string {
+  return `NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = ${column})
+    AND NOT EXISTS (SELECT 1 FROM people sp WHERE sp.github_id = ${column} AND sp.email_norm LIKE '%@synthetic.dl.new')`;
 }
 
 export function dashboardData(
@@ -720,7 +733,7 @@ const HAD_TOKENS = "COALESCE(p.signup_tokens, p.level != 'starter')";
  */
 export function dailyCohorts(sql: Sql, now: number, admins: string): DailyCohort[] {
   const today = Math.floor(now / DAY_MS);
-  const counted = `p.status != 'blocked' AND ${HAD_TOKENS} = 1 AND ${notAdmin("p.github_id")}`;
+  const counted = `p.status != 'blocked' AND ${HAD_TOKENS} = 1 AND ${notAdmin("p.github_id")} AND ${notInternalOrSynthetic("p.github_id")}`;
   const sizes = sql
     .exec<{ day: number; n: number }>(
       `SELECT p.admitted_at / ${DAY_MS} AS day, COUNT(*) AS n FROM people p WHERE p.admitted_at < ? AND ${counted} GROUP BY 1 ORDER BY 1 DESC LIMIT ?`,
@@ -764,7 +777,7 @@ export function dailyCohorts(sql: Sql, now: number, admins: string): DailyCohort
  */
 export function signupFunnel(sql: Sql, now: number, admins: string): SignupFunnelDay[] {
   const today = Math.floor(now / DAY_MS);
-  const counted = `p.status != 'blocked' AND ${notAdmin("p.github_id")}`;
+  const counted = `p.status != 'blocked' AND ${notAdmin("p.github_id")} AND ${notInternalOrSynthetic("p.github_id")}`;
   // The oldest of the last DAILY_COHORTS sign-up days first, so the funnel reads only those days.
   const days = sql
     .exec<{ day: number }>(`SELECT DISTINCT p.admitted_at / ${DAY_MS} AS day FROM people p WHERE p.admitted_at < ? AND ${counted} ORDER BY 1 DESC LIMIT ?`, (today + 1) * DAY_MS, admins, DAILY_COHORTS)

@@ -79,7 +79,7 @@ function accountDb(service: Service, account = 100): DatabaseSync {
 }
 
 describe("DeepSeek 1214 model and hidden 1017 alias: catalogue", () => {
-  it("names the 1214 model, resolves the 1017 alias to it, and drops Autoloops from DeepSeek", () => {
+  it("names the 1214 model, resolves the 1017 alias to it, and serves DeepSeek 1214 on Autoloops", () => {
     assert.equal(DEEPSEEK_MODEL, "deepseek/deepseek-v4.1-flash-1214");
     assert.equal(DEEPSEEK_ALIAS_MODEL, ALIAS);
     const model = modelById(DEEPSEEK_MODEL)!;
@@ -89,7 +89,7 @@ describe("DeepSeek 1214 model and hidden 1017 alias: catalogue", () => {
     assert.deepEqual(standard.map((entry) => entry.id), [DEEPSEEK_MODEL]);
     assert.ok(ALLOWED_MODELS.includes(DEEPSEEK_MODEL));
     assert.ok(!ALLOWED_MODELS.includes(ALIAS));
-    assert.deepEqual(providerModels("autoloops"), []);
+    assert.deepEqual(providerModels("autoloops").map((m) => m.id), [DEEPSEEK_MODEL]);
   });
 });
 

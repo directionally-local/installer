@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, createService, MODEL } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
+import { DL, PAID_VARS, lastCode } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -53,5 +54,36 @@ describe("retention on people who could use dl", () => {
     await s.signIn({ id: 105, login: "pre", createdAt: YOUNG, publicRepos: 0, contributions: 3 });
     const metrics = (await (await s.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(s) } })).json()) as { signupFunnel: Array<Record<string, any>> };
     assert.equal(metrics.signupFunnel[0]!.gotTokens, 1);
+  });
+
+  it("leaves internal accounts and @synthetic.dl.new test accounts out of every sign-up count", async () => {
+    const s = await createService(
+      { ...BAR, ...PAID_VARS, PILOT_SIGNUP: "1", PILOT_EMAILS: "@synthetic.dl.new, test-internal@example.com" },
+      { userEmail: true },
+    );
+    await s.signIn({ id: 100, login: "dev", createdAt: OLD, publicRepos: 0, contributions: 250, activeWeeks: 30 });
+    // A pilot account with an @synthetic.dl.new email (not flagged internal): excluded by the domain exclusion.
+    const synthetic = "synthetic-abc123@synthetic.dl.new";
+    assert.equal((await s.request("POST", "/web/auth/email/start", { body: { email: synthetic }, headers: DL })).status, 200);
+    assert.equal((await s.request("POST", "/web/auth/email/verify", { body: { email: synthetic, code: lastCode(s, synthetic) }, headers: DL })).status, 200);
+    // A pilot account flagged internal: excluded by the internal-accounts exclusion.
+    const internalEmail = "test-internal@example.com";
+    assert.equal((await s.request("POST", "/web/auth/email/start", { body: { email: internalEmail }, headers: DL })).status, 200);
+    const verified = await s.request("POST", "/web/auth/email/verify", { body: { email: internalEmail, code: lastCode(s, internalEmail) }, headers: DL });
+    assert.equal(verified.status, 200);
+    const token = ((await verified.json()) as { token: string }).token;
+    const accountNumber = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()).sub;
+    assert.equal((await s.request("POST", `/admin/people/${accountNumber}/internal`, { headers: { cookie: await adminCookie(s) }, body: { name: "eng-test-internal" } })).status, 201);
+
+    const metrics = (await (await s.request("GET", "/v1/admin/metrics", { headers: { cookie: await adminCookie(s) } })).json()) as {
+      cohorts: Array<Record<string, any>>;
+      signupFunnel: Array<Record<string, any>>;
+      signupFirst: Array<Record<string, any>>;
+      daily: Array<Record<string, any>>;
+    };
+    assert.deepEqual(metrics.signupFunnel, [{ day: "2026-11-04", signedUp: 1, gotTokens: 1, refused: 0, refusedOpened: 0 }]);
+    assert.equal(metrics.cohorts[0]!.size, 1);
+    assert.equal(metrics.signupFirst.reduce((sum, row) => sum + (row.signedUp ?? 0), 0), 1);
+    assert.equal(metrics.daily.at(-1)!.newSignups, 1);
   });
 });

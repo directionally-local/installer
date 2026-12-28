@@ -90,7 +90,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   Each also reads from env (`OPENRELAY_*` for Open Relay; `DEEPINFRA_STATUS`,
   `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`, `DEEPINFRA_OPT_IN`,
   `DEEPINFRA_PERSON_WEEKLY_USD`, `DEEPINFRA_PLANS`, `DEEPINFRA_MODELS` for DeepInfra), and the
-  key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the ten `AUTOLOOPS_*` names below and
+  key is the `DEEPINFRA_API_KEY` secret. Autoloops reads the eleven `AUTOLOOPS_*` names below and
   its key is the `AUTOLOOPS_API_KEY` secret.
 - **DeepInfra** is the second first-choice upstream of DeepSeek (after Open Relay) and Kimi
   K3.1 Pro's backup upstream (models.ts `firstChoice`/`backups`; set
@@ -109,15 +109,20 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
   `RELACE_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is charged at its list prices
   (0.075 / 0.0015 / 0.30 per Mtok).
-- **Autoloops** is registered but paused by default, so it receives zero traffic. It is
-  OpenAI-compatible (`https://api.autoloops.ai/v1`), but it no longer serves DeepSeek: its
-  DeepSeek upstream was dropped from DeepSeek routing (ENG-785), and its settings are kept only so
-  saved config keeps validating. The secret is `AUTOLOOPS_API_KEY`; the env names are
+- **Autoloops** is an internal-only per-person pilot (ENG-1089), not a public route: it serves
+  Standard DeepSeek 1214 (wire id `deepseek-v4.1-flash`) first, before Inferact, for just the
+  account numbers in `providerAllowlist.autoloops` (env `AUTOLOOPS_ALLOWLIST`), and nobody else —
+  never a default, first choice or backup for anyone off the list, and never in a public provider
+  list. It is OpenAI-compatible (`https://api.autoloops.ai/v1`), ships paused with no models on
+  by default, and its model is on once `providerModels.autoloops` lists
+  `deepseek/deepseek-v4.1-flash-1214`. The secret is `AUTOLOOPS_API_KEY`; the env names are
   `AUTOLOOPS_STATUS`, `AUTOLOOPS_CREDIT_USD`, `AUTOLOOPS_WEEKLY_CREDIT_USD`,
   `AUTOLOOPS_PERSON_WEEKLY_USD`, `AUTOLOOPS_OPT_IN`, `AUTOLOOPS_PLANS`, `AUTOLOOPS_MODELS`,
-  `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
+  `AUTOLOOPS_ALLOWLIST`, `AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH`,
   `AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
-  `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is set in live config.
+  `AUTOLOOPS_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is set in live config; the
+  `AUTOLOOPS_*_DEEPSEEK_V4_1_FLASH` names are the old 1017 settings kept so saved config keeps
+  validating. Its credit is charged at its list prices (0.141 / 0.00282 / 0.564 per Mtok).
 - **Fireworks** is a per-person pilot (ENG-266), not a public route: DeepSeek V4.1 Flash on its
   Ultra-fast router (`accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast`, >1,000
   tok/s) for just the GitHub ids in `providerAllowlist.fireworks` (env `FIREWORKS_ALLOWLIST`),
@@ -988,8 +993,9 @@ The HTTP contract the site calls is [docs/web-api-paid.md](docs/web-api-paid.md)
    subscriptions (at period end) and updating payment methods, then save.
 5. **Webhook endpoint** (if not made by the script): `https://free.directionallylocal.com/v1/billing/webhook`
    with the events `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`,
-   `customer.subscription.updated`, `customer.subscription.deleted` and (for dl.new's card
-   trials) `customer.subscription.trial_will_end`.
+   `payment_intent.payment_failed`, `customer.subscription.updated`,
+   `customer.subscription.deleted` and (for dl.new's card trials)
+   `customer.subscription.trial_will_end`.
 6. **Secrets and vars:** `wrangler secret put STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`;
    vars `STRIPE_PRICE_TOPUP` and dl.new's plans `STRIPE_PRICE_STARTER`, `STRIPE_PRICE_PLUS`,
    `STRIPE_PRICE_MAX` (`STRIPE_PRICE_PRO` is no longer read). Without the secret key, the billing endpoints
@@ -1670,7 +1676,7 @@ with who made it and when.
 | `luminalFirstByteTimeoutSeconds` | `LUMINAL_FIRST_BYTE_TIMEOUT_SECONDS` | 12 (Luminal only; tuned to its p99 successful time-to-first-byte + 3 s, 12–15) |
 | `userEmails` | `USER_EMAILS` | true (sends only with the `USER_EMAIL` binding or `RESEND_API_KEY`) |
 | `weeklyResetEmail` | `WEEKLY_RESET_EMAIL` | true: the Monday "tokens reset" emails (`weekly_reset` for free tokens, `plan_reset` for paying accounts once `freeEndsAt` has passed); false stops them alone (`userEmails` off stops them too) |
-| `userEmailsDailyMax` | `USER_EMAILS_DAILY_MAX` | 300: emails to users a UTC day, every kind but codes (`src/email-budget.ts`; conservative, the provider's quota isn't known) |
+| `userEmailsDailyMax` | `USER_EMAILS_DAILY_MAX` | 1500: emails to users a UTC day, every kind but codes (`src/email-budget.ts`; conservative, the provider's quota isn't known) |
 | `userEmailsTransactionalReserve` | `USER_EMAILS_TRANSACTIONAL_RESERVE` | 100: of `userEmailsDailyMax`, kept for transactional mail (dl.new's claim and welcome emails, `plan_80`, access answers); bulk and lifecycle mail and broadcasts stop short of it |
 | `emailCodesDailyMax` | `EMAIL_CODES_DAILY_MAX` | 300: dl.new sign-in and email-change codes a UTC day; outside `userEmailsDailyMax`, never stopped by it |
 | `broadcastEmailProvider` | `BROADCAST_EMAIL_PROVIDER` | `resend`: with `RESEND_API_KEY` set beside the `USER_EMAIL` binding, bulk mail (broadcasts and lifecycle emails) goes through Resend and codes and transactional mail stay on the binding; `cloudflare` keeps everything on the binding |

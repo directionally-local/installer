@@ -635,7 +635,7 @@ describe("an admin's one-time token grant: one-time in-tool notice (ENG-719)", (
     assert.equal(realTokenLabel(500_000), "500K");
   });
 
-  it("shows the grant once in the answer and x-dl-notice, then never again", async () => {
+  it("shows the grant once in x-dl-notice (never in the answer body, ENG-1136), then never again", async () => {
     const service = await world({ FREE_PLAN_WEEKLY_REAL_TOKENS: "1000000" });
     const adminToken = await admin(service);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
@@ -649,7 +649,7 @@ describe("an admin's one-time token grant: one-time in-tool notice (ENG-719)", (
     assert.equal(first.status, 200, await first.clone().text());
     assert.equal(first.headers.get("x-dl-notice"), line);
     const firstBody = (await first.json()) as any;
-    assert.ok(firstBody.choices[0].message.content.includes(line), firstBody.choices[0].message.content);
+    assert.equal(firstBody.choices[0].message.content, "hi");
     await service.settle();
 
     const second = await chat(service, key);
@@ -675,8 +675,8 @@ describe("an admin's one-time token grant: one-time in-tool notice (ENG-719)", (
     assert.equal(first.status, 200, await first.clone().text());
     assert.equal(first.headers.get("x-dl-notice"), line);
     const firstBody = (await first.json()) as any;
-    assert.ok(firstBody.choices[0].message.content.includes(line), firstBody.choices[0].message.content);
-    assert.ok(!firstBody.choices[0].message.content.includes("987700000"), firstBody.choices[0].message.content);
+    assert.equal(firstBody.choices[0].message.content, "hi");
+    assert.ok(!JSON.stringify(firstBody).includes("987700000"), JSON.stringify(firstBody));
     await service.settle();
 
     const second = await chat(service, key);

@@ -23,7 +23,7 @@ import { liveActivityStats, liveBurnStats, liveCacheStats, liveCohortStats, live
 import { REFUSALS_KEEP_DAYS, type RefusalRow } from "./refusals.js";
 import { PROVIDER_REFUSAL_ACCOUNT_THRESHOLD, PROVIDER_REFUSALS_KEEP_DAYS, type ProviderRefusalAccount, type ProviderRefusalRow } from "./provider-refusals.js";
 import { countedRequest, DL_ONLY_MIN_REQUESTS, DL_ONLY_WINDOW_MS, outsideDl } from "./abuse.js";
-import { capHitHistory, dailyCohorts, dashboardData, installBreakdown, median, notAdmin, RETENTION_DAYS, signupFunnel, UPSTREAM_NAMES, type CapHitWeek, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
+import { capHitHistory, dailyCohorts, dashboardData, installBreakdown, median, notAdmin, notInternalOrSynthetic, RETENTION_DAYS, signupFunnel, UPSTREAM_NAMES, type CapHitWeek, type DashboardData, type DashboardLimits, type Sql } from "./dashboard-data.js";
 import type { CleanEvent, GpuCount } from "./events.js";
 import { healthData, type HealthData, type HealthWindow } from "./health-data.js";
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
@@ -86,6 +86,8 @@ import {
   markCheckoutExpired,
   markClaimEmail,
   markRefunded,
+  githubVerifiedEmailUnrecorded,
+  noteGithubVerifiedEmail,
   PAID_SCHEMA,
   paidCheckout,
   paidCheckoutBySubscription,
@@ -95,12 +97,22 @@ import {
   replaceEmailIdentity,
   resolveGoogleIdentity,
   resolveIdentity,
+  resolveIdentityByVerifiedEmail,
   unclaimedCheckoutsForEmail,
+  verifiedEmailAccount,
   usageRows,
   type PaidCheckoutRow,
   type CheckoutPromo,
   type UsageRow,
 } from "./paid-store.js";
+import {
+  checkoutFailRow,
+  checkoutFailsBlocked,
+  putCheckoutFail,
+  recentCheckoutFails,
+  pruneCheckoutFails,
+  CHECKOUT_BLOCKLIST_SCHEMA,
+} from "./checkout-blocklist-store.js";
 import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
@@ -262,6 +274,8 @@ export interface PersonRow {
   social: number | null;
   /** The contact email given at sign-in (prefilled from GitHub's primary verified email). */
   email: string | null;
+  /** ENG-1138: the GitHub primary verified email (normalized) recorded at a GitHub account's first sign-in on this release (for a GitHub-made account, at its creation); NULL before it was recorded. */
+  github_verified_email_norm?: string | null;
   /** 1 when the person ticked "send me dl updates"; 0 when they didn't; null before they were asked. */
   email_updates: number | null;
   /** When the email was last given (Unix ms). */
@@ -305,7 +319,7 @@ export const EMAIL_CAPPED_KINDS: readonly (UserEmailKind | "broadcast")[] = [
 ];
 
 /** Answers people wait for and what their plan or trial does next: never capped, never counted. */
-export const EMAIL_EXEMPT_KINDS: readonly UserEmailKind[] = ["welcome_paid", "trial_converted", "cancel_why", "access_granted", "access_granted_trial"];
+export const EMAIL_EXEMPT_KINDS: readonly UserEmailKind[] = ["welcome_paid", "trial_converted", "cancel_why", "access_granted", "access_granted_trial", "renewal_payment_failed", "renewal_downgrade_soon", "renewal_paid"];
 
 /** The welcome and day-0 kinds: exempt only in the first 7 days after sign-up. */
 export const EMAIL_FIRST_WEEK_KINDS: readonly UserEmailKind[] = [
@@ -951,6 +965,13 @@ export interface EarlyAccessLead {
  */
 const PROVIDER_WEEK_ANCHOR_MS = 4 * 86_400_000;
 const PROVIDER_WEEK_MS = 7 * 86_400_000;
+/**
+ * ENG-1161: the longest window GET /admin/provider-report.json reads in one call. A wider window
+ * is clamped to the last 24h ending at `until` (the same clamp as GET /admin/funnel, ENG-1156):
+ * the report scans the `requests` log (8 passes, ~95k rows/day), and the 3-hourly stats-feed tick
+ * asking for 60 days held the Directory DO ~12s CPU and overloaded every queued request.
+ */
+export const PROVIDER_REPORT_MAX_WINDOW_MS = 86_400_000;
 
 /** Week key for the provider report: the number of weeks since Monday 1970-01-05 00:00 UTC (integer). */
 export function weekKeyOf(at: number): number {
@@ -1038,6 +1059,9 @@ export interface AccountRequestRow {
 }
 
 export interface ProviderReport {
+  /** ENG-1161: the window actually read (the request's [since, until] clamped to at most 24h ending at `until`). */
+  since: number;
+  until: number;
   weeks: string[];
   providers: {
     upstream: string;
@@ -1941,6 +1965,13 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   // ENG-988: the first-party visitor id (dl_vid) on people and funnel rows, and on try keys, so
   // visit → sign-up → install → key → first request → checkout → paid join by one id.
   ["people", "visitor_id", "TEXT"],
+  // ENG-1138: the GitHub primary verified email (normalized) of a GitHub sign-in, written once
+  // (at creation, or the first GitHub sign-in after this shipped) for cross-method sign-in linking;
+  // never changed by contact-email edits.
+  ["people", "github_verified_email_norm", "TEXT"],
+  // ENG-1138: when that verified sign-up address was recorded (Unix ms); NULL for GitHub accounts
+  // made before it was recorded, so an old account's check-on-sign-in runs once.
+  ["people", "github_verified_email_at", "INTEGER"],
   ["funnel_events", "visitor", "TEXT"],
   ["try_keys", "visitor_id", "TEXT"],
 ];
@@ -2065,7 +2096,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -2101,6 +2132,8 @@ export class DirectoryObject extends DurableObject {
       // ENG-988: the visitor id's indexes on old and new databases alike.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
+      // ENG-1138: the column was just added to older databases above, so its index is made here.
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_github_verified_email ON people (github_verified_email_norm)");
       this.#migrateModelId();
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
@@ -2667,6 +2700,8 @@ export class DirectoryObject extends DurableObject {
     touch?: Touch | undefined;
     /** ENG-988: the first-party visitor id (dl_vid) a web sign-in came with, kept on the account. */
     visitorId?: string | undefined;
+    /** ENG-1138: the GitHub primary verified email GitHub reported for this sign-in, kept once on the account (at creation, or at the first sign-in after it was recorded). */
+    githubVerifiedEmail?: string | undefined;
     /** A keyed hash of the network the sign-in came from (referral anti-abuse). */
     networkHash?: string | undefined;
     /** The effective settings; without them nobody is queued. */
@@ -2711,6 +2746,9 @@ export class DirectoryObject extends DurableObject {
       const visitorId = cleanVisitorId(input.visitorId) ?? null;
       const admitted = (via: "existing" | "admin" | "open" | "invite" | "grant", created: boolean, createdLevel: Level = level): AdmitResult => {
         if (created && visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, input.githubId);
+        // ENG-1138: the GitHub primary verified email a GitHub account was made with, once; for an
+        // account from before it was recorded, its next GitHub sign-in records it.
+        if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account: input.githubId, email: input.githubVerifiedEmail, now: input.now });
         if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via, level: createdLevel } });
         // ENG-88: where a new account came from, kept once and never overwritten by a later sign-in.
         if (created && input.signupCampaign) {
@@ -4912,7 +4950,7 @@ export class DirectoryObject extends DurableObject {
    * transaction, only if the GitHub id and the verified email never had one and the budget has
    * room. An identity that has an account already gets `existing` (no trial).
    */
-  async startNoCardTrial(input: { githubId: number; login: string; email: string; emailNorm: string; config: TrialSettingsConfig & { cachedTokenWeight: number }; visitorId?: string; now: number }): Promise<{ ok: true; account: number; limit: number } | { ok: false; reason: NoCardRefusal } | { ok: false; reason: "existing"; account: number }> {
+  async startNoCardTrial(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; config: TrialSettingsConfig & { cachedTokenWeight: number }; visitorId?: string; now: number }): Promise<{ ok: true; account: number; limit: number } | { ok: false; reason: NoCardRefusal } | { ok: false; reason: "existing"; account: number }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4923,6 +4961,7 @@ export class DirectoryObject extends DurableObject {
       const taken = takeNoCardTrial(sql, { githubId: input.githubId, emailNorm: input.emailNorm, config: input.config, now: input.now });
       if (!taken.ok) return taken;
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       insertNoCardTrial(sql, { account, githubId: input.githubId, emailNorm: input.emailNorm, limit: taken.limit, now: input.now });
       if (visitorId !== null) sql.exec("UPDATE people SET visitor_id = COALESCE(visitor_id, ?) WHERE github_id = ?", visitorId, account);
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: "trial" } });
@@ -4934,7 +4973,7 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for a GitHub sign-in with none, in one step with its
    * record; the existing account when the identity already has one (a race).
    */
-  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">; now: number }): Promise<{ account: number; created: boolean } | { created: false; refused: "capacity_full" }> {
+  async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">; now: number }): Promise<{ account: number; created: boolean } | { created: false; refused: "capacity_full" }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -4947,6 +4986,7 @@ export class DirectoryObject extends DurableObject {
       const week = freePlanWeek(sql, input.now, input.config);
       if (freePlanNoSeat(week, input.config)) return { created: false as const, refused: "capacity_full" as const };
       const account = createPaidAccount(sql, { kind: "github", subject: String(input.githubId), label: input.login, email: input.email, now: input.now, login: paidLogin, admittedVia: "web" });
+      if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       if (input.signals) {
         sql.exec(
           "UPDATE people SET account_age_days = ?, public_repos = ?, followers = ?, contributions = ?, restricted_contributions = ?, signals_at = ? WHERE github_id = ?",
@@ -4987,7 +5027,7 @@ export class DirectoryObject extends DurableObject {
    * Makes a Free plan account (free-plan.ts) for an allowlisted pilot sign-in of any identity
    * kind, in one step with its record; the existing account when the identity already has one.
    */
-  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">; now: number }): Promise<{ account: number; created: boolean } | { created: false; refused: "capacity_full" }> {
+  async startPilotPlan(input: { kind: IdentityKind; subject: string; label: string | null; email: string; githubVerifiedEmail?: string | undefined; touch?: Touch; visitorId?: string; config: Pick<FreePlanSettingsConfig, "freePlanWeeklyUsdCap" | "freePlanWeeklyRealTokens">; now: number }): Promise<{ account: number; created: boolean } | { created: false; refused: "capacity_full" }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -5000,6 +5040,7 @@ export class DirectoryObject extends DurableObject {
       const week = freePlanWeek(sql, input.now, input.config);
       if (freePlanNoSeat(week, input.config)) return { created: false as const, refused: "capacity_full" as const };
       const account = createPaidAccount(sql, { kind: input.kind, subject: input.subject, label: input.label, email: input.email, login: paidLogin, now: input.now, admittedVia: "web" });
+      if (input.kind === "github" && input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       insertFreePlan(sql, { account, githubId: account, emailNorm: normalizeEmail(input.email), now: input.now });
@@ -6210,28 +6251,17 @@ export class DirectoryObject extends DurableObject {
 
   /**
    * GET /admin/provider-report.json: per-upstream, per-week aggregates for a provider report.
-   * Admins and internal accounts are excluded. Window is at most 60 days.
+   * Admins and internal accounts are excluded. ENG-1161: the window is clamped to the last
+   * PROVIDER_REPORT_MAX_WINDOW_MS (24h) ending at `until` — the same clamp as GET /admin/funnel
+   * (ENG-1156). Before the clamp, a 60-day call (the 3-hourly stats-feed tick) scanned the whole
+   * `requests` log in 8 passes and held the Directory DO ~12s CPU, overloading every queued
+   * request. The response reports the window actually read (`since`, `until`).
    */
   async providerReport(input: { since: number; until: number; extraExcludedGithubIds: number[] }): Promise<ProviderReport> {
     const sql = this.ctx.storage.sql;
     const excluded = JSON.stringify(input.extraExcludedGithubIds);
-    const since = input.since;
     const until = input.until;
-
-    const weekRows = sql
-      .exec<{ week_key: number }>(
-        `SELECT DISTINCT CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key
-         FROM requests
-         WHERE at >= ? AND at < ? AND is_admin = 0
-           AND github_id NOT IN (SELECT account FROM internal_accounts)
-           AND github_id NOT IN (SELECT value FROM json_each(?))
-         ORDER BY week_key`,
-        since,
-        until,
-        excluded,
-      )
-      .toArray();
-    const weeks = weekRows.map((r) => providerWeekStartUtc(r.week_key));
+    const since = Math.max(input.since, until - PROVIDER_REPORT_MAX_WINDOW_MS);
 
     const aggRows = sql
       .exec<{
@@ -6265,72 +6295,52 @@ export class DirectoryObject extends DurableObject {
         excluded,
       )
       .toArray();
+    // ENG-1161: the weeks are the distinct week_key values the aggregate pass already grouped by
+    // (same filtered rows), so the separate DISTINCT pass is gone; the old query spent 8 passes
+    // over `requests` per call.
+    const weekKeys = [...new Set(aggRows.map((r) => r.week_key))].sort((a, b) => a - b);
+    const weeks = weekKeys.map((key) => providerWeekStartUtc(key));
 
-    const ttftRows = sql
-      .exec<{ upstream: string; week_key: number; ttft_ms: number }>(
-        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, ttft_ms
+    // One pass for the ttft and the speed samples (was two): every ok row with a ttft_ms is a
+    // ttft sample; the speed sample is the subset with completion_tokens >= 100 and
+    // latency_ms > ttft_ms. The ttft arrays are sorted here (nearestRankPercentile needs a
+    // sorted array); median() sorts its own copy.
+    const sampleRows = sql
+      .exec<{ upstream: string; week_key: number; ttft_ms: number; completion_tokens: number; latency_ms: number | null }>(
+        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key, ttft_ms, completion_tokens, latency_ms
          FROM requests
          WHERE at >= ? AND at < ? AND is_admin = 0
            AND github_id NOT IN (SELECT account FROM internal_accounts)
            AND github_id NOT IN (SELECT value FROM json_each(?))
-           AND status = 'ok' AND ttft_ms IS NOT NULL
-         ORDER BY upstream, week_key, ttft_ms`,
+           AND status = 'ok' AND ttft_ms IS NOT NULL`,
         since,
         until,
         excluded,
       )
       .toArray();
     const ttftByKey = new Map<string, number[]>();
-    for (const row of ttftRows) {
-      const key = `${row.upstream}:${row.week_key}`;
-      let arr = ttftByKey.get(key);
-      if (!arr) {
-        arr = [];
-        ttftByKey.set(key, arr);
-      }
-      arr.push(row.ttft_ms);
-    }
-
-    const speedRows = sql
-      .exec<{ upstream: string; week_key: number; speed: number }>(
-        `SELECT upstream, CAST((at - 345600000) / 604800000 AS INTEGER) AS week_key,
-          completion_tokens * 1.0 / ((latency_ms - ttft_ms) / 1000.0) AS speed
-         FROM requests
-         WHERE at >= ? AND at < ? AND is_admin = 0
-           AND github_id NOT IN (SELECT account FROM internal_accounts)
-           AND github_id NOT IN (SELECT value FROM json_each(?))
-           AND completion_tokens >= 100 AND status = 'ok'
-           AND latency_ms IS NOT NULL AND ttft_ms IS NOT NULL AND latency_ms > ttft_ms`,
-        since,
-        until,
-        excluded,
-      )
-      .toArray();
     const speedByKey = new Map<string, number[]>();
-    for (const row of speedRows) {
+    for (const row of sampleRows) {
       const key = `${row.upstream}:${row.week_key}`;
-      let arr = speedByKey.get(key);
-      if (!arr) {
-        arr = [];
-        speedByKey.set(key, arr);
+      let ttft = ttftByKey.get(key);
+      if (!ttft) {
+        ttft = [];
+        ttftByKey.set(key, ttft);
       }
-      arr.push(row.speed);
+      ttft.push(row.ttft_ms);
+      if (row.completion_tokens >= 100 && row.latency_ms !== null && row.latency_ms > row.ttft_ms) {
+        let speeds = speedByKey.get(key);
+        if (!speeds) {
+          speeds = [];
+          speedByKey.set(key, speeds);
+        }
+        speeds.push((row.completion_tokens * 1.0) / ((row.latency_ms - row.ttft_ms) / 1000.0));
+      }
     }
+    for (const arr of ttftByKey.values()) arr.sort((a, b) => a - b);
 
-    const userRows = sql
-      .exec<{ upstream: string; users: number }>(
-        `SELECT upstream, COUNT(DISTINCT github_id) AS users
-         FROM requests
-         WHERE at >= ? AND at < ? AND is_admin = 0
-           AND github_id NOT IN (SELECT account FROM internal_accounts)
-           AND github_id NOT IN (SELECT value FROM json_each(?))
-         GROUP BY upstream`,
-        since,
-        until,
-        excluded,
-      )
-      .toArray();
-
+    // Per-account prompt totals: also gives the distinct users per upstream (one row per
+    // upstream + github_id), so the separate COUNT(DISTINCT github_id) pass is gone.
     const heavyRows = sql
       .exec<{ upstream: string; github_id: number; total_prompt: number }>(
         `SELECT upstream, github_id, SUM(prompt_tokens) AS total_prompt
@@ -6398,7 +6408,7 @@ export class DirectoryObject extends DurableObject {
     const providers: ProviderReport["providers"] = [];
     for (const upstream of UPSTREAM_NAMES) {
       const upstreamAgg = aggRows.filter((r) => r.upstream === upstream);
-      const upstreamUsers = userRows.find((r) => r.upstream === upstream)?.users ?? 0;
+      const upstreamUsers = heavyRows.filter((r) => r.upstream === upstream).length;
       const heavy100M = heavyRows.filter((r) => r.upstream === upstream && r.total_prompt >= 100_000_000).length;
       const heavy300M = heavyRows.filter((r) => r.upstream === upstream && r.total_prompt >= 300_000_000).length;
 
@@ -6466,7 +6476,7 @@ export class DirectoryObject extends DurableObject {
       });
     }
 
-    return { weeks, providers };
+    return { since, until, weeks, providers };
   }
 
   /**
@@ -7064,7 +7074,7 @@ export class DirectoryObject extends DurableObject {
    * The identity's account, made now if there is none: a dl.new account (paid-store.ts
    * createPaidAccount). `created` is false when the identity already had one (a race).
    */
-  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; touch?: Touch; visitorId?: string; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
+  async signUpPaid(input: { kind: IdentityKind; subject: string; label: string | null; email: string; githubVerifiedEmail?: string | undefined; touch?: Touch; visitorId?: string; now: number; via: "paid" | "web"; referralCode?: string }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
     return this.ctx.storage.transactionSync(() => {
@@ -7073,6 +7083,7 @@ export class DirectoryObject extends DurableObject {
         return { account: existing, created: false };
       }
       const account = createPaidAccount(sql, { ...input, login: paidLogin, admittedVia: input.via });
+      if (input.kind === "github" && input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account, email: input.githubVerifiedEmail, now: input.now });
       // ENG-172: every account gets its invite code at creation, so /invite has a link before /v1/me.
       this.#ensureCode(account, input.kind === "github" ? (input.label ?? input.email) : `dl-${account.toString(36)}`, input.now);
       // A GitHub sign-up on an invite link (ENG-695, ENG-99): the pair, as the CLI's admit records it.
@@ -7088,6 +7099,26 @@ export class DirectoryObject extends DurableObject {
   /** A Google sign-in's account: its own identity, or linked now to the account that signs in with that email (paid-store.ts). */
   async resolveGoogleIdentity(input: { subject: string; email: string; now: number }): Promise<number | undefined> {
     return this.ctx.storage.transactionSync(() => resolveGoogleIdentity(this.ctx.storage.sql, input));
+  }
+
+  /** The account that already signs in with this verified address, by email code or Google (paid-store.ts). */
+  async verifiedEmailAccount(email: string): Promise<number | undefined> {
+    return this.ctx.storage.transactionSync(() => verifiedEmailAccount(this.ctx.storage.sql, email));
+  }
+
+  /** Whether a GitHub account was made before verified sign-up addresses were recorded (paid-store.ts). */
+  async githubVerifiedEmailUnrecorded(account: number): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => githubVerifiedEmailUnrecorded(this.ctx.storage.sql, account));
+  }
+
+  /** ENG-1138: records, once, the GitHub primary verified email of a GitHub account made before it was recorded (paid-store.ts). */
+  async noteGithubVerifiedEmail(email: string, account: number, now: number): Promise<void> {
+    this.ctx.storage.transactionSync(() => noteGithubVerifiedEmail(this.ctx.storage.sql, { account, email, now }));
+  }
+
+  /** Links an identity with no account to the account that already signs in with its verified address (paid-store.ts, ENG-1138). */
+  async resolveIdentityByVerifiedEmail(input: { kind: IdentityKind; subject: string; label: string | null; email: string; now: number }): Promise<number | undefined> {
+    return this.ctx.storage.transactionSync(() => resolveIdentityByVerifiedEmail(this.ctx.storage.sql, input));
   }
 
   async linkIdentity(input: { kind: IdentityKind; subject: string; account: number; label: string | null; now: number }): Promise<"linked" | "taken"> {
@@ -7147,6 +7178,41 @@ export class DirectoryObject extends DurableObject {
 
   async clearClaimEmailFailure(sessionId: string): Promise<void> {
     clearClaimEmailFailure(this.ctx.storage.sql, sessionId);
+  }
+
+  /**
+   * ENG-1135: one more failed payment for each of `keys` at `at`. Each key's failures inside
+   * `windowMs` plus this one are kept (capped at `limit`); a key reaching `limit` while not blocked
+   * at `at` is blocked until `at + blockMs`. Returns the keys blocked by this payment.
+   */
+  async recordCheckoutFailure(input: { keys: string[]; at: number; windowMs: number; limit: number; blockMs: number }): Promise<string[]> {
+    const blocked: string[] = [];
+    for (const key of input.keys) {
+      const row = checkoutFailRow(this.ctx.storage.sql, key);
+      const recent = recentCheckoutFails(row, input.at, input.windowMs);
+      const blockedUntilExisting = row?.blocked_until ?? 0;
+      const next = [...recent, input.at].slice(-input.limit);
+      const trips = next.length >= input.limit && blockedUntilExisting <= input.at;
+      if (trips) blocked.push(key);
+      putCheckoutFail(this.ctx.storage.sql, { key, fails: next, blockedUntil: trips ? input.at + input.blockMs : blockedUntilExisting });
+    }
+    pruneCheckoutFails(this.ctx.storage.sql, input.at - input.windowMs, input.at);
+    return blocked;
+  }
+
+  /** ENG-1135: the first of `keys` blocked at `now` and the ms until its block ends, or undefined. */
+  async checkoutBlockedUntil(keys: string[], now: number): Promise<{ key: string; retryAfterMs: number } | undefined> {
+    let best: { key: string; retryAfterMs: number } | undefined;
+    for (const key of keys) {
+      const until = checkoutFailRow(this.ctx.storage.sql, key)?.blocked_until ?? 0;
+      if (until > now && (best === undefined || until - now > best.retryAfterMs)) best = { key, retryAfterMs: until - now };
+    }
+    return best;
+  }
+
+  /** ENG-1135: the keys blocked from Checkout at `now` (GET /admin/paid/checkout-blocklist). */
+  async checkoutBlocks(now: number): Promise<Array<{ key: string; blockedUntil: number }>> {
+    return checkoutFailsBlocked(this.ctx.storage.sql, now);
   }
 
   async paidCheckouts(status: "unclaimed" | "claimed" | "all"): Promise<PaidCheckoutRow[]> {
@@ -7230,6 +7296,18 @@ export class DirectoryObject extends DurableObject {
   /** Every mirrored account subscription (github_id, state, period_end): local side of the Stripe subscription reconciliation (app.ts runSubscriptionReconcile). */
   async subscriptionMirror(): Promise<Array<{ githubId: number; state: string; periodEnd: number | null }>> {
     return this.ctx.storage.sql.exec<{ githubId: number; state: string; periodEnd: number | null }>("SELECT github_id AS githubId, state, period_end AS periodEnd FROM subscriptions").toArray();
+  }
+
+  /**
+   * ENG-1003: the accounts whose mirrored subscription is past_due (the account-level mirror
+   * written by mirrorSubscription), oldest id first, at most `limit`. The renewal downgrade
+   * email's candidates; the Account Object is the authority on which rows are still past_due.
+   */
+  async pastDueAccounts(limit = 200): Promise<number[]> {
+    return this.ctx.storage.sql
+      .exec<{ githubId: number }>("SELECT github_id AS githubId FROM subscriptions WHERE state = 'past_due' ORDER BY github_id LIMIT ?", limit)
+      .toArray()
+      .map((row) => row.githubId);
   }
 
   /** The dashboard's copy of a Pro subscription's state; older events don't overwrite newer ones. */
@@ -9648,10 +9726,14 @@ export class DirectoryObject extends DurableObject {
         admins,
       )
       .toArray()[0];
+    const external = externalActivity(sql, { from, until, fromDay: from / DAY_MS, untilDay: until / DAY_MS, adminIds: policy.adminIds });
     const people = sql
       .exec<{ login: string; admitted_via: string; referral: number }>(
         `SELECT p.login AS login, p.admitted_via AS admitted_via, EXISTS (SELECT 1 FROM referrals r WHERE r.referred_id = p.github_id AND r.outcome = 'ok') AS referral
-         FROM people p WHERE p.admitted_at >= ? AND p.admitted_at < ? AND ${notAdmin("p.github_id")} ORDER BY p.admitted_at, p.github_id LIMIT ?`,
+         FROM people p WHERE p.admitted_at >= ? AND p.admitted_at < ? AND ${notAdmin("p.github_id")}
+           AND p.admitted_via != 'admin'
+           AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+         ORDER BY p.admitted_at, p.github_id LIMIT ?`,
         from,
         until,
         admins,
@@ -9669,8 +9751,8 @@ export class DirectoryObject extends DurableObject {
     const proLine = proDigestLine(proDay ?? { seen: 0, clicked: 0, paid: 0, cancelled: 0 }, activePro(sql, [...policy.adminIds]));
     return withNoGithubLine(dailyDigestAlert({
       date,
-      signups: { count: day.signedUp, people },
-      active: day.active,
+      signups: { count: external.signupsByDay.get(from / DAY_MS) ?? 0, people },
+      active: external.activeByDay.get(from / DAY_MS) ?? 0,
       usage: this.#usage(from, until),
       payments: this.#payments(from, until),
       // dl Pro's day, every day (zeros included): saw the prompt, clicked Upgrade, paid, cancelled.
@@ -9963,7 +10045,8 @@ export class DirectoryObject extends DurableObject {
     // ok) request (`first_ok_request` row, `people.first_ok_at`) is reported as `firstOkRequest`
     // and `medianMinutesToFirstOk`.
     const signupPeople = sql.exec<{ github_id: number; admitted_at: number; first_request_at: number | null; first_ok_at: number | null; signup_source: string | null; signup_campaign: string | null }>(
-      "SELECT github_id, admitted_at, first_request_at, first_ok_at, signup_source, signup_campaign FROM people WHERE admitted_at >= ? AND admitted_at < ?",
+      `SELECT p.github_id, p.admitted_at, p.first_request_at, p.first_ok_at, p.signup_source, p.signup_campaign FROM people p
+       WHERE p.admitted_at >= ? AND p.admitted_at < ? AND ${notInternalOrSynthetic("p.github_id")}`,
       from,
       until,
     ).toArray();
@@ -10816,7 +10899,7 @@ function externalActivity(
      WHERE a.day >= ? AND a.day < ?
        AND a.github_id NOT IN (SELECT value FROM json_each(?))
        AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND ${notInternalOrSynthetic("a.github_id")}
        AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
      GROUP BY k`,
     fromDay,
@@ -10828,7 +10911,7 @@ function externalActivity(
      WHERE p.admitted_at >= ? AND p.admitted_at < ?
        AND p.admitted_via != 'admin'
        AND p.github_id NOT IN (SELECT value FROM json_each(?))
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+       AND ${notInternalOrSynthetic("p.github_id")}
      GROUP BY k`,
     from,
     until,
@@ -10839,7 +10922,7 @@ function externalActivity(
      WHERE a.day >= ? AND a.day < ?
        AND a.github_id NOT IN (SELECT value FROM json_each(?))
        AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND ${notInternalOrSynthetic("a.github_id")}
        AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
      GROUP BY k`,
     weekStart(from) / DAY_MS,
@@ -10851,7 +10934,7 @@ function externalActivity(
      WHERE a.day >= ? AND a.day < ?
        AND a.github_id NOT IN (SELECT value FROM json_each(?))
        AND a.github_id NOT IN (SELECT github_id FROM person_daily WHERE is_admin = 1)
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = a.github_id)
+       AND ${notInternalOrSynthetic("a.github_id")}
        AND NOT EXISTS (SELECT 1 FROM people p WHERE p.github_id = a.github_id AND p.admitted_via = 'admin')
        AND a.github_id NOT IN (SELECT github_id FROM people WHERE status = 'blocked')
      GROUP BY k`,
@@ -10864,7 +10947,7 @@ function externalActivity(
      WHERE p.admitted_at >= ? AND p.admitted_at < ?
        AND p.admitted_via != 'admin'
        AND p.github_id NOT IN (SELECT value FROM json_each(?))
-       AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)`,
+       AND ${notInternalOrSynthetic("p.github_id")}`,
     from,
     until,
     admins,

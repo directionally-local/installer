@@ -5,7 +5,7 @@ import { buy, DL, emailSignIn, FakeStripe, PAID_VARS } from "./paid-fixtures.js"
 import { readFreeConfig } from "../src/config.js";
 import { parseAccountId } from "../src/accounts.js";
 import { countedLimit } from "../src/plans.js";
-import { DEEPSEEK_TEST_ENDED_LINE, DEEPSEEK_TEST_GUARD_LINE, DEEPSEEK_TEST_UNCAPPED_LINE, deepseekTestEffective, deepseekTestState } from "../src/deepseek-test.js";
+import { DEEPSEEK_TEST_GUARD_LINE, DEEPSEEK_TEST_UNCAPPED_LINE, deepseekTestEffective, deepseekTestState } from "../src/deepseek-test.js";
 import { WEEK_MS, weekStart } from "../src/week.js";
 
 /**
@@ -13,7 +13,8 @@ import { WEEK_MS, weekStart } from "../src/week.js";
  * (default off). While on and eligible, an experimental DeepSeek request is admitted without the
  * DeepSeek per-model cap and without drawing the shared converted budget; Hy4 and GLM keep their
  * own caps and their full budget. A per-account weekly guard in actual provider dollars ($9 Plus,
- * $28 Max) latches the account back onto the shadow meter for the rest of the UTC week.
+ * $28 Max) latches the account uncapped-off for the rest of the UTC week: the latch ends the
+ * uncapped path only, and usage served uncapped stays exempt from the plan's normal meters (ENG-1119).
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
@@ -129,32 +130,45 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
     assert.ok((state.budgetDrawnUnits ?? 0) > countedLimit(300_000_000, 0.02), String(state.budgetDrawnUnits));
   });
 
-  it("the guard hit latches the account back onto the shadow meter", async () => {
-    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
+  it("the guard hit ends the uncapped path only, never applying the shadow meter retroactively", async () => {
+    const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true", DEEPINFRA_API_KEY: "sk_test_dummy", DEEPINFRA_STATUS: "on" });
     await subscribe(service, "plus");
-    // 15.9M counted (under the 19.23M cap) but ~$9.06 of provider cost: the guard is reached.
-    service.setLuminal(() => completion(luminalUsage(100, 15_900_000, 0)));
+    // 20,000,100 counted (over Plus's 19.23M shadow cap) and ~$11.40 of provider cost (over the $9 guard): the account latches.
+    service.setLuminal(() => completion(luminalUsage(100, 20_000_000, 0)));
     const first = await chat(service, token);
     assert.equal(first.status, 200, await first.clone().text());
     await service.settle();
     let state = await service.account(100).planState(service.clock.now, [MODEL]);
     assert.equal(state.deepseekGuardLatched, true);
-    assert.ok(state.deepseekTestSpendUsd >= 9, String(state.deepseekTestSpendUsd));
-    // The shadow meter still has room, so the next request is served, but not uncapped: it draws
-    // the shadow meter and pushes the week past the Plus cap.
-    service.setLuminal(() => completion(luminalUsage(1_000, 3_500_000, 0)));
+    assert.ok(state.deepseekTestCounted > 19_230_000, String(state.deepseekTestCounted));
+    const spendBefore = state.deepseekTestSpendUsd;
+    const countedBefore = state.deepseekTestCounted;
+    // A small DeepSeek request is served by the standard meter, not uncapped: the uncapped counters do not move.
+    service.setLuminal(() => completion(luminalUsage(1_000, 100)));
     const small = await chat(service, token);
     assert.equal(small.status, 200, await small.clone().text());
     await service.settle();
     state = await service.account(100).planState(service.clock.now, [MODEL]);
-    assert.equal(state.deepseekGuardLatched, true);
-    // The shadow cap now binds: the oversized request is refused.
-    service.setLuminal(() => completion(luminalUsage(400_000_000, 2_000_000, 382_000_000)));
+    assert.equal(state.deepseekTestSpendUsd, spendBefore);
+    assert.equal(state.deepseekTestCounted, countedBefore);
+    // Hy4 still serves on its own meter.
+    service.setDeepInfra(() => completion(luminalUsage(1_000, 100)));
+    const hy4 = await chat(service, token, HY4);
+    assert.equal(hy4.status, 200, await hy4.clone().text());
+    await service.settle();
+    assert.equal(service.calls.deepinfra.length, 1);
+    // A post-latch DeepSeek request big enough to push the standard meter over the cap is admitted
+    // because effective used was under the cap at admission; the next one is refused.
+    service.setLuminal(() => completion(luminalUsage(100, 20_000_000, 0)));
+    const big = await chat(service, token);
+    assert.equal(big.status, 200, await big.clone().text());
+    await service.settle();
     const refused = await chat(service, token);
     assert.equal(refused.status, 402);
     const error = await errorOf(refused);
     assert.equal(error.code, "plan_limit");
-    assert.ok(error.message.startsWith(DEEPSEEK_TEST_GUARD_LINE), error.message);
+    assert.equal(error.reason, "budget");
+    assert.equal(error.message.startsWith(DEEPSEEK_TEST_GUARD_LINE), false, error.message);
   });
 
   it("resumes uncapped when a Plus account upgrades to Max with spend under $28", async () => {
@@ -186,11 +200,23 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
     const after = await service.account(100).planState(service.clock.now, [MODEL]);
     assert.equal(after.tier, "plus");
     assert.equal(after.deepseekTestSpendUsd, before.deepseekTestSpendUsd);
-    // $12 is past Plus's $9 guard, so the account is capped again: the next request is refused.
+    // $12 is past Plus's $9 guard, so the account is latched: the next request is served on the
+    // standard meter, not uncapped.
+    const spendBefore = after.deepseekTestSpendUsd;
+    const countedBefore = after.deepseekTestCounted;
     service.setLuminal(() => completion(luminalUsage(400_000_000, 2_000_000, 382_000_000)));
+    const served = await chat(service, token);
+    assert.equal(served.status, 200, await served.clone().text());
+    await service.settle();
+    const post = await service.account(100).planState(service.clock.now, [MODEL]);
+    assert.equal(post.deepseekTestSpendUsd, spendBefore);
+    assert.equal(post.deepseekTestCounted, countedBefore);
+    // The standard meter is now past the Plus cap: the following request is refused.
     const refused = await chat(service, token);
     assert.equal(refused.status, 402);
-    assert.equal((await errorOf(refused)).code, "plan_limit");
+    const error = await errorOf(refused);
+    assert.equal(error.code, "plan_limit");
+    assert.equal(error.message.startsWith(DEEPSEEK_TEST_GUARD_LINE), false, error.message);
   });
 
   it("resets the guard the next UTC week", async () => {
@@ -236,8 +262,8 @@ describe("ENG-514: the setting on admits experimental DeepSeek", () => {
   });
 });
 
-describe("ENG-514: a latched coordinator refuses in the 'this test has ended' line", () => {
-  it("serves the first request, then refuses with the ended line after a rollback", async () => {
+describe("ENG-514: a rollback ends the uncapped path and keeps uncapped usage exempt", () => {
+  it("serves the first request uncapped, then serves the next on the standard meter after a rollback", async () => {
     const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
     await subscribe(service, "plus");
     // 27.64M counted (past the 19.23M Plus cap) but ~$6.6 of provider cost: under the $9 guard.
@@ -245,12 +271,15 @@ describe("ENG-514: a latched coordinator refuses in the 'this test has ended' li
     const first = await chat(service, token);
     assert.equal(first.status, 200, await first.clone().text());
     await service.settle();
+    const before = await service.account(100).planState(service.clock.now, [MODEL]);
     await service.stopLoss().rollback({ reason: "manual test", now: service.clock.now });
-    const refused = await chat(service, token);
-    assert.equal(refused.status, 402);
-    const error = await errorOf(refused);
-    assert.equal(error.code, "plan_limit");
-    assert.ok(error.message.startsWith(DEEPSEEK_TEST_ENDED_LINE), error.message);
+    // The uncapped usage is exempt, so the next request is served on the standard meter, not uncapped.
+    service.setLuminal(() => completion(luminalUsage(1_000, 100)));
+    const next = await chat(service, token);
+    assert.equal(next.status, 200, await next.clone().text());
+    await service.settle();
+    const after = await service.account(100).planState(service.clock.now, [MODEL]);
+    assert.equal(after.deepseekTestSpendUsd, before.deepseekTestSpendUsd);
   });
 });
 
@@ -258,7 +287,7 @@ describe("ENG-514: a latched coordinator refuses in the 'this test has ended' li
 
 /** A dl.new web account (the /web/* routes' caller) that bought `tier` through Checkout. */
 async function webPaid(vars: Record<string, string>, tier: "starter" | "plus" | "max") {
-  const service = await createService({ ...PAID_VARS, ...KEYS, ...vars }, { userEmail: true, email: true });
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...vars }, { userEmail: true, email: true });
   // ENG-514 slice 2: uncapped admission needs the explicit Monday activation.
   if (vars.DEEPSEEK_UNCAPPED_TEST === "true") await service.activateStopLoss();
   const stripe = new FakeStripe(service);
@@ -275,7 +304,7 @@ const view = async (service: Service, route: string, token: string): Promise<Rec
 };
 
 describe("ENG-514: the effective state while uncapped", () => {
-  it("the account view drops DeepSeek's bar and packs and says uncapped; Starter keeps both", async () => {
+  it("the account view keeps DeepSeek's bar while uncapped and drops packs; Starter keeps both", async () => {
     const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "plus");
     const account = await view(service, "/web/account", token);
     assert.deepEqual(account.deepseekCapState, {
@@ -288,7 +317,12 @@ describe("ENG-514: the effective state while uncapped", () => {
       resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
       notice: DEEPSEEK_TEST_UNCAPPED_LINE,
     });
-    assert.equal((account.limits ?? []).some((bar: any) => bar.model === MODEL), false, "no DeepSeek bar while uncapped");
+    const deepseekBar = (account.limits ?? []).find((bar: any) => bar.model === MODEL);
+    assert.ok(deepseekBar, "DeepSeek bar present while the test applies");
+    assert.ok(deepseekBar.tokensPerWeek > 0);
+    assert.ok(deepseekBar.countedTokensPerWeek > 0);
+    assert.equal(deepseekBar.percent, 0);
+    assert.equal(deepseekBar.state, "ok");
     assert.deepEqual(account.topupPacks, [], "no pack on sale while uncapped");
 
     // The setting off: the bar and the pack are back, and no state is claimed.
@@ -309,7 +343,7 @@ describe("ENG-514: the effective state while uncapped", () => {
     }
   });
 
-  it("the usage page's current week has no DeepSeek limit while uncapped, and the state", async () => {
+  it("the usage page's current week keeps the DeepSeek limit while uncapped, and the state", async () => {
     const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "max");
     const usage = await view(service, "/web/usage", token);
     assert.deepEqual(usage.deepseekCapState, {
@@ -322,7 +356,10 @@ describe("ENG-514: the effective state while uncapped", () => {
       resetsAt: new Date(weekStart(service.clock.now) + WEEK_MS).toISOString(),
       notice: DEEPSEEK_TEST_UNCAPPED_LINE,
     });
-    assert.equal(usage.models.find((model: any) => model.model === MODEL).limit, null, "the DeepSeek row carries no limit");
+    const limit = usage.models.find((model: any) => model.model === MODEL).limit;
+    assert.notEqual(limit, null, "the DeepSeek row carries a limit");
+    assert.ok(limit.tokensPerWeek > 0);
+    assert.ok(limit.countedTokensPerWeek > 0);
   });
 
   it("refuses a DeepSeek pack while uncapped: 403 pack_not_available, reason uncapped_test", async () => {
@@ -381,8 +418,8 @@ describe("ENG-514: the effective state needs the coordinator", () => {
   });
 });
 
-describe("ENG-514: /v1/usage exposes the state and drops the DeepSeek bar", () => {
-  it("is uncapped with a null DeepSeek limit when activated", async () => {
+describe("ENG-514: /v1/usage exposes the state and keeps the DeepSeek bar", () => {
+  it("is uncapped with a real-token DeepSeek limit when activated", async () => {
     const { service, token } = await world({ DEEPSEEK_UNCAPPED_TEST: "true" });
     await subscribe(service, "plus");
     const usage = await view(service, "/v1/usage", token);
@@ -390,8 +427,112 @@ describe("ENG-514: /v1/usage exposes the state and drops the DeepSeek bar", () =
     assert.equal(usage.deepseekCapState.guardLatched, false);
     assert.equal(usage.deepseekCapState.notice, DEEPSEEK_TEST_UNCAPPED_LINE);
     const row = usage.models.find((model: any) => model.model === MODEL);
-    assert.equal(row.realLimit, null);
-    assert.equal(row.countedLimit, null);
+    assert.equal(typeof row.realLimit, "number");
+    assert.ok(row.realLimit > 0);
+    assert.equal(typeof row.countedLimit, "number");
+    assert.ok(row.countedLimit > 0);
+    assert.equal(row.usedAtPlanMix, 0);
+    assert.equal(row.usedShare, 0);
+  });
+});
+
+describe("ENG-1119: the enforced counted meter drives the capped bar (real tokens are a label)", () => {
+  it("reads the enforced counted meter after the guard latches, with real tokens as a label", async () => {
+    const { service, token } = await webPaid({ DEEPSEEK_UNCAPPED_TEST: "true" }, "plus");
+    const created = await service.request("POST", "/web/api-keys", { token, headers: DL, body: { name: "test" } });
+    assert.equal(created.status, 201, await created.clone().text());
+    const { key } = (await created.json()) as { key: string };
+    // prompt 100M, completion 20M, cached 50M: counted 71M (over the 19.23M Plus cap), real 120M,
+    // provider ~$18.67 (over the $9 guard): the account latches.
+    service.setLuminal(() => completion(luminalUsage(100_000_000, 20_000_000, 50_000_000)));
+    const response = await chat(service, key);
+    assert.equal(response.status, 200, await response.clone().text());
+    await service.settle();
+
+    const usage = await view(service, "/web/usage", token);
+    const row = usage.models.find((model: any) => model.model === MODEL);
+    assert.equal(row.limit.tokensPerWeek, 300_000_000);
+    assert.equal(row.limit.countedTokensPerWeek, 19_230_000);
+    assert.equal(row.limit.realUsed, 120_000_000);
+    assert.equal(row.limit.usedAtPlanMix, 0);
+    assert.equal(row.limit.countedUsed, 0);
+    assert.equal(row.limit.percent, 0);
+    assert.equal(row.limit.state, "ok");
+    assert.notEqual(row.limit.costGuard, null);
+    assert.equal(row.limit.costGuard.usedRealTokens, 120_000_000);
+    assert.equal(row.limit.costGuard.limitRealTokens, 343_000_000);
+    assert.notEqual(usage.budget, null);
+    assert.equal(usage.budget.usedUnits, 0);
+    assert.equal(usage.budget.limitUnits, 19_230_000);
+    assert.equal(usage.budget.spent, 0);
+    assert.equal(usage.budget.left, 300_000_000);
+    assert.equal(usage.budget.sharePct, 0);
+    assert.equal(usage.deepseekCapState.state, "capped");
+    assert.equal(usage.deepseekCapState.notice, DEEPSEEK_TEST_GUARD_LINE);
+
+    const v1 = await view(service, "/v1/usage", key);
+    const v1Row = v1.models.find((model: any) => model.model === MODEL);
+    assert.equal(v1Row.realLimit, 300_000_000);
+    assert.equal(v1Row.countedLimit, 19_230_000);
+    assert.equal(v1Row.usedAtPlanMix, 0);
+    assert.equal(v1Row.countedUsed, 0);
+    assert.notEqual(v1Row.costGuard, null);
+    assert.equal(v1Row.costGuard.usedRealTokens, 120_000_000);
+    assert.equal(v1.budget.usedUnits, 0);
+    assert.equal(v1.budget.limitUnits, 19_230_000);
+    assert.equal(v1.budget.spent, 0);
+  });
+
+  it("a Plus account never served uncapped reads the same capped meter as with the flag off", async () => {
+    const make = async (vars: Record<string, string>) => {
+      const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...vars }, { userEmail: true, email: true });
+      const stripe = new FakeStripe(service);
+      const session = await buy(service, stripe, "plus", "alice@example.com");
+      const signedIn = await emailSignIn(service, "alice@example.com", session.id);
+      const created = await service.request("POST", "/web/api-keys", { token: signedIn.token, headers: DL, body: { name: "test" } });
+      assert.equal(created.status, 201, await created.clone().text());
+      const { key } = (await created.json()) as { key: string };
+      // prompt 10M, completion 1M, cached 5M: counted 6.1M, real 11M, provider ~$1.30 (under the $9
+      // guard: it is only capped because the coordinator is inactive).
+      service.setLuminal(() => completion(luminalUsage(10_000_000, 1_000_000, 5_000_000)));
+      const response = await chat(service, key);
+      assert.equal(response.status, 200, await response.clone().text());
+      await service.settle();
+      return { service, token: signedIn.token, key };
+    };
+    const on = await make({ DEEPSEEK_UNCAPPED_TEST: "true" });
+    const off = await make({});
+
+    const accountOn = await view(on.service, "/web/account", on.token);
+    const accountOff = await view(off.service, "/web/account", off.token);
+    const accountRow = (account: Record<string, any>) => (account.limits ?? []).find((bar: any) => bar.model === MODEL);
+    assert.deepEqual(accountRow(accountOn), accountRow(accountOff));
+    assert.equal(accountOn.deepseekCapState.state, "capped");
+
+    const usageOn = await view(on.service, "/web/usage", on.token);
+    const usageOff = await view(off.service, "/web/usage", off.token);
+    const usageRow = (usage: Record<string, any>) => usage.models.find((model: any) => model.model === MODEL);
+    assert.deepEqual(usageRow(usageOn).limit, usageRow(usageOff).limit);
+    assert.deepEqual(usageOn.budget, usageOff.budget);
+    assert.equal(usageOn.deepseekCapState.state, "capped");
+
+    const v1On = await view(on.service, "/v1/usage", on.key);
+    const v1Off = await view(off.service, "/v1/usage", off.key);
+    const v1Row = (usage: Record<string, any>) => usage.models.find((model: any) => model.model === MODEL);
+    assert.deepEqual(v1Row(v1On), v1Row(v1Off));
+    assert.deepEqual(v1On.costGuard, v1Off.costGuard);
+    assert.deepEqual(v1On.budget, v1Off.budget);
+
+    const limit = usageRow(usageOn).limit;
+    assert.equal(limit.countedUsed, 6_100_000);
+    assert.equal(limit.percent, 31);
+    assert.equal(limit.state, "ok");
+    assert.equal(limit.usedAtPlanMix, 95_163_807);
+    assert.equal(limit.realUsed, 11_000_000);
+    assert.notEqual(limit.costGuard, null);
+    assert.equal(limit.costGuard.usedRealTokens, 11_000_000);
+    assert.notEqual(v1Row(v1On).costGuard, null);
+    assert.equal(v1Row(v1On).costGuard.usedRealTokens, 11_000_000);
   });
 });
 

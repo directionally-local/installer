@@ -27,8 +27,8 @@ import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, type FreeConfig, type Upstream } from "./config.js";
-import { REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
+import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
+import { PROVIDER_REPORT_MAX_WINDOW_MS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
@@ -151,12 +151,12 @@ import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
 import { autoTopupCounted, autoTopupNotice, belowPlanMix, freeCacheTipText, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCapBelowReserve, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanNoSeat, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
-import { BUDGET_MODELS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
+import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
 import { PLAN_METER_MODELS, afterMeterFull, anthropicModelFor, bonusProjection, dueWarning, planRoute, tokenMeter, type PlanServe } from "./plan-route.js";
 import { cleanTrySource, isDeviceId, newTryKey, parseTryKey, sameDigest, tryClaimedError, tryKeyHint, tryLimitedMessage, tryModelLimitedMessage, tryNetworkRefusal, trySettingsOf, TRY_CLAIMED_MESSAGE, TRY_DATACENTER_MESSAGE, TRY_DAILY_CAP_MESSAGE, TRY_DISABLED_MESSAGE, TRY_KEY_PREFIX, TRY_SOURCE_LIMIT_MESSAGE, TRY_UNSUPPORTED_MESSAGE, type RequestCf, type TryKeyRow, type TryKeyState, type TryLimitReason } from "./try-key.js";
 import type { ReserveMeter } from "./account-object.js";
 import type { AdmitResult, StopLossObject } from "./stop-loss-object.js";
-import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExemptCounted, deepseekTestState } from "./deepseek-test.js";
+import { DEEPSEEK_TEST_ENDED_LINE, deepseekTestEffective, deepseekTestExempt, deepseekTestState } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
 import { bonusAccountView, mixView, planCatalog, planLimitsView, planUsageView } from "./plan-usage.js";
 import { budgetWarning, capacityAllowanceText, isPlanId, planAllowanceText, PLAN_IDS, PLANS, planOfPrice, plansView, promoPlan, promoPrice, promoView, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
@@ -191,10 +191,11 @@ import {
   NUDGE_D1_AFTER_MS,
   NUDGE_D1_WINDOW_MS,
 } from "./user-email-send.js";
-import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
+import { renderUserEmail, resetsText, tipsPlanLine, trackEmailLinks, USER_EMAILS, type CancelWhyValues, type PlanCapValues, type PlanWarningValues, type PlanWelcomeValues, type RenewalEmailValues, type TipsPlan, type TrialEmailValues, type UserEmailKind, type WeeklyResetValues } from "./user-emails.js";
 import { NUDGE_AFTER_MS, NUDGE_WINDOW_MS, nudgeVariant, d1NudgeVariant } from "./nudge.js";
 import { C1_COOLDOWN_DAYS, C1_MAX_CACHE_SHARE, C1_MIN_DAYS, C1_MIN_DAYS_LEFT, C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, burnMultiple, burnText, cacheMissCounted, cachePercentText, cacheShare, lowCacheDue, lowCacheFreeBudget, lowCacheFreeDue, lowCachePlan, lowCacheStarterBudget, lowCacheVariant, type LowCachePlan, type LowCacheUsage, type LowCacheWindow } from "./c1.js";
 import { emailBudgetOf } from "./email-budget.js";
+import { scheduledRenewalDowngradeEmails } from "./renewal-emails.js";
 import { adminEmailLog, adminEmailStats, emailLogRoute, normaliseAddress } from "./email-log.js";
 import { BROADCAST_BATCH, EMAIL_CALENDAR_URL, broadcastBody, broadcastHtml, broadcastId, hasCapitals, onlyListed, parseBroadcast, parseCopy, type BroadcastRequest } from "./broadcast.js";
 import { refusalsCsv, refusalsView, requestClient, requestRefusalReason, type RefusalClient, type RefusalReason } from "./refusals.js";
@@ -747,6 +748,13 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("user emails (c1_low_cache): tick failed", error instanceof Error ? error.name : "error");
         }
+        // ENG-1003: the day-2 renewal downgrade notice (renewal_downgrade_soon) before a past_due
+        // plan moves to Free; flag-gated inside (renewalEmails, off by default).
+        try {
+          await scheduledRenewalDowngradeEmails(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, now(), emailGapMs);
+        } catch (error) {
+          console.error("user emails (renewal_downgrade_soon): tick failed", error instanceof Error ? error.name : "error");
+        }
         // ENG-675: a paid Checkout whose "Finish setting up" email failed (or whose webhook
         // never stored it) is emailed from here, at most once a day until the claim window ends.
         try {
@@ -805,6 +813,12 @@ export function createHandler(options: HandlerOptions = {}): {
         await scheduledPlanReset(env, config, fetcher, now(), emailGapMs, "daily");
       } catch (error) {
         console.error("user emails (plan_reset): run failed", error instanceof Error ? error.name : "error");
+      }
+      // ENG-1003: the renewal downgrade email's daily backstop (flag-gated inside).
+      try {
+        await scheduledRenewalDowngradeEmails(env, config, fetcher, now(), emailGapMs);
+      } catch (error) {
+        console.error("user emails (renewal_downgrade_soon): run failed", error instanceof Error ? error.name : "error");
       }
     },
     async fetch(request: Request, env: Env, execution?: BackgroundContext): Promise<Response> {
@@ -1679,7 +1693,12 @@ export const FAILOVER_BUDGET_MS = 45_000;
 export interface FirstByteTimeoutContext {
   tier?: SpeedTier;
   cachedShare?: number | null;
+  /** The provider that served the conversation last: `cachedShare` only describes its prompt cache. */
+  home?: string;
 }
+
+/** ENG-1101: the standard providers whose streaming wait grows with the prompt on the free and internal tiers. */
+const PROMPT_SIZED_FIRST_BYTE_PROVIDERS: ReadonlySet<Upstream> = new Set<Upstream>(["openrelay", "deepinfra", "relace", "inferact"]);
 
 export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext): number {
   let seconds = 0;
@@ -1692,10 +1711,17 @@ export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, conf
   else if (provider === "autoloops") seconds = config.autoloopsFirstByteTimeoutSeconds;
   else if (provider === "fireworks") seconds = config.fireworksFirstByteTimeoutSeconds;
   else if (provider === "openrouter") seconds = registryOpenRouterModel(model, config) ? (stream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds) : 0;
+  // The cached share is the home provider's: a conversation served by another provider is cold here.
+  const cachedShare = context?.home !== undefined && context.home !== provider ? null : context?.cachedShare;
   // ENG-1038: paid-tier streaming first-byte timeouts grow with the uncached prompt on the paid
   // first-choice providers, capped at 40 s.
   if (context?.tier === "paid" && stream && tieredSpeedRules(config).priority.paid.includes(provider)) {
-    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, context.cachedShare);
+    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, cachedShare);
+  } else if (context?.tier !== "paid" && stream && PROMPT_SIZED_FIRST_BYTE_PROVIDERS.has(provider)) {
+    // ENG-1101: on the free and internal tiers the standard providers' streaming first-byte wait
+    // (and so the first-content wait under alwaysStreamUpstream) grows with the prompt, capped at
+    // 40 s: a cold 500k-token prompt prefills in 10-45 s, and the fixed 12 s limit cut it.
+    seconds = standardFirstByteTimeoutForPrompt(seconds, promptEstimate, cachedShare);
   }
   return Math.round(seconds * 1000);
 }
@@ -2454,7 +2480,7 @@ export async function userEmail(
   kind: UserEmailKind,
   githubId: number,
   period: string,
-  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues; cooldownDays?: number } = {},
+  values: { planWarning?: PlanWarningValues; planCap?: PlanCapValues; planWelcome?: PlanWelcomeValues; trial?: TrialEmailValues; cancelWhy?: CancelWhyValues; renewal?: RenewalEmailValues; cooldownDays?: number } = {},
 ): Promise<"sent" | "failed" | "skipped"> {
   const routes = userEmailRoutesVia(c, config);
   if (!userEmailsOn(config, userEmailRoute(routes, kind).transport)) return "skipped";
@@ -2473,6 +2499,7 @@ export async function userEmail(
     ...(values.planWelcome ? { planWelcome: values.planWelcome } : {}),
     ...(values.trial ? { trial: values.trial } : {}),
     ...(values.cancelWhy ? { cancelWhy: values.cancelWhy } : {}),
+    ...(values.renewal ? { renewal: values.renewal } : {}),
     ...(values.cooldownDays !== undefined ? { cooldownDays: values.cooldownDays } : {}),
   });
   logUserEmails(kind, [outcome]);
@@ -3638,12 +3665,16 @@ async function deviceCallback(c: Ctx): Promise<Response> {
   // `githubPrimaryEmail` is undefined when GitHub has no verified email, so `!freeEmail` must
   // send that case to the details step: otherwise `context.detailsEmail` stays undefined and
   // finishDeviceSignIn admits the account with no contact email and no email validation.
-  const freeEmail = freePlan ? await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS) : null;
+  // ENG-1138: the GitHub primary verified email this sign-in came with, read once and recorded on
+  // a new account (finishDeviceSignIn), so email-code and Google sign-ins can find a GitHub-made
+  // account. Kept apart from the contact email the person may type at the details step.
+  const verifiedEmail = await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS);
+  const freeEmail = freePlan ? verifiedEmail : null;
   const details = !freeEmail && person?.status !== "blocked" && (!person?.email || effectiveLevel(person, level) !== "full");
-  const context: SignInContext = { level };
+  const context: SignInContext = { level, ...(verifiedEmail ? { verifiedEmail } : {}) };
   if (freeEmail) context.freePlan = { mail: freeEmail };
   if (details) {
-    const email = person?.email ?? (await githubPrimaryEmail(signIn.accessToken, c.fetch, GITHUB_USER_AGENT, GITHUB_CHECK_TIMEOUT_MS));
+    const email = person?.email ?? verifiedEmail;
     context.detailsEmail = email ?? null;
     context.updates = person?.email_updates === 1;
   }
@@ -3664,6 +3695,8 @@ interface SignInContext {
   /** The details step's prefill, when the step follows consent. */
   detailsEmail?: string | null;
   updates?: boolean;
+  /** ENG-1138: the GitHub primary verified email this sign-in came with (recorded on a new account). */
+  verifiedEmail?: string;
 }
 
 /**
@@ -3687,6 +3720,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       githubId: identity.githubId,
       login: identity.login,
       email,
+      ...(context.verifiedEmail ? { githubVerifiedEmail: context.verifiedEmail } : {}),
       referralCode: target.referralCode ?? undefined,
       check: {
         trial: true,
@@ -3716,6 +3750,8 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       } catch (error) {
         console.error("touches: device sign-in", error instanceof Error ? error.name : "error");
       }
+      // ENG-1138: an account made before its GitHub verified sign-up address was recorded gets it now.
+      if (context.verifiedEmail) await directory(c).noteGithubVerifiedEmail(context.verifiedEmail, started.account, c.now());
     }
     await linkDeviceInstall(c, target.deviceRef, started.account);
     await auth(c).decide(target.deviceRef, "approved", identity, c.now());
@@ -3749,7 +3785,7 @@ async function finishDeviceSignIn(c: Ctx, target: { deviceRef: string; clientDev
       ...(below ? { starter: await levelDetails(c, person, level) } : {}),
     });
   }
-  return admitAndFinish(c, target.deviceRef, target.clientDeviceId, identity, undefined, undefined, undefined, target.referralCode ?? undefined, level);
+  return admitAndFinish(c, target.deviceRef, target.clientDeviceId, identity, undefined, undefined, undefined, target.referralCode ?? undefined, level, { ...(context.verifiedEmail ? { githubVerifiedEmail: context.verifiedEmail } : {}) });
 }
 
 /**
@@ -4100,7 +4136,7 @@ async function admitAndFinish(
   ticket?: string,
   referralCode?: string,
   signIn?: SignInLevel,
-  options: { onInvalidInvite?: () => Response; eventCodeId?: number; onInvalidEventCode?: () => Response } = {},
+  options: { onInvalidInvite?: () => Response; eventCodeId?: number; onInvalidEventCode?: () => Response; githubVerifiedEmail?: string } = {},
 ): Promise<Response> {
   const isAdmin = c.config.adminGithubIds.has(identity.githubId);
   const { config } = await runtime(c);
@@ -4136,6 +4172,7 @@ async function admitAndFinish(
     referralCode,
     ...(signupCampaign ? { signupCampaign } : {}),
     ...(visitorId ? { visitorId } : {}),
+    ...(options.githubVerifiedEmail ? { githubVerifiedEmail: options.githubVerifiedEmail } : {}),
     // ENG-607: the link's first-touch campaign as the new account's touch.
     touch: touchFromCampaign(signupCampaign, c.now()),
     networkHash: await networkHash(c),
@@ -5079,14 +5116,15 @@ export async function planUsageFor(c: Ctx, githubId: number, at = c.now()) {
   ]);
   // ENG-514: the effective uncapped state (the account's guard AND the global coordinator). The
   // coordinator is asked only when the flag is on and the plan is eligible, never on every load.
-  const testApplies = gate.config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max");
+  // ENG-1119: the test bar and state are this week's only; a past week keeps its stored meters.
+  const testApplies = weekStart(at) === weekStart(c.now()) && gate.config.deepseekUncappedTest === true && (state.tier === "plus" || state.tier === "max");
   const coordinator = testApplies ? await stopLossState(c.env, c.now()) : undefined;
   const deepseekTest = testApplies
     ? deepseekTestEffective({ plan: state.tier, on: true, latchGuardUsd: state.deepseekTestLatchGuardUsd ?? 0, spendUsd: state.deepseekTestSpendUsd ?? 0, now: at, coordinator })
     : undefined;
   // ENG-882: a trial or a plan still trialing shows its own meter instead of the shared budget.
   const trialShown = accountTrialView(state.trial, gate.config, at) !== null || (await person.billing()).trialing === true;
-  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, trial: trialShown, budgetOn, now: at });
+  return planUsageView({ state, meters, config: gate.config, bonus, packs, deepseekTest, trial: trialShown, budgetOn, currentWeek: weekStart(at) === weekStart(c.now()), now: at });
 }
 
 /**
@@ -5373,8 +5411,12 @@ async function planWeek(c: Ctx, githubId: number) {
     // DeepSeek, Hy4 and GLM share one weekly budget, so Hy4 or GLM use must reduce the reported
     // DeepSeek-equivalent number: the same rule as plan-limits.ts stillAvailableLine (ENG-478).
     const budget = capacityBudget(bars.state, config, bars.state.extra, c.now());
+    // ENG-1119: usage served uncapped this week stays out of the shared budget after a latch.
+    const exempt = deepseekTestExempt(bars.state);
+    const exemptCounted = exempt.counted > 0 ? { ...bars.state.counted, [DEEPSEEK_MODEL]: Math.max(0, (bars.state.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : bars.state.counted;
+    const exemptDrawn = bars.state.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, bars.state.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : bars.state.budgetDrawnUnits;
     const budgetLeft = config.planBudgetOn !== false && budget !== undefined
-      ? budget.countedUnits - planBudgetUsed(plan, bars.state.counted, config, bars.state.budgetDrawnUnits)
+      ? budget.countedUnits - planBudgetUsed(plan, exemptCounted, config, exemptDrawn)
       : Infinity;
     // The DeepSeek row's own cap is a safety net inside the budget; whichever is smaller binds.
     const dsLeft = paid.countedTokensPerWeek - paid.countedUsed;
@@ -7060,6 +7102,9 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
       return apiError(503, "upstream_timeout", UPSTREAM_TIMEOUT_MESSAGE, { retryable: true, reason: "failover_budget" }, quota());
     }
     const hopTimeoutMs = (configuredMs: number) => Math.max(0, Math.min(configuredMs, remainingMs));
+    // ENG-1101: the standard providers' streaming timeout grows with the prompt (no conversation
+    // home on the try route, so no cache share: the cold estimate).
+    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, config, promptEstimate, upstreamStream) / 1000;
     const timing: AttemptTiming = { index: ++attemptCount };
     const settleFor = settleForAttempt(model, provider, res.reservationId);
     const retryNext = retryOn(then);
@@ -7069,19 +7114,19 @@ async function tryChat(c: Ctx, input: { identity: Caller; body?: Record<string, 
     }
     if (provider === "openrelay") {
       const cacheKey = takesPromptCacheKey(model) ? cacheKeyOf(body, sessionKey ?? `day:${dayStart(c.now())}`) : undefined;
-      const relaySec = upstreamStream ? config.openrelayFirstByteTimeoutSeconds : config.openrelayNonStreamTimeoutSeconds;
+      const relaySec = secFor("openrelay");
       return openRelayChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: relaySec, timeoutMs: hopTimeoutMs(relaySec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(relaySec * 1000) } : {}), ...(cacheKey ? { cacheKey } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "deepinfra") {
-      const sec = upstreamStream ? config.deepinfraFirstByteTimeoutSeconds : config.deepinfraNonStreamTimeoutSeconds;
+      const sec = secFor("deepinfra");
       return deepinfraChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "relace") {
-      const sec = upstreamStream ? config.relaceFirstByteTimeoutSeconds : config.relaceNonStreamTimeoutSeconds;
+      const sec = secFor("relace");
       return relaceChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "inferact") {
-      const sec = upstreamStream ? config.inferactFirstByteTimeoutSeconds : config.inferactNonStreamTimeoutSeconds;
+      const sec = secFor("inferact");
       return inferactChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: sec, timeoutMs: hopTimeoutMs(sec * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(sec * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
     }
     if (provider === "autoloops") return autoloopsChat(c, { model, body, stream: upstreamStream, clientStream: stream, maxTokens: res.maxTokens, user, started, settle: settleFor, attempt: timing, timeoutSeconds: config.autoloopsFirstByteTimeoutSeconds, timeoutMs: hopTimeoutMs(config.autoloopsFirstByteTimeoutSeconds * 1000), reservedAllowance, ...(alwaysStream ? { firstContentWaitMs: hopTimeoutMs(config.autoloopsFirstByteTimeoutSeconds * 1000) } : {}), ...(retryNext ? { retry: retryNext } : {}) });
@@ -7284,7 +7329,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
           });
           if (grant.created) {
             console.log(`auto top-up: github ${identity.githubId} granted ${grant.tokens} counted tokens once, until ${new Date(grant.expiresAt).toISOString()}`);
-            freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens) + (referralLine ? ` ${referralLine}` : "");
+            freeAutoTopupNotice = autoTopupNotice(gate.config.autoTopupRealTokens);
             // The funnel: the grant's own id, so a retry or the once-ever marker adds nothing.
             await recordFunnel(c, { id: `topup:grant:auto-cap-${identity.githubId}`, at: c.now(), event: "topup_granted", account: identity.githubId });
           }
@@ -7537,10 +7582,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       ? 0
       : await person.grantTokensLeft(c.now(), { packs: requested.id === DEEPSEEK_MODEL || legacyFastCarry });
     if (served.kind === "refuse" && requested.family === "deepseek" && deepseekAvailable() && grantCarry > 0) {
-      const view = capacityMeterFor(capacity, DEEPSEEK_MODEL, routeState.counted[DEEPSEEK_MODEL] ?? 0, gate.config, planState.extra, c.now()) ?? { model: DEEPSEEK_MODEL, name: planDisplayName(modelById(DEEPSEEK_MODEL)!), counted: routeState.counted[DEEPSEEK_MODEL] ?? 0, limit: 0, realLimit: 0 };
+      const exempt = deepseekTestExempt(planState);
+      const viewCounted = Math.max(0, (routeState.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted);
+      const view = capacityMeterFor(capacity, DEEPSEEK_MODEL, viewCounted, gate.config, planState.extra, c.now()) ?? { model: DEEPSEEK_MODEL, name: planDisplayName(modelById(DEEPSEEK_MODEL)!), counted: viewCounted, limit: 0, realLimit: 0 };
       if (view) {
-        const budget = gate.config.planBudgetOn !== false ? capacityBudgetMeter(capacity, gate.config, planState.extra, c.now()) : undefined;
-        const meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, capacityCostCeiling(capacity, gate.config, c.now()));
+        let budget = gate.config.planBudgetOn !== false ? capacityBudgetMeter(capacity, gate.config, planState.extra, c.now()) : undefined;
+        if (budget !== undefined && exempt.budgetUnits > 0) budget = { ...budget, units: budget.units + exempt.budgetUnits };
+        const meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, capacityCostCeiling(capacity, gate.config, c.now()), exempt.counted);
         const uncappedTest = deepseekTest?.uncapped === true && requested.id !== ULTRAFAST_MODEL ? deepseekTest : undefined;
         served = {
           kind: "serve",
@@ -7804,15 +7852,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     const servingState = routeState ?? planState;
     const meterPlan = planForModel(capacity, modelId);
     if (meterPlan === undefined) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
-    const view = capacityMeterFor(capacity, modelId, capacityCounted(capacity, modelId, servingState.counted), gate.config, servingState.extra, c.now());
+    const exempt = deepseekTestExempt(servingState);
+    const rawCounted = capacityCounted(capacity, modelId, servingState.counted);
+    const viewCounted = modelId === DEEPSEEK_MODEL ? Math.max(0, rawCounted - exempt.counted) : rawCounted;
+    const view = capacityMeterFor(capacity, modelId, viewCounted, gate.config, servingState.extra, c.now());
     if (!view) return { kind: "tokens" as const, model: modelId, limit: 0, cachedTokenWeight: gate.config.cachedTokenWeight };
-    let meter = tokenMeter(view, gate.config.cachedTokenWeight, gate.config.planBudgetOn === false ? undefined : capacityBudgetMeter(capacity, gate.config, servingState.extra, c.now()), capacityCostCeiling(capacity, gate.config, c.now()));
-    if (deepseekTest?.uncapped && allowTest) {
-      if (modelId === DEEPSEEK_MODEL) {
-        meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
-      } else if (meter.budget !== undefined && Object.hasOwn(meter.budget.rates, modelId)) {
-        meter = { ...meter, budget: { ...meter.budget, units: meter.budget.units + deepseekTestExemptCounted(planState.deepseekTestBudgetUnits ?? 0) } };
-      }
+    let budget = gate.config.planBudgetOn === false ? undefined : capacityBudgetMeter(capacity, gate.config, servingState.extra, c.now());
+    if (budget !== undefined && exempt.budgetUnits > 0 && Object.hasOwn(budget.rates, modelId)) budget = { ...budget, units: budget.units + exempt.budgetUnits };
+    let meter = tokenMeter(view, gate.config.cachedTokenWeight, budget, capacityCostCeiling(capacity, gate.config, c.now()), exempt.counted);
+    if (deepseekTest?.uncapped && allowTest && modelId === DEEPSEEK_MODEL) {
+      meter = { ...meter, test: { guardUsd: deepseekTest.guardUsd }, ...(meter.cost ? { cost: { ...meter.cost, mode: "observe" as const } } : {}) };
     }
     return meter;
   };
@@ -7879,10 +7928,14 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     if (!paidPlan || !planState || !capacity || failed.meter.kind !== "tokens") return undefined;
     const servingState = routeState ?? planState;
+    // ENG-1119: the hint counts usage net of what uncapped-test DeepSeek already drew.
+    const exempt = deepseekTestExempt(servingState);
+    const exemptCounted = exempt.counted > 0 ? { ...servingState.counted, [DEEPSEEK_MODEL]: Math.max(0, (servingState.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : servingState.counted;
+    const exemptDrawn = servingState.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, servingState.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : servingState.budgetDrawnUnits;
     const meterPlan = planForModel(capacity, failed.meter.model) ?? paidPlan;
     const view = capacityMeterFor(capacity, failed.meter.model, Math.max(failed.used, failed.meter.limit), gate.config, servingState.extra, c.now());
     if (!view) return undefined;
-    const refusal = limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity);
+    const refusal = limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, exemptCounted, exemptDrawn, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity);
     await countLimitHit(`plan_limit:${failed.meter.model}`);
     return planRefusalResponse(refusal, quota);
   };
@@ -7951,7 +8004,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       }
       const meterPlan = (capacity !== undefined ? planForModel(capacity, next.model) : undefined) ?? paidPlan;
       const view = capacity !== undefined ? capacityMeterFor(capacity, next.model, Number.MAX_SAFE_INTEGER, gate.config, servingState.extra, c.now()) : undefined;
-      const refusal = view && capacity !== undefined ? limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, servingState.counted, undefined, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity) : undefined;
+      const exempt = deepseekTestExempt(servingState);
+      const exemptCounted = exempt.counted > 0 ? { ...servingState.counted, [DEEPSEEK_MODEL]: Math.max(0, (servingState.counted[DEEPSEEK_MODEL] ?? 0) - exempt.counted) } : servingState.counted;
+      const exemptDrawn = servingState.budgetDrawnUnits !== undefined && exempt.budgetUnits > 0 ? Math.max(0, servingState.budgetDrawnUnits - exempt.budgetUnits * BUDGET_UNITS) : servingState.budgetDrawnUnits;
+      const refusal = view && capacity !== undefined ? limitRefusal(meterPlan, view, c.now(), gate.config, servingState.fallback, exemptCounted, exemptDrawn, servingState.extra, { share: servingState.cacheShare ?? null, realUsed: servingState.costTokensUsed }, capacity) : undefined;
       if (refusal) return planRefusalResponse(refusal, quotaHeaders(reservation.allowance));
     }
   }
@@ -8075,7 +8131,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
   const started = c.now();
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null });
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) });
   let warmRetried = false;
   const trustSession = sessionId ?? (identity.harnessKeyId ? `harness:${identity.harnessKeyId}` : undefined);
 
@@ -8328,7 +8384,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     }
     const hopTimeoutMs = (configuredMs: number) => Math.max(0, Math.min(configuredMs, remainingMs));
     // ENG-1038: the paid first-choice providers' streaming timeout grows with the uncached prompt.
-    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null }) / 1000;
+    // ENG-1101: so do the standard providers' on the free and internal tiers.
+    const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) }) / 1000;
     const timing: AttemptTiming = { index: ++attemptCount };
     const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
     const retry = retryOn(then);
@@ -8443,9 +8500,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const standardBudget = budgetOn && servedPlan !== undefined && !isFastPlan(servedPlan);
   let budgetWarn: ReturnType<typeof budgetWarning> = undefined;
   if (budgetOn && servedPlan !== undefined && !isFastPlan(servedPlan) && planServe && servedState && !planServe.bonus) {
-    const warnDrawn = deepseekTest?.uncapped === true && stopLossRefusalReason === undefined && servedState.budgetDrawnUnits !== undefined
-      ? Math.max(0, servedState.budgetDrawnUnits - servedState.deepseekTestBudgetUnits)
-      : servedState.budgetDrawnUnits ?? undefined;
+    const warnDrawn = servedState.budgetDrawnUnits !== undefined ? Math.max(0, servedState.budgetDrawnUnits - (servedState.deepseekTestBudgetUnits ?? 0)) : undefined;
     budgetWarn = budgetWarning(servedPlan, servedState.counted, gate.config, warnDrawn, 0.8, servedState.extra, servedState, c.now());
   }
   const dueWarn = planServe && !standardBudget ? dueWarning(planServe) : undefined;
@@ -8504,12 +8559,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       }
     }
   }
-  // ENG-687: old dl clients never call POST /v1/invite/shown, so the router puts the invite
-  // line in the answer itself, once a week per account, for every client version. Same
-  // wording as the Free cap message (no days suffix), only on a 200 answer.
-  if (answered.status === 200 && referralLine !== undefined && !unmetered && (await person.claimPlanNotice("invite:inband", c.now()))) {
-    notices.push(referralLine);
-  }
+  // ENG-1136: dl never writes into the model's answer. The invite line (ENG-687) is no longer
+  // put in a 200 answer or its headers; it remains on the Free cap-hit refusal only.
   // ENG-719: one-time in-tool line when the account holds an unused admin grant (never a pack,
   // claim, referral or auto-cap grant). Claimed once per grant id ever, so it shows once.
   if (answered.status === 200 && reservation.ok && reservation.grantNoticeDue) {
@@ -10674,15 +10725,19 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   }
   if (method === "GET" && rest === "provider-report.json") {
     // Per-upstream, per-week aggregates for a provider report. ?since= and ?until= are epoch ms,
-    // required, integers, until > since, window <= 60 days.
+    // required, integers, until > since. ENG-1161: the window read is clamped to at most 24h
+    // ending at until (the same clamp as GET /admin/funnel, ENG-1156) — the report scans the
+    // requests log, and a 60-day call held the Directory DO ~12s CPU and overloaded queued
+    // requests. The response's since/until say what was actually read.
     const sinceRaw = c.url.searchParams.get("since");
     const untilRaw = c.url.searchParams.get("until");
     if (sinceRaw === null || untilRaw === null) return apiError(400, "invalid_request", "Use ?since=<ms>&until=<ms>.");
-    const since = Number(sinceRaw);
+    const sinceReq = Number(sinceRaw);
     const until = Number(untilRaw);
-    if (!Number.isInteger(since) || !Number.isInteger(until) || since >= until || until - since > 60 * DAY_MS) {
+    if (!Number.isInteger(sinceReq) || !Number.isInteger(until) || sinceReq >= until || until - sinceReq > 60 * DAY_MS) {
       return apiError(400, "invalid_request", "Use integer epoch ms, until > since, window <= 60 days.");
     }
+    const since = Math.max(sinceReq, until - PROVIDER_REPORT_MAX_WINDOW_MS);
     const report = await directory(c).providerReport({ since, until, extraExcludedGithubIds: [...c.config.adminGithubIds] });
     return json({ since: new Date(since).toISOString(), until: new Date(until).toISOString(), weeks: report.weeks, providers: report.providers });
   }
@@ -11084,7 +11139,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const [state, meters] = await Promise.all([person.planState(c.now(), PLAN_METER_MODELS, gate.config), person.meters(c.now(), at)]);
     // ENG-882: this admin meter view keeps its original shape (no `budget`): it can read an
     // earlier ?at= week and does not apply the trial/stacked guards the usage endpoints do.
-    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, now: at });
+    const { budget: _budget, ...usage } = planUsageView({ state, meters, config: gate.config, bonus: { granted: false, fullyClaimed: false }, currentWeek: weekStart(at) === weekStart(c.now()), now: at });
     return json({ githubId, state, meters, usage });
   }
 
@@ -11121,7 +11176,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ githubId, revoked });
   }
 
-  const match = new RegExp(`^people/(${PERSON_ID})(?:/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|delete|reset|internal))?$`).exec(rest);
+  const match = new RegExp(`^people/(${PERSON_ID})(?:/(suspend|unsuspend|block|unblock|grant|revoke-tokens|level|credit-tokens|plan|kept-plan|reset-week|delete|reset|internal))?$`).exec(rest);
   if (match) {
     const githubId = personNumber(match[1]!);
     const action = match[2];
@@ -11262,6 +11317,22 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       await directory(c).logCredit(githubId, { model: modelId, countedTokens, reason, ...credited }, actor);
       const own = await personLimits(c, config, githubId, now);
       return json({ githubId, model: modelId, requested: countedTokens, credited, allowance: allowanceView(await account(c, githubId).allowance(now, own.limits)) });
+    }
+    if (action === "reset-week") {
+      if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/people/:id/reset-week.");
+      // ENG-1119: starts this week's plan meter over for one account (the per-model, budget, day,
+      // tool and key meters and this week's real-token guard counts back to 0). The plan, top-ups
+      // and the ENG-514 test guard latch stay, so a latched account is capped on the normal plan
+      // with a fresh week, never back on the uncapped path. Logged like a credit.
+      const body = (await readJson(c)) ?? {};
+      const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 300) : "";
+      if (reason === "") return apiError(400, "invalid_request", 'Send {reason: "why"} (1 to 300 characters).');
+      const person = await directory(c).getPerson(githubId);
+      if (!person) return apiError(404, "not_found", "No such person.");
+      const reset = await account(c, githubId).resetPlanWeek(now);
+      if (!reset) return apiError(404, "not_found", "No such person.");
+      await directory(c).logCredit(githubId, { kind: "plan_week_reset", reason, weekStart: new Date(reset.weekStart).toISOString(), cleared: reset.cleared }, actor);
+      return json({ githubId, login: person.login, weekStart: new Date(reset.weekStart).toISOString(), cleared: reset.cleared });
     }
     if (action === "grant" && method === "POST") {
       const body = (await readJson(c)) ?? {};
@@ -11931,14 +12002,27 @@ async function adminFunnelTrace(c: Ctx): Promise<Response> {
   return json({ since: "0", ...trace });
 }
 
-/** GET /admin/funnel?since=<ms>&until=<ms>: the funnel's counts per event and the accounts created in the window. since defaults to 24h ago, until to now. */
+/**
+ * GET /admin/funnel?since=<ms>&until=<ms> (or ?days=<n>&until=<ms>): the funnel's counts per
+ * event and the accounts created in the window. `until` defaults to now; `since` defaults to
+ * `until - days` (days 1 to 90) or 24h ago. ENG-1156: the window read is clamped to at most 24h
+ * ending at `until` (since=0 reads the last 24h, never all-time) — the response's `since`/`until`
+ * say what was actually read. `days` is honoured (since = until - days) up to that 24h cap.
+ */
 async function adminFunnel(c: Ctx): Promise<Response> {
   const now = c.now();
   const sinceRaw = c.url.searchParams.get("since");
   const untilRaw = c.url.searchParams.get("until");
-  const since = sinceRaw === null ? now - DAY_MS : Number(sinceRaw);
+  const daysRaw = c.url.searchParams.get("days");
   const until = untilRaw === null ? now : Number(untilRaw);
-  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
+  if (!Number.isSafeInteger(until)) return apiError(400, "invalid_request", "until must be Unix milliseconds.");
+  let days: number | null = null;
+  if (daysRaw !== null && daysRaw !== "") {
+    days = Number(daysRaw);
+    if (!Number.isInteger(days) || days < 1 || days > 90) return apiError(400, "invalid_request", "Use ?days=1 to 90.");
+  }
+  const since = sinceRaw === null ? (days === null ? until - DAY_MS : until - days * DAY_MS) : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since > until) return apiError(400, "invalid_request", "since and until must be Unix milliseconds with since <= until.");
   return json(await directory(c).funnelReport(since, until));
 }
 

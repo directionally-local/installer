@@ -157,6 +157,10 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     apiStyle: "openai-chat",
     keyEnv: "AUTOLOOPS_API_KEY",
     kind: "registry",
+    allowlistedOnly: true,
+    hidden: true,
+    // ENG-1089: internal-only per-person pilot (Standard DeepSeek); only `providerAllowlist.autoloops`
+    // reaches it, never a default, first choice or backup for anyone else and never named publicly.
     capsEveryone: true,
   },
   { id: "openrouter", name: "OpenRouter", website: "https://openrouter.ai/", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "openai-chat", keyEnv: "OPENROUTER_API_KEY", kind: "registry" },
@@ -376,6 +380,7 @@ export type RegistrySettingsConfig = {
    * upstreams with no error.
    */
   "providerAllowlist.fireworks": readonly number[];
+  "providerAllowlist.autoloops": readonly number[];
   "providerStatus.autoloops": ProviderStatus;
   "providerCredit.autoloops": number;
   "providerWeeklyCredit.autoloops": number | undefined;
@@ -384,12 +389,12 @@ export type RegistrySettingsConfig = {
   "providerPlans.autoloops": ProviderPlans;
   "providerModels.autoloops": readonly string[];
   /**
-   * ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
+   * ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot).
    * The most of Autoloops' weekly budget one model may use (everyone but admins), USD; undefined: no share of its own.
    */
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": number | undefined;
   /**
-   * ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
+   * ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot).
    * The share of people, 0 to 100, served DeepSeek by Autoloops first (after Fireworks, Open
    * Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default): nobody goes to
    * Autoloops first.
@@ -403,7 +408,7 @@ export type RegistrySettingsConfig = {
   "percent.force.openrelay.deepseek-v4.1-flash-1214": boolean | null;
   "percent.force.deepinfra.deepseek-v4.1-flash-1214": boolean | null;
   "percent.force.deepinfra.kimi-k3.1-pro": boolean | null;
-  /** ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating. */
+  /** ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot). */
   "percent.force.autoloops.deepseek-v4.1-flash-1017": boolean | null;
 };
 
@@ -557,7 +562,8 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerModels.autoloops": providerModels("autoloops")
     .filter((model) => model.enabledByDefault !== false && !isFirstChoice(model, "autoloops"))
     .map((model) => model.id),
-  // ENG-785: unused — Autoloops no longer serves DeepSeek. Kept so saved config keeps validating.
+  "providerAllowlist.autoloops": [],
+  // ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot).
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": undefined,
   // Nobody is sent to Autoloops first until a share is set.
   "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,

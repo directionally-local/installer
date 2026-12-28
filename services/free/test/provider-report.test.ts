@@ -14,6 +14,7 @@ const { providerWeekStartUtc, weekKeyOf } = await import("../src/directory-objec
  */
 
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 const WEEK_MS = 7 * 24 * HOUR;
 const MON = (iso: string) => Date.parse(iso);
 const W9 = MON("2026-11-09T00:00:00.000Z");
@@ -74,13 +75,17 @@ describe("GET /admin/provider-report.json", () => {
       // An admin's request: never counted.
       { githubId: ADMIN_ID, at: W9 + HOUR, upstream: "openrelay", prompt: 999_999 },
     ]);
-    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16 + WEEK_MS}`, { headers: { cookie: await adminCookie(service) } });
+    // ENG-1161: the report reads at most the last 24h ending at until, so each week is read with
+    // its own 24h window; the clamped window is echoed back (since/until).
+    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W9 + DAY}`, { headers: { cookie: await adminCookie(service) } });
     assert.equal(response.status, 200, await response.clone().text());
-    const body = (await response.json()) as { weeks: string[]; providers: ProviderBlock[] };
-    assert.deepEqual(body.weeks, ["2026-11-09", "2026-11-16"]);
+    const body = (await response.json()) as { since: string; until: string; weeks: string[]; providers: ProviderBlock[] };
+    assert.equal(body.since, new Date(W9).toISOString());
+    assert.equal(body.until, new Date(W9 + DAY).toISOString());
+    assert.deepEqual(body.weeks, ["2026-11-09"]);
 
     const or = provider(body, "openrelay");
-    assert.deepEqual(or.totals, { requests: 4, promptTokens: 18_000, cachedTokens: 13_500, completionTokens: 700, failoverRequests: 1, users: 2, heavy100M: 0, heavy300M: 0 });
+    assert.deepEqual(or.totals, { requests: 3, promptTokens: 16_000, cachedTokens: 13_500, completionTokens: 600, failoverRequests: 0, users: 2, heavy100M: 0, heavy300M: 0 });
     const w9 = or.weeks.find((w) => w.week === "2026-11-09");
     assert.ok(w9, "no week of 9 Nov");
     assert.equal(w9.requests, 3);
@@ -91,13 +96,41 @@ describe("GET /admin/provider-report.json", () => {
     // The failed request has status 'error', so only the two ok rows count for the speed estimate.
     assert.ok(Math.abs((w9.medianEstimatedToksPerSec as number) - 500 / 3) < 1e-9);
     assert.deepEqual(or.harnesses.filter((h) => h.week === "2026-11-09").map((h) => [h.harness, h.requests]).sort(), [["", 1], ["claude-code", 2]]);
-    assert.deepEqual(or.harnesses.filter((h) => h.week === "2026-11-16").map((h) => [h.harness, h.requests]), [["tool:key_abc123", 1]]);
 
     const lu = provider(body, "luminal");
     assert.equal(lu.totals.requests, 1);
     assert.equal(lu.weeks[0]?.errorUpstream, 1);
     // An upstream with no rows is an empty slot, not an omission.
     assert.equal(provider(body, "deepinfra").totals.requests, 0);
+
+    // Week of 16 Nov: its own window (the 24h clamp never mixes two weeks).
+    const next = await service.request("GET", `/admin/provider-report.json?since=${W16}&until=${W16 + DAY}`, { headers: { cookie: await adminCookie(service) } });
+    const nextBody = (await next.json()) as { weeks: string[]; providers: ProviderBlock[] };
+    assert.deepEqual(nextBody.weeks, ["2026-11-16"]);
+    const nextOr = provider(nextBody, "openrelay");
+    assert.deepEqual(nextOr.totals, { requests: 1, promptTokens: 2_000, cachedTokens: 0, completionTokens: 100, failoverRequests: 1, users: 1, heavy100M: 0, heavy300M: 0 });
+    assert.deepEqual(nextOr.harnesses.filter((h) => h.week === "2026-11-16").map((h) => [h.harness, h.requests]), [["tool:key_abc123", 1]]);
+  });
+
+  it("clamps a wider window to the last 24h ending at until and echoes the window read", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true" });
+    const token = (await service.signIn({ id: ADMIN_ID, login: "owner" })).access_token;
+    seed(service, [
+      { githubId: 100, at: W16 - 2 * HOUR, upstream: "luminal", prompt: 5_000 }, // inside the 24h before W16, before the clamp: outside
+      { githubId: 100, at: W16 - 1 * HOUR, upstream: "luminal", prompt: 1_000 }, // inside the clamped 24h
+      { githubId: 100, at: W16, upstream: "luminal", prompt: 2_000 },
+    ]);
+    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16}`, { headers: { cookie: await adminCookie(service) } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as { since: string; until: string; weeks: string[]; providers: ProviderBlock[] };
+    assert.equal(body.since, new Date(W16 - DAY).toISOString(), "since is clamped to until - 24h");
+    assert.equal(body.until, new Date(W16).toISOString());
+    assert.equal(provider(body, "luminal").totals.requests, 2);
+    // A window already within 24h is read as asked.
+    const narrow = await service.request("GET", `/admin/provider-report.json?since=${W16 - 3 * HOUR}&until=${W16}`, { headers: { cookie: await adminCookie(service) } });
+    const narrowBody = (await narrow.json()) as { since: string; until: string; weeks: string[]; providers: ProviderBlock[] };
+    assert.equal(narrowBody.since, new Date(W16 - 3 * HOUR).toISOString());
+    assert.equal(provider(narrowBody, "luminal").totals.requests, 2);
   });
 
   it("leaves internal accounts out", async () => {
@@ -108,7 +141,7 @@ describe("GET /admin/provider-report.json", () => {
       { githubId: 424242, at: W9 + HOUR, upstream: "openrelay", prompt: 50_000_000 },
       { githubId: 100, at: W9 + HOUR, upstream: "openrelay", prompt: 10 },
     ]);
-    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W9 + WEEK_MS}`, { headers: { cookie: await adminCookie(service) } });
+    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W9 + DAY}`, { headers: { cookie: await adminCookie(service) } });
     const body = (await response.json()) as { providers: ProviderBlock[] };
     assert.equal(provider(body, "openrelay").totals.requests, 1);
     assert.equal(provider(body, "openrelay").totals.users, 1);

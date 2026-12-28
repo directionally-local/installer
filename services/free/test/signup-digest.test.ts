@@ -294,6 +294,32 @@ describe("daily digest", () => {
     assert.doesNotMatch(text, /@p20/);
   });
 
+  it("counts only external accounts in the headline, active count and names list, matching /admin/metrics", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", ALERT_EMAIL_TO: "owner@example.com" }, { email: true });
+    const directory = service.directory();
+    await admit(service, 11, "alice", TUESDAY + 10 * HOUR);
+    await admit(service, 12, "bob", TUESDAY + 11 * HOUR);
+    await admit(service, 21, "internal", TUESDAY + 12 * HOUR);
+    const flagged = await directory.flagInternalAccount({ githubId: 21, name: "eng1113 internal", actor: { githubId: ADMIN_ID, login: "owner", now: TUESDAY + 12 * HOUR } });
+    assert.equal(flagged.flagged, true);
+    const state = (service.namespaces.DIRECTORY as unknown as { instances: Map<string, { state: { db: { exec(sql: string): void } } }> }).instances.get("directory")!.state;
+    state.db.exec(`INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (22, 'adminperson', 'active', ${TUESDAY + 13 * HOUR}, 'admin')`);
+    await request(service, 11, TUESDAY + 14 * HOUR, { prompt: 10, cached: 0, out: 1, costUsd: 0.1, upstream: "luminal", creditUsd: 0.1 });
+    await request(service, 21, TUESDAY + 15 * HOUR, { prompt: 10, cached: 0, out: 1, costUsd: 0.1, upstream: "luminal", creditUsd: 0.1 });
+    await request(service, 22, TUESDAY + 16 * HOUR, { prompt: 10, cached: 0, out: 1, costUsd: 0.1, upstream: "luminal", creditUsd: 0.1 });
+    service.calls.emails.length = 0;
+    service.clock.now = DIGEST_AT;
+    await scheduled(service, DIGEST_AT);
+    assert.equal(service.calls.emails.length, 1);
+    const { subject, body } = decodeEmail(service.calls.emails[0]!.raw);
+    assert.equal(subject, "dl free tier: daily, 2026-11-03: 2 new, 1 active");
+    assert.match(body, /\nNew sign-ups: 2\n {2}@alice \(open admission\), @bob \(open admission\)\nActive people: 1\n/);
+    assert.doesNotMatch(body, /@internal|@adminperson/);
+    const metrics = (await (await service.request("GET", "/admin/metrics?from=2026-11-03&to=2026-11-03", { headers: { cookie: await adminCookie(service) } })).json()) as { daily: Array<{ date: string; newSignups: number; activePeople: number }> };
+    const day = metrics.daily.find((row) => row.date === "2026-11-03");
+    assert.deepEqual({ newSignups: day?.newSignups, activePeople: day?.activePeople }, { newSignups: 2, activePeople: 1 });
+  });
+
   it("routes only its own crons (the digest and the speed probes), and both wrangler configs schedule them", async () => {
     const service = await createService({ ALERT_WEBHOOK_URL: "https://alerts.test/hook" });
     await scheduled(service, DIGEST_AT, "*/5 * * * *");

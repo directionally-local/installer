@@ -153,16 +153,21 @@ describe("ENG-668: providerReport failedSamples", () => {
     );
     seed(service, rows);
 
-    const response = await service.request("GET", `/admin/provider-report.json?since=${W9}&until=${W16 + WEEK_MS}`, { headers: { cookie: await adminCookie(service) } });
-    assert.equal(response.status, 200, await response.clone().text());
-    const body = (await response.json()) as { providers: Array<{ upstream: string; failedSamples: Array<Record<string, any>> }> };
-    const provider = (upstream: string) => {
-      const found = body.providers.find((p) => p.upstream === upstream);
-      assert.ok(found, `no ${upstream} in the report`);
-      return found;
+    // ENG-1161: the report reads at most the last 24h ending at until, so each week is read with
+    // its own 24h window (the week-of-16-Nov row is outside the week-of-9-Nov window).
+    const report = async (since: number, until: number) => {
+      const response = await service.request("GET", `/admin/provider-report.json?since=${since}&until=${until}`, { headers: { cookie: await adminCookie(service) } });
+      assert.equal(response.status, 200, await response.clone().text());
+      const body = (await response.json()) as { providers: Array<{ upstream: string; failedSamples: Array<Record<string, any>> }> };
+      return (upstream: string) => {
+        const found = body.providers.find((p) => p.upstream === upstream);
+        assert.ok(found, `no ${upstream} in the report`);
+        return found;
+      };
     };
 
-    const or = provider("openrelay");
+    const week9 = await report(W9, W9 + 24 * HOUR);
+    const or = week9("openrelay");
     const orW9 = or.failedSamples.filter((s) => s.week === "2026-11-09");
     assert.equal(orW9.length, 5);
     assert.deepEqual(orW9.map((s) => s.upstreamId), ["or-fail-7", "or-fail-6", "or-fail-5", "or-fail-4", "or-fail-3"]);
@@ -178,15 +183,18 @@ describe("ENG-668: providerReport failedSamples", () => {
       upstreamId: "or-fail-7",
     });
     assert.ok(!or.failedSamples.some((s) => s.upstreamId === "or-ok" || s.upstreamId === "admin-fail"));
-    const orW16 = or.failedSamples.filter((s) => s.week === "2026-11-16");
-    assert.deepEqual(orW16.map((s) => s.upstreamId), ["or-w16"]);
 
-    const lu = provider("luminal");
+    const lu = week9("luminal");
     assert.deepEqual(lu.failedSamples.map((s) => [s.week, s.upstreamId, s.upstreamOutcome, s.httpStatus, s.ttftMs, s.latencyMs]), [
       ["2026-11-09", "lum-fail-2", "timeout", 504, null, 3000],
       ["2026-11-09", "lum-fail-1", "error", 500, 200, 1200],
     ]);
     assert.ok(!lu.failedSamples.some((s) => s.upstreamId === "lum-ok" || s.upstreamId === "internal-fail"));
     assert.equal(typeof lu.failedSamples[0]!.at, "number");
+
+    // Week of 16 Nov: its own window.
+    const week16 = await report(W16, W16 + 24 * HOUR);
+    const orW16 = week16("openrelay").failedSamples.filter((s) => s.week === "2026-11-16");
+    assert.deepEqual(orW16.map((s) => s.upstreamId), ["or-w16"]);
   });
 });

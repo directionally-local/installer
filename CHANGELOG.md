@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.99.0](https://github.com/directionally-local/installer/compare/v0.98.0...v0.99.0) (2026-12-24)
+
+
+### Features
+
+* **free:** Autoloops as an internal-only DeepSeek pilot via providerAllowlist.autoloops (ENG-1089) ([#1129](https://github.com/directionally-local/installer/issues/1129)) ([0c9b47d](https://github.com/directionally-local/installer/commit/0c9b47d3c23cd7cf8b33c84da8223cd78ce770ac))
+* **free:** POST /admin/people/:id/reset-week resets one account's plan week meter (ENG-1119) ([#1132](https://github.com/directionally-local/installer/issues/1132)) ([60f662b](https://github.com/directionally-local/installer/commit/60f662baa5f84aae5a36b18fa557531e1e1c72db))
+* **monitor:** read the shared adm.py admin session in synthetic-new-user (ENG-1100) ([#1125](https://github.com/directionally-local/installer/issues/1125)) ([3d62e9f](https://github.com/directionally-local/installer/commit/3d62e9f2b81637c7bcaedb1424a0e0d65bf25d81))
+
+
+### Bug Fixes
+
+* **dl:** dl usage shows the normal plan bar in real tokens for ENG-514 test accounts, never "Uncapped" (ENG-1121) ([#1133](https://github.com/directionally-local/installer/issues/1133)) ([2c0451c](https://github.com/directionally-local/installer/commit/2c0451c9b33eb88a41b6cf50efc90dc3b314b3ec))
+* **free:** daily digest headline uses external signups and active (ENG-1113) ([#1130](https://github.com/directionally-local/installer/issues/1130)) ([6b1291e](https://github.com/directionally-local/installer/commit/6b1291e08878389a44372f30a70cb92909498792))
+* **free:** propagate client cancel through withNotices so metered streams settle (ENG-1098) ([#1128](https://github.com/directionally-local/installer/issues/1128)) ([0f9ebb1](https://github.com/directionally-local/installer/commit/0f9ebb1bdf54fa6074ca18a376416ba80cb8eb19))
+* **smoke:** probe the Free plan path in deploy smoke and canary (ENG-982) ([#1053](https://github.com/directionally-local/installer/issues/1053)) ([cdaff7a](https://github.com/directionally-local/installer/commit/cdaff7aaf1404e53e237f0c9177f1c1f1e87aab3))
+
 ## [0.98.0](https://github.com/directionally-local/installer/compare/v0.97.0...v0.98.0) (2026-12-23)
 
 

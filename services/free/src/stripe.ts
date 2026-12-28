@@ -526,6 +526,21 @@ export function invoiceChargedPrices(invoice: Record<string, any>): string[] {
     .filter((id): id is string => typeof id === "string");
 }
 
+/** What Stripe actually collected on an invoice, in cents (0 when missing or not finite). */
+export function invoicePaidCents(invoice: Record<string, any>): number {
+  const value = Number(invoice.amount_paid ?? 0);
+  return Number.isFinite(value) ? Math.round(value) : 0;
+}
+
+/** The price ids of an invoice's lines that charge a positive amount. */
+export function invoicePositivePrices(invoice: Record<string, any>): string[] {
+  const lines = (invoice.lines?.data ?? []) as Array<Record<string, any>>;
+  return lines
+    .filter((line) => typeof line.amount === "number" && line.amount > 0)
+    .map(linePrice)
+    .filter((id): id is string => typeof id === "string");
+}
+
 function linePrice(line: Record<string, any>): string | undefined {
   return idOf(line.price) ?? idOf(line.pricing?.price_details?.price);
 }

@@ -11,7 +11,12 @@ permissions:
   pull-requests: write
 
 jobs:
+  # ENG-1068: every job that publishes, builds bundles or deploys runs only from main
+  # (push, or a manual workflow_dispatch on main); a dispatch from any other branch skips.
+  # publish/bundle/publish-bundles run in the `npm` environment and the deploy/R2 jobs in
+  # `cloudflare`; both environments are restricted to the main branch in GitHub settings.
   release-please:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
@@ -26,7 +31,7 @@ jobs:
   # package's Settings -> Trusted Publisher. Provenance is attached automatically.
   publish:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -46,7 +51,8 @@ jobs:
       # published tarball, which would let dl's dependency tree float again.
       - run: npm install -g npm@11.21.3
 
-      - run: npm ci
+      # No dependency install scripts run on the publish path; every build step is explicit.
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
@@ -79,7 +85,8 @@ jobs:
   # there, as before.
   bundle:
     needs: [release-please, publish]
-    if: needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
+    environment: npm
     strategy:
       fail-fast: false
       matrix:
@@ -123,7 +130,7 @@ jobs:
   # set up (next job).
   publish-bundles:
     needs: [release-please, bundle]
-    if: ${{ !cancelled() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     # The `npm` environment holds MINISIGN_SECRET_KEY, which signs dl-bundles.txt.
     environment: npm
@@ -184,22 +191,23 @@ jobs:
           minisign -V -q -p "$RUNNER_TEMP/dl-bundles.pub" -m bundles/dl-bundles.txt -x bundles/dl-bundles.txt.minisig
 
       # The list goes up last, so it never names a tarball that isn't there yet; its signature
-      # goes up before it.
+      # goes up before it. No --clobber: an asset that already exists fails the upload instead
+      # of being overwritten (ENG-1068).
       - name: Upload to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          gh release upload "v$VERSION" bundles/*.tar.gz --clobber -R "$GITHUB_REPOSITORY"
-          gh release upload "v$VERSION" bundles/dl-bundles.txt.minisig --clobber -R "$GITHUB_REPOSITORY"
-          gh release upload "v$VERSION" bundles/dl-bundles.txt --clobber -R "$GITHUB_REPOSITORY"
+          gh release upload "v$VERSION" bundles/*.tar.gz -R "$GITHUB_REPOSITORY"
+          gh release upload "v$VERSION" bundles/dl-bundles.txt.minisig -R "$GITHUB_REPOSITORY"
+          gh release upload "v$VERSION" bundles/dl-bundles.txt -R "$GITHUB_REPOSITORY"
 
   # The same files in the R2 bucket the site serves /dl/ from, once it's set up: the
   # repository variable DL_BUNDLES_BUCKET names it, and CLOUDFLARE_API_TOKEN must be allowed
   # to edit R2 (Workers R2 Storage: Edit) as well as Workers. Skipped until then.
   publish-bundles-r2:
     needs: [release-please, publish-bundles]
-    if: ${{ !cancelled() && needs.publish-bundles.result == 'success' && vars.DL_BUNDLES_BUCKET != '' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.publish-bundles.result == 'success' && vars.DL_BUNDLES_BUCKET != '' }}
     runs-on: ubuntu-latest
     environment: cloudflare
     permissions:
@@ -234,7 +242,7 @@ jobs:
   # template, limited to the directionallylocal.run zone) and CLOUDFLARE_ACCOUNT_ID.
   deploy-site:
     needs: [release-please, publish]
-    if: needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: cloudflare
     permissions:
@@ -247,7 +255,7 @@ jobs:
           node-version: "24"
           check-latest: true
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npx tsx --test "site/**/*.test.ts"
 
       - name: Deploy the Worker

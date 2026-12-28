@@ -182,6 +182,15 @@ error (treated as signed out).
   another plan; no Checkout, no charge); 402 `payment_failed` (same-plan seat bump, card
   declined); 503 `billing_unavailable`; 502 `billing_error`; 429 `rate_limited` (20 an hour per
   network).
+- **Card-testing block (ENG-1135)**: a signed-out Checkout whose email or `dl_vid` visitor id (from
+  the cookie, only with a dl.new Origin) has 3 failed first payments in the last hour is refused
+  for 24h: 429 `checkout_blocked`, `retryAfter` (seconds) and a `retry-after` header, no Stripe
+  call. A failed first payment counts from Stripe's `payment_intent.payment_failed` event
+  (description "Subscription creation") of the customer's plan Checkout; a renewal ("Subscription
+  cycle") never does. When a key trips, the customer's open Checkout Session is expired too
+  (`POST /v1/checkout/sessions/:id/expire`), so cards can't be retried inside the session. Signed-in
+  accounts are never refused. `GET /admin/paid/checkout-blocklist` lists the blocked keys and how
+  long each has left.
 
 ### GET /web/checkout/:sessionId
 
@@ -248,6 +257,9 @@ should say so). Errors common to all of them:
   answers 403 `no_account` with `pending` (see the pending session below), like GitHub and Google.
   Sign-in codes have stricter limits, the same for every address: per address 3 an hour and 10 a
   day, per network 10 an hour (on top of the ones below).
+- ENG-1138: an address that already has an account gets the plain code email instead of the
+  "pick a plan" welcome (any email identity, Google identity label, recorded GitHub verified
+  email, or contact email). The HTTP answer is the same either way.
 - Errors: 400 `invalid_email`; 400 `email_disposable` (the vendored disposable-domain list or the
   admin blocklist); 429 `resend_too_soon` (`retryAfter`, under 30 s since the last code to this
   address); 429 `rate_limited` (per address: 5 an hour; per network: 20 an hour); 503
@@ -256,6 +268,11 @@ should say so). Errors common to all of them:
 **POST /web/auth/email/verify {email, code, sessionId?}** → the session response.
 
 - Codes expire after 10 minutes and allow 5 wrong tries, then the code is dead.
+- An address with no email identity that matches a Google identity's verified address, or a
+  GitHub account's verified sign-up address, signs into that account and links the email identity
+  to it (ENG-1138); the start sends the plain sign-in code email for such an address. An email
+  identity already linked to another account is never moved. `people.email_norm` (the contact
+  email) is never matched.
 - Errors: 400 `invalid_code` (`attemptsLeft`); 400 `code_expired` (also after 5 wrong tries:
   ask for a new code); plus the common ones.
 
@@ -275,6 +292,13 @@ should say so). Errors common to all of them:
 
 - `code` from the fragment, `state` the page's. The one-time code lives 5 minutes.
 - An existing free-tier GitHub account signs straight in (its identity is linked on first use).
+- A GitHub identity with no account whose **primary verified email** matches an email-code
+  identity, a Google identity's verified address, or a GitHub account made with that verified
+  email signs into that account and links the GitHub identity to it (ENG-1138), before the Free
+  plan or new-user flow. A GitHub account made records that verified sign-up email once
+  (`people.github_verified_email_norm`, never changed by a contact-email edit); an account from
+  before it was recorded records it at its next GitHub sign-in. `people.email_norm` is never
+  matched (it is not verified), and an identity already linked to another account is never moved.
 - Errors: 400 `invalid_grant`; plus the common ones.
 
 ### Google (OpenID Connect)
@@ -302,9 +326,10 @@ endpoint below is a 404, and `GET /web/plans` says `"signIn": {"google": false}`
 - The identity is `google:<sub>` (stable per Google account; the name from `profile` is not kept), shown on `/web/account` as
   `{"kind": "google", "email": "<the Google email at link time>"}`. A new account's contact email
   is the verified Google email.
-- The account: the Google identity's; else the account that already signs in with the **same
-  verified address by email code** (the Google identity is linked to it now); else a new account,
-  only with a paid unclaimed `sessionId` (card trials included), as for email and GitHub.
+- The account: the Google identity's; else the account that already holds the **same verified
+  address** (an email-code identity, a GitHub account's verified sign-up address, or another
+  Google identity's address; the Google identity is linked to it now); else a new account, only
+  with a paid unclaimed `sessionId` (card trials included), as for email and GitHub.
 - Errors: 400 `invalid_grant`; plus the common ones.
 
 ### POST /web/auth/pending/session {token, sessionId} → the session response
@@ -319,7 +344,9 @@ asking them to sign in again. It then works exactly like that provider's session
 After a GitHub or Google sign-in with no account, the verified address also gets one welcome
 email ("Welcome to dl.new", pick a plan at https://dl.new, Starter's price and the card trial line):
 at most once per address per 7 days and 10 per network an hour, from the transactional budget.
-The HTTP answer never says whether it went.
+It is not sent when the address already has an account (its contact email, or any verified
+identity or recorded GitHub verified email), so a person signing in with a method their account
+does not know yet gets no "pick a plan" welcome (ENG-1138). The HTTP answer never says whether it went.
 
 - Errors: 400 `invalid_grant` (bad, tampered or expired token; sign in again); 400
   `checkout_required` (no `sessionId`: the token alone signs no one in); plus the common ones.
@@ -374,8 +401,8 @@ Ends this web session at once (the token stops working).
 - `limits`: one entry per model of the plan, the bar data (part B's `planLimitsView`), or null
   without a plan: `[{"model", "name", "tokensPerWeek", "countedTokensPerWeek", "countedUsed",
   "realUsed", "usedAtPlanMix", "cachingShare", "percent", "resetsAt", "state": "ok" | "warning" |
-  "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M"). The limits come from `capacityLimits(state, config, state.extra)` across every grant (ENG-985), so an account whose active plan is none or Fast but still holds a kept Standard grant (mid-week switch) gets that grant's bars too.
-- `budget`: the shared weekly budget (ENG-444, `planBudgetView`), or null when there is none to show (no active paid plan, a trial or trialing plan, an uncapped DeepSeek week, the shared budget off, or a Fast-only plan): `{"usedUnits", "limitUnits", "usedShare", "spent"}`. `usedUnits` is this week's use in whole budget units (`planBudgetUsed`: the drawn budget_usage units at the requested model's rate, else the counted tokens per budget model at their rates), `limitUnits` the plan's counted budget (`planBudgetMeter`, across seats and extra copies), `usedShare` is `usedUnits / limitUnits` capped at 1, and `spent` is those used units as real tokens at the plan mix (`round(usedUnits / countedFactor)`). /usage displays these instead of recomputing the budget from `limits`.
+  "used_up"}]`. `usedAtPlanMix` is the bar in real tokens at the plan mix ("19.6M of ~62M"). The limits come from `capacityLimits(state, config, state.extra)` across every grant (ENG-985), so an account whose active plan is none or Fast but still holds a kept Standard grant (mid-week switch) gets that grant's bars too. ENG-1119: the DeepSeek entry always carries the plan's normal limit (never dropped). While the test serves the account uncapped (`deepseekCapState.state === "uncapped"`) the DeepSeek bar reads the week's real tokens used: `usedAtPlanMix` is the real tokens used, `countedUsed` those real tokens restated at the plan mix, and `percent`/`state` follow; no `costGuard`. Once capped (guard latched, test inactive/tripped/ended) the bar is the enforced counted meter: `countedUsed` is the week's counted DeepSeek usage less the exempt uncapped usage, `usedAtPlanMix` restates that at the plan mix, `percent`/`state` follow, `realUsed` is the raw real tokens used this week (a label only), and `costGuard` is present.
+- `budget`: the shared weekly budget (ENG-444, `planBudgetView`), or null when there is none to show (no active paid plan, a trial or trialing plan, the shared budget off, or a Fast-only plan): `{"usedUnits", "limitUnits", "usedShare", "spent"}`. `usedUnits` is this week's use in whole budget units (`planBudgetUsed`: the drawn budget_usage units at the requested model's rate, else the counted tokens per budget model at their rates), `limitUnits` the plan's counted budget (`planBudgetMeter`, across seats and extra copies), `usedShare` is `usedUnits / limitUnits` capped at 1, and `spent` is those used units as real tokens at the plan mix (`round(usedUnits / countedFactor)`). /usage displays these instead of recomputing the budget from `limits`. ENG-1119: while the test serves the account uncapped (`deepseekCapState.state === "uncapped"`) `usedUnits` is the week's real DeepSeek tokens at the plan mix (`costTokensUsed x countedFactor`) plus any Hy4/GLM counted use at their rates, so the budget bar reads real tokens used too. Once capped (guard latched, test inactive/tripped/ended) `usedUnits` is the drawn budget units less the exempt uncapped units.
 - `gpt6Bonus`: `{"usdPerWeek": 2, "usedUsd": 0.8, "leftUsd": 1.2, "resetsAt",
   "until": "2027-01-31", "label": "launch bonus, through 31 Jan 2027", "line"}` (part B's
   `bonusAccountView`) or null: the bonus is off, or the account doesn't hold it.
@@ -482,10 +509,15 @@ Example:
   `invalid_quantity`; 402 `payment_failed`; 502 `billing_error`.
 - **POST /web/billing/upgrade {plan}** (web token) → `200 {"plan": "plus", "status": "upgraded", "amountDueUsd": 13.0}`.
   Moves the subscription to the higher plan now, prorated, invoiced at once
-  (`proration_behavior=always_invoice`, `payment_behavior=error_if_incomplete`). The page reloads
+  (`proration_behavior=always_invoice`, `payment_behavior=error_if_incomplete`). The plan only
+  raises when the upgrade invoice actually collected money for the new price and shows a positive
+  line for it (ENG-1130); a $0 invoice (e.g. older pending proration credits netting the charge to
+  nothing, or a full discount/credit) returns 402 `upgrade_pending` and the upgrade stays pending
+  until a paid invoice confirms it. The page reloads
   `/web/account` (the webhook confirms within seconds). Errors: 404 `no_subscription`; 400
   `not_an_upgrade` (same or lower plan: use the portal); 402 `payment_failed` (card declined;
-  nothing changed); 503/502 as above.
+  nothing changed); 402 `upgrade_pending` (payment not confirmed yet; the plan switches once a
+  paid invoice confirms it); 503/502 as above.
 - **POST /web/billing/refund-request {reason?}** (web token) → `200 {"requested": true, "eligible": true, "notEligible": null, "deadline"}`.
   No page links to it any more (no public refund promise); kept so a request from an old page
   still reaches the owner. Records the request and alerts the owner. Eligible: within 24 hours of the first payment
@@ -562,7 +594,14 @@ Device-code style; the CLI never sees a password or pastes a key.
   fallback Kimi → DeepSeek, bonus used up → DeepSeek, provider failover).
 - `models[]`: the plan's models (always listed, with their bar) and any other model used that
   week. `models[].limit`: the same object as `/web/account` `limits[]` (this week only), or null.
-- `budget`: the shared weekly budget for this week only (this week's request): `{usedUnits, limitUnits, left, sharePct, usedShare, spent}` (ENG-882, `planBudgetUsageView`). `usedUnits` and `limitUnits` are whole budget units; `spent = round(usedUnits / countedFactor)` and `left = round(max(0, limitUnits - usedUnits) / countedFactor)` are real tokens at the plan mix (the same currency, so the CLI prints `left` directly); `usedShare` is 0..1 and `sharePct = min(100, floor(1000 * usedShare) / 10)`. Null on a past week or when there is none to show: no paid plan, a one-model plan (Lite or Fast-only), trial/trialing, uncapped DeepSeek, shared budget off or stacked.
+  ENG-1119: the DeepSeek row always keeps its limit (never dropped). While the test serves the
+  account uncapped (`deepseekCapState.state === "uncapped"`) the bar reads the week's real tokens
+  used (`usedAtPlanMix` = real tokens, `countedUsed` those tokens at the plan mix, no `costGuard`).
+  Once capped (guard latched, test inactive/tripped/ended) the bar is the enforced counted meter:
+  `countedUsed` = the week's counted DeepSeek usage less the exempt uncapped usage,
+  `usedAtPlanMix` restates that at the plan mix, `realUsed` is the raw real tokens used this week
+  (a label only), and `costGuard` is present.
+- `budget`: the shared weekly budget for this week only (this week's request): `{usedUnits, limitUnits, left, sharePct, usedShare, spent}` (ENG-882, `planBudgetUsageView`). `usedUnits` and `limitUnits` are whole budget units; `spent = round(usedUnits / countedFactor)` and `left = round(max(0, limitUnits - usedUnits) / countedFactor)` are real tokens at the plan mix (the same currency, so the CLI prints `left` directly); `usedShare` is 0..1 and `sharePct = min(100, floor(1000 * usedShare) / 10)`. Null on a past week or when there is none to show: no paid plan, a one-model plan (Lite or Fast-only), trial/trialing, shared budget off or stacked (ENG-1119: while the test serves the account uncapped it reads the real tokens used; once capped it is the drawn budget units less the exempt uncapped units).
 - `gpt6Bonus`: this week's bonus `{usdPerWeek, usedUsd, leftUsd, label, line}` while the account
   holds it, else null.
 - `budgetRates` (ENG-985, on `GET /v1/usage`, whose payload is `planUsageView`): what each
@@ -573,7 +612,7 @@ Device-code style; the CLI never sees a password or pastes a key.
   Kimi never counts in the budget (ENG-310).
 - `costGuard` (ENG-993, on `GET /v1/usage`, whose payload is `planUsageView`): this week's weekly
   real-token guard (ENG-317) on the account's active standard plan, or null when no guard applies
-  (Free, Fast, team, the uncapped test): `{"plan": "plus", "limitRealTokens": 343000000,
+  (Free, Fast, team, or while the test serves the account uncapped): `{"plan": "plus", "limitRealTokens": 343000000,
   "usedRealTokens": 214000000, "cacheShare": 0.957, "mode": "enforce", "binds": false}`. The cap
   is real DeepSeek tokens a week; `usedRealTokens` is this week's count (the guard's number);
   `cacheShare` is cached prompt ÷ prompt over the week (0..1, null with no prompt tokens); `binds`
@@ -599,7 +638,9 @@ current week (no `?week=`).
 
 - `budget`: the shared weekly budget `{usedUnits, limitUnits, left, sharePct, usedShare, spent}`
   (ENG-882, `planBudgetUsageView`), or null under the same guards as /web/account (no paid plan,
-  Lite/Fast-only one-model plan, trial/trialing, uncapped DeepSeek, shared budget off/stacked).
+  Lite/Fast-only one-model plan, trial/trialing, shared budget off/stacked; ENG-1119: while the
+  test serves the account uncapped it reads the real tokens used; once capped it is the drawn
+  budget units less the exempt uncapped units).
   `left` and `spent` are real tokens at the plan mix; `usedUnits` and `limitUnits` are budget units.
 
 ### GET /web/usage/live?after=<id> (web token): the connect page's live box

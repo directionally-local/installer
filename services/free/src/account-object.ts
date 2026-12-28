@@ -26,7 +26,7 @@ import {
   type TokenPrices,
   type Usage,
 } from "./quota.js";
-import { weekEnd, weekStart } from "./week.js";
+import { DAY_MS, weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
@@ -312,9 +312,16 @@ export interface ReserveMeter {
   /**
    * ENG-514: this is an experimental DeepSeek reservation admitted under the Plus/Max test.
    * The Account object rechecks the week's provider spend against `guardUsd` before admitting it,
-   * and latches the account back onto the shadow meter once the guard is reached.
+   * and latches the account once the guard is reached: the latch ends the uncapped path for the rest
+   * of the UTC week, and usage already served uncapped stays exempt from the plan's meters (ENG-1119).
    */
   test?: { guardUsd: number };
+  /**
+   * ENG-1119: counted tokens of this meter's model served uncapped under the ENG-514 test this
+   * week; left out of the meter's used count so ending the uncapped path never applies them
+   * retroactively.
+   */
+  exemptCounted?: number;
   /**
    * ENG-872: served under the Free lapse of a failed renewal being retried (its start, Unix ms):
    * the meter is the lapse counter (its own Free allowance, fresh at the lapse), never the paid
@@ -518,6 +525,8 @@ interface SubscriptionRow {
   kept_until: number | null;
   kept_seats: number | null;
   customer_id: string | null;
+  /** ENG-1130: a higher tier Stripe's subscription is on but whose upgrade invoice is not paid yet. */
+  pending_tier: string | null;
   created_at: number;
   state_at: number;
 }
@@ -536,6 +545,8 @@ export interface SubscriptionState {
   keptTier: PlanId | null;
   keptUntil: number | null;
   keptSeats: number | null;
+  /** ENG-1130: the higher tier Stripe moved the subscription to, held until its upgrade invoice is paid. */
+  pendingTier: PlanId | null;
   /** The Stripe customer this subscription belongs to (null when unknown, e.g. an old row). */
   customerId: string | null;
   createdAt: number;
@@ -679,6 +690,7 @@ const SCHEMA = [
      kept_until           INTEGER,
      kept_seats           INTEGER,
      customer_id          TEXT,
+     pending_tier         TEXT,
      created_at           INTEGER NOT NULL DEFAULT 0,
      state_at             INTEGER NOT NULL DEFAULT 0
    )`,
@@ -766,6 +778,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
       }
       const subscriptionColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('subscriptions')").toArray().map((column) => column.name);
       if (!subscriptionColumns.includes("customer_id")) this.ctx.storage.sql.exec("ALTER TABLE subscriptions ADD COLUMN customer_id TEXT");
+      // ENG-1130: the higher tier Stripe moved the subscription to but whose upgrade invoice isn't paid yet.
+      if (!subscriptionColumns.includes("pending_tier")) this.ctx.storage.sql.exec("ALTER TABLE subscriptions ADD COLUMN pending_tier TEXT");
       // ENG-753: move a single-row billing state into subscriptions (idempotent: only while the
       // table has no rows), including ENG-751's kept plan on that subscription.
       this.#migrateSubscriptions();
@@ -1046,11 +1060,15 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // alone; its in-flight reservations are separate from the plan week's.
     const lapseStart = meter.lapseStart ?? null;
     const share = this.#cachedShareOrUndefined(row.github_id);
-    const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight, lapseStart);
+    // ENG-1119: a capped DeepSeek reservation (post-latch, or any standard account) leaves out
+    // uncapped-test attempts still in flight: they never draw the plan meter.
+    const flight = inFlightOn(sql, meter.model, share, meter.cachedTokenWeight, lapseStart, meter.kind === "tokens" && !uncappedDeepseek);
     const outputCap = model?.family === "deepseek" ? Math.min(model.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS;
     const plan = planReservation(input.promptEstimate, input.requestedMaxTokens, Number.MAX_SAFE_INTEGER, outputCap)!;
     const cost = model ? estimateCostUsd(input.promptEstimate, plan.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + plan.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
-    const used = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, meter.model, input.now) : countedThisWeek(sql, meter.model, input.now);
+    const rawUsed = meter.kind === "bonus" ? bonusUsdThisWeek(sql, input.now) : meter.kind === "trial" ? (readAccountTrial(sql, input.now)?.counted ?? Number.MAX_SAFE_INTEGER) : lapseStart !== null ? lapseCountedThisWeek(sql, lapseStart, meter.model, input.now) : countedThisWeek(sql, meter.model, input.now);
+    const exemptCounted = meter.kind === "tokens" && lapseStart === null && meter.model === DEEPSEEK_MODEL ? Math.max(0, meter.exemptCounted ?? 0) : 0;
+    const used = Math.max(0, rawUsed - exemptCounted);
     const inFlight = meter.kind === "bonus" ? flight.usd : flight.counted;
     const own = meter.kind === "bonus" ? cost : expectedCounted(input.promptEstimate, share ?? PLAN_CACHED_SHARE, meter.cachedTokenWeight) + plan.maxTokens;
     // The plan's one weekly budget (ENG-281): everything this person drew this week, at each
@@ -1060,7 +1078,10 @@ export class AccountObject extends DurableObject<AccountEnv> {
     // the budget (ENG-310), so a Kimi reservation is held to its own meter alone and never
     // reserves against, or is refused by, the budget.
     const budget = meter.budget !== undefined && Object.hasOwn(meter.budget.rates, meter.model) ? meter.budget : undefined;
-    const drawn = budget === undefined ? 0 : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
+    // ENG-1119: the settled draw comes from budget_usage (drawn at the asked model's rate, the same
+    // basis its units and the exempt units are in), else from the served counted rows.
+    const budgetDrawn = budgetUsageUnits(sql, input.now);
+    const drawn = budget === undefined ? 0 : budgetDrawn !== undefined ? budgetDrawn / BUDGET_UNITS : Object.entries(budget.rates).reduce((sum, [budgetModel, rate]) => sum + countedThisWeek(sql, budgetModel, input.now) * rate, 0);
     const ownDrawn = own * (budget?.rates[meter.model] ?? 1);
     const budgetFits = budget === undefined || (flight.count === 0 ? drawn < budget.units : drawn + ownDrawn <= budget.units);
     // The plan's weekly real-token guard (ENG-317): the week's settled real DeepSeek tokens, plus
@@ -1284,6 +1305,43 @@ export class AccountObject extends DurableObject<AccountEnv> {
   /** ENG-872: the account has lapsed to the Free plan while Stripe retries a failed renewal. */
   #lapsedToFree(now: number): boolean {
     return this.#lapseStart(now) !== null;
+  }
+
+  /** ENG-1003: whether a past_due subscription holds the paid plan right now (the ENG-872 grace, same rule as #rowOn): false for a card trial whose first charge failed. */
+  async pastDueGraceHolds(subscriptionId: string, now: number): Promise<boolean> {
+    const row = this.#subscriptionRows().find((r) => r.subscription_id === subscriptionId);
+    if (row === undefined) return false;
+    return this.#rowOn(row, now, this.#billing().firstPaidAt, readAccountTrial(this.ctx.storage.sql, now)?.kind);
+  }
+
+  /**
+   * ENG-1003: the day-2 renewal downgrade notice: when a failed renewal (a past_due row) will
+   * lapse the account to Free within the next 24 hours — the last on row's grace ends — and no
+   * other row or team seat keeps the paid plan on. Returns the grace end (Unix ms), the
+   * past_due subscription it comes from and the highest on tier; null when there is no such
+   * lapse. This is the ENG-872 3-day grace (PRO_GRACE_MS) the downgrade email is keyed on.
+   */
+  async renewalDowngradeNotice(now: number): Promise<{ subscriptionId: string; downgradeAt: number; tier: PlanId | null } | null> {
+    if (this.#teamSeat(now) !== undefined) return null;
+    const rows = this.#subscriptionRows();
+    if (rows.length === 0) return null;
+    const firstPaidAt = this.#billing().firstPaidAt;
+    const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+    let dunningId: string | null = null;
+    let downgradeAt: number | null = null;
+    const onTiers: PaidPlan[] = [];
+    for (const row of rows) {
+      if (row.state === "past_due" && row.tier !== null && (firstPaidAt !== null || trialKind !== "card") && row.cancel_at_period_end !== 1) dunningId = row.subscription_id;
+      if (!this.#rowOn(row, now, firstPaidAt, trialKind)) continue;
+      if (isPaidPlan(row.tier)) onTiers.push(row.tier);
+      const grace = row.state === "active" && row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
+      const end = row.period_end === null ? null : row.period_end + grace;
+      if (end !== null && (downgradeAt === null || end > downgradeAt)) downgradeAt = end;
+    }
+    if (dunningId === null || downgradeAt === null) return null;
+    if (now < downgradeAt - DAY_MS || now >= downgradeAt) return null;
+    const highest = highestPlanOf(onTiers.map((tier) => ({ tier, seats: 1 })));
+    return { subscriptionId: dunningId, downgradeAt, tier: isPaidPlan(highest) ? highest : null };
   }
 
   /**
@@ -2117,6 +2175,47 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     return true;
   }
 
+  /**
+   * Admin: starts this week's paid-plan meter over for this person (ENG-1119): the per-model
+   * meters, the shared budget, the day, tool and key meters, this week's real-token guard counts,
+   * notices and cache health go back to 0, and the legacy weekly counters with them (requests in
+   * flight still settle). The plan, top-ups, bonus and grants are kept, and so are the ENG-514
+   * DeepSeek test's spend and guard latch: an account the guard latched stays on the normal plan
+   * for the rest of the week instead of returning to the uncapped path. The week's exempt uncapped
+   * usage counters (deepseek_test_usage) are cleared with the meters they exempt (ENG-1119), so
+   * the fresh week is not given extra room. Undefined with no account.
+   */
+  async resetPlanWeek(now: number): Promise<{ weekStart: number; cleared: Record<string, number> } | undefined> {
+    const row = this.#current(now);
+    if (!row) return undefined;
+    const start = weekStart(now);
+    const end = weekEnd(now);
+    const cleared = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const counts: Record<string, number> = {};
+      const del = (table: string, where: string, ...bindings: unknown[]): void => {
+        const removed = sql.exec(`DELETE FROM ${table} WHERE ${where} RETURNING 1`, ...bindings).toArray().length;
+        if (removed > 0) counts[table] = removed;
+      };
+      sql.exec("UPDATE account SET used = 0, cost_used = 0, cost_used_deepseek = 0 WHERE github_id = ?", row.github_id);
+      del("pool_usage", "week_start = ?", start);
+      del("family_tokens", "week_start = ?", start);
+      del("model_usage", "week_start = ?", start);
+      del("model_usage_daily", "day >= ? AND day < ?", start, end);
+      del("tool_usage", "week_start = ?", start);
+      del("budget_usage", "week_start = ?", start);
+      del("key_usage", "week_start = ?", start);
+      del("plan_cost_usage", "week_start = ?", start);
+      del("cost_guard", "week_start = ?", start);
+      del("deepseek_test_usage", "week_start = ?", start);
+      del("plan_notices", "week_start = ?", start);
+      del("cache_health", "week_start = ?", start);
+      del("conversation_cache", "week_start = ?", start);
+      return counts;
+    });
+    return { weekStart: start, cleared };
+  }
+
   /** Adds tokens and dollars to this week's counters: the total, the pool's tokens and, for DeepSeek, its own dollars. */
   #addWeekly(githubId: number, pool: Pool, tokens: number, usd: number, now: number): void {
     const sql = this.ctx.storage.sql;
@@ -2262,7 +2361,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       if (target !== undefined) {
         const wasPaying = target.state === "active" || target.state === "past_due";
         const from = tierOf(wasPaying, target.tier ?? readMeta(sql, META.tier));
-        sql.exec("UPDATE subscriptions SET tier = ? WHERE subscription_id = ?", tier, target.subscription_id);
+        sql.exec("UPDATE subscriptions SET tier = ?, pending_tier = NULL WHERE subscription_id = ?", tier, target.subscription_id);
         if (wasPaying && from !== tier) {
           recordPlanUpgrade(sql, { from, to: tier, now, periodEnd: target.period_end, subscriptionId: target.subscription_id });
         }
@@ -2361,6 +2460,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         keptTier: isPaidPlan(row.kept_tier) ? row.kept_tier : null,
         keptUntil: typeof row.kept_until === "number" && Number.isSafeInteger(row.kept_until) ? row.kept_until : null,
         keptSeats: typeof row.kept_seats === "number" && Number.isFinite(row.kept_seats) && row.kept_seats >= 1 ? Math.trunc(row.kept_seats) : null,
+        pendingTier: isPaidPlan(row.pending_tier) ? row.pending_tier : null,
         customerId: row.customer_id ?? null,
         createdAt: row.created_at,
         stateAt: row.state_at,
@@ -2407,8 +2507,13 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     cancelAtPeriodEnd?: boolean;
     customerId?: string;
     eventAt: number;
-    /** dl.new's plan; undefined keeps the one stored. */
+    /** dl.new's plan; undefined keeps the one stored. Clears any pending tier (the plan is confirmed). */
     tier?: PlanId;
+    /**
+     * ENG-1130: Stripe's subscription has moved to this higher-priced tier, but its upgrade invoice
+     * isn't paid yet. The stored tier stays as it is until the paid invoice confirms the tier.
+     */
+    pendingTier?: PlanId | null;
     /** The last invoice failed (true) or was paid (false); undefined keeps it. */
     paymentFailed?: boolean;
     /** Stripe's status is trialing (with its trial_end, Unix ms), or not; undefined keeps it. */
@@ -2419,21 +2524,36 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     const sql = this.ctx.storage.sql;
     const rows = this.#subscriptionRows();
     const existing = rows.find((row) => row.subscription_id === input.subscriptionId);
-    if (existing !== undefined && input.eventAt < existing.state_at) return false;
+    const stale = existing !== undefined && input.eventAt < existing.state_at;
+    // ENG-1130: a paid invoice for an upgrade that a newer customer.subscription.updated recorded
+    // as pending still grants the tier. It only grants the tier (the newer state fields stay).
+    const paidPending =
+      stale &&
+      existing !== undefined &&
+      input.tier !== undefined &&
+      existing.pending_tier === input.tier &&
+      (existing.state === "active" || existing.state === "past_due");
+    if (stale && !paidPending) return false;
     // The plan before this event on THIS subscription, for the week's pro-rata upgrade extra
     // (ENG-416) and the kept plan (ENG-751): a new subscription or one that wasn't paying before
     // is a new plan, not an upgrade, and gets the whole allowance.
     const wasPaying = existing !== undefined && (existing.state === "active" || existing.state === "past_due");
     const from = existing !== undefined ? tierOf(wasPaying, existing.tier ?? readMeta(sql, META.tier)) : undefined;
     const nextTier = input.tier ?? existing?.tier ?? null;
-    const nextSeats = input.seats !== undefined ? normalizeSeats(input.seats) : existing !== undefined ? normalizeSeats(existing.seats) : 1;
-    const nextPeriodEnd = input.periodEnd ?? existing?.period_end ?? null;
-    const nextCancel = input.cancelAtPeriodEnd ?? (existing !== undefined ? existing.cancel_at_period_end === 1 : false);
-    const nextPaymentFailed = input.paymentFailed !== undefined ? (input.paymentFailed ? 1 : 0) : existing?.payment_failed ?? 0;
-    const nextTrialing = input.trial !== undefined ? (input.trial.trialing ? 1 : 0) : existing?.trialing ?? 0;
-    const nextTrialEnd = input.trial !== undefined ? (input.trial.trialing ? input.trial.trialEnd : null) : existing?.trial_end ?? null;
+    const nextState = paidPending ? existing!.state : input.state;
+    const nextSeats = paidPending ? normalizeSeats(existing!.seats) : input.seats !== undefined ? normalizeSeats(input.seats) : existing !== undefined ? normalizeSeats(existing.seats) : 1;
+    const nextPeriodEnd = paidPending ? existing!.period_end : (input.periodEnd ?? existing?.period_end ?? null);
+    const nextCancel = paidPending ? existing!.cancel_at_period_end === 1 : (input.cancelAtPeriodEnd ?? (existing !== undefined ? existing.cancel_at_period_end === 1 : false));
+    const nextPaymentFailed = paidPending ? existing!.payment_failed : input.paymentFailed !== undefined ? (input.paymentFailed ? 1 : 0) : (existing?.payment_failed ?? 0);
+    const nextTrialing = paidPending ? existing!.trialing : input.trial !== undefined ? (input.trial.trialing ? 1 : 0) : (existing?.trialing ?? 0);
+    const nextTrialEnd = paidPending ? existing!.trial_end : input.trial !== undefined ? (input.trial.trialing ? input.trial.trialEnd : null) : (existing?.trial_end ?? null);
+    const nextStateAt = paidPending ? existing!.state_at : input.eventAt;
     const createdAt = existing?.created_at ?? input.eventAt * 1000;
     const nextCustomer = existing?.customer_id ?? input.customerId ?? null;
+    let nextPending: PlanId | null = existing !== undefined && isPaidPlan(existing.pending_tier) ? existing.pending_tier : null;
+    if (input.pendingTier !== undefined) nextPending = input.pendingTier;
+    // A confirmed tier ends any pending upgrade; an event without one keeps it (until cancel).
+    if (input.tier !== undefined) nextPending = null;
     let keptTier: PaidPlan | null = existing !== undefined && isPaidPlan(existing.kept_tier) ? existing.kept_tier : null;
     let keptUntil: number | null = existing !== undefined && typeof existing.kept_until === "number" && Number.isSafeInteger(existing.kept_until) ? existing.kept_until : null;
     let keptSeats: number | null = existing !== undefined && typeof existing.kept_seats === "number" && Number.isFinite(existing.kept_seats) && existing.kept_seats >= 1 ? Math.trunc(existing.kept_seats) : null;
@@ -2441,14 +2561,14 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       // An upgrade within the billing period unlocks only its pro-rated share of the bigger
       // plan's extra allowance for the rest of the week (ENG-416). The event's own time orders
       // the week, so a delayed webhook still lands in the week it happened.
-      if (input.state === "active" && wasPaying && from !== undefined && from !== input.tier) {
-        const periodEnd = input.periodEnd ?? existing?.period_end;
+      if (nextState === "active" && wasPaying && from !== undefined && from !== input.tier) {
+        const periodEnd = nextPeriodEnd ?? existing?.period_end;
         recordPlanUpgrade(sql, { from, to: input.tier, now: input.eventAt * 1000, periodEnd, subscriptionId: input.subscriptionId });
         // ENG-751: a switch across the Standard/Fast line keeps the plan being left until the end
         // of the period already paid, on this subscription's own row.
         if (isPaidPlan(from)) {
           if (isFastPlan(from) !== isFastPlan(input.tier)) {
-            const until = input.periodEnd ?? existing?.period_end;
+            const until = nextPeriodEnd ?? existing?.period_end;
             if (typeof until === "number" && Number.isFinite(until) && until > input.eventAt * 1000) {
               keptTier = from;
               keptUntil = Math.floor(until);
@@ -2464,22 +2584,24 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         }
       }
     }
-    // A subscription that ended keeps nothing.
-    if (input.state === "canceled") {
+    // A subscription that ended keeps nothing (and no upgrade stays pending).
+    if (nextState === "canceled") {
       keptTier = null;
       keptUntil = null;
       keptSeats = null;
+      nextPending = null;
     }
     sql.exec(
-      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, created_at, state_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO subscriptions (subscription_id, tier, state, period_end, cancel_at_period_end, seats, payment_failed, trialing, trial_end, kept_tier, kept_until, kept_seats, customer_id, pending_tier, created_at, state_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(subscription_id) DO UPDATE SET tier = excluded.tier, state = excluded.state, period_end = excluded.period_end,
          cancel_at_period_end = excluded.cancel_at_period_end, seats = excluded.seats, payment_failed = excluded.payment_failed,
          trialing = excluded.trialing, trial_end = excluded.trial_end, kept_tier = excluded.kept_tier,
-         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, customer_id = COALESCE(subscriptions.customer_id, excluded.customer_id), state_at = excluded.state_at`,
+         kept_until = excluded.kept_until, kept_seats = excluded.kept_seats, customer_id = COALESCE(subscriptions.customer_id, excluded.customer_id),
+         pending_tier = excluded.pending_tier, state_at = excluded.state_at`,
       input.subscriptionId,
       nextTier,
-      input.state,
+      nextState,
       nextPeriodEnd,
       nextCancel ? 1 : 0,
       nextSeats,
@@ -2490,8 +2612,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       keptUntil,
       keptSeats,
       nextCustomer,
+      nextPending,
       createdAt,
-      input.eventAt,
+      nextStateAt,
     );
     if (input.customerId !== undefined) {
       sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", input.customerId);

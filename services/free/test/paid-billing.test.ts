@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, lastCode, PAID_VARS, PRICES, webhook, type SessionResponse } from "./paid-fixtures.js";
-import { parseAccountId } from "../src/accounts.js";
+import { accountIdOf, parseAccountId } from "../src/accounts.js";
 import { cancelsAtPeriodEnd } from "../src/stripe.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -24,7 +24,7 @@ const GROWTH = "https://hooks.slack.com/services/T000/B000/growth";
 const growthPosts = (service: Service): string[] =>
   service.calls.webhooks.filter((call) => call.url === GROWTH).map((call) => String(call.body.text ?? ""));
 
-async function paidAccount(service: Service, stripe: FakeStripe, plan: "starter" | "plus" | "max" = "starter", email = "pat@example.com") {
+async function paidAccount(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "pat@example.com") {
   const session = await buy(service, stripe, plan, email);
   const signedIn = await emailSignIn(service, email, session.id);
   return { session, signedIn, account: parseAccountId(signedIn.account.accountId)!, token: signedIn.token };
@@ -193,7 +193,25 @@ describe("plan webhooks", () => {
     const person = accountObject(service, account);
     service.clock.now += 60_000;
     subscription.price = PRICES.max;
-    assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription))).body.outcome, "plan_active");
+    // ENG-1130: the price change alone is held until the prorated upgrade invoice is paid.
+    assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription))).body.outcome, "plan_upgrade_pending");
+    assert.equal(await person.paidPlan(service.clock.now), "starter");
+    const upgradeInvoice = {
+      id: "in_upgrade",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 5700,
+      total: 5700,
+      subtotal: 5700,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.starter }, amount: -700, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.max }, amount: 6000, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    };
+    assert.equal((await webhook(service, "invoice.paid", upgradeInvoice)).body.outcome, "plan_active");
     assert.equal(await person.paidPlan(service.clock.now), "max");
     service.clock.now += 60_000;
     const invoice = { id: "in_renew", customer: session.customer, billing_reason: "subscription_cycle", total_excluding_tax: 6000, parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } }, lines: { data: [{ price: { id: PRICES.max }, period: { end: subscription.current_period_end + 30 * 86_400 } }] } };
@@ -217,6 +235,207 @@ describe("plan webhooks", () => {
     assert.equal((await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(subscription), status: "canceled" })).body.outcome, "plan_canceled");
     assert.equal(await person.paidPlan(service.clock.now), null);
     assert.equal(((await (await service.request("GET", "/web/account", { token })).json()) as any).plan.status, "canceled");
+  });
+
+  it("keeps a Lite account on Lite when a portal switch to Max is unpaid or the card declines (ENG-1130)", async () => {
+    const { service, stripe } = await world();
+    const { session, account, token } = await paidAccount(service, stripe, "lite", "lite@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const plan = async () => ((await (await service.request("GET", "/web/account", { token })).json()) as any).plan;
+    assert.equal((await plan()).id, "lite");
+    service.clock.now += 60_000;
+    // The billing portal moves the price to Max (proration_behavior=create_prorations: nothing is
+    // charged now). The tier stays Lite until the upgrade invoice is paid.
+    subscription.price = PRICES.max;
+    const changed = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription));
+    assert.equal(changed.body.outcome, "plan_upgrade_pending");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    assert.equal((await plan()).id, "lite");
+    assert.equal((await plan()).name, "dl.new Lite");
+    const row = (await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(row.tier, "lite");
+    assert.equal(row.pendingTier, "max");
+    // The card declines the prorated upgrade invoice: still Lite, nothing is granted.
+    service.clock.now += 60_000;
+    const upgradeInvoice = {
+      id: "in_upgrade_declined",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 0,
+      total: 5700,
+      subtotal: 5700,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.max }, amount: 6000, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.lite }, amount: -300, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    };
+    assert.equal((await webhook(service, "invoice.payment_failed", upgradeInvoice)).body.outcome, "plan_past_due");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    assert.equal((await plan()).id, "lite");
+    // A later subscription update while the upgrade is still unpaid holds Lite too.
+    service.clock.now += 60_000;
+    const again = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription));
+    assert.equal(again.body.outcome, "plan_upgrade_pending");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    // The upgrade invoice is paid: only now does Max start.
+    service.clock.now += 60_000;
+    const paidInvoice = { ...upgradeInvoice, id: "in_upgrade_paid", amount_paid: 5700 };
+    assert.equal((await webhook(service, "invoice.paid", paidInvoice)).body.outcome, "plan_active");
+    assert.equal(await person.paidPlan(service.clock.now), "max");
+    assert.equal((await plan()).id, "max");
+    const after = (await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(after.tier, "max");
+    assert.equal(after.pendingTier, null);
+  });
+
+  it("keeps a held portal upgrade pending when the upgrade invoice is $0 (ENG-1130)", async () => {
+    const { service, stripe } = await world();
+    const { session, account, token } = await paidAccount(service, stripe, "lite", "zero@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    const plan = async () => ((await (await service.request("GET", "/web/account", { token })).json()) as any).plan;
+    service.clock.now += 60_000;
+    subscription.price = PRICES.max;
+    assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription))).body.outcome, "plan_upgrade_pending");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    service.clock.now += 60_000;
+    const zeroInvoice = {
+      id: "in_upgrade_zero",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 0,
+      total: 0,
+      subtotal: 0,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.max }, amount: -5940, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.max }, amount: 5940, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    };
+    assert.equal((await webhook(service, "invoice.paid", zeroInvoice)).body.outcome, "plan_upgrade_unpaid_zero");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    assert.equal((await plan()).id, "lite");
+    const row = (await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(row.tier, "lite");
+    assert.equal(row.pendingTier, "max");
+    service.clock.now += 60_000;
+    const renewal = {
+      id: "in_renew_max",
+      customer: session.customer,
+      billing_reason: "subscription_cycle",
+      amount_paid: 6000,
+      total: 6000,
+      subtotal: 6000,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: { data: [{ price: { id: PRICES.max }, amount: 6000, period: { end: subscription.current_period_end + 30 * 86_400 } }] },
+    };
+    assert.equal((await webhook(service, "invoice.paid", renewal)).body.outcome, "plan_active");
+    assert.equal(await person.paidPlan(service.clock.now), "max");
+    assert.equal((await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id).pendingTier, null);
+  });
+
+  it("keeps a Lite account on Lite when a direct Max invoice takes no money (ENG-1130)", async () => {
+    const { service, stripe } = await world();
+    const { session, account } = await paidAccount(service, stripe, "lite", "direct@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    service.clock.now += 60_000;
+    subscription.price = PRICES.max;
+    const zeroInvoice = {
+      id: "in_direct_zero",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 0,
+      total: 0,
+      subtotal: 0,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.lite }, amount: -300, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.max }, amount: 6000, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    };
+    assert.equal((await webhook(service, "invoice.paid", zeroInvoice)).body.outcome, "plan_upgrade_unpaid_zero");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    const row = (await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(row.tier, "lite");
+  });
+
+  it("alerts the owner when a 100% coupon upgrade invoice is $0 and keeps the upgrade pending (ENG-1130)", async () => {
+    const { service, stripe } = await world({ ALERT_EMAIL_TO: "owner@example.com" });
+    const { session, account } = await paidAccount(service, stripe, "lite", "coupon@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    service.clock.now += 60_000;
+    subscription.price = PRICES.max;
+    assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription))).body.outcome, "plan_upgrade_pending");
+    service.clock.now += 60_000;
+    const couponInvoice = {
+      id: "in_upgrade_coupon",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 0,
+      total: 0,
+      subtotal: 5700,
+      total_discount_amounts: [{ amount: 5700 }],
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.max }, amount: 6000, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.lite }, amount: -300, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    };
+    assert.equal((await webhook(service, "invoice.paid", couponInvoice)).body.outcome, "plan_upgrade_unpaid_zero");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    const row = (await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(row.tier, "lite");
+    assert.equal(row.pendingTier, "max");
+    const alerts = service.calls.emails.filter((message) => /Subject: dl\.new: .*review/.test(message.raw));
+    assert.equal(alerts.length, 1);
+    assert.ok(alerts[0]!.raw.includes(accountIdOf(account)));
+    assert.doesNotMatch(alerts[0]!.raw, /coupon@example\.com/);
+  });
+
+  it("grants the pending tier when the paid upgrade invoice is older than the update that held it (ENG-1130)", async () => {
+    const { service, stripe } = await world();
+    const { session, account } = await paidAccount(service, stripe, "lite", "lite2@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    const person = accountObject(service, account);
+    service.clock.now += 60_000;
+    const created = Math.floor(service.clock.now / 1000);
+    subscription.price = PRICES.max;
+    // The subscription.updated event (created later) is delivered first and holds the tier.
+    const held = await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription), "evt_upd_held", created);
+    assert.equal(held.body.outcome, "plan_upgrade_pending");
+    assert.equal(await person.paidPlan(service.clock.now), "lite");
+    // The paid upgrade invoice was created a second earlier: delivered late, it still grants Max.
+    const paidInvoice = {
+      id: "in_upgrade_older",
+      customer: session.customer,
+      billing_reason: "subscription_update",
+      amount_paid: 5700,
+      total: 5700,
+      subtotal: 5700,
+      parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+      lines: {
+        data: [
+          { price: { id: PRICES.lite }, amount: -300, proration: true, period: { end: subscription.current_period_end } },
+          { price: { id: PRICES.max }, amount: 6000, proration: true, period: { end: subscription.current_period_end } },
+        ],
+      },
+    };
+    const paid = await webhook(service, "invoice.paid", paidInvoice, "evt_inv_older", created - 1);
+    assert.equal(paid.body.outcome, "plan_active");
+    assert.equal(await person.paidPlan(service.clock.now), "max");
+    assert.equal((await person.listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id).pendingTier, null);
   });
 
   it("keeps cancel-at-period-end through later invoice events that don't carry it", async () => {
@@ -369,6 +588,27 @@ describe("billing", () => {
     assert.equal(declined.status, 402);
     assert.equal(await errorCode(declined), "payment_failed");
     assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "plus");
+  });
+
+  it("does not raise the plan when an in-app upgrade invoice takes no payment (ENG-1130)", async () => {
+    const { service, stripe } = await world();
+    const { session, account, token } = await paidAccount(service, stripe, "lite", "zero-inapp@example.com");
+    const subscription = stripe.subscriptions.get(session.subscription!)!;
+    service.clock.now += 60_000;
+    // Older pending proration credits net the upgrade charge to $0 (-X/+X on Max): nothing was paid.
+    stripe.zeroUpgradeInvoice = true;
+    const response = await service.request("POST", "/web/billing/upgrade", { token, body: { plan: "max" }, headers: DL });
+    assert.equal(response.status, 402, await response.clone().text());
+    assert.equal(await errorCode(response), "upgrade_pending");
+    assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "lite");
+    assert.equal(((await (await service.request("GET", "/web/account", { token })).json()) as any).plan.id, "lite");
+    // The update's webhooks hold the upgrade pending on Lite: a $0 invoice never confirms it.
+    assert.equal((await webhook(service, "customer.subscription.updated", stripe.subscriptionObject(subscription))).body.outcome, "plan_upgrade_pending");
+    assert.equal((await webhook(service, "invoice.paid", { ...stripe.invoices.get("in_upgrade")! })).body.outcome, "plan_upgrade_unpaid_zero");
+    assert.equal(await accountObject(service, account).paidPlan(service.clock.now), "lite");
+    const row = (await accountObject(service, account).listSubscriptions()).find((sub: any) => sub.subscriptionId === subscription.id);
+    assert.equal(row.tier, "lite");
+    assert.equal(row.pendingTier, "max");
   });
 
   it("keeps the upgraded plan when the prorated invoice lists the old plan's credit first", async () => {

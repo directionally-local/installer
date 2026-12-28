@@ -334,104 +334,65 @@ export async function runCheck(options) {
     return outcome;
   };
 
-  let fresh;
-  if (plans.available) {
-    const signed = await signIn(email);
-    if (!signed.ok) {
-      fresh = { ok: false, detail: signed.detail, poolFull: false };
-    } else {
-      const verify = signed.verify;
-      if (verify.response.status !== 200) {
-        fresh = { ok: false, detail: `POST /web/auth/email/verify ${verify.response.status} ${errorSummary(verify.body, verify.text)}`.trim(), poolFull: false };
-      } else {
-        const token = verify.body?.token;
-        const accountId = verify.body?.account?.accountId;
-        if (typeof token !== "string" || !token) {
-          fresh = { ok: false, detail: "POST /web/auth/email/verify 200 but no web session token", poolFull: false };
-        } else if (typeof accountId !== "string" || !accountId.startsWith("acct_")) {
-          fresh = { ok: false, detail: "POST /web/auth/email/verify 200 but no acct_ accountId", poolFull: false };
-        } else {
-          const keyed = await createKeyAndChat(token);
-          if (!keyed.ok) {
-            fresh = { ok: false, detail: keyed.detail, poolFull: false };
-          } else {
-            // 2e. Best-effort: mark the throwaway account internal so it is excluded from stats.
-            // The admin route keys on the numeric account number (the web session JWT's `sub`),
-            // not the acct_ public id.
-            const internalId = accountNumberFromToken(token) ?? accountId;
-            try {
-              const internal = await fetchAdminJson(
-                fetchImpl,
-                joinUrl(apiBase, `/admin/people/${encodeURIComponent(internalId)}/internal`),
-                {
-                  method: "POST",
-                  headers: { authorization: `Bearer ${adminToken}`, ...jsonHeaders },
-                  body: JSON.stringify({ name: `synthetic-new-user-${Math.floor(now).toString(36)}` }),
-                },
-                timeoutMs,
-                { sleep },
-              );
-              if (internal.response.status < 200 || internal.response.status >= 300) {
-                log(`warning: POST /admin/people/:id/internal ${internal.response.status}; account not flagged internal`);
-              }
-            } catch (error) {
-              log(`warning: POST /admin/people/:id/internal failed: ${failureDetail(error, timeoutMs)}; account not flagged internal`);
-            }
-            fresh = { ok: true, detail: "new user sign-in, key, chat ok", poolFull: false };
-          }
-        }
-      }
+  // One account check: sign in, create a key, make the tiny chat request (key revoked after).
+  const checkAccount = async (address) => {
+    const signed = await signIn(address);
+    if (!signed.ok) return { ok: false, detail: signed.detail };
+    const verify = signed.verify;
+    if (verify.response.status !== 200) {
+      return { ok: false, detail: `POST /web/auth/email/verify ${verify.response.status} ${errorSummary(verify.body, verify.text)}`.trim() };
     }
+    const token = verify.body?.token;
+    if (typeof token !== "string" || !token) {
+      return { ok: false, detail: "POST /web/auth/email/verify 200 but no web session token" };
+    }
+    return createKeyAndChat(token);
+  };
+  const existingLabel = (detail) => `existing-account check failed: ${detail}`;
+
+  let fresh;
+  // Existing-account check result: available-branch reuse runs on the same one account.
+  let existingAccount = "skipped";
+  if (plans.available) {
+    // Reuse one test account (the existing account) instead of minting a fresh throwaway account
+    // every run: creating one per run left ~96 @synthetic.dl.new accounts a day on live.
+    const account = existingEmail || email;
+    const checked = await checkAccount(account);
+    if (existingEmail) {
+      existingAccount = checked.ok ? "ok" : "failed";
+      return checked.ok
+        ? { ok: true, detail: "account sign-in, key, chat ok", poolFull: false, existingAccount }
+        : { ok: false, detail: existingLabel(checked.detail), poolFull: false, existingAccount };
+    }
+    return checked.ok
+      ? { ok: true, detail: "account sign-in, key, chat ok", poolFull: false, existingAccount }
+      : { ok: false, detail: checked.detail, poolFull: false, existingAccount };
+  }
+  // Pool full: a brand-new sign-up must be refused at verify before any account/key exists.
+  const signed = await signIn(email);
+  if (!signed.ok) {
+    fresh = { ok: false, detail: signed.detail, poolFull: true };
   } else {
-    // 3. Pool full: a brand-new sign-up must be refused at verify before any account/key exists.
-    const signed = await signIn(email);
-    if (!signed.ok) {
-      fresh = { ok: false, detail: signed.detail, poolFull: true };
+    const verify = signed.verify;
+    const code = verify.body?.error?.code;
+    const reason = verify.body?.error?.reason;
+    if (verify.response.status === 403 && code === "free_plan_unavailable" && reason === "capacity_full") {
+      fresh = { ok: true, detail: "pool_full: new sign-up refused capacity_full as expected (no account or key created)", poolFull: true };
     } else {
-      const verify = signed.verify;
-      const code = verify.body?.error?.code;
-      const reason = verify.body?.error?.reason;
-      if (verify.response.status === 403 && code === "free_plan_unavailable" && reason === "capacity_full") {
-        fresh = { ok: true, detail: "pool_full: new sign-up refused capacity_full as expected (no account or key created)", poolFull: true };
-      } else {
-        fresh = {
-          ok: false,
-          detail: `pool_full: expected POST /web/auth/email/verify 403 free_plan_unavailable/capacity_full, got ${verify.response.status} ${errorSummary(verify.body, verify.text)}`.trim(),
-          poolFull: true,
-        };
-      }
+      fresh = {
+        ok: false,
+        detail: `pool_full: expected POST /web/auth/email/verify 403 free_plan_unavailable/capacity_full, got ${verify.response.status} ${errorSummary(verify.body, verify.text)}`.trim(),
+        poolFull: true,
+      };
     }
   }
 
-  // 4. Optional existing-account check on every run (never flagged internal).
-  let existingAccount = "skipped";
+  // Existing-account check on a pool-full run (never flagged internal: a real Free account under the meter).
   let existingDetail = "";
   if (existingEmail) {
-    const signed = await signIn(existingEmail);
-    if (!signed.ok) {
-      existingAccount = "failed";
-      existingDetail = `existing-account check failed: ${signed.detail}`;
-    } else {
-      const verify = signed.verify;
-      if (verify.response.status !== 200) {
-        existingAccount = "failed";
-        existingDetail = `existing-account check failed: POST /web/auth/email/verify ${verify.response.status} ${errorSummary(verify.body, verify.text)}`.trim();
-      } else {
-        const token = verify.body?.token;
-        if (typeof token !== "string" || !token) {
-          existingAccount = "failed";
-          existingDetail = "existing-account check failed: POST /web/auth/email/verify 200 but no web session token";
-        } else {
-          const keyed = await createKeyAndChat(token);
-          if (!keyed.ok) {
-            existingAccount = "failed";
-            existingDetail = `existing-account check failed: ${keyed.detail}`;
-          } else {
-            existingAccount = "ok";
-          }
-        }
-      }
-    }
+    const checked = await checkAccount(existingEmail);
+    existingAccount = checked.ok ? "ok" : "failed";
+    if (!checked.ok) existingDetail = existingLabel(checked.detail);
   }
 
   if (!fresh.ok) return { ok: false, detail: fresh.detail, poolFull: fresh.poolFull, existingAccount };
@@ -587,8 +548,12 @@ export async function runOnce(options) {
     }
   }
   if (!result) {
+    // `email` is only the fresh candidate for the pool-full refusal branch; the available branch
+    // reuses one account (SYNTHETIC_EXISTING_EMAIL, or a fixed fallback address) so runs stop
+    // minting a new @synthetic.dl.new account every 15 minutes.
     const address = email || generateEmail(now, undefined, emailDomain);
-    result = await runCheck({ apiBase, siteUrl, adminToken: token, email: address, existingEmail, timeoutMs, fetchImpl, now, log, sleep });
+    const reuseEmail = existingEmail || `synthetic-reuse@${emailDomain}`;
+    result = await runCheck({ apiBase, siteUrl, adminToken: token, email: address, existingEmail: reuseEmail, timeoutMs, fetchImpl, now, log, sleep });
   }
 
   const transition = nextState(prev, result, now);

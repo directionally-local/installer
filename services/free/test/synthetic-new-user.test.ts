@@ -235,12 +235,13 @@ describe("ENG-981 synthetic new-user: pure helpers", () => {
 });
 
 describe("ENG-981 synthetic new-user: runCheck", () => {
-  it("happy path: plans -> login-code -> verify -> api-key -> chat -> internal, in order", async () => {
+  it("happy path: plans -> login-code -> verify -> api-key -> chat -> revoke, in order", async () => {
     const fake = fakeApi();
     const result = await runCheck(baseOptions(fake));
     assert.equal(result.ok, true);
     assert.equal(result.poolFull, false);
     assert.equal(result.existingAccount, "skipped");
+    assert.equal(result.detail, "account sign-in, key, chat ok");
     assert.deepEqual(fake.calls.map((c) => `${c.method} ${c.url}`), [
       "GET /web/plans",
       "POST /admin/e2e/login-code",
@@ -248,7 +249,6 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
       "POST /web/api-keys",
       "POST /v1/chat/completions",
       `DELETE /web/api-keys/${fake.keyId}`,
-      `POST /admin/people/${fake.accountNumber}/internal`,
     ]);
     assert.equal(fake.calls[0]!.headers.authorization, undefined);
     assert.equal(fake.calls[1]!.headers.authorization, `Bearer ${ADMIN}`);
@@ -260,8 +260,7 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     assert.equal(fake.calls[4]!.headers.authorization, `Bearer ${fake.issuedKey}`);
     assert.deepEqual(fake.calls[4]!.body, { model: CHAT_MODEL, messages: [{ role: "user", content: "Say OK." }], max_tokens: 1, stream: false });
     assert.equal(fake.calls[5]!.headers.authorization, `Bearer ${fake.webToken}`);
-    assert.equal(fake.calls[6]!.headers.authorization, `Bearer ${ADMIN}`);
-    assert.match(fake.calls[6]!.body.name, /^synthetic-new-user-[0-9a-z]+$/);
+    assert.ok(!fake.calls.some((c) => c.url.endsWith("/internal")));
     for (const secret of [fake.issuedKey, fake.webToken, fake.code, ADMIN]) {
       assert.ok(!result.detail.includes(secret), `detail leaked ${secret}`);
     }
@@ -344,12 +343,16 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     assert.equal(fake.calls.filter((c) => c.url === "/admin/e2e/login-code").length, 1);
   });
 
-  it("internal-flag 500 does not fail the run and logs a warning", async () => {
-    const warnings: string[] = [];
-    const fake = fakeApi({ internalStatus: 500 });
-    const result = await runCheck(baseOptions(fake, { log: (m: string) => warnings.push(m) }));
+  it("pool available reuses the existing account and creates no new account", async () => {
+    const fake = fakeApi();
+    const result = await runCheck(baseOptions(fake, { existingEmail: "keep@synthetic.dl.new" }));
     assert.equal(result.ok, true);
-    assert.ok(warnings.some((w) => w.includes("internal")));
+    assert.equal(result.existingAccount, "ok");
+    assert.equal(result.detail, "account sign-in, key, chat ok");
+    assert.deepEqual(fake.calls[1]!.body, { email: "keep@synthetic.dl.new" });
+    assert.deepEqual(fake.calls[2]!.body, { email: "keep@synthetic.dl.new", code: fake.code });
+    assert.equal(fake.calls.filter((c) => c.url === "/v1/chat/completions").length, 1);
+    assert.ok(!fake.calls.some((c) => c.url.endsWith("/internal")));
   });
 
   it("a failed key revoke does not fail the run and logs a warning", async () => {
@@ -394,7 +397,7 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     assert.match(result.detail, /free_capacity_full/);
   });
 
-  it("existing-account check succeeds when verify 200 and chat 200", async () => {
+  it("pool available with an existing email runs one account check and no internal flag", async () => {
     const calls: Recorded[] = [];
     const fetchImpl = async (input: any, init: any = {}) => {
       const url = new URL(String(input));
@@ -414,8 +417,9 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     const result = await runCheck({ apiBase: API, siteUrl: SITE, adminToken: ADMIN, email: "fresh@synthetic.dl.new", existingEmail: "keep@synthetic.dl.new", timeoutMs: 5000, fetchImpl, now: NOW });
     assert.equal(result.ok, true);
     assert.equal(result.existingAccount, "ok");
-    assert.equal(calls.filter((c) => c.url === "/v1/chat/completions").length, 2);
-    assert.equal(calls.filter((c) => c.url.endsWith("/internal")).length, 1);
+    assert.equal(calls.filter((c) => c.url === "/v1/chat/completions").length, 1);
+    assert.equal(calls.filter((c) => c.url.endsWith("/internal")).length, 0);
+    assert.deepEqual(calls.find((c) => c.url === "/admin/e2e/login-code")!.body, { email: "keep@synthetic.dl.new" });
   });
 });
 
@@ -591,6 +595,24 @@ describe("ENG-981 synthetic new-user: runOnce state, alerting and logs", () => {
         assert.ok(!JSON.stringify(line).includes(fake.webToken));
         assert.ok(!JSON.stringify(line).includes(WEBHOOK));
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runOnce reuses one account by default instead of a fresh email every run", async () => {
+    const dir = tempDir();
+    try {
+      const stateFile = join(dir, "state.json");
+      const logFile = join(dir, "runs.jsonl");
+      const fake = fakeApi();
+      const r = await runOnce({
+        apiBase: API, siteUrl: SITE, adminToken: ADMIN, email: "fresh@synthetic.dl.new", timeoutMs: 5000,
+        fetchImpl: fake.fetchImpl, now: NOW, stateFile, logFile, webhookUrl: "", log: () => {},
+      });
+      assert.equal(r.exitCode, 0);
+      assert.deepEqual(fake.calls[1]!.body, { email: "synthetic-reuse@synthetic.dl.new" });
+      assert.ok(!fake.calls.some((c) => c.url.endsWith("/internal")));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

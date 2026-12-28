@@ -216,9 +216,14 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // ENG-819: Relace after Open Relay and DeepInfra, before Luminal; OpenAI-compatible; prices
       // verified 19 Dec from provider /v1/models.
       { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.075, cached: 0.0015, output: 0.30 } },
+      // ENG-1089: Autoloops is an internal-only per-person pilot of Standard DeepSeek (providers.ts
+      // allowlistedOnly, only the account numbers in `providerAllowlist.autoloops` reach it, never a
+      // default, first choice or backup for anyone else, and never in a public provider list). Its one
+      // wire id is `deepseek-v4.1-flash` (https://api.autoloops.ai/v1/models, 2026-12-24); prices are
+      // the ones its usage cost reports (0.141 / 0.00282 / 0.564 per 1M input / cached / output).
+      { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },
       // ENG-824: disabled backup after Relace; USD/M from https://inferact.ai/pricing.
       { provider: "inferact", upstreamModel: "deepseek-v4.1-flash-1214", creditPrices: { input: 0.09, cached: 0.003, output: 0.36 } },
-      // ENG-785: Autoloops no longer serves DeepSeek (its firstChoice entry was removed).
     ],
     // ENG-816: cash-backed last resort, never a performance-ranked first choice.
     backups: [{ provider: "openrouter", upstreamModel: "deepseek/deepseek-v4.1-flash-1214" }],

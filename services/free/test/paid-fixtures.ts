@@ -107,6 +107,8 @@ export class FakeStripe {
   refuseTermsConsent = false;
   /** Set to make the next subscription update fail as a declined card. */
   declineNext = false;
+  /** Set to make the next price change return a $0 proration invoice (-X/+X on the new price), as older pending credits netting the charge do. */
+  zeroUpgradeInvoice = false;
   /** Set to make the next subscription quantity update fail with a Stripe API error (500). */
   failNextUpdate = false;
   /** Set to make ending a trial now (the first real charge) fail as a declined card. */
@@ -118,6 +120,24 @@ export class FakeStripe {
   /** Coupons Stripe knows, with their percent off (duration once); others are refused at Checkout as Stripe does. */
   coupons = new Map<string, number>([["dlnew-bf-2026", 50]]);
   #n = 0;
+  #declines = 0;
+  /** ENG-1135: Checkout Sessions expired through POST /v1/checkout/sessions/:id/expire. */
+  expired: string[] = [];
+
+  /**
+   * ENG-1135: a card attempt declined at an open Checkout Session, as Stripe does it for a
+   * subscription-mode Checkout: the session gets a Stripe customer (the first attempt attaches it),
+   * stays open, and the buyer's PaymentIntent fails with description "Subscription creation", no
+   * metadata and (Stripe API 2025-03-31+) no invoice field. Returns the PaymentIntent to send as a
+   * payment_intent.payment_failed event.
+   */
+  decline(sessionId: string, email?: string): Record<string, unknown> {
+    const session = this.sessions.get(sessionId)!;
+    if (!session.customer) session.customer = `cus_declined${String(++this.#declines).padStart(4, "0")}`;
+    if (email) session.email = email;
+    const id = `pi_declined${String(this.#declines).padStart(4, "0")}`;
+    return { id, object: "payment_intent", amount: 0, currency: "usd", customer: session.customer, description: "Subscription creation", metadata: {}, status: "requires_payment_method", last_payment_error: { code: "card_declined", message: "Your card was declined." } };
+  }
 
   constructor(private readonly service: Service) {
     service.setStripe((path, form, method) => this.handle(path, form, method));
@@ -151,6 +171,16 @@ export class FakeStripe {
       const quantity = Number(form.get("line_items[0][quantity]") ?? 1);
       this.sessions.set(id, { id, mode: form.get("mode")!, status: "open", payment_status: "unpaid", metadata, price: form.get("line_items[0][price]")!, customer: null, subscription: null, email: null, amount_total: 0, created: this.now, form, coupon, quantity: Number.isSafeInteger(quantity) && quantity >= 1 ? quantity : 1 });
       return Response.json({ id, url: `https://checkout.stripe.com/c/pay/${id}` });
+    }
+    if (method === "GET" && path === "/v1/checkout/sessions") {
+      // ENG-1135: list Checkout Sessions, newest first, filtered by customer and status (as Stripe does).
+      const customer = form.get("customer");
+      const status = form.get("status");
+      let list = [...this.sessions.values()].sort((a, b) => b.created - a.created);
+      if (customer) list = list.filter((session) => session.customer === customer);
+      if (status) list = list.filter((session) => session.status === status);
+      const limit = Number(form.get("limit") ?? 10);
+      return Response.json({ object: "list", data: list.slice(0, limit).map((session) => this.sessionObject(session, false)), has_more: list.length > limit });
     }
     if (method === "GET" && path === "/v1/subscriptions") {
       const status = form.get("status");
@@ -195,6 +225,16 @@ export class FakeStripe {
       const session = this.sessions.get(match[1]!);
       if (!session) return Response.json({ error: { message: "No such checkout.session", code: "resource_missing" } }, { status: 404 });
       return Response.json(this.sessionObject(session, form.getAll("expand[0]").includes("subscription")));
+    }
+    match = /^\/v1\/checkout\/sessions\/([^/]+)\/expire$/.exec(path);
+    if (method === "POST" && match) {
+      // Stripe expires only an open Checkout Session; any other status is a 400.
+      const session = this.sessions.get(match[1]!);
+      if (!session) return Response.json({ error: { message: "No such checkout.session", code: "resource_missing" } }, { status: 404 });
+      if (session.status !== "open") return Response.json({ error: { message: `You can only expire open sessions. Current status is ${session.status}.` } }, { status: 400 });
+      session.status = "expired";
+      this.expired.push(session.id);
+      return Response.json(this.sessionObject(session, false));
     }
     match = /^\/v1\/coupons\/(.+)$/.exec(path);
     if (method === "GET" && match) {
@@ -251,12 +291,47 @@ export class FakeStripe {
           const meta = /^metadata\[(\w+)\]$/.exec(key);
           if (meta) subscription.metadata[meta[1]!] = value;
         }
-        if (form.get("items[0][price]")) subscription.price = form.get("items[0][price]")!;
+        if (form.get("items[0][price]")) {
+          const previous = subscription.price;
+          const next = form.get("items[0][price]")!;
+          subscription.price = next;
+          const oldCents = this.priceAmount(previous);
+          const newCents = this.priceAmount(next);
+          const zero = this.zeroUpgradeInvoice;
+          this.zeroUpgradeInvoice = false;
+          const paid = zero ? 0 : newCents - oldCents;
+          const invoice = {
+            id: "in_upgrade",
+            object: "invoice",
+            customer: subscription.customer,
+            subscription: subscription.id,
+            status: "paid",
+            amount_paid: paid,
+            subtotal: paid,
+            total: paid,
+            total_discount_amounts: [],
+            created: this.now,
+            parent: { subscription_details: { subscription: subscription.id, metadata: subscription.metadata } },
+            lines: {
+              data: zero
+                ? [
+                    { price: { id: next }, amount: -newCents, proration: true, period: { end: subscription.current_period_end } },
+                    { price: { id: next }, amount: newCents, proration: true, period: { end: subscription.current_period_end } },
+                  ]
+                : [
+                    { price: { id: previous }, amount: -oldCents, proration: true, period: { end: subscription.current_period_end } },
+                    { price: { id: next }, amount: newCents, proration: true, period: { end: subscription.current_period_end } },
+                  ],
+            },
+          };
+          this.invoices.set(invoice.id, invoice as unknown as FakeInvoice);
+          return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: invoice });
+        }
         if (form.get("items[0][quantity]")) {
           const quantity = Number(form.get("items[0][quantity]"));
           if (Number.isSafeInteger(quantity) && quantity >= 1) subscription.quantity = quantity;
         }
-        return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: form.get("items[0][price]") ? { id: "in_upgrade", amount_paid: 1300 } : { id: "in_seats", amount_paid: 0 } });
+        return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: { id: "in_seats", amount_paid: 0 } });
       }
       if (method === "DELETE") {
         subscription.status = "canceled";
@@ -456,10 +531,9 @@ export class FakeStripe {
   }
 }
 
-/** POSTs a signed Stripe event to the webhook. */
-export async function webhook(service: Service, type: string, object: Record<string, unknown>, id = `evt_${type}_${Math.random().toString(36).slice(2)}`): Promise<{ status: number; body: Record<string, unknown> }> {
+/** POSTs a signed Stripe event to the webhook (`created`: override the event time, in Unix seconds). */
+export async function webhook(service: Service, type: string, object: Record<string, unknown>, id = `evt_${type}_${Math.random().toString(36).slice(2)}`, created = Math.floor(service.clock.now / 1000)): Promise<{ status: number; body: Record<string, unknown> }> {
   const { signatureHeader } = await import("../src/stripe.js");
-  const created = Math.floor(service.clock.now / 1000);
   const body = JSON.stringify({ id, object: "event", type, created, data: { object } });
   const header = await signatureHeader(WEBHOOK_SECRET, created, body);
   const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": header } });

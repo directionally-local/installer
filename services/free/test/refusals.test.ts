@@ -380,13 +380,18 @@ describe("refusal counts: web sign-in", () => {
       email: "one@example.com",
     });
     assert.equal(first.status, 200, await first.clone().text());
+    // A second GitHub account with the same verified email links to the first account instead
+    // of being refused (ENG-1138), so nothing is counted as email_in_use.
     const second = await webGithub(service, {
       id: 9131,
       login: "inbox2",
       email: "one@example.com",
     });
-    assert.equal(second.status, 403);
-    assert.deepEqual((await counts(service))["email_in_use|web"], [1, 1]);
+    assert.equal(second.status, 200, await second.clone().text());
+    const linked = (await second.json()) as { account: { accountId: string }; created: boolean };
+    assert.equal(linked.created, false);
+    assert.equal(linked.account.accountId, ((await first.json()) as { account: { accountId: string } }).account.accountId);
+    assert.equal((await counts(service))["email_in_use|web"], undefined);
   });
 
   it("counts a disposable email and a blocked address apart", async () => {

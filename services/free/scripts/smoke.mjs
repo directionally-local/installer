@@ -21,8 +21,9 @@
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
 //     x-dl-fallback header (a model that fell back is not answering).
 //   - every model id /v1/plans lists answers a 1-token request on BOTH routes: OpenAI
-//     (POST /v1/chat/completions) and Anthropic (POST /anthropic/v1/messages), with max_tokens: 1,
-//     200 and no x-dl-fallback (empty content is expected at 1 token), so a renamed or dead id
+//     (POST /v1/chat/completions) and Anthropic (POST /anthropic/v1/messages), with max_tokens: 1
+//     (GLM uses max_tokens: 256, ENG-1106), 200 and no x-dl-fallback (empty content is expected at
+//     1 token), so a renamed or dead id
 //     fails here before it reaches prod (ENG-802/ENG-828). Fast-plan ids use SMOKE_FAST_API_KEY,
 //     the rest SMOKE_API_KEY. Each plan-probe check reports model, route, status and latency_ms
 //     (detail: "<model> route=<route> status=<status> latency=<latency_ms>ms"). A transient
@@ -644,9 +645,13 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
             // ENG-954: no request is made, so the latency is 0 (never a clock-dependent rounding).
             return result(false, `missing ${fast ? "SMOKE_FAST_API_KEY" : "SMOKE_API_KEY"}`);
           }
+          // ENG-1106: DeepInfra GLM intermittently answers 200 with an empty body at 1 token
+          // (upstream_empty -> 503 upstream_unavailable), rolling back healthy deploys. Give GLM the
+          // same reasoning-model room as ENG-766; every other plan model stays at 1 token.
+          const maxTokens = model === GLM ? 256 : 1;
           const init = route === "openai"
-            ? { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) }
-            : { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) };
+            ? { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: maxTokens, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) }
+            : { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify({ model, max_tokens: maxTokens, messages: [{ role: "user", content: "Reply with the single word: ok" }] }) };
           const url = joinUrl(config.apiBase, route === "openai" ? "/v1/chat/completions" : "/anthropic/v1/messages");
           const maxRetries = 2;
           for (let attempt = 0; ; attempt++) {
@@ -657,8 +662,8 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
               const { response, body, text } = await fetchJson(
                 fetchImpl,
                 url,
-                // 1 token: no content is expected (reasoning models spend tokens before content); this
-                // proves the id routes and answers without falling back.
+                // 1 token (256 for GLM, ENG-1106): no content is expected (reasoning models spend
+                // tokens before content); this proves the id routes and answers without falling back.
                 init,
                 config.timeoutMs,
               );

@@ -453,6 +453,13 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   lowCacheWarning: boolean;
   /**
+   * ENG-1003: the three transactional renewal emails for dl.new plan subscriptions
+   * (renewal_payment_failed, renewal_downgrade_soon, renewal_paid; renewal-emails.ts) on or off
+   * (RENEWAL_EMAILS, default off); also a runtime setting. Off until Sina approves the copy via
+   * Valerie. `userEmails` off stops them too.
+   */
+  renewalEmails: boolean;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -905,6 +912,18 @@ export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShar
   return firstByteTimeoutForPrompt(PAID_FIRST_BYTE_BASE_SECONDS, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
 }
 
+// ENG-1101: on the free and internal tiers the streaming first-byte and first-content waits
+// grow with the prompt the same way the paid tier's do (ENG-1038), on top of the provider's own
+// streaming first-byte timeout and capped at the same 40 s. Measured 24 Dec 2026 on 300k-860k
+// token prompts: cold prefill takes ~10-12 s on Open Relay (cut at the fixed 12 s), ~7-12 s on
+// Inferact and 30-45 s on Relace, so the fixed 12 s limit produced 122 timeouts in 26 min on
+// 23 Dec and ~350 in 13 h on 24 Dec. Small prompts (<= 8k uncached real tokens) keep the base timeout.
+export const STANDARD_FIRST_BYTE_MAX_SECONDS = 40;
+
+export function standardFirstByteTimeoutForPrompt(baseSeconds: number, promptEstimate: number, cachedShare?: number | null): number {
+  return firstByteTimeoutForPrompt(baseSeconds, promptEstimate, { maxSeconds: STANDARD_FIRST_BYTE_MAX_SECONDS, cachedShare });
+}
+
 /** A prompt this big or smaller waits only the base timeout (ENG-511). */
 export const SMALL_PROMPT_TOKENS = 8_000;
 /** Prompt tokens per extra second of wait (ENG-511, from Luminal's measured prefill). */
@@ -1121,6 +1140,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     onboardingNudgeD1: flag(env.ONBOARDING_NUDGE_D1, false, "ONBOARDING_NUDGE_D1"),
     nudgeExperimentStartsAt: env.NUDGE_EXPERIMENT_STARTS_AT === undefined ? 0 : instant(env.NUDGE_EXPERIMENT_STARTS_AT, "NUDGE_EXPERIMENT_STARTS_AT") ?? 0,
     lowCacheWarning: flag(env.LOW_CACHE_WARNING, false, "LOW_CACHE_WARNING"),
+    renewalEmails: flag(env.RENEWAL_EMAILS, false, "RENEWAL_EMAILS"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),
@@ -1345,6 +1365,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerOptIn.autoloops": flag(env.AUTOLOOPS_OPT_IN, d["providerOptIn.autoloops"], "AUTOLOOPS_OPT_IN"),
     "providerPlans.autoloops": plans("AUTOLOOPS_PLANS", d["providerPlans.autoloops"]),
     "providerModels.autoloops": list("AUTOLOOPS_MODELS", d["providerModels.autoloops"], isRegistryModelList, "a comma-separated list of Autoloops model ids"),
+    "providerAllowlist.autoloops": idList("AUTOLOOPS_ALLOWLIST", d["providerAllowlist.autoloops"]),
     "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": usd(env.AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017"]!, "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
     "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": share("AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.autoloops.deepseek-v4.1-flash-1017"]),
     "percent.force.autoloops.deepseek-v4.1-flash-1017": d["percent.force.autoloops.deepseek-v4.1-flash-1017"],

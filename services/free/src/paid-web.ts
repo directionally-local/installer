@@ -52,7 +52,7 @@ import { notifyNewPaidSub } from "./slack-support.js";
 import { MAX_MANAGEMENT_KEYS, type BillingState, type ServerKeyView, type SubscriptionState } from "./account-object.js";
 import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
-import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
+import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, isPriceUpgrade, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { capacityLimits, countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, MAX_SEATS, parseSeatQuantity, planHasSeats, planLimits, planName, plansAfter, standardPlanOf, withSeats, type PlanSettingsConfig } from "./plans.js";
 import { BONUS_LINE } from "./gpt6-bonus.js";
 import { emailBudgetOf } from "./email-budget.js";
@@ -67,10 +67,12 @@ import { DEEPSEEK_MODEL, ULTRAFAST_MODEL } from "./models.js";
 import { freeCapacityFullMessage, freePlanNoSeat, freePlanOffer, freePlanOn, freePlanView, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardOn } from "./free-plan.js";
 import { endNoCardTrialForPlan, freePlanSignIn, noCardTrialSignIn, parseTrialCheck, startCardTrialOnClaim, trialFromInvoice, trialFromSubscription, trialWillEnd } from "./trial-web.js";
 import { trialCountedLimit, trialsOffer, trialView } from "./trials.js";
-import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
+import { renewalPaidEmail, renewalPaymentFailedEmail } from "./renewal-emails.js";
+import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, invoicePaidCents, invoicePositivePrices, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
+import { blocklistView, CHECKOUT_BLOCK_MS, CHECKOUT_FAIL_LIMIT, CHECKOUT_FAIL_WINDOW_MS, checkoutFailKeys, cleanBlockEmail } from "./checkout-blocklist.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign, parseTouch, touchFromCampaign, touchFromFlat, type Touch } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
@@ -344,6 +346,37 @@ async function optionalAccount(c: Ctx): Promise<number | undefined> {
 }
 
 /**
+ * ENG-1135: the page's first-party visitor id (the dl_vid cookie, ENG-151), read only when the
+ * request names a dl.new origin (the same guard the web session cookie uses). The site's checkout
+ * call sends no visitor id in the body and fetches cross-origin without credentials, so the
+ * cookie never reaches us otherwise.
+ */
+function visitorIdFromCookie(c: Ctx): string | undefined {
+  const origin = c.request.headers.get("origin");
+  if (origin === null || !webOrigins(c).includes(origin)) return undefined;
+  return cleanVisitorId(readCookie(c.request, "dl_vid"));
+}
+
+/**
+ * ENG-1135: the refusal for a signed-out Checkout whose email or visitor id is blocked after 3
+ * failed payments in the last hour, or undefined when it isn't.
+ */
+async function checkoutBlock(c: Ctx, email: unknown, visitorId: string | null): Promise<Response | undefined> {
+  const keys = checkoutFailKeys({ email: cleanBlockEmail(email), visitorId }).start;
+  if (keys.length === 0) return undefined;
+  const blocked = await directory(c).checkoutBlockedUntil(keys, c.now());
+  if (!blocked) return undefined;
+  const retryAfter = Math.max(1, Math.ceil(blocked.retryAfterMs / 1000));
+  return apiError(
+    429,
+    "checkout_blocked",
+    "Too many failed payments for this checkout. Try again later, or sign in to your dl.new account.",
+    { retryAfter, retryable: true },
+    { "retry-after": String(retryAfter) },
+  );
+}
+
+/**
  * POST /web/checkout/plan {plan, quantity?, campaign?} → {url, sessionId, trial, seats}: Stripe
  * Checkout, no account needed. With a web session (Authorization: Bearer), an account that had a
  * card trial gets none, and one already on an active paid plan gets no card trial and no launch
@@ -390,7 +423,10 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const lastTouch = parseTouch(body.lastTouch, c.now());
   // ENG-988: the page's first-party visitor id (dl_vid): carried on the Checkout's metadata so
   // the claim and the webhooks can join the payment to the visit and the account.
-  const visitorId = cleanVisitorId(body.visitorId) ?? null;
+  // ENG-1135: the page's checkout call sends no visitor id and no cookies cross-origin, so when
+  // the request comes from dl.new itself (Origin, like the session cookie) the dl_vid cookie is
+  // read here; the block can then key on it even when a tester types no email.
+  const visitorId = cleanVisitorId(body.visitorId) ?? visitorIdFromCookie(c) ?? null;
   const attribution = {
     ...(campaign ? campaignMetadata(campaign) : legacyCampaign ? { campaign: legacyCampaign } : {}),
     ...(firstTouch ? { first_touch: JSON.stringify(firstTouch) } : {}),
@@ -419,6 +455,14 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       if (added) return added;
     }
   }
+  // ENG-1135: a signed-out buyer whose email or visitor id just failed to pay 3 times in the last
+  // hour can't open a new Checkout for 24h (card testers rotate IPs, not Stripe customers).
+  // Signed-in accounts are never refused here: an account paying on another plan (ENG-753) still
+  // opens its second Checkout.
+  if (signedIn === undefined) {
+    const blocked = await checkoutBlock(c, body.email, visitorId);
+    if (blocked !== undefined) return blocked;
+  }
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
   // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
   // price at full use, so 50% off loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is
@@ -444,6 +488,10 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
   const trial = trialOn
     ? { days: config.cardTrialDays, ...(coupon ? { promoEligible: coupon, offerText: trialOfferText(PLANS[plan].priceUsd, config.promoPercentOff, config.cardTrialTokens, config.cardTrialDays) } : {}) }
     : undefined;
+  // ENG-1135: the buyer's email, when they typed one, goes on the Checkout's metadata so a failed
+  // payment can be blocked by it if Stripe made no customer for the session.
+  const checkoutEmail = cleanBlockEmail(body.email) ?? null;
+  const checkoutAttribution = checkoutEmail ? { ...attribution, checkout_email: checkoutEmail } : attribution;
   const create = (termsConsent: string | undefined, withCoupon: string | undefined) =>
     createPlanCheckout(c.fetch, {
       secretKey: c.config.stripe.secretKey!,
@@ -452,7 +500,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
       quantity,
       successUrl: `${site}/account?session_id={CHECKOUT_SESSION_ID}`,
       cancelUrl: `${site}/?plan=${plan}`,
-      ...(hasAttribution ? { attribution } : {}),
+      ...(Object.keys(checkoutAttribution).length > 0 ? { attribution: checkoutAttribution } : {}),
       ...(referralMarker ? { referralPath: referralMarker } : {}),
       ...(termsConsent ? { termsConsent } : {}),
       ...(withCoupon ? { coupon: withCoupon } : {}),
@@ -1060,6 +1108,17 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
   const dir = directory(c);
   const visitor = cleanVisitorId(visitorId) ?? null;
   let accountNumber = await dir.resolveIdentity(identity.kind, identity.subject, c.now());
+  // ENG-1138: a verified address links an identity with no account to the account that already
+  // signs in with it by another method (email code, Google, or a GitHub account's verified sign-up
+  // address). A GitHub identity finds the account made with the same verified email.
+  if (accountNumber === undefined) {
+    accountNumber = await dir.resolveIdentityByVerifiedEmail({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now() });
+  }
+  // ENG-1138: a GitHub account made before its verified sign-up address was recorded: record it
+  // now, from the email GitHub verified on this very sign-in (never people.email_norm).
+  if (identity.kind === "github" && accountNumber !== undefined && (await dir.githubVerifiedEmailUnrecorded(accountNumber))) {
+    await dir.noteGithubVerifiedEmail(identity.email, accountNumber, c.now());
+  }
   let checkout: VerifiedCheckout | undefined;
   if (sessionId !== undefined && sessionId !== null && sessionId !== "") {
     const verified = await verifyCheckout(c, sessionId);
@@ -1116,7 +1175,8 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
         // check runs here, after the byEmail link, never before it). Refused with the same copy,
         // no account or key; the Directory transaction is the real gate.
         if (freePlanNoSeat(await dir.freePlanWeek(c.now(), config), config)) return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: "https://dl.new" });
-        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(visitor ? { visitorId: visitor } : {}), config, now: c.now() });
+        // ENG-1138: a GitHub sign-up records its verified sign-up address for cross-method sign-in links.
+        const started = await dir.startPilotPlan({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, ...(identity.kind === "github" ? { githubVerifiedEmail: identity.email } : {}), touch: touches?.firstTouch ?? touches?.lastTouch, ...(visitor ? { visitorId: visitor } : {}), config, now: c.now() });
         // ENG-984: lost the race between the check above and the Directory transaction: the same
         // 403 as the early refusal, no account or key made.
         if ("refused" in started) return apiError(403, "free_plan_unavailable", freeCapacityFullMessage(config), { reason: "capacity_full", plansUrl: "https://dl.new" });
@@ -1136,7 +1196,7 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
       // A card trial's Checkout took no money: its account is an unpaid web sign-up ("web"), and
       // only a paid Checkout admits as "paid".
       const signupVisitor = visitor ?? checkout.visitorId ?? undefined;
-      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, touch: touches?.firstTouch ?? touches?.lastTouch, ...(signupVisitor ? { visitorId: signupVisitor } : {}), now: c.now(), via: checkout.trial ? "web" : "paid", ...(referralCode ? { referralCode } : {}) });
+      const made = await dir.signUpPaid({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, ...(identity.kind === "github" ? { githubVerifiedEmail: identity.email } : {}), touch: touches?.firstTouch ?? touches?.lastTouch, ...(signupVisitor ? { visitorId: signupVisitor } : {}), now: c.now(), via: checkout.trial ? "web" : "paid", ...(referralCode ? { referralCode } : {}) });
       accountNumber = made.account;
       created = made.created;
       if (created) {
@@ -1202,12 +1262,18 @@ async function noAccountOffer(c: Ctx): Promise<NoAccountOffer> {
  * The welcome after a GitHub or Google sign-in found no account (no-account-emails.ts): at most
  * once per address per 7 days and a few per network an hour, from the transactional budget,
  * through the same transport as codes. Never throws; the HTTP answer never says whether it went.
+ * ENG-1138: skipped when the address already has an account (its contact email, or a verified identity).
  */
+
 async function sendNoAccountWelcome(c: Ctx, via: "github" | "google", email: string): Promise<void> {
   if (!plausibleEmail(email)) return;
   const norm = normalizeEmail(email);
   const { config } = await runtime(c);
   if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) return;
+  // ENG-1138: an address that already has an account (its contact email) gets no "no account"
+  // welcome: the person signed in with a method the account does not know yet, it is not a new
+  // user. Never the HTTP answer: the 403 stays the same.
+  if (await directory(c).emailInUse(norm, 0)) return;
   const transport = userEmailVia(c);
   if (!transport) return;
   if ((await limited(c, `paid:welcome:ip:${c.ipNet}`, PAID_LIMITS.welcomeIp)) !== undefined) return;
@@ -1343,9 +1409,13 @@ async function emailStart(c: Ctx): Promise<Response> {
     }
     return sendCode(c, checked.email, checked.norm, "signin", plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:"), signinLimits, true);
   }
-  const known = (await directory(c).resolveIdentity("email", checked.norm, c.now())) !== undefined;
+  const known = (await directory(c).verifiedEmailAccount(checked.email)) !== undefined;
   const waiting = !known && (await directory(c).unclaimedCheckoutsForEmail(checked.email, c.now(), CLAIM_DAYS)).length > 0;
-  const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
+  // ENG-1138: an address that already is an account's contact email (an account from before GitHub
+  // verified sign-up addresses were recorded, say) is no new user either: the plain code email
+  // with no "pick a plan" welcome. The verify answer is the same for every address.
+  const existing = !known && !waiting && (await directory(c).emailInUse(checked.norm, 0));
+  const compose: CodeEmail = known || waiting ? plainCodeEmail("Your dl.new code", "Your dl.new sign-in code:") : existing ? plainCodeEmail("Your dl.new sign-in code", "Your dl.new sign-in code:") : async (code) => newAddressCodeEmail({ ...(await noAccountOffer(c)), code, minutes: EMAIL_CODE_TTL_MS / 60_000 });
   return sendCode(c, checked.email, checked.norm, "signin", compose, signinLimits);
 }
 
@@ -1413,7 +1483,7 @@ export async function githubCallback(c: Ctx): Promise<Response> {
   // dl.new/trial, and any GitHub sign-in with no account while the Free plan is on (free-plan.ts):
   // the free tier's account check, read now while the GitHub token is at hand.
   const forTrial = new URL(claimed.returnUrl).pathname === "/trial";
-  const forFree = !forTrial && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(signedIn.user.id), c.now())) === undefined;
+  const forFree = !forTrial && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(signedIn.user.id), c.now())) === undefined && (await directory(c).verifiedEmailAccount(email)) === undefined;
   const details = forTrial || forFree ? JSON.stringify({ trial: true, ...(await trialAccountCheck(c, signedIn.user, signedIn.accessToken)) }) : null;
   const handoff = await auth(c).issueAccountHandoff({ pageStateHash: claimed.pageStateHash, githubId: signedIn.user.id, login: signedIn.user.login, email, details, referralCode: claimed.referralCode, pkceChallenge: claimed.pkceChallenge, now: c.now() });
   return back(`signin=${handoff}`);
@@ -1441,12 +1511,19 @@ async function githubSession(c: Ctx): Promise<Response> {
   // through signIn below, never a fresh Free account.
   const bought = !body.sessionId && handoff.email ? await directory(c).unclaimedCheckoutsForEmail(handoff.email, c.now(), CLAIM_DAYS) : [];
   const hasBought = bought.some((row) => row.claimed_by === null);
+  // ENG-1138: a GitHub sign-in whose primary verified email matches an existing email-code or
+  // Google identity signs into that account (linked now), not the Free or new-user flow. signIn
+  // does the same for a Checkout sign-in; doing it here keeps the Free plan branch from running.
+  if (!body.sessionId && !hasBought && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
+    await directory(c).resolveIdentityByVerifiedEmail({ kind: "github", subject: String(handoff.githubId), label: handoff.login, email: handoff.email, now: c.now() });
+  }
   // The Free plan (free-plan.ts), while it is on: a GitHub sign-in with no account and no payment
   // makes a Free account instead of the pending "pick a plan" sign-in (and instead of the no-card
   // trial on dl.new/trial: one no-card option). Refused there, dl.new/trial says why; the other
   // pages hold the sign-in for a plan as before.
   if (!body.sessionId && !hasBought && freePlanOn((await runtime(c)).config) && (await directory(c).resolveIdentity("github", String(handoff.githubId), c.now())) === undefined) {
-    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches, ...(visitor ? { visitorId: visitor } : {}) };
+    // ENG-1138: handoff.email is GitHub's primary verified email, recorded on the new Free account.
+    const identity = { githubId: handoff.githubId, login: handoff.login, email: handoff.email, githubVerifiedEmail: handoff.email, check: parseTrialCheck(handoff.details), referralCode: handoff.referralCode ?? undefined, ...(campaign ? { signupCampaign: campaign } : {}), ...(source ? { signupSource: source } : {}), ...touches, ...(visitor ? { visitorId: visitor } : {}) };
     const started = await freePlanSignIn(c, identity);
     if (started instanceof Response) {
       if (body.trial === true) return started;
@@ -1479,7 +1556,7 @@ async function githubSession(c: Ctx): Promise<Response> {
   }
   // dl.new/trial: the no-card trial (trial-web.ts). A GitHub account with an account already signs in as usual.
   if (body.trial === true && !body.sessionId && !hasBought) {
-    const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, check: parseTrialCheck(handoff.details), ...(visitor ? { visitorId: visitor } : {}) });
+    const started = await noCardTrialSignIn(c, { githubId: handoff.githubId, login: handoff.login, email: handoff.email, githubVerifiedEmail: handoff.email, check: parseTrialCheck(handoff.details), ...(visitor ? { visitorId: visitor } : {}) });
     if (started instanceof Response) return started;
     const person = await directory(c).getPerson(started.account);
     if (!person) return apiError(403, "no_account", NO_ACCOUNT_MESSAGE);
@@ -1724,8 +1801,10 @@ export async function accountView(c: Ctx, accountNumber: number) {
   // ENG-444: the shared weekly budget as the plan meter enforces it (planBudgetUsed /
   // capacityBudgetMeter), so /usage displays the service's number instead of re-deriving it from
   // `limits`. Null when there is no budget bar to show: no active paid plan, a trial or trialing
-  // plan, an uncapped DeepSeek week (ENG-514), the shared budget turned off for this account
-  // (planBudgetOn false, or the per-account stacked caps, ENG-331) or a Fast-only plan.
+  // plan, the shared budget turned off for this account (planBudgetOn false, or the per-account
+  // stacked caps, ENG-331) or a Fast-only plan. ENG-1119: while the test serves the account
+  // uncapped the bar reads the week's real tokens used; once capped the exempt uncapped units are
+  // subtracted from the enforced counted budget.
   const stackedUntil = gate.config.planStackedUntil[String(accountNumber)];
   const budget = tier !== null
     ? planBudgetView({
@@ -1789,8 +1868,9 @@ export async function accountView(c: Ctx, accountNumber: number) {
     legacy: isPaidAccountNumber(accountNumber) || billing.tier !== null ? null : { plan },
     settings,
     // Part B: one bar per plan model and the GPT-6 launch bonus (plan-usage.ts), null without them.
-    // ENG-514: DeepSeek's bar drops out while the test has this account uncapped (no cap to draw).
-    limits: uncapped && bars.limits ? bars.limits.filter((bar) => bar.model !== DEEPSEEK_MODEL) : bars.limits,
+    // ENG-1119: DeepSeek's bar stays while the test applies; it reads the normal plan bar on real
+    // tokens used.
+    limits: bars.limits,
     // ENG-444: the shared weekly budget in one place (planBudgetView): usedUnits and limitUnits
     // are whole budget units, usedShare is 0..1 capped at 1, spent is the used units as real
     // tokens at the plan mix; null when there is no budget to show.
@@ -2153,16 +2233,50 @@ async function billingUpgrade(c: Ctx): Promise<Response> {
       key,
       "POST",
       `/v1/subscriptions/${subscriptionId}`,
-      { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan } },
+      { items: [{ id: itemId, price }], proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", metadata: { plan }, expand: ["latest_invoice"] },
       `upgrade-${subscriptionId}-${plan}-${Math.floor(c.now() / 60_000)}`,
     );
+    // ENG-1130: raise the plan only when this upgrade's invoice actually collected money for the
+    // new price. A $0 invoice (older pending proration credits netting the charge to nothing, or
+    // a full discount/credit) must not grant the plan; it stays pending on the old tier, as a
+    // portal upgrade does, until a paid invoice confirms it.
+    const invoice = await planChangeInvoice(c, key, updated.latest_invoice);
+    const paidCents = invoice !== undefined ? invoicePaidCents(invoice) : 0;
+    const positivePrices = invoice !== undefined ? invoicePositivePrices(invoice) : [];
+    if (!(paidCents > 0 && positivePrices.includes(price))) {
+      // The subscription.updated and invoice.paid webhooks hold the upgrade as pending; the tier
+      // rises once an invoice actually paid for the new price confirms it.
+      console.error("billing: in-app upgrade invoice took no payment", { subscriptionId, plan, paidCents });
+      return apiError(402, "upgrade_pending", "We couldn't confirm the payment for this upgrade yet. Your plan switches as soon as it goes through; nothing extra is charged until then.");
+    }
     await person.setTier(plan, c.now(), subscriptionId);
-    const due = typeof updated.latest_invoice === "object" && updated.latest_invoice !== null && typeof updated.latest_invoice.amount_paid === "number" ? updated.latest_invoice.amount_paid / 100 : null;
-    return json({ plan, status: "upgraded", amountDueUsd: due });
+    return json({ plan, status: "upgraded", amountDueUsd: paidCents / 100 });
   } catch (error) {
     if (error instanceof StripeError && (error.status === 402 || error.code === "card_declined")) return apiError(402, "payment_failed", "Your card was declined, so nothing changed. Update it in Manage billing and try again.");
     if (error instanceof StripeError) return apiError(502, "billing_error", "Stripe couldn't change the plan. Try again in a minute.");
     throw error;
+  }
+}
+
+/** The invoice a subscription update just made: the expanded `latest_invoice`, else fetched by id. */
+async function planChangeInvoice(c: Ctx, key: string, latest: unknown): Promise<Record<string, any> | undefined> {
+  if (typeof latest === "object" && latest !== null) {
+    const invoice = latest as Record<string, any>;
+    if (Array.isArray(invoice.lines?.data)) return invoice;
+    const id = idOf(invoice);
+    if (!id) return undefined;
+    try {
+      return await stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(id)}`);
+    } catch {
+      return undefined;
+    }
+  }
+  const id = idOf(latest);
+  if (!id) return undefined;
+  try {
+    return await stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(id)}`);
+  } catch {
+    return undefined;
   }
 }
 
@@ -2574,7 +2688,7 @@ async function usage(c: Ctx): Promise<Response> {
       failovers: t.failovers,
     },
     models: view.models
-      // ENG-514: keep the uncapped DeepSeek row (it carries usage numbers and `limit: null`).
+      // ENG-514: keep the uncapped DeepSeek row (it carries usage numbers and its normal limit).
       .filter((model) => model.requests > 0 || model.realLimit !== null || (uncapped && model.model === DEEPSEEK_MODEL))
       .map((model) => ({
         model: model.model,
@@ -2587,7 +2701,7 @@ async function usage(c: Ctx): Promise<Response> {
         countedTokens: model.countedUsed,
         cachingShare: share(model.cachedInput, model.cachedInput + model.freshInput),
         failovers: model.failovers,
-        limit: uncapped && model.model === DEEPSEEK_MODEL ? null : (bars?.find((bar) => bar.model === model.model) ?? null),
+        limit: bars?.find((bar) => bar.model === model.model) ?? null,
       })),
     days: view.days.map((day) => ({ day: day.date, countedTokens: day.counted, realTokens: day.real })),
     tools: view.tools.map((tool) => ({ tool: meterTool(tool.tool), requests: tool.requests, realTokens: tool.real, countedTokens: tool.counted })).sort((a, b) => b.countedTokens - a.countedTokens),
@@ -2929,6 +3043,8 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     return json({ checkouts: (await directory(c).paidCheckouts(status)).map((row) => checkoutAdminView(row, c.now())) });
   }
   if (method === "GET" && rest === "reconcile") return paidReconcile(c);
+  // ENG-1135: who is blocked from starting a signed-out Checkout (read-only).
+  if (method === "GET" && rest === "checkout-blocklist") return json(blocklistView(await directory(c).checkoutBlocks(c.now()), c.now()));
   if (method === "GET" && rest === "subscriptions") return paidSubscriptions(c);
   if (method === "GET" && rest === "refund-requests") {
     return json({
@@ -3342,6 +3458,63 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
   return "ignored";
 }
 
+/**
+ * ENG-1135: a failed first payment at a plan Checkout arrives as `payment_intent.payment_failed`
+ * with description "Subscription creation" (not invoice.payment_failed: Stripe sent none in the
+ * 48h of the card-testing wave). The PaymentIntent carries the Stripe customer, no metadata and,
+ * since Stripe API 2025-03-31, no invoice; the buyer's email and visitor id are on the customer's
+ * Checkout session metadata (our attribution). 3 failures in an hour block the buyer's email /
+ * visitor id / customer from a signed-out Checkout for 24h, and the customer's open Checkout
+ * session is expired too: a tester retries up to 10 cards inside one session.
+ * Fails closed: when the session or its metadata can't be read the failure isn't counted.
+ * Returns the webhook outcome.
+ */
+async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string> {
+  const intent = event.data.object;
+  const key = c.config.stripe.secretKey;
+  const customerId = idOf(intent.customer);
+  if (!key || !customerId) return "ignored";
+  // Only the first payment of a new subscription (at Checkout): a renewal ("Subscription cycle")
+  // or an update is not card testing. Fails closed: anything else is not counted.
+  if (intent.description !== "Subscription creation") return "ignored";
+  const sessions = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, limit: 10 }).catch(() => undefined);
+  const list = Array.isArray(sessions?.data) ? (sessions.data as Array<Record<string, any>>) : [];
+  // The customer's most recent plan Checkout (metadata.product === "plan"); not one of ours -> ignore.
+  const session = list.find((row) => row?.metadata?.product === "plan");
+  if (!session) return "ignored";
+  const metadata = (session.metadata ?? {}) as Record<string, unknown>;
+  const email = cleanBlockEmail(metadata.checkout_email) ?? cleanBlockEmail(session.customer_details?.email);
+  const keys = checkoutFailKeys({ customerId, email, visitorId: cleanVisitorId(metadata.visitor_id) }).fail;
+  if (keys.length === 0) return "ignored";
+  const tripped = await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
+  if (tripped.length === 0) return "checkout_failure_counted";
+  await expireOpenCheckoutSessions(c, customerId);
+  return "plan_card_testing_blocked";
+}
+
+/**
+ * ENG-1135: when a key trips, expire the customer's open Checkout session(s) so the tester can't
+ * keep retrying cards in the session they already have open (`POST /v1/checkout/sessions/:id/expire`;
+ * Checkout only allows expiring an open session). Best effort: the webhook never fails on it.
+ */
+async function expireOpenCheckoutSessions(c: Ctx, customerId: string): Promise<number> {
+  const key = c.config.stripe.secretKey;
+  if (!key) return 0;
+  const open = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, status: "open", limit: 10 }).catch(() => undefined);
+  const data = Array.isArray(open?.data) ? (open.data as Array<Record<string, any>>) : [];
+  let expired = 0;
+  for (const session of data) {
+    if (typeof session?.id !== "string" || !session.id.startsWith("cs_")) continue;
+    try {
+      await stripeRequest(c.fetch, key, "POST", `/v1/checkout/sessions/${encodeURIComponent(session.id)}/expire`);
+      expired += 1;
+    } catch (error) {
+      console.error("paid: expiring a blocked Checkout session failed", error instanceof StripeError ? error.status : "error");
+    }
+  }
+  return expired;
+}
+
 /** Whether an event is about a dl.new plan (its metadata, or one of the plans' prices). */
 function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
   const object = event.data.object;
@@ -3349,6 +3522,9 @@ function isPlanEvent(c: Ctx, event: StripeEvent): boolean {
   // A delayed payment method (Pay by Bank, Pix, some SEPA) completes the Checkout unpaid and
   // settles later as checkout.session.async_payment_succeeded: both are the same plan purchase.
   if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") return object.metadata?.product === "plan";
+  // ENG-1135: a failed payment attempt at a plan Checkout (the PaymentIntent carries no plan
+  // metadata: the Checkout session lookup in recordCheckoutFailure decides whether it is ours).
+  if (event.type === "payment_intent.payment_failed") return true;
   if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
     return invoiceSubscription(object).metadata.product === "plan" || invoicePrices(object).some((price) => prices.includes(price));
   }
@@ -3623,6 +3799,11 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // The owner's email about it is owner-payment-alerts.ts's (one per event, claimed or not).
       return "plan_unclaimed";
     }
+    case "payment_intent.payment_failed":
+      // ENG-1135: a failed first payment at a plan Checkout (its PaymentIntent, description
+      // "Subscription creation"). Nothing else on the account changes: the plan is unclaimed
+      // until paid, and the block lives in the Directory (recordCheckoutFailure).
+      return recordCheckoutFailure(c, event);
     case "invoice.paid":
     case "invoice.payment_failed": {
       const { subscriptionId, metadata: invoiceMetadata } = invoiceSubscription(object);
@@ -3654,6 +3835,9 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         if (applied) {
           const summary = await person.subscriptionSummary();
           await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+          // ENG-1003: the renewal payment failed email, after the state is applied (flag-gated inside).
+          // A card trial whose first charge failed never gets the 3-day grace, so the copy would be wrong.
+          if (await person.pastDueGraceHolds(subscriptionId, c.now())) await renewalPaymentFailedEmail(c, owner, object, tier);
         }
         return "plan_past_due";
       }
@@ -3674,7 +3858,26 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           props: { ...(tier ? { plan: tier } : {}), amountCents: Math.round(amount), ...(checkout?.promo_coupon ? { promo: checkout.promo_coupon } : {}) },
         });
       }
-      const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(tier ? { tier } : {}) });
+      const prior = (await person.listSubscriptions()).find((sub) => sub.subscriptionId === subscriptionId);
+      const wasDunning = prior !== undefined && (prior.state === "past_due" || prior.paymentFailed);
+      // ENG-1130 follow-up: a $0 invoice (zero-net proration, or a 100% coupon/credit) must not
+      // confirm a held portal upgrade or raise the tier without money paid for the new price.
+      const pendingTier = prior && prior.state !== "canceled" && isPlanId(prior.pendingTier) ? prior.pendingTier : null;
+      const prevTier = prior && (prior.state === "active" || prior.state === "past_due") && isPlanId(prior.tier) ? prior.tier : null;
+      const paidCents = invoicePaidCents(object);
+      const positivePrices = invoicePositivePrices(object);
+      let upgradeHeld = false;
+      let confirmedTier: PlanId | undefined;
+      if (pendingTier !== null) {
+        const pendingPrice = prices[pendingTier];
+        if (paidCents > 0 && pendingPrice !== undefined && positivePrices.includes(pendingPrice)) confirmedTier = pendingTier;
+        else upgradeHeld = true;
+      } else if (tier !== undefined && prevTier !== null && isPriceUpgrade(prevTier, tier) && !(paidCents > 0 && prices[tier] !== undefined && positivePrices.includes(prices[tier]!))) {
+        upgradeHeld = true;
+      } else {
+        confirmedTier = tier;
+      }
+      const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(confirmedTier ? { tier: confirmedTier } : {}) });
       // The first money taken (a trial's $0 invoice isn't a payment): it starts the refund window.
       if (amount > 0 && typeof object.id === "string") await person.noteFirstPayment({ invoiceId: object.id, at: event.created * 1000 });
       // Money taken while a card trial is open: the trial is over and the plan started (trials.ts).
@@ -3694,8 +3897,25 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       if (applied) {
         const summary = await person.subscriptionSummary();
         await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+        // ENG-1003: the renewal paid email, after the state is applied (flag-gated inside).
+        if (amount > 0) await renewalPaidEmail(c, owner, object, tier, wasDunning);
+      }
+      // ENG-1130 follow-up: a discounted/credited $0 upgrade invoice is kept pending for the owner
+      // to review. A plain zero-net proration invoice (subtotal 0, no discount) doesn't alert.
+      if (upgradeHeld && applied && (invoiceDiscountPercent(object) > 0 || (Number(object.subtotal ?? 0) > 0 && paidCents === 0))) {
+        const oldTier = prevTier;
+        const newTier = pendingTier ?? tier;
+        const subtotalUsd = Number(object.subtotal ?? 0) / 100;
+        const discountCents = ((object.total_discount_amounts ?? []) as Array<{ amount?: number }>).reduce((sum, entry) => sum + (typeof entry.amount === "number" ? entry.amount : 0), 0);
+        await alert(c, [
+          {
+            subject: `dl.new: $0 upgrade invoice kept pending for review (${accountIdOf(owner)})`,
+            text: `Account ${accountIdOf(owner)}: a $0 upgrade invoice ${String(object.id)} (${oldTier ? PLANS[oldTier].name : "unknown"} -> ${newTier ? PLANS[newTier].name : "unknown"}) was not applied. Subtotal ${usd(subtotalUsd)}, discount ${usd(discountCents / 100)}. The upgrade stays pending until a positive payment for the new price.`,
+          },
+        ]);
       }
       const freeMonthly = await referralFreeMonth(c, typeof object.id === "string" ? object.id : undefined, owner, tier, amount, referralPathChosen(invoiceMetadata), invoiceDiscountPercent(object) > 0);
+      if (upgradeHeld) return applied ? "plan_upgrade_unpaid_zero" : "stale";
       return applied ? (freeMonthly ? "plan_active_referral_month" : "plan_active") : "stale";
     }
     case "customer.subscription.trial_will_end":
@@ -3724,7 +3944,24 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       // ENG-745: the subscription's item quantity keeps the account's seats in sync (add/remove,
       // Stripe Dashboard, a portal quantity change).
       const person = account(c, owner);
-      const applied = await person.applySubscription({ subscriptionId: object.id, state, periodEnd: end, cancelAtPeriodEnd: cancelsAtPeriodEnd(object), eventAt: event.created, seats: subscriptionQuantity(object), ...(tier ? { tier } : {}), trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object) });
+      const existing = (await person.listSubscriptions()).find((row) => row.subscriptionId === object.id);
+      const currentTier = existing !== undefined && (existing.state === "active" || existing.state === "past_due") && isPlanId(existing.tier) ? existing.tier : null;
+      // ENG-1130: a plan change can be invoiced later (proration_behavior=create_prorations in the
+      // Customer Portal), so a move to a higher-priced plan is held as pending until its invoice is
+      // paid; only invoice.paid (or the in-app upgrade, which invoices now) raises the tier.
+      const unconfirmedUpgrade = tier !== undefined && currentTier !== null && isPriceUpgrade(currentTier, tier);
+      const holdTier = event.type === "customer.subscription.updated" && state !== "canceled" && unconfirmedUpgrade;
+      const applied = await person.applySubscription({
+        subscriptionId: object.id,
+        state,
+        periodEnd: end,
+        cancelAtPeriodEnd: cancelsAtPeriodEnd(object),
+        eventAt: event.created,
+        seats: subscriptionQuantity(object),
+        ...(tier !== undefined && !unconfirmedUpgrade ? { tier } : {}),
+        ...(holdTier && tier !== undefined ? { pendingTier: tier } : {}),
+        trial: event.type === "customer.subscription.deleted" ? { trialing: false, trialEnd: null } : subscriptionTrial(object),
+      });
       if (applied) {
         const summary = await person.subscriptionSummary();
         await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
@@ -3744,7 +3981,7 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
         const others = (await person.listSubscriptions()).some((sub) => sub.subscriptionId !== object.id && (sub.state === "active" || sub.state === "past_due"));
         if (!others) await sendCancelEmail(c, owner, object, tier, event.type);
       }
-      return applied ? `plan_${state}` : "stale";
+      return applied ? (holdTier ? "plan_upgrade_pending" : `plan_${state}`) : "stale";
     }
   }
   return "ignored";

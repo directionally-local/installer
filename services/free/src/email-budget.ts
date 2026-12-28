@@ -3,14 +3,14 @@
  * waiting for. The provider's real daily quota (Cloudflare Email Service's send_email binding, or
  * Resend) isn't known, so the defaults are conservative and every number is a runtime setting:
  *
- *   userEmailsDailyMax              (default 300) every email to users a UTC day, codes aside
+ *   userEmailsDailyMax              (default 1500) every email to users a UTC day, codes aside
  *   userEmailsTransactionalReserve  (default 100) of those, kept for transactional mail: bulk
- *                                   mail stops at max − reserve (200 by default)
+ *                                   mail stops at max − reserve (1400 by default)
  *   emailCodesDailyMax              (default 300) sign-in and email-change codes a UTC day; they
  *                                   never count against the daily max and are never stopped by
  *                                   it, only by this separate hard ceiling
  *
- * So a day sends at most userEmailsDailyMax + emailCodesDailyMax (600 by default) through the
+ * So a day sends at most userEmailsDailyMax + emailCodesDailyMax (1800 by default) through the
  * USER_EMAIL binding. Raise them once the provider's quota is known.
  *
  * Bulk mail through Resend (while RESEND_API_KEY is set beside the binding; user-email-send.ts
@@ -24,7 +24,8 @@
  *   code           a 6-digit sign-in or email-change code (paid-web.ts)
  *   transactional  what someone is waiting for or must know: the "finish setting up" claim email,
  *                  the paid welcome (key, commands, limits, refund), plan_80, an answer to an
- *                  access request, the founder follow-up after a cancellation (cancel_why)
+ *                  access request, the founder follow-up after a cancellation (cancel_why),
+ *                  the renewal emails (renewal_payment_failed, renewal_downgrade_soon, renewal_paid)
  *   bulk           everything else: lifecycle (welcome_*, didnt_start, week_80, trial_80,
  *                  gone_quiet, weekly_reset, plan_reset) and the owner's broadcasts
  *
@@ -58,7 +59,7 @@ export type EmailBudgetSettingsConfig = {
 };
 
 export const EMAIL_BUDGET_DEFAULTS: EmailBudgetSettingsConfig = {
-  userEmailsDailyMax: 300,
+  userEmailsDailyMax: 1500,
   userEmailsTransactionalReserve: 100,
   emailCodesDailyMax: 300,
   resendBulkDailyMax: 2000,
@@ -69,7 +70,7 @@ export function emailBudgetOf(config: EmailBudgetSettingsConfig): EmailBudget {
 }
 
 /** The user-email kinds people are waiting for; every other kind is bulk. */
-export const TRANSACTIONAL_KINDS: readonly (UserEmailKind | "claim")[] = ["welcome_paid", "plan_80", "plan_cap", "access_granted", "access_granted_trial", "claim", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_tip", "free_100", "cancel_why"];
+export const TRANSACTIONAL_KINDS: readonly (UserEmailKind | "claim")[] = ["welcome_paid", "plan_80", "plan_cap", "access_granted", "access_granted_trial", "claim", "welcome_trial_card", "welcome_trial_nocard", "trial_card_80", "trial_converted", "welcome_free", "free_80", "free_tip", "free_100", "cancel_why", "renewal_payment_failed", "renewal_downgrade_soon", "renewal_paid"];
 
 /** Where bulk mail goes when RESEND_API_KEY is set beside the USER_EMAIL binding (runtime setting `broadcastEmailProvider`). */
 export const BROADCAST_EMAIL_PROVIDERS = ["resend", "cloudflare"] as const;

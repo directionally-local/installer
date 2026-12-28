@@ -2,12 +2,12 @@
  * What a paid plan does with one request (plans.ts has the numbers): serve the requested model
  * on its own meter, fall back to DeepSeek when the model is used up (unless the person turned
  * that off), or refuse with a clear limit error. Also the 80% warning, the end of free tokens,
- * and how a notice reaches the tool: as a short note at the start of the answer, which every
- * client shows (Autopilot, Claude Code, OpenCode, Cline, Cursor), plus the `x-dl-notice` header.
+ * and how a notice reaches the tool: only in the `x-dl-notice` header, never in the answer body
+ * (ENG-1136).
  */
 
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, modelById } from "./models.js";
-import { allowanceTokens, approxTokens, budgetRate, capacityBudget, capacityGrants, capacityLimitFor, capacityLimits, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planForModel, planSharesBudget, PLAN_MODEL_KEYS, displayName, planBudgetUsed, planLimitFor, planLimits, planName, seatsForPlan, upgradeFor, withSeats, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
+import { allowanceTokens, approxTokens, budgetRate, capacityBudget, capacityGrants, capacityLimitFor, capacityLimits, countedFactor, countedLimit, isBudgetModel, isFastPlan, isPaidPlan, planForModel, planSharesBudget, PLAN_MODEL_KEYS, BUDGET_UNITS, displayName, planBudgetUsed, planLimitFor, planLimits, planName, seatsForPlan, upgradeFor, withSeats, PLAN_MIX, PLAN_MIX_LABEL, type Plan, type PlanCapacity, type PlanExtra, type PlanLimitsConfig } from "./plans.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { PLANS, PLAN_GUIDE_URL, capacityAllowanceText, planAllowanceText, rateDisplay, rateName } from "./plan-prices.js";
 
@@ -268,6 +268,8 @@ export function decide(input: {
   uncappedDeepseek?: boolean;
   /** Budget used (counted units) that experimental DeepSeek drew: the effective meter leaves it out. */
   budgetExemptUnits?: number;
+  /** ENG-1119: counted tokens of experimental DeepSeek served uncapped this week, left out of DeepSeek's own meter. */
+  deepseekExemptCounted?: number;
   /** This week's own cache share and real tokens, for the below-mix copy (ENG-490). */
   week?: OwnWeek;
   now: number;
@@ -284,7 +286,14 @@ export function decide(input: {
   const name = model ? displayName(model) : requested;
   const resetsAt = new Date(weekEnd(now)).toISOString();
   const exempt = Math.max(0, input.budgetExemptUnits ?? 0);
-  const meter = capacityMeterFor(capacity, requested, input.counted[requested] ?? 0, config, input.extra, now);
+  const exemptCounted = Math.max(0, input.deepseekExemptCounted ?? 0);
+  const countedFor = (modelId: string): number => {
+    const raw = input.counted[modelId] ?? 0;
+    return modelId === DEEPSEEK_MODEL ? Math.max(0, raw - exemptCounted) : raw;
+  };
+  const counted = exemptCounted > 0 ? { ...input.counted, [DEEPSEEK_MODEL]: countedFor(DEEPSEEK_MODEL) } : input.counted;
+  const drawn = input.budgetDrawnUnits !== undefined && exempt > 0 ? Math.max(0, input.budgetDrawnUnits - exempt * BUDGET_UNITS) : input.budgetDrawnUnits;
+  const meter = capacityMeterFor(capacity, requested, countedFor(requested), config, input.extra, now);
   if (!meter) {
     const included = includedNames(fullCapacity, config, input.extra, now);
     const upgrade = upgradeFor(plan, requested, copyConfigFor(fullCapacity, plan, config), now)?.plan;
@@ -312,31 +321,30 @@ export function decide(input: {
     if (!budgetOn) return undefined;
     const budget = capacityBudget(capacity, config, input.extra, now);
     if (budget === undefined) return undefined;
-    const raw = planBudgetUsed(plan, input.counted, config, input.budgetDrawnUnits);
-    const used = isBudgetModel(requested) ? Math.max(0, raw - exempt) : raw;
+    const used = planBudgetUsed(plan, counted, config, drawn);
     return used >= budget.countedUnits ? { budget, used } : undefined;
   };
   if (isBudgetModel(requested)) {
     const spent = budgetSpent();
-    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week, fullCapacity);
+    if (spent) return budgetRefusal(plan, meter, spent.used, spent.budget, now, config, input.fallback, counted, drawn, input.extra, input.week, fullCapacity);
   }
   if (meter.counted < meter.limit) return { kind: "serve", model: requested, meter, fellBack: false };
   // Used up: DeepSeek in its place when the person allows it and DeepSeek has room. DeepSeek
   // spends the budget, so a fallback from Kimi still needs the budget to have room.
   if (input.fallback && requested !== DEEPSEEK_MODEL && input.deepseekAvailable) {
-    const deepseek = capacityMeterFor(capacity, DEEPSEEK_MODEL, input.counted[DEEPSEEK_MODEL] ?? 0, config, input.extra, now);
+    const deepseek = capacityMeterFor(capacity, DEEPSEEK_MODEL, countedFor(DEEPSEEK_MODEL), config, input.extra, now);
     if (deepseek) {
       if (input.uncappedDeepseek === true) {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
       const spent = budgetSpent();
-      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week, fullCapacity);
+      if (spent) return budgetRefusal(plan, deepseek, spent.used, spent.budget, now, config, input.fallback, counted, drawn, input.extra, input.week, fullCapacity);
       if (deepseek.counted < deepseek.limit) {
         return { kind: "serve", model: DEEPSEEK_MODEL, meter: deepseek, fallbackNotice: fallbackNotice(name, deepseek.name), fellBack: true };
       }
     }
   }
-  return limitRefusal(plan, meter, now, config, input.fallback, input.counted, input.budgetDrawnUnits, input.extra, input.week, fullCapacity);
+  return limitRefusal(plan, meter, now, config, input.fallback, counted, drawn, input.extra, input.week, fullCapacity);
 }
 
 /**
@@ -475,65 +483,19 @@ export { PLAN_MIX_LABEL, timeLeft };
 
 // ─── Showing a notice in the tool ────────────────────────────────────────────
 
-/** How a notice starts in the answer, so it reads as the service's and not the model's. */
+/** How a notice starts (the admin notice and CLI lines still read it as the service's). */
 export const NOTICE_PREFIX = "[dl.new] ";
 
-/** The notice text as the answer carries it: prefixed, one line each, then a blank line. */
-export function noticeText(notices: readonly string[]): string {
-  return `${notices.map((notice) => `${NOTICE_PREFIX}${notice}`).join("\n")}\n\n`;
-}
-
 /**
- * The response with `notices` shown: `x-dl-notice` (printable ASCII, the notices joined) for
- * clients that read headers, and the notices as the first content of the answer, which every
- * client shows. A stream gets one leading chat.completion.chunk with the text; a JSON answer has
- * it put before its first choice's content. Error answers are passed through untouched.
+ * The response carrying `notices` out of band: `x-dl-notice` (printable ASCII, the notices joined)
+ * for clients that read headers. The body is passed through untouched: dl never writes into the
+ * model's answer (ENG-1136, a buyer cancelled over an "[dl.new] invite a friend" line inside one).
+ * Error answers and a notice-less call are passed through as they are.
  */
-export async function withNotices(response: Response, notices: readonly string[], model: string): Promise<Response> {
+export async function withNotices(response: Response, notices: readonly string[], _model?: string): Promise<Response> {
   if (notices.length === 0 || response.status !== 200) return response;
   const headers = new Headers(response.headers);
   headers.set("x-dl-notice", notices.join(" ").replace(/[^\x20-\x7e]/g, ""));
   headers.delete("content-length");
-  const text = noticeText(notices);
-  const type = headers.get("content-type") ?? "";
-  if (type.includes("text/event-stream") && response.body) {
-    const chunk = { id: "dl-notice", object: "chat.completion.chunk", created: 0, model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] };
-    const lead = new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\n`);
-    const reader = response.body.getReader();
-    let cancelled = false;
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        controller.enqueue(lead);
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (cancelled) return;
-            if (done) break;
-            controller.enqueue(value);
-          }
-          controller.close();
-        } catch (error) {
-          if (!cancelled) controller.error(error);
-        }
-      },
-      cancel(reason) {
-        cancelled = true;
-        return reader.cancel(reason);
-      },
-    });
-    return new Response(stream, { status: response.status, headers });
-  }
-  if (type.includes("application/json")) {
-    const raw = await response.text();
-    try {
-      const body = JSON.parse(raw) as { choices?: Array<{ message?: { content?: unknown } }> };
-      const message = body.choices?.[0]?.message;
-      if (!message) return new Response(raw, { status: response.status, headers });
-      message.content = typeof message.content === "string" ? `${text}${message.content}` : text.trimEnd();
-      return new Response(JSON.stringify(body), { status: response.status, headers });
-    } catch {
-      return new Response(raw, { status: response.status, headers });
-    }
-  }
-  return new Response(response.body, { status: response.status, headers });
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

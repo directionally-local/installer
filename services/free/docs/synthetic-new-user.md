@@ -8,14 +8,15 @@ Status: implemented. The script is `services/free/scripts/synthetic-new-user.mjs
 The synthetic new-user check walks the real Free-plan new-user journey on dl.new:
 
 1. `GET /web/plans` (no auth) and read `freePlan.available` (and `capacityFull`).
-2. When the Free pool is available: admin `POST /admin/e2e/login-code` for a fresh throwaway
-   email, `POST /web/auth/email/verify` with the `Origin` header, `POST /web/api-keys` for a
+2. When the Free pool is available: admin `POST /admin/e2e/login-code`,
+   `POST /web/auth/email/verify` with the `Origin` header, `POST /web/api-keys` for a
    `dl_sk_` tool key, then a 1-token `POST /v1/chat/completions` on
    `deepseek/deepseek-v4.1-flash-1214`. After the chat request the key is revoked
    (`DELETE /web/api-keys/{keyId}`, best effort) so no live key is left behind and repeated
-   existing-account runs cannot fill the account's key slots. After the chat succeeds, the
-   throwaway account is flagged internal via `POST /admin/people/{accountId}/internal` (best
-   effort) so it is excluded from stats, funnel and people counts.
+   runs cannot fill the account's key slots. The run reuses one test account
+   (`SYNTHETIC_EXISTING_EMAIL`, falling back to `synthetic-reuse@<email-domain>`) instead of
+   creating a fresh `synthetic-…@synthetic.dl.new` account every run, so it leaves no new
+   accounts behind on live.
 3. When the Free weekly pool is full (`freePlan.available === false`): per ENG-990/ENG-983 a
    brand-new sign-up must be refused at sign-in before any account or key exists. The script
    performs the login-code and verify steps and expects `POST /web/auth/email/verify` to answer
@@ -23,15 +24,16 @@ The synthetic new-user check walks the real Free-plan new-user journey on dl.new
    That is a healthy run (`pool_full`); it never calls `/web/api-keys` or
    `/v1/chat/completions` for the fresh account. Any other status or body (for example a 200
    that creates an account) fails the run.
-4. Optional existing-account check (`--existing-email` / `SYNTHETIC_EXISTING_EMAIL`): on every
-   run, whether the pool is full or not, an existing throwaway Free account signs in, creates one
-   key and makes the same tiny chat request. It must answer 200 (never `402 free_capacity_full`
-   while under its own weekly cap). It is never flagged internal.
+4. Existing-account check (`--existing-email` / `SYNTHETIC_EXISTING_EMAIL`): this is the single
+   reusable test account. The pool-available branch in step 2 uses it directly. On a pool-full
+   run it also signs in, creates one key and makes the same tiny chat request. It must answer
+   200 (never `402 free_capacity_full` while under its own weekly cap). It is never flagged
+   internal.
 
 This catches capacity, admission, key, auth and routing refusals within 15 minutes instead of
-waiting for a user report. Admin calls (`POST /admin/session`, `POST /admin/e2e/login-code`,
-`POST /admin/people/{id}/internal`) retry HTTP 429 `rate_limited` responses with backoff
-(honouring `Retry-After`) within a 90-second budget before the run is declared failed.
+waiting for a user report. Admin calls (`POST /admin/session`, `POST /admin/e2e/login-code`)
+retry HTTP 429 `rate_limited` responses with backoff (honouring `Retry-After`) within a
+90-second budget before the run is declared failed.
 
 ## Scheduling, state and alerting
 
@@ -75,7 +77,8 @@ values.
 - A Slack incoming webhook URL in `SYNTHETIC_SLACK_WEBHOOK_URL` or a file named by
   `SYNTHETIC_SLACK_WEBHOOK_FILE` / `--webhook-file` (file mode is ignored).
 - State and log directories under `/var/lib/dl-synthetic-new-user` (created on demand).
-- Optional: `SYNTHETIC_EXISTING_EMAIL` / `--existing-email` for the existing-account check.
+- Optional: `SYNTHETIC_EXISTING_EMAIL` / `--existing-email`: the one reusable test account
+  (defaults to `synthetic-reuse@<email-domain>` when unset).
 - Optional: `SYNTHETIC_API_BASE`, `SYNTHETIC_SITE_URL`, `SYNTHETIC_TIMEOUT_MS` (default
   30000 ms). Defaults are `https://free.directionallylocal.com` (production serves `/web/*` and `/admin/*` on the free host; `api.dl.new` only proxies `/v1/*` and `/anthropic/*`) and `https://dl.new`.
 

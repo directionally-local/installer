@@ -4,7 +4,8 @@
  * experimental DeepSeek request is admitted without the DeepSeek per-model cap and without
  * drawing the shared converted budget; Hy4 and GLM keep their own caps and their full budget.
  * A per-account weekly guard in actual provider dollars ($9 Plus, $28 Max) latches the account
- * back onto the shadow meter for the rest of the UTC week.
+ * uncapped-off for the rest of the UTC week: the latch ends the uncapped path only, and usage
+ * served uncapped stays exempt from the plan's normal meters and is never applied retroactively.
  */
 import { readMeta, writeMeta, type MeterSql } from "./plan-meter.js";
 import { BUDGET_UNITS, type PlanTier } from "./plans.js";
@@ -74,6 +75,15 @@ export function deepseekTestState(input: { plan: PlanTier; on: boolean; latchGua
  */
 export function deepseekTestExemptCounted(units: number): number {
   return Math.max(0, units) / BUDGET_UNITS;
+}
+
+/**
+ * ENG-1119: the week's experimental-DeepSeek usage that stays exempt from the plan's normal
+ * meters after the guard latch. `budgetUnits` is in budget units of counted × asked rate for the
+ * shared budget; `counted` is counted tokens for DeepSeek's own meter.
+ */
+export function deepseekTestExempt(state: { deepseekTestBudgetUnits?: number; deepseekTestCounted?: number }): { budgetUnits: number; counted: number } {
+  return { budgetUnits: deepseekTestExemptCounted(state.deepseekTestBudgetUnits ?? 0), counted: Math.max(0, state.deepseekTestCounted ?? 0) };
 }
 
 /** The coordinator's public state, as the UI needs it (a subset of StopLossState). */

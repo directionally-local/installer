@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEEPSEEK,
+  GLM,
   HY4,
   KIMI,
   ULTRAFAST,
@@ -480,12 +481,14 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     const fullModels = fullCalls.map((c) => c.body?.model);
     assert.equal(fullModels.filter((m) => m === ULTRAFAST).length, 1, "models:fast must call ULTRAFAST");
     assert.equal(fullModels.filter((m) => m === DEEPSEEK).length, 1, "models:deepseek must call DEEPSEEK");
-    assert.equal(fullCalls.length, 5, "ENG-766: reasoning models need room before content");
+    assert.equal(fullCalls.length, 6, "ENG-766: reasoning models need room before content; ENG-1106: the GLM plan probe also uses 256");
     // Every model id /v1/plans lists gets a 1-token request on both routes (ENG-802/ENG-828), Fast ids with the Fast key.
-    assert.deepEqual(oneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash", "z-ai/glm-5.3-flash"].sort());
-    assert.deepEqual(anthropicOneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash", "z-ai/glm-5.3-flash"].sort());
-    assert.equal(anthropicContentCalls.length, 1, "models:anthropic:content calls DEEPSEEK with 256 tokens");
-    assert.equal(anthropicContentCalls[0]!.body?.model, DEEPSEEK);
+    // GLM is the exception: its plan probes use 256 tokens on both routes (ENG-1106).
+    assert.deepEqual(oneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash"].sort());
+    assert.deepEqual(anthropicOneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash"].sort());
+    assert.equal(anthropicContentCalls.length, 2, "models:anthropic:content calls DEEPSEEK with 256 tokens, and the ENG-1106 GLM plan probe uses 256");
+    assert.equal(anthropicContentCalls.filter((c) => c.body?.model === DEEPSEEK).length, 1);
+    assert.equal(anthropicContentCalls.filter((c) => c.body?.model === GLM).length, 1);
     for (const call of anthropicCalls) {
       assert.equal(call.headers["anthropic-version"], "2023-06-01");
       assert.equal(call.headers["x-api-key"], call.body?.model === ULTRAFAST ? cfg.fastApiKey : cfg.apiKey, call.body?.model);
@@ -498,6 +501,18 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(result.checks.find((c) => c.name === `models:plan:anthropic:${DEEPSEEK}`)?.ok, true);
     assert.equal(result.checks.find((c) => c.name === `models:plan:openai:${ULTRAFAST}`)?.ok, true);
     assert.equal(result.checks.find((c) => c.name === `models:plan:anthropic:${ULTRAFAST}`)?.ok, true);
+    // ENG-1106: GLM plan probes use max_tokens 256 on both routes and pass.
+    for (const route of ["openai", "anthropic"]) {
+      const check = result.checks.find((c) => c.name === `models:plan:${route}:${GLM}`)!;
+      assert.equal(check.ok, true);
+      assert.equal(check.model, GLM);
+      assert.equal(check.route, route);
+      assert.equal(check.status, 200);
+    }
+    assert.equal(chatCalls.filter((c) => c.body?.model === GLM && c.body?.max_tokens === 256).length, 2, "models:glm plus the ENG-1106 GLM plan probe on the OpenAI route");
+    assert.equal(anthropicCalls.filter((c) => c.body?.model === GLM && c.body?.max_tokens === 256).length, 1, "the ENG-1106 GLM plan probe on the Anthropic route");
+    assert.equal(chatCalls.some((c) => c.body?.model === GLM && c.body?.max_tokens === 1), false);
+    assert.equal(anthropicCalls.some((c) => c.body?.model === GLM && c.body?.max_tokens === 1), false);
     const planChecks = result.checks.filter((c) => c.name.startsWith("models:plan:"));
     assert.equal(planChecks.length, 10, "5 plan model ids x 2 routes");
     for (const check of planChecks) {
