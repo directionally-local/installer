@@ -1,9 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createService, errorCode, MODEL } from "./harness.js";
+import { createService, errorCode, MODEL, completion, luminalUsage } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { isCustomApiHost, parseCustomApiHosts, readFreeConfig } from "../src/config.js";
 import { applyOverrides, parseSettingsUpdate, settingsView } from "../src/runtime-config.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /** app.ts pulled in after harness.js (its module hooks stub `cloudflare:workers` for app.ts's imports). */
 const app = () => import("../src/app.js");
@@ -216,10 +217,146 @@ describe("a custom API host serves the API only (ENG-1171)", () => {
     assert.equal(bad.status, 400, await bad.clone().text());
     await assertNotFound(await service.request("GET", "/admin", { origin: host }), "GET", "/admin", "after a refused update");
 
+    // A first-party host named in the override is ignored: api.dl.new stays unrestricted and
+    // makes no overrides() read before routing.
+    const fp = await service.request("POST", "/admin/config", { headers: { cookie }, body: { customApiHosts: ["api.dl.new", "api.dl.example"] } });
+    assert.equal(fp.status, 200, await fp.clone().text());
+    const directory = service.directory() as { overrides: () => Promise<unknown> };
+    const originalOverrides = directory.overrides;
+    let overrideCalls = 0;
+    directory.overrides = () => {
+      overrideCalls += 1;
+      return originalOverrides.call(directory);
+    };
+    try {
+      assert.equal((await service.request("GET", "/v1/plans", { origin: API_ORIGIN })).status, 200, "api.dl.new stays unrestricted");
+      assert.equal((await service.request("GET", "/web/plans", { origin: API_ORIGIN })).status, 200, "api.dl.new is not made API-only");
+      assert.equal(overrideCalls, 0, "no Directory overrides() call before routing on a first-party host");
+    } finally {
+      directory.overrides = originalOverrides;
+    }
+
     // Cleared (null): back to env (empty), so the host is unrestricted again.
     const clear = await service.request("POST", "/admin/config", { headers: { cookie }, body: { customApiHosts: null } });
     assert.equal(clear.status, 200, await clear.clone().text());
     assert.deepEqual((await config()).effective.customApiHosts, []);
     assert.equal((await service.request("GET", "/device", { origin: host })).status, 200);
+  });
+
+  it("a paid chat on a custom API host is gated per caller (planStackedUntil applies, as on api.dl.new)", async () => {
+    const service = await createService({ ...PAID_VARS, DEEPINFRA_API_KEY: "k", DEEPINFRA_STATUS: "on", OPEN_ADMISSION: "true", DL_ONLY: "false", PAID_PLANS: "true", ...VARS });
+    await service.signIn({ id: 100, login: "alice" });
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1, tier: "starter" });
+    assert.equal(await service.account(100).setPlanTier("starter"), true);
+    const fragment = await githubRoundTrip(service, { id: 100, login: "alice" }, "https://dl.new/signin");
+    const web = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
+    assert.equal(web.status, 200, await web.clone().text());
+    const token = ((await web.json()) as { token: string }).token;
+    const made = await service.request("POST", "/web/api-keys", { token, body: { name: "cc" }, headers: DL });
+    assert.equal(made.status, 201, await made.clone().text());
+    const key = ((await made.json()) as { key: string }).key;
+    const cookie = await adminCookie(service);
+    const HY4 = "tencent/hy4-flash";
+    const chatOn = (model: string, ip: string, origin = CUSTOM_ORIGIN) =>
+      service.request("POST", "/v1/chat/completions", { token: key, origin, ip, body: { model, messages: [{ role: "user", content: "hello" }] } });
+
+    // Spend 3M counted on DeepSeek and 2M on Hy4 on the custom host: 3M + 2M x 2/3 = 4.33M,
+    // past Starter's 4,273,333 shared budget and under each per-model cap (3.97M / 6.41M).
+    service.setLuminal(() => completion(luminalUsage(3_000_000, 0)));
+    assert.equal((await chatOn(MODEL, "10.9.0.1")).status, 200);
+    await service.settle();
+    service.setDeepInfra(() => completion(luminalUsage(2_000_000, 0)));
+    assert.equal((await chatOn(HY4, "10.9.0.2")).status, 200);
+    await service.settle();
+
+    // Unstacked: the shared budget is used up, so a small DeepSeek chat on the custom host is refused.
+    service.setLuminal(() => completion(luminalUsage(100, 0)));
+    const refused = await chatOn(MODEL, "10.9.0.3");
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assert.equal(((await refused.json()) as { error: { reason?: string } }).error.reason, "budget");
+
+    // Stack account 100 (per-model caps instead of the shared budget): the chat on the custom
+    // host is accepted. A caller-less cached gate (runtime() before auth) would ignore
+    // planStackedUntil and still refuse it.
+    const stacked = await service.request("POST", "/admin/config", { headers: { cookie }, body: { planStackedUntil: { "100": "2027-01-05T19:33:00Z" } } });
+    assert.equal(stacked.status, 200, await stacked.clone().text());
+    const stackedChat = await chatOn(MODEL, "10.9.0.4");
+    assert.equal(stackedChat.status, 200, await stackedChat.clone().text());
+    await service.settle();
+    const stackedApiChat = await chatOn(MODEL, "10.9.0.5", API_ORIGIN);
+    assert.equal(stackedApiChat.status, 200, `${await stackedApiChat.clone().text()} (api.dl.new behaves the same)`);
+
+    // Once the stacked moment has passed, the custom host refuses on the shared budget again.
+    const past = await service.request("POST", "/admin/config", { headers: { cookie }, body: { planStackedUntil: { "100": "2026-01-01T00:00:00Z" } } });
+    assert.equal(past.status, 200, await past.clone().text());
+    const refusedAgain = await chatOn(MODEL, "10.9.0.6");
+    assert.equal(refusedAgain.status, 402, await refusedAgain.clone().text());
+    assert.equal(((await refusedAgain.json()) as { error: { reason?: string } }).error.reason, "budget");
+  });
+
+  it("api.dl.new with an override naming it makes no overrides() call before routing; api.dl.new is not restricted", async () => {
+    const service = await createService({});
+    const cookie = await adminCookie(service);
+    const set = await service.request("POST", "/admin/config", { headers: { cookie }, body: { customApiHosts: ["api.dl.new", "api.dl.example"] } });
+    assert.equal(set.status, 200, await set.clone().text());
+    const directory = service.directory() as { overrides: () => Promise<unknown> };
+    const original = directory.overrides;
+    let calls = 0;
+    directory.overrides = () => {
+      calls += 1;
+      return original.call(directory);
+    };
+    try {
+      const plans = await service.request("GET", "/v1/plans", { origin: API_ORIGIN });
+      assert.equal(plans.status, 200, await plans.clone().text());
+      assert.equal(calls, 0, "no Directory overrides() call before routing on api.dl.new");
+      assert.equal((await service.request("GET", "/web/plans", { origin: API_ORIGIN })).status, 200, "api.dl.new is not restricted by an override naming it");
+    } finally {
+      directory.overrides = original;
+    }
+    // A non-first-party host in the override is API-only; api.dl.new listed in it never is.
+    await assertNotFound(await service.request("GET", "/health", { origin: "https://api.dl.example" }), "GET", "/health", "override host");
+    assert.equal((await service.request("GET", "/health", { origin: API_ORIGIN })).status, 200, "api.dl.new /health unchanged");
+  });
+
+  it("api.dl.new still serves /v1/plans when overrides() throws (first-party host never reads overrides before routing)", async () => {
+    const service = await createService({});
+    const directory = service.directory() as { overrides: () => Promise<unknown> };
+    const original = directory.overrides;
+    directory.overrides = () => {
+      throw new Error("overrides unavailable");
+    };
+    try {
+      const plans = await service.request("GET", "/v1/plans", { origin: API_ORIGIN });
+      assert.equal(plans.status, 200, await plans.clone().text());
+    } finally {
+      directory.overrides = original;
+    }
+  });
+
+  it("a non-first-party host fails closed when overrides() throws; an unlisted host is unchanged when overrides() works", async () => {
+    const service = await createService({});
+    // Unlisted host with a working overrides(): unchanged, unrestricted.
+    assert.equal((await service.request("GET", "/device", { origin: "https://api.notlisted.example" })).status, 200);
+    assert.equal((await service.request("GET", "/admin", { origin: "https://api.notlisted.example" })).status, 401, "/admin routes to admin auth as today, not 404");
+    const directory = service.directory() as { overrides: () => Promise<unknown> };
+    const original = directory.overrides;
+    directory.overrides = () => {
+      throw new Error("overrides unavailable");
+    };
+    try {
+      const host = "https://api.unknown.example";
+      await assertNotFound(await service.request("GET", "/admin", { origin: host }), "GET", "/admin", "fail-closed host");
+      const models = await service.request("GET", "/v1/models", { origin: host });
+      assert.equal(models.status, 401, await models.clone().text());
+      assert.equal(await errorCode(models), "invalid_token", "served to auth, not 404");
+      const plans = await service.request("GET", "/v1/plans", { origin: host });
+      assert.equal(plans.status, 200, await plans.clone().text());
+      await assertNotFound(await service.request("GET", "/device", { origin: host }), "GET", "/device", "fail-closed host");
+      // First-party hosts are unaffected even while overrides() throws.
+      assert.equal((await service.request("GET", "/health", { origin: API_ORIGIN })).status, 200);
+    } finally {
+      directory.overrides = original;
+    }
   });
 });

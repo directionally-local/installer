@@ -564,8 +564,9 @@ export interface Ctx {
   /** This request's runtime view, read once (see `runtime`). */
   runtimeState?: Promise<Runtime>;
   /**
-   * ENG-1171: whether the request's host is one of `customApiHosts` (checked once per request,
-   * with the admin override applied): only /v1/* and /anthropic/*; everything else is 404.
+   * ENG-1171: whether the request's host is one of `customApiHosts` (decided before routing,
+   * for non-first-party hosts with the admin override applied): only /v1/* and /anthropic/*;
+   * everything else is 404.
    */
   customApiHost?: boolean;
   /** The signed-in caller, set before `runtime` so it also reads their queue place and bonus. */
@@ -606,6 +607,37 @@ export function baseForRequest(origin: string, publicUrl: string | undefined, we
   if (origin === apiOrigin) return DEFAULT_PUBLIC_URL;
   if (customApiHost) return apiOrigin;
   return origin;
+}
+
+/**
+ * ENG-1171: hosts this service owns: admin console, the configured API origin (`webApiUrl`),
+ * PUBLIC_URL's host when set, the dl.new / directionallylocal.com sites and their subdomains
+ * (api.dl.new, api-staging.dl.new, free.directionallylocal.com, ...), Cloudflare Workers
+ * previews (`*.workers.dev`), local hosts and the test harness origin
+ * (`free.test`). A first-party host is never a customer's custom API host, never consults the
+ * admin override, and makes no extra Directory call before routing.
+ */
+export function isFirstPartyApiHost(hostname: string, config: Pick<FreeConfig, "webApiUrl" | "publicUrl" | "webSignupUrl">): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host === "127.0.0.1" || host === "free.test") return true;
+  const own = new Set<string>([ADMIN_HOST, "free.directionallylocal.com", "dl.new", "www.dl.new", "directionallylocal.com"]);
+  try {
+    own.add(new URL(config.webApiUrl).hostname.toLowerCase());
+  } catch {
+    // an unparseable webApiUrl is rejected by readFreeConfig; ignore here
+  }
+  if (config.publicUrl !== undefined) {
+    try {
+      own.add(new URL(config.publicUrl).hostname.toLowerCase());
+    } catch {
+      // likewise
+    }
+  }
+  if (own.has(host)) return true;
+  for (const suffix of [".dl.new", ".directionallylocal.com", ".workers.dev"]) {
+    if (host.endsWith(suffix)) return true;
+  }
+  return false;
 }
 
 /**
@@ -885,19 +917,26 @@ export function createHandler(options: HandlerOptions = {}): {
       const url = new URL(request.url);
       const ip = clientIp(request, config.trustForwardedFor);
       const background = options.background ?? backgroundOf(execution);
-      // ENG-1171: a custom API host (customApiHosts) is API-only; admins may add or remove one
-      // through /admin/config, so the override, when present, decides both the path restriction
-      // and the base on every request (the env list alone is read without touching the Directory).
-      let customApiHost = isCustomApiHostName(config.customApiHosts, url.hostname);
-      let base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
-      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
-      if (customApiHost || (await directory(ctx).overrides()).customApiHosts !== undefined) {
-        const effective = (await runtime(ctx)).config;
-        customApiHost = isCustomApiHostName(effective.customApiHosts, url.hostname);
-        base = baseForRequest(url.origin, effective.publicUrl, effective.webApiUrl, customApiHost);
-        ctx.customApiHost = customApiHost;
-        ctx.base = base;
+      // ENG-1171: a custom API host (customApiHosts) is API-only. Only hosts that are not
+      // first-party are ever considered, so api.dl.new and the other first-party hosts make no
+      // Directory read here (exactly as before). The choice is made before route() from env
+      // config + the admin override only; runtime() is never called here (it must first see the
+      // signed-in caller, or every later runtime(c) would get a caller-less cached gate).
+      let customApiHost = false;
+      if (!isFirstPartyApiHost(url.hostname, config)) {
+        try {
+          const overrides = await env.DIRECTORY.getByName("directory").overrides();
+          const override = overrides.customApiHosts;
+          const effective = Array.isArray(override) && override.every((host) => typeof host === "string") ? override : config.customApiHosts;
+          customApiHost = isCustomApiHostName(effective, url.hostname);
+        } catch (error) {
+          // Fail closed: an unreadable override means an unknown host gets API paths only, not 500.
+          console.error("custom api host: overrides read failed", error instanceof Error ? error.name : "error");
+          customApiHost = true;
+        }
       }
+      const base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
       const response = await route(ctx);
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
