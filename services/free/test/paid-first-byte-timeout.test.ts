@@ -43,9 +43,15 @@ describe("ENG-1038: paid first-byte timeout grows with the uncached prompt", () 
   it("applies the paid rule only to paid streaming requests on the paid first-choice providers", () => {
     const config = readFreeConfig(BASE_ENV);
     const model = modelById(MODEL)!;
-    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 16_500);
-    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0.95 }), 5_000);
-    assert.equal(firstByteTimeoutMsFor("relace", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 16_500);
+    // ENG-1164: the paid wait never undercuts the provider's own 12 s streaming floor.
+    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 23_500);
+    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0.95 }), 12_000);
+    assert.equal(firstByteTimeoutMsFor("relace", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 23_500);
+    // A small prompt on paid keeps the provider's 12 s floor, not the 5 s paid base.
+    assert.equal(firstByteTimeoutMsFor("relace", model, config, 0, true, { tier: "paid", cachedShare: 0 }), 12_000);
+    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 0, true, { tier: "paid", cachedShare: 0 }), 12_000);
+    // The 40 s cap still applies.
+    assert.equal(firstByteTimeoutMsFor("relace", model, config, 1_800_000, true, { tier: "paid", cachedShare: 0 }), 40_000);
     // ENG-1101: the free tier now grows from its own 12 s base (5 s paid base stays paid-only).
     assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "free", cachedShare: 0 }), 23_500);
     assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, false, { tier: "paid", cachedShare: 0 }), 20_000);
@@ -155,7 +161,7 @@ function interceptTimers(service: Service): { delays: number[]; restore: () => v
 }
 
 describe("ENG-1038: paid streaming first-byte timeout in the request path", () => {
-  it("a cold 100k-token paid prompt waits ~16.5 s on inferact, not the old 12 s", async () => {
+  it("a cold 100k-token paid prompt waits the paid formula from the provider's floor on inferact", async () => {
     const { service, token } = await warmed();
     const stalled = () => new Promise<Response>(() => undefined);
     service.setInferact(stalled);
@@ -168,6 +174,8 @@ describe("ENG-1038: paid streaming first-byte timeout in the request path", () =
       const response = await chat(service, token, { model: MODEL, stream: true, messages: [{ role: "user", content: "x".repeat(400_000) }] });
       assert.equal(response.status, 503);
       await response.text();
+      // This harness sets the provider streaming floors to 0.05 s, so the paid formula keeps its
+      // 5 s base: 5 + (100,000 - 8,000) / 8,000 = 16.5 s (the 12 s floor is covered above).
       assert.ok(delays.some((ms) => ms >= 15_000 && ms <= 18_000), `expected a ~16.5 s paid timeout, got ${delays.join(", ")}`);
       const rows = requestRows(service).slice(rowsBefore).map((row) => [row.upstream, row.status]);
       assert.deepEqual(rows.slice(0, 3), [["inferact", "upstream_timeout"], ["inferact", "upstream_timeout"], ["relace", "upstream_timeout"]]);
