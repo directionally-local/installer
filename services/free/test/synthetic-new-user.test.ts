@@ -48,8 +48,16 @@ interface FakeOptions {
   verifyBody?: any;
   keyStatus?: number;
   keyBody?: any;
+  keyResponses?: Array<{ status: number; body?: any }>;
+  listKeysStatus?: number;
+  listKeysBody?: any;
+  listKeys?: Array<{ id: string; name: string }>;
+  deleteKeyStatus?: number;
+  deleteKeyBody?: any;
   chatStatus?: number;
   chatBody?: any;
+  chatResponses?: Array<{ status: number; body?: any }>;
+  chatThrows?: boolean;
   internalStatus?: number;
   existingChatStatus?: number;
   existingChatBody?: any;
@@ -101,14 +109,29 @@ function fakeApi(overrides: FakeOptions = {}) {
       if (body?.code !== code) return json({ error: { code: "invalid_code", message: "bad code" } }, 400);
       return json({ token: webToken, account: { accountId } });
     }
+    if (url.pathname === "/web/api-keys" && (init.method ?? "GET") === "GET") {
+      if (headers.authorization !== `Bearer ${webToken}`) return json({ error: { code: "unauthorized", message: "bad session" } }, 401);
+      if (overrides.listKeysStatus !== undefined) return json(overrides.listKeysBody ?? {}, overrides.listKeysStatus);
+      if (overrides.listKeysBody !== undefined) return json(overrides.listKeysBody, 200);
+      return json({ keys: overrides.listKeys ?? [], max: 10 });
+    }
     if (url.pathname === "/web/api-keys") {
       if (headers.authorization !== `Bearer ${webToken}`) return json({ error: { code: "unauthorized", message: "bad session" } }, 401);
+      if (overrides.keyResponses && overrides.keyResponses.length > 0) {
+        const next = overrides.keyResponses.shift()!;
+        return json(next.body ?? {}, next.status);
+      }
       if (overrides.keyStatus !== undefined) return json(overrides.keyBody ?? {}, overrides.keyStatus);
       if (overrides.keyBody !== undefined) return json(overrides.keyBody, 201);
       return json({ key: issuedKey, id: "key_test_dummy" }, 201);
     }
     if (url.pathname === "/v1/chat/completions") {
       if (headers.authorization !== `Bearer ${issuedKey}`) return json({ error: { code: "unauthorized", message: "bad key" } }, 401);
+      if (overrides.chatThrows) throw new Error("chat socket exploded");
+      if (overrides.chatResponses && overrides.chatResponses.length > 0) {
+        const next = overrides.chatResponses.shift()!;
+        return json(next.body ?? {}, next.status);
+      }
       if (overrides.chatStatus !== undefined) return json(overrides.chatBody ?? {}, overrides.chatStatus);
       if (overrides.chatBody !== undefined) return json(overrides.chatBody, 200);
       return json({ choices: [{ message: { content: "" } }] });
@@ -116,6 +139,7 @@ function fakeApi(overrides: FakeOptions = {}) {
     if (url.pathname.startsWith("/web/api-keys/") && (init.method ?? "GET") === "DELETE") {
       if (headers.authorization !== `Bearer ${webToken}`) return json({ error: { code: "unauthorized", message: "bad session" } }, 401);
       if (overrides.revokeStatus !== undefined) return json({ error: { code: "boom", message: "revoke failed" } }, overrides.revokeStatus);
+      if (overrides.deleteKeyStatus !== undefined) return json(overrides.deleteKeyBody ?? { error: { code: "boom", message: "delete failed" } }, overrides.deleteKeyStatus);
       return json({ revoked: true });
     }
     if (url.pathname === `/admin/people/${accountNumber}/internal`) {
@@ -135,7 +159,7 @@ function fakeApi(overrides: FakeOptions = {}) {
     return json({ error: { code: "not_found", message: "no route" } }, 404);
   };
   const cleanupCalls = () => calls.filter((c) => c.url === "/admin/synthetic-accounts/cleanup");
-  return { calls, cleanupCalls, fetchImpl, issuedKey, webToken, code, accountId, accountNumber, keyId: "key_test_dummy" };
+  return { calls, cleanupCalls, fetchImpl, issuedKey, webToken, code, accountId, accountNumber, keyId: "key_test_dummy", keyResponses: overrides.keyResponses ?? [] };
 }
 
 function baseOptions(fake: ReturnType<typeof fakeApi>, extra: Record<string, unknown> = {}) {
@@ -381,6 +405,112 @@ describe("ENG-981 synthetic new-user: runCheck", () => {
     const fake = fakeApi({ chatStatus: 402, chatBody: { error: { code: "free_capacity_full", message: "weekly cap" } } });
     const result = await runCheck(baseOptions(fake));
     assert.equal(result.ok, false);
+    assert.ok(fake.calls.some((c) => c.method === "DELETE" && c.url === `/web/api-keys/${fake.keyId}`));
+  });
+
+  it("ENG-1172: create 409 key_name_taken lists keys, deletes only the synthetic-new-user key, retries create once, chats and revokes", async () => {
+    const logs: string[] = [];
+    const fake = fakeApi({
+      keyResponses: [
+        { status: 409, body: { error: { code: "key_name_taken", message: "This account already has a key with that name." } } },
+      ],
+      listKeys: [
+        { id: "key_stale_dummy", name: "synthetic-new-user" },
+        { id: "key_other_dummy", name: "my-laptop" },
+        { id: "key_similar_dummy", name: "synthetic-new-user-2" },
+      ],
+    });
+    // The retried create (after the 409) returns the same dummy key the fake chat handler expects.
+    fake.keyResponses.push({ status: 201, body: { key: fake.issuedKey, id: "key_new_dummy" } });
+    const result = await runCheck(baseOptions(fake, { log: (m: string) => logs.push(m) }));
+    assert.equal(result.ok, true);
+    assert.equal(result.detail, "account sign-in, key, chat ok");
+    const keyCalls = fake.calls.filter((c) => c.url === "/web/api-keys");
+    assert.equal(keyCalls.length, 3);
+    assert.equal(keyCalls[0]!.method, "POST");
+    assert.equal(keyCalls[1]!.method, "GET");
+    assert.equal(keyCalls[2]!.method, "POST");
+    assert.deepEqual(keyCalls[2]!.body, { name: "synthetic-new-user" });
+    const deletes = fake.calls.filter((c) => c.method === "DELETE");
+    assert.deepEqual(deletes.map((c) => c.url), ["/web/api-keys/key_stale_dummy", "/web/api-keys/key_new_dummy"]);
+    assert.ok(deletes.every((c) => c.headers.authorization === `Bearer ${fake.webToken}`));
+    assert.equal(fake.calls.filter((c) => c.url === "/v1/chat/completions").length, 1);
+    assert.ok(logs.some((l) => l.includes("deleted 1 stale synthetic-new-user key")));
+    assert.ok(!logs.some((l) => l.includes("key_stale_dummy") || l.includes("key_new_dummy")));
+  });
+
+  it("ENG-1172: chat 500 then 200 on retry counts as ok", async () => {
+    const fake = fakeApi({
+      chatResponses: [
+        { status: 500, body: { error: { code: "internal_error", message: "boom" } } },
+        { status: 200, body: { choices: [{ message: { content: "" } }] } },
+      ],
+    });
+    const result = await runCheck(baseOptions(fake));
+    assert.equal(result.ok, true);
+    assert.equal(result.detail, "account sign-in, key, chat ok");
+    assert.equal(fake.calls.filter((c) => c.url === "/v1/chat/completions").length, 2);
+    assert.ok(fake.calls.some((c) => c.method === "DELETE" && c.url === `/web/api-keys/${fake.keyId}`));
+  });
+
+  it("ENG-1172: chat 500 twice fails with the second response detail and does not retry a third time", async () => {
+    const fake = fakeApi({
+      chatResponses: [
+        { status: 500, body: { error: { code: "internal_error", message: "first boom" } } },
+        { status: 503, body: { error: { code: "upstream_unavailable", message: "second boom" } } },
+      ],
+    });
+    const result = await runCheck(baseOptions(fake));
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /503/);
+    assert.match(result.detail, /upstream_unavailable/);
+    assert.match(result.detail, /second boom/);
+    assert.ok(!result.detail.includes("first boom"));
+    assert.equal(fake.calls.filter((c) => c.url === "/v1/chat/completions").length, 2);
+    assert.ok(fake.calls.some((c) => c.method === "DELETE" && c.url === `/web/api-keys/${fake.keyId}`));
+  });
+
+  it("ENG-1172: chat 4xx is not retried", async () => {
+    const fake = fakeApi({ chatStatus: 402, chatBody: { error: { code: "free_capacity_full", message: "weekly cap" } } });
+    const result = await runCheck(baseOptions(fake));
+    assert.equal(result.ok, false);
+    assert.equal(fake.calls.filter((c) => c.url === "/v1/chat/completions").length, 1);
+  });
+
+  it("ENG-1172: listing keys fails after 409 -> failure detail, no throw, no retry create", async () => {
+    const fake = fakeApi({
+      keyResponses: [{ status: 409, body: { error: { code: "key_name_taken", message: "taken" } } }],
+      listKeysStatus: 500,
+      listKeysBody: { error: { code: "boom", message: "list failed" } },
+    });
+    const result = await runCheck(baseOptions(fake));
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /GET \/web\/api-keys 500/);
+    assert.match(result.detail, /list failed/);
+    assert.equal(fake.calls.filter((c) => c.url === "/web/api-keys" && c.method === "POST").length, 1);
+    assert.ok(!fake.calls.some((c) => c.method === "DELETE"));
+  });
+
+  it("ENG-1172: deleting the stale key fails after 409 -> failure detail, no throw, no retry create", async () => {
+    const fake = fakeApi({
+      keyResponses: [{ status: 409, body: { error: { code: "key_name_taken", message: "taken" } } }],
+      listKeys: [{ id: "key_stale_dummy", name: "synthetic-new-user" }],
+      deleteKeyStatus: 500,
+      deleteKeyBody: { error: { code: "boom", message: "delete failed" } },
+    });
+    const result = await runCheck(baseOptions(fake));
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /DELETE \/web\/api-keys\/:id 500/);
+    assert.match(result.detail, /delete failed/);
+    assert.equal(fake.calls.filter((c) => c.url === "/web/api-keys" && c.method === "POST").length, 1);
+    assert.ok(!fake.calls.some((c) => c.url === "/v1/chat/completions"));
+  });
+
+  it("ENG-1172: revoke is attempted even when the chat fetch throws", async () => {
+    const fake = fakeApi({ chatThrows: true });
+    const result = await runCheck(baseOptions(fake));
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /POST \/v1\/chat\/completions failed/);
     assert.ok(fake.calls.some((c) => c.method === "DELETE" && c.url === `/web/api-keys/${fake.keyId}`));
   });
 
