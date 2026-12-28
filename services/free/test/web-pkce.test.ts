@@ -2,8 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { base64urlEncode, sha256 } from "../../shared/src/auth.js";
 import { createService, errorCode, ghCallbackQuery, type Service } from "./harness.js";
-import { buy, DL, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
-import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
+import { buy, DL, FakeStripe, PAGE_STATE, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
+import { FakeGoogle, GOOGLE_VARS } from "./google-fixtures.js";
 
 /**
  * ENG-1065: server-side S256 PKCE binding for dl.new's web sign-in (GitHub, Google, /trial and
@@ -81,13 +81,12 @@ describe("ENG-1065: GitHub web sign-in PKCE", () => {
     assert.equal(body.account.email, "pkcegh@example.com");
   });
 
-  it("start without a challenge + stray code_verifier: 200 (ignored, compat path)", async () => {
-    const { service, stripe } = await world();
-    const session = await buy(service, stripe, "plus");
-    const fragment = await githubRoundTrip(service, { id: 8102, login: "compat", email: "compat@example.com" });
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: OTHER_VERIFIER }, headers: DL });
-    assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(((await response.json()) as SessionResponse).created, true);
+  it("start without a challenge is refused (400) now that WEB_PKCE_REQUIRED is on (ENG-1097); a challenge is required", async () => {
+    const { service } = await world();
+    const base = `/web/auth/github?return=${encodeURIComponent("https://dl.new/account")}&state=${PAGE_STATE}`;
+    const refused = await service.request("GET", base);
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /isn(?:&#39;|')t valid/);
   });
 
   it("rejects a non-S256 method or a malformed challenge at start with 400", async () => {
@@ -180,13 +179,12 @@ describe("ENG-1065: Google web sign-in PKCE", () => {
     assert.equal(body.account.email, "pkcegoogle@gmail.com");
   });
 
-  it("start without a challenge + stray code_verifier: 200 (ignored, compat path)", async () => {
-    const { service, stripe, google } = await googleWorld();
-    const paid = await buy(service, stripe, "plus");
-    const fragment = await googleRoundTrip(service, google, { sub: "9102", email: "compatgoogle@gmail.com" });
-    const response = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: paid.id, code_verifier: OTHER_VERIFIER }, headers: DL });
-    assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(((await response.json()) as SessionResponse).created, true);
+  it("start without a challenge is refused (400) now that WEB_PKCE_REQUIRED is on (ENG-1097); a challenge is required", async () => {
+    const { service } = await googleWorld();
+    const base = `/web/auth/google?return=${encodeURIComponent("https://dl.new/account")}&state=${PAGE_STATE}`;
+    const refused = await service.request("GET", base);
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /isn(?:&#39;|')t valid/);
   });
 
   it("rejects a non-S256 method or a malformed challenge at start with 400", async () => {
@@ -250,12 +248,12 @@ describe("ENG-1065: /web/signin PKCE", () => {
     assert.equal(typeof ((await ok.json()) as { token?: string }).token, "string");
   });
 
-  it("without a challenge: unchanged, and a stray code_verifier is ignored", async () => {
+  it("without a challenge: refused at start (400) now that WEB_PKCE_REQUIRED is on (ENG-1097)", async () => {
     const service = await createService(OPEN);
-    const response = await signInWithChallenge(service, { id: 8202, login: "compatweb" });
-    const code = handoffCode(response);
-    const ok = await service.request("POST", "/web/session", { body: { code, state: STATE, code_verifier: OTHER_VERIFIER }, headers: { origin: "https://dl.new" } });
-    assert.equal(ok.status, 200, await ok.clone().text());
+    const base = `/web/signin?return=${encodeURIComponent(PAGE)}&state=${STATE}`;
+    const refused = await service.request("GET", base);
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /isn(?:&#39;|')t valid/);
   });
 
   it("rejects a non-S256 method or a malformed challenge at start with 400", async () => {
@@ -266,5 +264,67 @@ describe("ENG-1065: /web/signin PKCE", () => {
     assert.equal((await service.request("GET", `${base}&code_challenge=short`)).status, 400);
     assert.equal((await service.request("GET", `${base}&code_challenge=${"a".repeat(44)}`)).status, 400);
     assert.equal((await service.request("GET", `${base}&code_challenge=${challenge}`)).status, 302);
+  });
+});
+
+describe("ENG-1097: WEB_PKCE_REQUIRED is on, so a start without a challenge is refused", () => {
+  const VERIFIER = "v".repeat(43);
+
+  it("the flag in paid-web.ts is true (read from source: that module pulls in cloudflare: modules)", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const source = await readFile(new URL("../src/paid-web.ts", import.meta.url), "utf8");
+    assert.match(source, /^export const WEB_PKCE_REQUIRED = true;$/m);
+  });
+
+  it("GitHub start without code_challenge is 400 everywhere (web, /trial, /web/signin); with a challenge it still works", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus");
+    const challenge = await challengeOf(VERIFIER);
+    const user = { id: 8111, login: "reqgh", email: "reqgh@example.com" };
+    const ret = encodeURIComponent("https://dl.new/account");
+
+    for (const base of [
+      `/web/auth/github?return=${ret}&state=${PAGE_STATE}`,
+      `/web/auth/github?return=${encodeURIComponent("https://dl.new/trial")}&state=${PAGE_STATE}`,
+      `/web/signin?return=${encodeURIComponent("https://dl.new/start")}&state=page-state-0123456789abcdef`,
+    ]) {
+      const refused = await service.request("GET", base);
+      assert.equal(refused.status, 400, `${base} without a challenge must be 400`);
+      assert.match(await refused.text(), /isn(?:&#39;|')t valid/);
+      assert.equal((await service.request("GET", `${base}&code_challenge=${challenge}&code_challenge_method=S256`)).status, 302, `${base} with a challenge must still start`);
+    }
+
+    // The full round trip with a challenge and the right verifier still signs in.
+    const fragment = await githubWithChallenge(service, user, { challenge, method: "S256" });
+    const ok = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: VERIFIER }, headers: DL });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.equal(((await ok.json()) as SessionResponse).created, true);
+  });
+
+  it("Google start without code_challenge is 400; with a challenge it still works", async () => {
+    const service = await createService({ ...PAID_VARS, ...GOOGLE_VARS }, { userEmail: true });
+    const google = await FakeGoogle.create(service);
+    const stripe = new FakeStripe(service);
+    const paid = await buy(service, stripe, "plus");
+    const challenge = await challengeOf(VERIFIER);
+    const base = `/web/auth/google?return=${encodeURIComponent("https://dl.new/account")}&state=${PAGE_STATE}`;
+
+    const refused = await service.request("GET", base);
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /isn't valid/);
+    assert.equal((await service.request("GET", `${base}&code_challenge=${challenge}&code_challenge_method=S256`)).status, 302);
+
+    // The full round trip with a challenge and the right verifier still signs in.
+    google.nowSeconds = Math.floor(service.clock.now / 1000);
+    const start = await service.request("GET", `${base}&code_challenge=${challenge}&code_challenge_method=S256`);
+    const location = new URL(start.headers.get("location")!);
+    const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
+    const code = google.authorize(location, { sub: "9111", email: "reqgoogle@gmail.com" });
+    const callback = await service.request("GET", `/web/auth/google/callback?code=${encodeURIComponent(code)}&state=${location.searchParams.get("state")}`, { headers: { cookie } });
+    assert.equal(callback.status, 303);
+    const fragment = callback.headers.get("location")!.slice("https://dl.new/account#".length);
+    const ok = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: paid.id, code_verifier: VERIFIER }, headers: DL });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.equal(((await ok.json()) as SessionResponse).created, true);
   });
 });

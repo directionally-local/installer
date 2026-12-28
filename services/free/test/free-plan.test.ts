@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, authorize, completion, createInvite, createService, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate } from "../src/runtime-config.js";
@@ -66,7 +66,7 @@ type GithubUser = { id: number; login: string; email?: string; createdAt?: strin
 async function github(service: Service, user: GithubUser, page = "/signin", extra: Record<string, unknown> = {}) {
   const fragment = await githubRoundTrip(service, user, `https://dl.new${page}`);
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 async function freeAccount(service: Service, user: GithubUser) {
@@ -113,7 +113,7 @@ describe("the Free plan: settings, math and copy", () => {
       autoTopupOn: false,
       autoTopupRealTokens: 50_000_000,
       referralRewardRealTokens: 0,
-      referralRewardMax: 10,
+      referralRewardMax: 3,
       referralMonthsMax: 3,
       referralInviterOnPromoPath: false,
     });
@@ -269,9 +269,9 @@ describe("the Free plan: settings, math and copy", () => {
     assert.ok(lowCache.includes(FREE_SPEED_LINE), lowCache);
     assert.ok(highCache.includes(FREE_SPEED_LINE), highCache);
     assert.ok(message.includes(FREE_SPEED_LINE), message);
-    const withReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realUsed: 9_900_000, cachedShare: 0.98, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 100M tokens." });
+    const withReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realUsed: 9_900_000, cachedShare: 0.98, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 10M tokens." });
     assert.ok(withReferral.includes(`${FREE_SPEED_LINE} invite a friend:`), withReferral);
-    const missingWithReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 100M tokens." });
+    const missingWithReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 10M tokens." });
     assert.ok(missingWithReferral.includes(`${FREE_SPEED_LINE} invite a friend:`), missingWithReferral);
     // The emails carry the same own numbers: 80% their real tokens, cache share and the one-line tip;
     // 100% is the exact 402 text, so the tool and the email agree.
@@ -1263,7 +1263,7 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
   async function recordPoolSpend(service: Service, usd: number, at = service.clock.now, chargedTokens = 1000): Promise<Alert[]> {
     const policy = policyOf(readFreeConfig(service.env as unknown as Record<string, unknown>));
     return service.directory().recordRequest(
-      { githubId: 9000, isAdmin: false, at, model: MODEL, promptTokens: 10, completionTokens: 10, cachedTokens: 0, chargedTokens, costUsd: usd, status: "ok", latencyMs: 1, freePlan: true },
+      { githubId: 9000, isAdmin: false, at, model: MODEL, promptTokens: 10, completionTokens: 10, cachedTokens: 0, chargedTokens, costUsd: usd, creditUsd: usd, upstream: "openrelay", status: "ok", latencyMs: 1, freePlan: true },
       policy,
     );
   }
@@ -1291,7 +1291,47 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
       burn24hUsd: 60,
       // $80 left at $60/day: from Thu 09:00 UTC to Fri 20:00 UTC on 27 Nov, before Monday's reset.
       projectedFullAt: new Date(now + (80 / 60) * DAY_MS).toISOString(),
+      // ENG-1148: the daily series, oldest first; the 25-hour-old $10 is yesterday's (UTC).
+      daily: [
+        { date: new Date(now - DAY_MS).toISOString().slice(0, 10), usd: 10, countedTokens: 500, requests: 1 },
+        { date: new Date(now).toISOString().slice(0, 10), usd: 60, countedTokens: 1000, requests: 1 },
+      ],
     });
+  });
+
+  it("keeps the Free pool's daily dollars after the 48-hour hourly buckets are pruned (ENG-1148)", async () => {
+    const service = await world({ FREE_PLAN_WEEKLY_USD_CAP: "150" });
+    await setConfig(service, { freePlan: "on" });
+    const t0 = service.clock.now;
+    await recordPoolSpend(service, 1.5, t0, 100);
+    await recordPoolSpend(service, 2.25, t0 + 3_600_000, 200);
+    // Three days later: the hourly buckets (48h) are long gone, the day row stays.
+    service.clock.now = t0 + 3 * DAY_MS;
+    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { daily: Array<{ date: string; usd: number; countedTokens: number; requests: number }> } }).freePlanPool;
+    const view = await pool();
+    const day = new Date(t0).toISOString().slice(0, 10);
+    const row = view.daily.find((d) => d.date === day);
+    assert.deepEqual(row, { date: day, usd: 3.75, countedTokens: 300, requests: 2 });
+    // The same series on GET /v1/admin/metrics, for the days the range covers.
+    const metrics = (await (await service.request("GET", `/v1/admin/metrics?from=${new Date(t0).toISOString()}&to=${new Date(service.clock.now).toISOString()}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: Array<{ date: string; usd: number; countedTokens: number; requests: number }>; costBasis: string };
+    assert.deepEqual(metrics.freePlanDaily, [{ date: day, usd: 3.75, countedTokens: 300, requests: 2 }]);
+    assert.equal(metrics.costBasis, "allowance");
+    // A range before the spend returns no rows (not zeros).
+    const earlier = (await (await service.request("GET", `/v1/admin/metrics?from=${new Date(t0 - 5 * DAY_MS).toISOString()}&to=${new Date(t0 - DAY_MS).toISOString()}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: unknown[] };
+    assert.deepEqual(earlier.freePlanDaily, []);
+    // Mid-day range: exactly the UTC days `from`..`to` cover, first day included.
+    const fromMid = (dayStart: number) => new Date(dayStart + 12 * 3_600_000).toISOString();
+    const mid = async (fromDayStart: number, toDayStart: number) =>
+      ((await (await service.request("GET", `/v1/admin/metrics?from=${fromMid(fromDayStart)}&to=${fromMid(toDayStart)}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: Array<{ date: string }> }).freePlanDaily;
+    // The day with spend is the first of a 3-day range: it is returned (not dropped).
+    const three = await mid(t0, t0 + 2 * DAY_MS);
+    assert.deepEqual(three, [{ date: day, usd: 3.75, countedTokens: 300, requests: 2 }]);
+    // The day before it: empty.
+    assert.deepEqual(await mid(t0 - 2 * DAY_MS, t0 - DAY_MS), []);
+    // The day after it (a 2-day range starting the day after the spend): empty, not pulled forward.
+    assert.deepEqual(await mid(t0 + DAY_MS, t0 + 2 * DAY_MS), []);
+    // `from` mid-way through the spend day (12:00 UTC): the day is covered and returned.
+    assert.deepEqual(await mid(t0, t0), [{ date: day, usd: 3.75, countedTokens: 300, requests: 2 }]);
   });
 
   it("alerts the owner once per threshold per week at 80% and at full (100%) of the Free pool", async () => {
@@ -1416,10 +1456,15 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     service.clock.now = monday;
     await recordPoolSpend(service, 40, Date.UTC(2026, 11, 20, 23, 0), 1000); // Sun 23:00 UTC, last week
     await recordPoolSpend(service, 10, Date.UTC(2026, 11, 21, 0, 10), 1000); // Mon 00:10 UTC, this week
-    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { spentUsd: number; burn24hUsd: number; projectedFullAt: string | null } }).freePlanPool;
+    const pool = async () => ((await (await service.request("GET", "/admin/spend", { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanPool: { spentUsd: number; burn24hUsd: number; projectedFullAt: string | null; daily: unknown[] } }).freePlanPool;
     let view = await pool();
     assert.equal(view.spentUsd, 10);
     assert.equal(view.burn24hUsd, 10, "Sunday's $40 from the previous week does not count in Monday's burn");
+    // ENG-1148: the daily series keeps Sunday's $40 (last week) beside Monday's $10.
+    assert.deepEqual((view as unknown as { daily: unknown[] }).daily, [
+      { date: "2026-12-20", usd: 40, countedTokens: 1000, requests: 1 },
+      { date: "2026-12-21", usd: 10, countedTokens: 1000, requests: 1 },
+    ]);
     // $140 left at $10/day fills in 14 days, after the Monday reset: no projection.
     assert.equal(view.projectedFullAt, null);
     // Crossing 80% ($130): the alert's forecast uses the clipped burn ($130/day), not $170/day.

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAID_VARS, PAGE_STATE } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAID_VARS, PAGE_STATE, TEST_PKCE_BODY } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { creditPrices, DEEPSEEK_MODEL, modelById, upstreamsOf } from "../src/models.js";
 import { PLAN_MIX, usdPerMillionReal } from "../src/plans.js";
@@ -42,7 +42,7 @@ type GithubUser = { id: number; login: string; email?: string; createdAt?: strin
 async function github(service: Service, user: GithubUser, page = "/signin") {
   const fragment = await githubRoundTrip(service, user, `https://dl.new${page}`);
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...(page === "/trial" ? { trial: true } : {}) }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...TEST_PKCE_BODY, ...(page === "/trial" ? { trial: true } : {}) }, headers: DL });
 }
 
 async function freeAccount(service: Service, user: GithubUser) {
@@ -200,7 +200,7 @@ describe("ENG-984: sign-in gate at the pool edge (Directory transaction)", () =>
       fragments.push(fragment);
     }
     const responses = await Promise.all(
-      fragments.map((fragment) => service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, trial: true }, headers: DL })),
+      fragments.map((fragment) => service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...TEST_PKCE_BODY, trial: true }, headers: DL })),
     );
     const statuses = responses.map((response) => response.status);
     const admitted = statuses.filter((status) => status === 200).length;

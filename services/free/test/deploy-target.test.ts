@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { anyTouchesDeploy, decideDeploy, pathTouchesDeploy } from "../scripts/deploy-target.mjs";
+import { anyTouchesDeploy, decideDeploy, durableObjectMethods, pathTouchesDeploy } from "../scripts/deploy-target.mjs";
 
 /**
  * ENG-962: the deploy target guard. Pure decisions cover the workflow_run cases (superseded,
@@ -194,6 +194,96 @@ describe("deploy target decisions", () => {
     });
     assert.equal(notTrailer.migrations, false);
   });
+
+  it("forces migrations true when a Durable Object RPC method changed, and for unknown DO methods (ENG-1148)", () => {
+    const base = { eventName: "workflow_run", head, tip: head, headParent: parent, changed: ["services/free/src/directory-object.ts"], migrationsChanged: false };
+    const doChanged = decideDeploy({ ...base, doMethodsChanged: true });
+    assert.equal(doChanged.migrations, true);
+    assert.match(doChanged.log.join("\n"), /migrations: Durable Object methods changed between base and target; forcing full deploy/);
+    const doUnknown = decideDeploy({ ...base, doMethodsChanged: null });
+    assert.equal(doUnknown.migrations, true);
+    assert.match(doUnknown.log.join("\n"), /migrations: unknown whether Durable Object methods changed/);
+    const doUnchanged = decideDeploy({ ...base, doMethodsChanged: false });
+    assert.equal(doUnchanged.migrations, false);
+    const omitted = decideDeploy(base);
+    assert.equal(omitted.migrations, false, "an omitted doMethodsChanged keeps the pre-ENG-1148 behaviour");
+  });
+});
+
+describe("Durable Object method detection (ENG-1148)", () => {
+  const doSource = (body: string): string => `import { DurableObject } from "cloudflare:workers";\n\nexport class ThingObject extends DurableObject {\n${body}\n}\n\nexport function helper(): void {}\n`;
+
+  it("collects public async and sync methods at class-body depth, skipping constructor/private/static/accessors/comments", () => {
+    const src = doSource(`  #cache = new Map<string, number>();
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env);
+    const s = "async fakeInString(";
+  }
+  /** doc */
+  async alpha(x: number, y = 1): Promise<void> {
+    // async fakeInComment(
+    const inner = { nested() { return 1; } };
+    [1].map(function local() { return 2; });
+    return;
+  }
+  // async fakeAtClassDepth() {}
+  beta(input: { a: string; b?: number }): { ok: boolean } {
+    return { ok: true };
+  }
+  static gamma(): void {}
+  get value(): number { return 1; }
+  set value(v: number) {}
+  #hidden(): void {}`);
+    assert.deepEqual(Object.keys(durableObjectMethods(src, "ThingObject") ?? {}), ["alpha", "beta"]);
+    assert.equal(durableObjectMethods(src, "MissingObject"), null, "a missing class is unknown");
+    assert.equal(durableObjectMethods("export class ThingObject {\n  async a() {\n  }\n", "ThingObject"), null, "an unbalanced class body is unknown");
+  });
+
+  it("captures a multi-line parameter list and return type, and ignores a body-only edit", () => {
+    const src = doSource(`  async multi(
+    a: string,
+    b: { c: number },
+  ): Promise<{ ok: boolean; n: number }> {
+    return { ok: true, n: 1 };
+  }`);
+    const methods = durableObjectMethods(src, "ThingObject");
+    assert.ok(methods);
+    assert.deepEqual(Object.keys(methods), ["multi"]);
+    assert.match(methods.multi ?? "", /^multi\( a: string, b: \{ c: number \}, \): Promise</);
+    const bodyEdit = doSource(`  async multi(
+    a: string,
+    b: { c: number },
+  ): Promise<{ ok: boolean; n: number }> {
+    const renamed = 2;
+    return { ok: true, n: renamed };
+  }`);
+    assert.equal(durableObjectMethods(bodyEdit, "ThingObject")?.multi, methods.multi, "a method-body edit is not a signature change");
+    const sigEdit = doSource(`  async multi(
+    a: string,
+    b: { c: number; d: number },
+  ): Promise<{ ok: boolean; n: number }> {
+    return { ok: true, n: 1 };
+  }`);
+    assert.notEqual(durableObjectMethods(sigEdit, "ThingObject")?.multi, methods.multi, "a parameter type change is a signature change");
+  });
+
+  it("parses the real DO classes in services/free/src (the ENG-1148 DirectoryObject methods are found)", () => {
+    const repo = join(HERE, "..", "..", "..");
+    const config = JSON.parse(readFileSync(join(repo, "services", "free", "wrangler.cloudflare.jsonc"), "utf8"));
+    const names = (config.durable_objects.bindings as Array<{ class_name: string }>).map((b) => b.class_name);
+    assert.ok(names.includes("DirectoryObject"));
+    for (const name of names) {
+      const files = execFileSync("git", ["ls-tree", "-r", "--name-only", "HEAD", "--", "services/free/src"], { cwd: repo, encoding: "utf8" }).split(/\r?\n/);
+      const hit = files.find((file) => file.endsWith(".ts") && new RegExp(`^export class ${name}\\b`, "m").test(readFileSync(join(repo, file), "utf8")));
+      assert.ok(hit, `${name} is declared in services/free/src`);
+      const methods = durableObjectMethods(readFileSync(join(repo, hit), "utf8"), name);
+      assert.ok(methods && Object.keys(methods).length > 0, `${name} has public RPC methods`);
+      if (name === "DirectoryObject") {
+        assert.ok("backfillSupplierCostDaily" in methods, "backfillSupplierCostDaily found");
+        assert.ok("freePlanDailyRange" in methods, "freePlanDailyRange found");
+      }
+    }
+  });
 });
 
 function git(cwd: string, args: string[]): string {
@@ -361,6 +451,140 @@ describe("deploy-target CLI integration", () => {
       assert.equal(run.status, 0);
       assert.equal(run.outputs.run, "false");
       assert.match(run.stdout, new RegExp(`superseded by ${tip}`));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+const WRANGLER_CONFIG = JSON.stringify({
+  name: "test-free",
+  durable_objects: { bindings: [{ name: "DIRECTORY", class_name: "DirectoryObject" }, { name: "OTHER", class_name: "OtherObject" }] },
+  migrations: [{ tag: "v1", new_sqlite_classes: ["DirectoryObject", "OtherObject"] }],
+}, null, 2);
+
+const DIRECTORY_SOURCE = (methods: string): string => `import { DurableObject } from "cloudflare:workers";\n\nexport class DirectoryObject extends DurableObject {\n  constructor(ctx: DurableObjectState, env: unknown) {\n    super(ctx, env);\n  }\n\n${methods}\n}\n`;
+
+const OTHER_SOURCE = `import { DurableObject } from "cloudflare:workers";\n\nexport class OtherObject extends DurableObject {\n  async ping(): Promise<string> {\n    return "pong";\n  }\n}\n`;
+
+/** Commit the wrangler config + DO sources as the base commit, push it, and return its sha. */
+function commitDoBase(work: string, methods: string): string {
+  commitFile(work, "services/free/wrangler.cloudflare.jsonc", WRANGLER_CONFIG, "chore: base config");
+  commitFile(work, "services/free/src/directory-object.ts", DIRECTORY_SOURCE(methods), "chore: base directory object");
+  commitFile(work, "services/free/src/other-object.ts", OTHER_SOURCE, "chore: base other object");
+  git(work, ["push", "-u", "origin", "main"]);
+  return git(work, ["rev-parse", "HEAD"]);
+}
+
+const BASE_METHODS = `  async exportData(): Promise<{ tables: Record<string, unknown> }> {\n    return { tables: {} };\n  }\n\n  async customerSupplierCost(input: { since: number; until: number }): Promise<{ rows: number[] }> {\n    return { rows: [input.since] };\n  }\n`;
+
+describe("deploy-target CLI integration: Durable Object RPC methods (ENG-1148)", () => {
+  it("forces migrations=true when a commit adds a method to a bound DO class, logging the class and the method", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      commitFile(
+        work,
+        "services/free/src/directory-object.ts",
+        DIRECTORY_SOURCE(`${BASE_METHODS}\n  async backfillSupplierCostDaily(now: number, limit = 1): Promise<{ done: boolean }> {\n    return { done: true };\n  }\n`),
+        "feat(free): new DO method (ENG-1148)",
+      );
+      git(work, ["push", "origin", "main"]);
+      const { stdout, outputs } = runScript(work, join(root, "do-add-output.txt"));
+      assert.equal(outputs.run, "true");
+      assert.equal(outputs.migrations, "true");
+      assert.match(stdout, /DO methods changed: DirectoryObject added backfillSupplierCostDaily/);
+      assert.match(stdout, /migrations: Durable Object methods changed between base and target; forcing full deploy/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("forces migrations=true when a commit changes a method's parameters or return type", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      commitFile(
+        work,
+        "services/free/src/directory-object.ts",
+        DIRECTORY_SOURCE(`${BASE_METHODS}\n`).replace("input: { since: number; until: number }", "input: { since: number; until: number; githubId?: number }"),
+        "feat(free): widen customerSupplierCost input (ENG-1148)",
+      );
+      git(work, ["push", "origin", "main"]);
+      const { stdout, outputs } = runScript(work, join(root, "do-param-output.txt"));
+      assert.equal(outputs.migrations, "true");
+      assert.match(stdout, /DO methods changed: DirectoryObject changed customerSupplierCost/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does NOT force migrations=true for a non-DO file, a comment inside a method, or a renamed local variable", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      commitFile(work, "services/free/src/app.ts", "export const x = 1;\n", "feat(free): non-DO file");
+      git(work, ["push", "origin", "main"]);
+      const nonDo = runScript(work, join(root, "non-do-output.txt"));
+      assert.equal(nonDo.outputs.run, "true");
+      assert.equal(nonDo.outputs.migrations, "false", "a non-DO file that does not change DO methods is a split deploy");
+
+      const bodyEdit = DIRECTORY_SOURCE(`  async exportData(): Promise<{ tables: Record<string, unknown> }> {
+    // async fakeInComment(shouldNotCount: string): Promise<void>
+    const unusedName = 1;
+    const renamed = unusedName + 1;
+    return { tables: {} };
+  }
+
+  async customerSupplierCost(input: { since: number; until: number }): Promise<{ rows: number[] }> {
+    const unused = input.since;
+    const alsoRenamed = unused;
+    return { rows: [alsoRenamed] };
+  }
+`);
+      commitFile(work, "services/free/src/directory-object.ts", bodyEdit, "chore(free): comments and local renames inside method bodies");
+      git(work, ["push", "origin", "main"]);
+      const bodyRun = runScript(work, join(root, "body-only-output.txt"));
+      assert.equal(bodyRun.outputs.run, "true");
+      assert.equal(bodyRun.outputs.migrations, "false", "a comment or a renamed local inside a method body is not a method change");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("forces migrations=true for a removed method and for a method added to another bound DO class", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      commitFile(work, "services/free/src/other-object.ts", OTHER_SOURCE.replace(`  async ping(): Promise<string> {\n    return "pong";\n  }\n`, `  async ping(): Promise<string> {\n    return "pong";\n  }\n\n  async newThing(a: number): Promise<void> {}\n`), "feat(free): new method on OtherObject");
+      git(work, ["push", "origin", "main"]);
+      const added = runScript(work, join(root, "other-add-output.txt"));
+      assert.equal(added.outputs.migrations, "true");
+      assert.match(added.stdout, /DO methods changed: OtherObject added newThing/);
+
+      commitFile(work, "services/free/src/other-object.ts", OTHER_SOURCE.replace(`  async ping(): Promise<string> {\n    return "pong";\n  }\n`, ""), "feat(free): remove every method from OtherObject");
+      git(work, ["push", "origin", "main"]);
+      const removed = runScript(work, join(root, "other-remove-output.txt"));
+      assert.equal(removed.outputs.migrations, "true");
+      assert.match(removed.stdout, /DO methods changed: OtherObject removed newThing, ping/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats an unknown DO method state as changed: a bound class missing from services/free/src forces migrations=true", () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      commitFile(work, "services/free/src/app.ts", "export const x = 1;\n", "feat(free): non-DO file");
+      git(work, ["push", "origin", "main"]);
+      // Drop OtherObject's source from the target: the bound class can no longer be found.
+      git(work, ["rm", "-q", "services/free/src/other-object.ts"]);
+      git(work, ["commit", "-m", "chore(free): delete other object source"]);
+      git(work, ["push", "origin", "main"]);
+      const { outputs, stdout } = runScript(work, join(root, "unknown-do-output.txt"));
+      assert.equal(outputs.migrations, "true");
+      assert.match(stdout, /migrations: unknown whether Durable Object methods changed/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

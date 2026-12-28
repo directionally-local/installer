@@ -19,7 +19,7 @@ import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE
 import { REFRESH_REUSE_GRACE_MS, type AuthObject, type Identity } from "./auth-object.js";
 import { normalizeUserCode } from "./codes.js";
 import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, MANAGEMENT_KEY_PREFIX, isPaidAccountNumber, parseAccountId, parseApiKey, parseAutopilotKey } from "./accounts.js";
-import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, internalAccountName } from "./internal-accounts.js";
+import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYNTHETIC_ACCOUNT_RETENTION_DAYS, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
@@ -27,8 +27,8 @@ import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
-import { PROVIDER_REPORT_MAX_WINDOW_MS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
+import { ConfigError, luminalFirstByteTimeoutForPrompt, PAID_FIRST_BYTE_BASE_SECONDS, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
+import { PROVIDER_REPORT_MAX_WINDOW_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
@@ -148,7 +148,7 @@ import { teamWebRoute } from "./team-invites.js";
 import { FREE_ENDED_CODE, FREE_ENDED_MESSAGE, NOTICE_PREFIX, PLAN_MIX_LABEL, RESET_LABEL, capacityMeterFor, fallbackNotice as planFallbackNotice, freeEnded, freeEndedFor, limitRefusal, meterFor, realFromCounted, timeLeft, warningEmailValues, withNotices } from "./plan-limits.js";
 import { bonusRows, packById, packCanBuyNow, packCounted, packEligibility, packFromSession, packOfferLine, packRefusalMessage, packSellsTo, packTokenLabel, packWeekLimitMessage, packWeekOpensAt, packsPerWeek, realTokenLabel } from "./topup-pack.js";
 import { convertTrial, freePlanSignIn, sendTrial80 } from "./trial-web.js";
-import { autoTopupCounted, autoTopupNotice, belowPlanMix, freeCacheTipText, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCapBelowReserve, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanNoSeat, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
+import { autoTopupCounted, autoTopupNotice, belowPlanMix, capacityFull, freeCacheTipText, freeCapacityFullMessage, FREE_PLAN_DAILY_DAYS, FREE_PLAN_NOT_ELIGIBLE_MESSAGE, FREE_PLAN_URL, FREE_PLAN_WARN_SHARE, freePlanCapBelowReserve, freePlanCountedLimit, freePlanEmailValues, freePlanLimitMessage, freePlanNoSeat, freePlanOffer, freePlanOn, freePlanOwnUsage, freePlanView, freePlanWarning, freeTipDue, freeTipEmailValues, notOnFreeNotice, REFERRAL_REWARD_DAYS, referralInviteLine, referralRewardCounted, referralRewardOn, referralRewardTerms, starterLine as freeStarterLine } from "./free-plan.js";
 import { noCardUsedUpMessage, notInTrialNotice, realShare, trialsOffer, startsWithPlanNotice, TRIAL_CONVERTING_MESSAGE, TRIAL_PAYMENT_FAILED_MESSAGE, TRIAL_WARN_SHARE, trialView as accountTrialView, trialWarningNotice, type TrialMeter } from "./trials.js";
 import { activeGrantsByCampaign, ADMIN_QUERY_DESCRIPTIONS, ADMIN_QUERY_NAMES, freeOverCapNoGrant, topBurners, type QueryAccount } from "./admin-queries.js";
 import { BUDGET_MODELS, BUDGET_UNITS, PLAN_MODEL_KEYS, STANDARD_PLANS, WEEKS_PER_MONTH, allowanceTokens, approxTokens as planApproxTokens, budgetAsker, capacityBudget, capacityBudgetMeter, capacityCostCeiling, capacityCounted, capacityLimitFor, capacityLimits, costRefusal, countedFactor, countedLimit, displayName as planDisplayName, fastPlanOf, hasFastCapacity, isFastPlan, isPaidPlan, isPlan, planBudgetUsed, planCostAtWorstRoute, planForModel, planLimitFor, planName as planTitle, seatsForPlan, standardPlanOf, ultrafastCounted, upgradeFor, withSeats, type Plan as PlanTierDef, type PlanCapacity } from "./plans.js";
@@ -404,6 +404,8 @@ export interface Env {
   OPENROUTER_HOST_COOLDOWN_MINUTES?: string;
   PAUSED?: string;
   PUBLIC_URL?: string;
+  /** ENG-1171: comma-separated customers' API hostnames (each served as /v1/* and /anthropic/* only). */
+  CUSTOM_API_HOSTS?: string;
   QUEUE_THRESHOLD?: string;
   QUEUE_REFERRAL_PLACES?: string;
   REFERRAL_BONUS_TOKENS?: string;
@@ -561,6 +563,12 @@ export interface Ctx {
   config: FreeConfig;
   /** This request's runtime view, read once (see `runtime`). */
   runtimeState?: Promise<Runtime>;
+  /**
+   * ENG-1171: whether the request's host is one of `customApiHosts` (decided before routing,
+   * for non-first-party hosts with the admin override applied): only /v1/* and /anthropic/*;
+   * everything else is 404.
+   */
+  customApiHost?: boolean;
   /** The signed-in caller, set before `runtime` so it also reads their queue place and bonus. */
   callerId?: number;
   now: () => number;
@@ -585,6 +593,72 @@ export interface Ctx {
 export const DIGEST_CRON = "0 1 * * *";
 /** Where the digest's dashboard link points when PUBLIC_URL isn't set (a cron run has no request URL). */
 const DEFAULT_PUBLIC_URL = "https://free.directionallylocal.com";
+
+/**
+ * The origin links made from a request use (`c.base`): PUBLIC_URL when set; the service's own
+ * web address on api.dl.new (Cloudflare routes only its API paths here; its other paths are
+ * dl.new's key page); ENG-1171: the service's own API origin (`webApiUrl`'s origin) on a
+ * customer's custom API host, so sign-in and device links never leak the customer's domain; the
+ * request's own origin anywhere else (local and test setups).
+ */
+export function baseForRequest(origin: string, publicUrl: string | undefined, webApiUrl: string, customApiHost: boolean): string {
+  if (publicUrl !== undefined) return publicUrl;
+  const apiOrigin = new URL(webApiUrl).origin;
+  if (origin === apiOrigin) return DEFAULT_PUBLIC_URL;
+  if (customApiHost) return apiOrigin;
+  return origin;
+}
+
+/**
+ * ENG-1171: hosts this service owns: admin console, the configured API origin (`webApiUrl`),
+ * PUBLIC_URL's host when set, the dl.new / directionallylocal.com sites and their subdomains
+ * (api.dl.new, api-staging.dl.new, free.directionallylocal.com, ...), Cloudflare Workers
+ * previews (`*.workers.dev`), local hosts and the test harness origin
+ * (`free.test`). A first-party host is never a customer's custom API host, never consults the
+ * admin override, and makes no extra Directory call before routing.
+ */
+export function isFirstPartyApiHost(hostname: string, config: Pick<FreeConfig, "webApiUrl" | "publicUrl" | "webSignupUrl">): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host === "127.0.0.1" || host === "free.test") return true;
+  const own = new Set<string>([ADMIN_HOST, "free.directionallylocal.com", "dl.new", "www.dl.new", "directionallylocal.com"]);
+  try {
+    own.add(new URL(config.webApiUrl).hostname.toLowerCase());
+  } catch {
+    // an unparseable webApiUrl is rejected by readFreeConfig; ignore here
+  }
+  if (config.publicUrl !== undefined) {
+    try {
+      own.add(new URL(config.publicUrl).hostname.toLowerCase());
+    } catch {
+      // likewise
+    }
+  }
+  if (own.has(host)) return true;
+  for (const suffix of [".dl.new", ".directionallylocal.com", ".workers.dev"]) {
+    if (host.endsWith(suffix)) return true;
+  }
+  return false;
+}
+
+/**
+ * ENG-1171: whether `hostname` is one of the customer API hosts (`customApiHosts`); compared
+ * lowercased, since Host headers and URL.hostname are case-insensitive.
+ */
+export function isCustomApiHostName(customApiHosts: readonly string[], hostname: string): boolean {
+  return customApiHosts.includes(hostname.toLowerCase());
+}
+
+/**
+ * ENG-1171: on a custom API host only the API (/v1/* and /anthropic/*) is served, OPTIONS
+ * preflights included; every other path is a plain 404. /v1/admin/* is the admin API (route()
+ * sends it to admin() alongside /admin/*), so it is not a customer's API either. The check runs
+ * on the normalised pathname of the parsed URL (which resolves "..").
+ */
+export function isCustomApiHostPath(pathname: string): boolean {
+  const path = pathname.replace(/\/+$/, "");
+  if (path === "/v1/admin" || path.startsWith("/v1/admin/")) return false;
+  return path.startsWith("/v1/") || path.startsWith("/anthropic/");
+}
 
 /** What a cron trigger hands the Worker: the cron expression that fired and when it was due. */
 export interface ScheduledController {
@@ -687,6 +761,12 @@ export function createHandler(options: HandlerOptions = {}): {
           } catch (noteError) {
             console.error("request finance backfill: tick note failed", noteError instanceof Error ? noteError.name : "error");
           }
+        }
+        // ENG-1148: copy one bounded batch of pre-deploy retained raw requests into supplier_cost_daily.
+        try {
+          await backfillSupplierCostDaily(env, now());
+        } catch (error) {
+          console.error("supplier cost daily backfill: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-926: refresh the cached admin dashboard CSVs (referrals, upstreams) once per tick.
         try {
@@ -837,10 +917,26 @@ export function createHandler(options: HandlerOptions = {}): {
       const url = new URL(request.url);
       const ip = clientIp(request, config.trustForwardedFor);
       const background = options.background ?? backgroundOf(execution);
-      // api.dl.new serves only the API (Cloudflare routes its /v1/* and /anthropic/* here; its
-      // other paths are dl.new's key page), so links made from a request there use the service's own address.
-      const base = config.publicUrl ?? (url.origin === new URL(config.webApiUrl).origin ? DEFAULT_PUBLIC_URL : url.origin);
-      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(background ? { background } : {}) };
+      // ENG-1171: a custom API host (customApiHosts) is API-only. Only hosts that are not
+      // first-party are ever considered, so api.dl.new and the other first-party hosts make no
+      // Directory read here (exactly as before). The choice is made before route() from env
+      // config + the admin override only; runtime() is never called here (it must first see the
+      // signed-in caller, or every later runtime(c) would get a caller-less cached gate).
+      let customApiHost = false;
+      if (!isFirstPartyApiHost(url.hostname, config)) {
+        try {
+          const overrides = await env.DIRECTORY.getByName("directory").overrides();
+          const override = overrides.customApiHosts;
+          const effective = Array.isArray(override) && override.every((host) => typeof host === "string") ? override : config.customApiHosts;
+          customApiHost = isCustomApiHostName(effective, url.hostname);
+        } catch (error) {
+          // Fail closed: an unreadable override means an unknown host gets API paths only, not 500.
+          console.error("custom api host: overrides read failed", error instanceof Error ? error.name : "error");
+          customApiHost = true;
+        }
+      }
+      const base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
       const response = await route(ctx);
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
@@ -861,6 +957,13 @@ export default createHandler();
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
+  // ENG-1171: a customer's custom API host (Cloudflare for SaaS in the dl.new zone) sends every
+  // path to this Worker: serve only the API (/v1/* and /anthropic/*, OPTIONS included), and a
+  // plain 404 everywhere else. Checked on the normalised pathname of the URL itself (it already
+  // resolves ".."), so /v1/../admin/... can't reach another host's routes.
+  if (c.customApiHost && !isCustomApiHostPath(c.url.pathname)) {
+    return apiError(404, "not_found", `${method} ${c.url.pathname} isn't a route.`);
+  }
   if (c.url.hostname === ADMIN_HOST && path === "/" && (method === "GET" || method === "HEAD")) {
     return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
   }
@@ -1716,7 +1819,9 @@ export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, conf
   // ENG-1038: paid-tier streaming first-byte timeouts grow with the uncached prompt on the paid
   // first-choice providers, capped at 40 s.
   if (context?.tier === "paid" && stream && tieredSpeedRules(config).priority.paid.includes(provider)) {
-    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, cachedShare);
+    // ENG-1164: never undercut the provider's own streaming floor (e.g. Relace's 12 s).
+    const floor = Math.max(PAID_FIRST_BYTE_BASE_SECONDS, seconds);
+    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, cachedShare, floor);
   } else if (context?.tier !== "paid" && stream && PROMPT_SIZED_FIRST_BYTE_PROVIDERS.has(provider)) {
     // ENG-1101: on the free and internal tiers the standard providers' streaming first-byte wait
     // (and so the first-content wait under alwaysStreamUpstream) grows with the prompt, capped at
@@ -1940,10 +2045,11 @@ function routeRequest(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
+  client?: string,
 ): RoutedServing | undefined {
   // ENG-385: the canary cap reads the upstreams that served this model successfully in 24h.
   const recentlyOk = gate.recentlyOk?.filter((row) => row.model === requested.id).map((row) => row.upstream as ProviderId);
-  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity), gate.cooledDown ?? []);
+  return withoutCooledDown(requested, routeServing(requested, gate, config, personId, fast, recentlyOk, team, promptTokens, tier, affinity, client), gate.cooledDown ?? []);
 }
 
 /**
@@ -1970,8 +2076,9 @@ function servingModel(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
+  client?: string,
 ): RoutedServing | undefined {
-  return routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity);
+  return routeRequest(requested, gate, config, personId, fast, team, promptTokens, tier, affinity, client);
 }
 
 /**
@@ -2008,6 +2115,42 @@ export function routeServing(
   return { ...serving, backups: [...(serving.backups ?? []).filter((provider) => provider !== "openrouter"), "openrouter"], emergency: [...(serving.emergency ?? []), "openrouter"] };
 }
 
+/** ENG-1164: the client name recorded for GitHub Copilot requests. */
+export const RELACE_COPILOT_CLIENT = "tool:copilot";
+/** ENG-1164: above this estimated prompt size, Copilot skips Relace as the first choice (Relace stays a backup). */
+export const RELACE_COPILOT_MAX_PROMPT_TOKENS = 31_000;
+
+/**
+ * ENG-1164: Relace returns HTTP 400 to large GitHub Copilot prompts (estimated above
+ * RELACE_COPILOT_MAX_PROMPT_TOKENS), so Copilot skips Relace as the first choice and starts on the
+ * next non-Relace provider; Relace stays in the backups (and emergency list) as the failover.
+ * Only the first choice moves: the provider order is otherwise unchanged, and with no other
+ * provider Relace stays first. Every other client, and prompts at or below the cutoff, are
+ * returned unchanged.
+ */
+export function avoidRelaceFirstForCopilot<T extends { provider: string; backups?: string[]; emergency?: string[] }>(
+  serving: T,
+  client: string | undefined,
+  promptTokens: number | undefined,
+): T {
+  if (client !== RELACE_COPILOT_CLIENT) return serving;
+  if (promptTokens === undefined || promptTokens <= RELACE_COPILOT_MAX_PROMPT_TOKENS) return serving;
+  const backups = serving.backups ?? [];
+  if (serving.provider === "relace") {
+    const next = backups.find((provider) => provider !== "relace");
+    if (next === undefined) return serving;
+    const rest = backups.filter((provider) => provider !== next);
+    const emergency = serving.emergency === undefined ? undefined : serving.emergency.filter((provider) => provider !== next);
+    return {
+      ...serving,
+      provider: next,
+      backups: rest.includes("relace") ? rest : ["relace", ...rest],
+      ...(emergency !== undefined ? { emergency } : {}),
+    };
+  }
+  return serving;
+}
+
 /** servingModel before cooling-down upstreams are skipped or the last resort is appended. */
 function routeServingCore(
   requested: FreeModel,
@@ -2020,6 +2163,7 @@ function routeServingCore(
   promptTokens?: number,
   tier?: SpeedTier,
   affinity?: string | null,
+  client?: string,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[]; emergency?: Upstream[] } | undefined {
   // ENG-189: a team seat's DeepSeek is costed on Luminal and Autoloops, so its traffic must not
   // ride the global split (or the owner's `primaryUpstream` pin) to Open Relay or DeepInfra.
@@ -2081,7 +2225,9 @@ function routeServingCore(
         if (same && same.provider !== first && !backups.includes(same.provider)) backups.push(same.provider);
         const qualifying = new Set<string>(plan.qualifying);
         const emergency = backups.filter((provider) => !qualifying.has(provider));
-        return { model: onUpstream(requested, first), provider: first, fallback: false, backups, emergency };
+        // ENG-1164: large GitHub Copilot prompts skip Relace as the first choice (Relace stays a backup).
+        const serving = avoidRelaceFirstForCopilot({ model: onUpstream(requested, first), provider: first, fallback: false, backups, emergency }, client, promptTokens);
+        return serving.provider === first ? serving : { ...serving, model: onUpstream(requested, serving.provider) };
       }
       if (same) return ready.length > 0 ? { ...same, backups: [...(same.backups ?? []), ...ready] } : same;
       const [nextFirst, ...afterFirst] = ready;
@@ -5010,6 +5156,12 @@ async function backfillRequestFinance(env: Env, at: number): Promise<void> {
   await directoryStub.noteRequestFinanceTick({ at, copied: result.copied });
 }
 
+/** ENG-1148: one bounded batch of the pre-deploy retained raw request log into supplier_cost_daily per tick. */
+async function backfillSupplierCostDaily(env: Env, at: number): Promise<void> {
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  await directoryStub.backfillSupplierCostDaily(at, PRUNE_BATCH_ROWS);
+}
+
 /** ENG-926: builds the cached admin dashboard CSVs (referrals, upstreams) from one dashboard() read. */
 async function buildDashboardCsvBodies(
   directoryStub: ReturnType<typeof directory>,
@@ -5999,7 +6151,7 @@ async function referralLookup(c: Ctx, raw: string): Promise<Response> {
       valid: true,
       login: owner.login,
       bonusTokensPerWeek: config.referralBonusTokens,
-      ...(referralRewardOn(config) ? { rewardLine: referralRewardTerms(config.referralRewardRealTokens, REFERRAL_REWARD_DAYS) } : {}),
+      ...(referralRewardOn(config) ? { rewardLine: referralRewardTerms(config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, config.referralRewardMax) } : {}),
     },
     200,
     cache,
@@ -6227,7 +6379,7 @@ async function inviteShown(c: Ctx): Promise<Response> {
     if (await directory(c).inviteShownSince(identity.githubId, now - INVITE_WEEKLY_MS, "cli")) return json({ show: false });
   }
   const link = referralLink(config.referralLinkBase, code);
-  const line = referralInviteLine(link, config.referralRewardRealTokens, REFERRAL_REWARD_DAYS);
+  const line = referralInviteLine(link, config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, config.referralRewardMax);
   const surface = explicit ? "cli-invite" : "cli";
   const id = explicit ? `invite:${surface}:${identity.githubId}:${crypto.randomUUID()}` : `invite:${surface}:${identity.githubId}:${now}`;
   await recordFunnel(c, { id, at: now, event: "invite_shown", account: identity.githubId, props: { surface } });
@@ -7214,7 +7366,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const link = linkFor(gate.config, gate.person);
   // Path E (ENG-99): the invite line a Free limit message adds, when the reward is on and this
   // person has their own link. The amount is the configured reward, never a hardcoded one.
-  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens) : undefined;
+  const referralLine = referralRewardOn(gate.config) && link ? referralInviteLine(link, gate.config.referralRewardRealTokens, REFERRAL_REWARD_DAYS, gate.config.referralRewardMax) : undefined;
   const headers = async () => quotaHeaders(await person.allowance(c.now(), limits));
   /**
    * An allowance or plan limit refused this request: one funnel row per account, limit and UTC
@@ -7768,7 +7920,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   }
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
-  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+  let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, recordedClient);
   if (!serving) {
     // ENG-898: say why no provider can serve instead of blaming a top-up whenever the credit
     // pool is at 0. The credit pause is only the answer when every configured provider is out of
@@ -7985,7 +8137,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       conversation = await conversationFor(nextModel.id);
       conversationModelId = nextModel.id;
     }
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null, recordedClient);
     if (!nextServing) {
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     }
@@ -8281,8 +8433,9 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       if (ledger.uncapped === 1) await stopLossCall(c, (object) => object.settle({ id: stopLoss.id, incrementalUsd: ledger.incrementalUsd, weekStart: weekStart(started), now: c.now() }), { settled: false });
       else await stopLossCall(c, (object) => object.release({ id: stopLoss.id, now: c.now() }), undefined);
     }
-    // Path E (ENG-99): a referred account's first served request pays the referrer 100M and the
-    // new account 100M, once, through the ENG-95 grant path (DeepSeek-scoped, 30 days). Off unless
+    // Path E (ENG-99): a referred account's first served request pays the referrer and the new
+    // account the configured reward (10M each at the 10M config), once, through the ENG-95 grant
+    // path (DeepSeek-scoped, 30 days), up to referralRewardMax friends. Off unless
     // referralRewardRealTokens is set; never for a blocked, suspended or internal side, and never
     // when DeepSeek's family budget is exactly zero (ENG-52: off, a scoped grant can't serve it).
     if (!chargeNothing && referralRewardOn(gate.config) && !unmetered && gate.person) {
@@ -10421,7 +10574,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // control calls (config, e2e shortcuts, internal flag) get their own buckets, so a scan
   // sharing the CLI session cannot 429 a broadcast dry run or a monitor either.
   const broadcast = rest === "emails/broadcast";
-  const control = !broadcast && (rest === "config" || rest.startsWith("e2e/") || /^people\/[^/]+\/internal$/.test(rest));
+  const control = !broadcast && (rest === "config" || rest.startsWith("e2e/") || rest === "synthetic-accounts/cleanup" || /^people\/[^/]+\/internal$/.test(rest));
   const prefix = broadcast ? "admin:broadcast" : control ? "admin:ctl" : "admin";
   const sessionKey = `${prefix}:sid:${session.sid}`;
   const accountKey = `${prefix}:gh:${identity.githubId}`;
@@ -10712,7 +10865,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     }
     const by = c.url.searchParams.get("by");
     if (by !== null && by !== "account") return apiError(400, "invalid_request", "Use ?by=account for per-account rows.");
-    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}) }));
+    const githubIdRaw = c.url.searchParams.get("githubId");
+    const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
+    if (githubIdRaw !== null && (!Number.isSafeInteger(githubId) || !(githubId! > 0))) return apiError(400, "invalid_request", "Use ?githubId=<positive integer>.");
+    return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}), ...(githubId !== undefined ? { githubId } : {}) }));
   }
   if (method === "GET" && rest === "price-drift") {
     // ENG-912: per upstream+model billed vs models.ts creditPrices over the last ?minutes= (1 to 1440, default 60).
@@ -10803,7 +10959,9 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       ...spend,
       // ENG-980: the Free plan's weekly global pool (freePlanWeeklyUsdCap, free_plan_spend): the
       // per-account caps above are a different thing; this is what fills and refuses Free requests.
-      freePlanPool: await directory(c).freePlanPool(now, policyOf(config)),
+      // ENG-1148: the pool's daily dollar series (free_plan_spend_daily, kept without pruning), the
+      // last FREE_PLAN_DAILY_DAYS UTC days up to and including today.
+      freePlanPool: { ...(await directory(c).freePlanPool(now, policyOf(config))), daily: await directory(c).freePlanDaily(now, FREE_PLAN_DAILY_DAYS) },
       weekStart: new Date(spend.weekStart).toISOString(),
       resetsAt: new Date(spend.resetsAt).toISOString(),
       paid: { usd: spend.paidUsd, tokens: spend.paidTokens, requests: spend.paidRequests },
@@ -10956,6 +11114,46 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json({ ended: true });
   }
   if (method === "POST" && rest === "internal-accounts") return ensureInternalAccount(c, (await readJson(c)) ?? {}, actor);
+  if (rest === "synthetic-accounts/cleanup") {
+    if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/synthetic-accounts/cleanup.");
+    const body = (await readJson(c)) ?? {};
+    if (body.keepEmails !== undefined && (!Array.isArray(body.keepEmails) || !body.keepEmails.every((email) => typeof email === "string"))) {
+      return apiError(400, "invalid_request", "keepEmails must be an array of strings.");
+    }
+    if (body.exclude !== undefined && (!Array.isArray(body.exclude) || !body.exclude.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0))) {
+      return apiError(400, "invalid_request", "exclude must be an array of account numbers.");
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "dryRun must be a boolean.");
+    const limit = body.limit === undefined ? 25 : body.limit;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50) return apiError(400, "invalid_request", "limit must be an integer from 1 to 50.");
+    const keepEmails = (body.keepEmails as string[] | undefined) ?? [];
+    const excluded = new Set<number>((body.exclude as number[] | undefined) ?? []);
+    const all = await directory(c).syntheticAccountsToClean({ now, keepEmails });
+    // Accounts excluded by the caller (ones that already failed this run) are not retried or
+    // counted in remaining, so persistent failures cannot block newer accounts in the batch.
+    const candidates = all.filter((row) => !excluded.has(row.account));
+    const slice = candidates.slice(0, limit);
+    const base = { olderThanDays: SYNTHETIC_ACCOUNT_RETENTION_DAYS, eligible: all.length, attempted: slice.length, remaining: candidates.length - slice.length };
+    if (body.dryRun === true) {
+      return json({ ...base, deleted: 0, accounts: [], failures: [], dryRun: true });
+    }
+    const deletedIds: number[] = [];
+    const failures: Array<{ account: number; status: number; code: string }> = [];
+    for (const row of slice) {
+      const response = await deletePerson(c, row.account, { confirmLogin: row.login }, actor, false, keepEmails);
+      if (response.ok) {
+        deletedIds.push(row.account);
+      } else {
+        let code = "";
+        try {
+          const parsed = (await response.clone().json()) as { error?: { code?: unknown } };
+          if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+        } catch {}
+        failures.push({ account: row.account, status: response.status, code });
+      }
+    }
+    return json({ ...base, deleted: deletedIds.length, accounts: deletedIds, failures });
+  }
   if (method === "POST" && rest === "reset-week") {
     const body = (await readJson(c)) ?? {};
     if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return apiError(400, "invalid_request", "Send {dryRun: true} to count first, or {} to reset.");
@@ -11842,17 +12040,25 @@ async function revokeTokens(c: Ctx, githubId: number, now: number): Promise<{ se
  * above, plus their payments, customer mappings, paid Checkouts and refund requests. A Stripe
  * refusal stops it (502, with what was done) before any data is deleted; run it again to finish.
  *
- * Both refuse an internal service account (409 internal_account, internal-accounts.ts) first.
+ * Both refuse an internal service account (409 internal_account, internal-accounts.ts) first,
+ * except that delete (not reset) allows the synthetic new-user monitor's own accounts older than
+ * 3 days (ENG-1115); `keepEmails` (the monitor's existing-account address) is never deleted.
  */
-async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false): Promise<Response> {
+async function deletePerson(c: Ctx, githubId: number, body: Record<string, unknown>, actor: { githubId: number; login: string; now: number }, reset = false, keepEmails: readonly string[] = []): Promise<Response> {
   const nothing = reset ? "Nothing was reset." : "Nothing was deleted.";
   const confirmLogin = typeof body.confirmLogin === "string" ? body.confirmLogin.trim().replace(/^@/, "") : "";
   if (confirmLogin === "") return apiError(400, "invalid_request", `Send {confirmLogin: "<their GitHub login>"} to confirm who is ${reset ? "reset" : "deleted"}.`);
   const found = await directory(c).personToDelete(githubId);
   if (!found) return apiError(404, "not_found", "No such person.");
   // An internal service account (internal-accounts.ts) is never reset or deleted: refused before
-  // any Stripe or data work, whatever confirmLogin says. Not retryable.
-  if (found.internal.length > 0) return apiError(409, INTERNAL_ACCOUNT_CODE, `${INTERNAL_ACCOUNT_MESSAGE} ${nothing}`, { accounts: found.internal });
+  // any Stripe or data work, whatever confirmLogin says. Not retryable. ENG-1115: delete allows
+  // only the synthetic new-user monitor's own accounts older than 3 days.
+  let syntheticDelete = false;
+  if (found.internal.length > 0) {
+    const cleanable = reset ? [] : await directory(c).syntheticInternalAmong(found.internal, actor.now, keepEmails);
+    syntheticDelete = found.internal.length > 0 && found.internal.every((id) => cleanable.includes(id));
+    if (!syntheticDelete) return apiError(409, INTERNAL_ACCOUNT_CODE, `${INTERNAL_ACCOUNT_MESSAGE} ${nothing}`, { accounts: found.internal });
+  }
   if (!found.logins.some((login) => login.toLowerCase() === confirmLogin.toLowerCase())) {
     return apiError(400, "login_mismatch", `confirmLogin isn't the login of GitHub id ${githubId}; check it with GET /admin/people/${githubId}. ${nothing}`);
   }
@@ -11903,11 +12109,17 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
   const ids = [...new Set([githubId, ...found.accounts])];
   const signIn = await auth(c).purgePerson(ids);
   const removed: Record<string, number> = { ...prefixedCounts("auth", signIn.removed) };
+  const syntheticIds = new Set(found.internal);
   for (const id of found.accounts) {
-    const purged = await account(c, id).purge({ sids: signIn.sids, until: actor.now + REVOKED_SESSION_TTL_MS, notBefore: Math.floor(actor.now / 1000) });
+    const purged = await account(c, id).purge({
+      sids: signIn.sids,
+      until: actor.now + REVOKED_SESSION_TTL_MS,
+      notBefore: Math.floor(actor.now / 1000),
+      ...(syntheticDelete && syntheticIds.has(id) ? { synthetic: true } : {}),
+    });
     for (const [table, n] of Object.entries(prefixedCounts("account", purged))) removed[table] = (removed[table] ?? 0) + n;
   }
-  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor, ...(money ? { money: { ...money, stripe: { ...money.stripe } } } : {}) });
+  const directoryRemoved = await directory(c).deletePerson({ githubId, accounts: found.accounts, login, audit: removed, actor, ...(money ? { money: { ...money, stripe: { ...money.stripe } } } : {}), ...(syntheticDelete ? { synthetic: true, ...(keepEmails.length > 0 ? { keepEmails: [...keepEmails] } : {}) } : {}) });
   const all = { ...removed, ...prefixedCounts("directory", directoryRemoved) };
   if (money) return json({ reset: true, githubId, login, stripe: money.stripe, removed: all });
   return json({ deleted: true, githubId, login, removed: all });
@@ -12203,7 +12415,7 @@ async function adminMetrics(c: Ctx): Promise<Response> {
   const from = parse("from") ?? to - 27 * DAY_MS;
   if (Number.isNaN(to) || Number.isNaN(from) || from > to) return apiError(400, "invalid_request", "from and to must be ISO dates with from <= to.");
   if (to - from > 366 * DAY_MS) return apiError(400, "invalid_request", "The range can't be longer than 366 days.");
-  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset] = await Promise.all([
+  const [metrics, refusals, providerRefusals, noGithub, guard, pro, campaigns, weeklyReset, freePlanSpendDaily, supplierCost] = await Promise.all([
     directory(c).metrics({ from, to, now, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays }),
     directory(c).refusals(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS)),
     // ENG-615: the accounts a provider keeps refusing, by login (no emails).
@@ -12217,6 +12429,11 @@ async function adminMetrics(c: Ctx): Promise<Response> {
     directory(c).campaignRows(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS)),
     // The Monday "tokens reset" email per week (its Monday): sent and failed.
     directory(c).weeklyResetCounts(from, to),
+    // ENG-1148: the Free plan pool's spend per UTC day (free_plan_spend_daily, kept unpruned).
+    directory(c).freePlanDailyRange(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS) + 1),
+    // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, kept 60 days), the
+    // whole days the range covers, excluding admins.
+    directory(c).supplierCostDaily({ fromDay: Math.floor(from / DAY_MS), untilDay: Math.floor(to / DAY_MS) + 1, adminIds: [...c.config.adminGithubIds] }),
   ]);
   return json({
     ...metrics,
@@ -12231,6 +12448,16 @@ async function adminMetrics(c: Ctx): Promise<Response> {
       totals: campaignTotals(campaigns),
     },
     weeklyResetEmails: weeklyReset.map((row) => ({ week: isoDay(row.week), sent: row.sent, failed: row.failed })),
+    freePlanDaily: freePlanSpendDaily,
+    // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, 60 days kept); rows are
+    // {date, githubId, isAdmin:false, upstream, model, requests, usd, attempts, attemptsUsd}.
+    supplierCostDaily: supplierCost,
+    // ENG-1148: what this endpoint's dollar figures are. costUsd, daily[].costUsd and the
+    // per-account costUsd are the allowance charge (our plans.ts price table, per user), NOT what
+    // suppliers billed; person_daily has no provider or model dimension. Supplier cost lives in
+    // /v1/admin/customer-supplier-cost.json (request log, rawLogKeepDays) and, for the Free pool,
+    // in freePlanDaily / GET /admin/spend freePlanPool (daily from deploy, weekly since 21 Dec).
+    costBasis: "allowance",
     generatedAt: new Date(now).toISOString(),
     today: isoDay(now),
   });

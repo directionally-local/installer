@@ -35,6 +35,16 @@ waiting for a user report. Admin calls (`POST /admin/session`, `POST /admin/e2e/
 retry HTTP 429 `rate_limited` responses with backoff (honouring `Retry-After`) within a
 90-second budget before the run is declared failed.
 
+ENG-1172: the key step is safe to repeat. Key names are unique per account, so if a previous
+run's `DELETE /web/api-keys/{id}` failed and left a `synthetic-new-user` key behind, the next
+`POST /web/api-keys` answers `409 key_name_taken`. The script then lists the account's keys
+(`GET /web/api-keys`), deletes every key whose name is exactly `synthetic-new-user`, and retries
+the create once; a failure in the list or delete returns a failure detail without throwing. The
+key created by the run is revoked in a `finally` block around the chat request, so it is
+attempted even if the chat step throws. The chat `POST /v1/chat/completions` is retried once
+when it answers HTTP 5xx (not 4xx, not 200); a second 5xx fails the run with that response's
+detail.
+
 ## Scheduling, state and alerting
 
 A systemd timer on dl-test runs the script every 15 minutes. Each run:
@@ -54,8 +64,19 @@ A systemd timer on dl-test runs the script every 15 minutes. Each run:
   logged to stderr the first time.
 - Appends one JSON line per run to the log file (`--log-file` / `SYNTHETIC_LOG_FILE`, default
   `/var/lib/dl-synthetic-new-user/runs.jsonl`): `{at, ok, detail, durationMs, poolFull?,
-  existingAccount?}`. Parent directories are created if missing.
+  existingAccount?, cleanup?}`. Parent directories are created if missing.
 - Writes the state file atomically (temp file in the same directory + rename, mode 0600).
+
+## ENG-1115: synthetic account cleanup
+
+Each run also deletes the monitor's own throwaway `@synthetic.dl.new` accounts older than 3 days
+via `POST /admin/synthetic-accounts/cleanup` (server-side delete through the admin delete path,
+narrowly allowed only for accounts flagged internal with a `synthetic-new-user-` name or unflagged
+`@synthetic.dl.new` accounts with no other identity). The existing-account address
+(`SYNTHETIC_EXISTING_EMAIL`) is kept. Cleanup runs after every check, is best effort (a failure
+only logs a warning and never changes the check result, alert, exit code or state), and loops
+while `remaining > 0` up to a small call cap. `runs.jsonl` gains an optional `cleanup` field
+(`{skipped, eligible, deleted, failed}`), and `--json` gains `cleanup`.
 
 The script never prints or logs the admin credential, sign-in code, web session token, tool key,
 email addresses or webhook URL. Details are truncated and redact `dl_sk_` keys and bearer
@@ -91,7 +112,7 @@ node services/free/scripts/synthetic-new-user.mjs --dry-run
 `--dry-run` prints the target URLs, email domain, state/log paths and whether the webhook,
 existing email and admin credential are configured (never their values), makes no network calls
 and writes no files. Add `--json` to a real run for one JSON summary line:
-`{ok, detail, status, poolFull, alerted, durationMs}`.
+`{ok, detail, status, poolFull, alerted, durationMs, cleanup}`.
 
 Exit codes: 0 run OK (including the expected `pool_full` branch), 1 check failed or
 config/credential error, 2 bad arguments.

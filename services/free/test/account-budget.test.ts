@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, completion, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, FakeStripe, PAGE_STATE, PAID_VARS, githubRoundTrip } from "./paid-fixtures.js";
+import { DL, FakeStripe, PAGE_STATE, PAID_VARS, githubRoundTrip, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { planBudgetMeter, planBudgetUsed } from "../src/plans.js";
 import { DEEPSEEK_MODEL } from "../src/models.js";
 import { planBudgetView } from "../src/plan-usage.js";
@@ -46,7 +46,7 @@ async function subscribe(service: Service, tier: "lite" | "starter" | "plus" | "
 async function webSession(service: Service, user: { id: number; login: string; email?: string }): Promise<string> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   return ((await response.json()) as { token: string }).token;
 }

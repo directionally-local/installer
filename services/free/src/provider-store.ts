@@ -519,8 +519,8 @@ const TRAFFIC_SAMPLE = 500;
 /**
  * Per model over the last 24 hours: the median tokens a second and time to first token, and
  * the share of requests that didn't fail upstream. From real traffic when the model had at
- * least TRAFFIC_MIN_REQUESTS (admins included: it's the provider's speed), else from the probes.
- * `measuredAt` is the last probe or request used.
+ * least TRAFFIC_MIN_REQUESTS (external traffic only: admin and internal-account requests are
+ * excluded), else from the probes. `measuredAt` is the last probe or request used.
  */
 export function modelMeasures(sql: Sql, now: number): Map<string, ModelMeasure> {
   const since = now - DAY_MS;
@@ -548,7 +548,7 @@ function upstreamMeasure(sql: Sql, modelId: string, provider: string, since: num
   const traffic = sql
     .exec<{ at: number; ttft_ms: number | null; latency_ms: number | null; completion_tokens: number; upstream_error: number }>(
       `SELECT at, ttft_ms, latency_ms, completion_tokens, upstream_error FROM requests
-       WHERE model = ? AND at >= ? AND upstream = ? AND status != 'abandoned' ORDER BY at DESC LIMIT ${TRAFFIC_SAMPLE}`,
+       WHERE model = ? AND at >= ? AND upstream = ? AND status != 'abandoned' AND is_admin = 0 ORDER BY at DESC LIMIT ${TRAFFIC_SAMPLE}`,
       modelId,
       since,
       provider,
@@ -662,7 +662,8 @@ export function recentMeasures(sql: Sql, now: number, windowMs: number): Map<str
 /**
  * ENG-904 / ENG-939: one upstream's recent speed over the last `windowMs`. Real traffic when at
  * least RECENT_TRAFFIC_MIN_REQUESTS completed requests (upstream ok, ttft and latency known,
- * completion ≥ SPEED_MIN_TOKENS) fall in the window; else its probes when at least
+ * completion ≥ SPEED_MIN_TOKENS) fall in the window (external traffic only: admin and
+ * internal-account requests are excluded); else its probes when at least
  * RECENT_MIN_PROBES ok probes fall in the window. ENG-939: a window with any attempts (traffic
  * or probes) but no qualifying measure returns undefined instead of falling back to stale 24h
  * probes, and the measure carries the window's recent attempts, failures and `failing` flag.
@@ -674,7 +675,7 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   const traffic = sql
     .exec<{ at: number; ttft_ms: number | null; latency_ms: number | null; completion_tokens: number; upstream_error: number }>(
       `SELECT at, ttft_ms, latency_ms, completion_tokens, upstream_error FROM requests
-       WHERE model = ? AND at >= ? AND upstream = ? AND status != 'abandoned' ORDER BY at DESC LIMIT ${TRAFFIC_SAMPLE}`,
+       WHERE model = ? AND at >= ? AND upstream = ? AND status != 'abandoned' AND is_admin = 0 ORDER BY at DESC LIMIT ${TRAFFIC_SAMPLE}`,
       modelId,
       since,
       provider,
@@ -701,7 +702,7 @@ function recentUpstreamMeasure(sql: Sql, modelId: string, provider: string, now:
   const baselineRows = sql
     .exec<{ ttft_ms: number }>(
       `SELECT ttft_ms FROM requests
-       WHERE model = ? AND at >= ? AND at < ? AND upstream = ? AND status != 'abandoned' AND upstream_error = 0 AND ttft_ms IS NOT NULL
+       WHERE model = ? AND at >= ? AND at < ? AND upstream = ? AND status != 'abandoned' AND upstream_error = 0 AND ttft_ms IS NOT NULL AND is_admin = 0
        ORDER BY at DESC LIMIT 2000`,
       modelId,
       now - DAY_MS,

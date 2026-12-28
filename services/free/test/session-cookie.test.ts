@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, errorCode, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER, type SessionResponse } from "./paid-fixtures.js";
 
 /**
  * ENG-1073 stage 1: the HttpOnly __Host-dl_session cookie for dl.new web sessions, alongside the
@@ -120,7 +120,7 @@ describe("ENG-1073: web session cookie", () => {
     const session = await buy(service, stripe, "plus", "ghcookie@example.com");
     const fragment = await githubRoundTrip(service, { id: 9101, login: "ghcookie", email: "ghcookie@example.com" });
     const response = await service.request("POST", "/web/auth/github/session", {
-      body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id },
+      body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER },
       headers: DL,
     });
     assert.equal(response.status, 200, await response.clone().text());

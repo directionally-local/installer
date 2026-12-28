@@ -26,8 +26,8 @@ export function isRawTelemetryTable(name: string): boolean {
   return (RAW_TELEMETRY_TABLES as readonly string[]).includes(name) || name.startsWith("host_");
 }
 
-/** Derived caches rebuilt from the source tables: never in a user-data backup. */
-export const DERIVED_CACHE_TABLES = ["dashboard_csv_cache"] as const;
+/** Derived caches rebuilt from the source tables: never in a user-data backup. supplier_cost_daily (ENG-1148) is an admin financial rollup rather than a cache; it is kept out of the user-data backup for the same reason (content-free, rebuilt from the raw log on prune). */
+export const DERIVED_CACHE_TABLES = ["dashboard_csv_cache", "supplier_cost_daily"] as const;
 
 /** Whether a table is a derived cache (rebuilt by the 10-minute tick). */
 export function isDerivedCacheTable(name: string): boolean {

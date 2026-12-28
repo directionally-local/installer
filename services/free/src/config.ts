@@ -396,6 +396,14 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   webApiUrl: string;
   /**
+   * ENG-1171: customers' own API hostnames (CUSTOM_API_HOSTS, comma-separated hostnames; also a
+   * runtime setting), e.g. api.example.com delivered by Cloudflare for SaaS in the dl.new zone, so
+   * every path on them reaches this Worker. Each one serves only /v1/* and /anthropic/* (anything
+   * else is 404 `not_found`), and links built on a request there use the service's own API origin
+   * (`new URL(webApiUrl).origin`), never the customer's domain. Empty by default.
+   */
+  customApiHosts: string[];
+  /**
    * Resend's API key (RESEND_API_KEY, a secret) for emails to users: every email when the
    * USER_EMAIL binding (Cloudflare Email Service) is absent, and every email to a user beside the
    * binding too (so opens and clicks can be tracked there), whatever `broadcastEmailProvider`
@@ -642,6 +650,20 @@ export const COST_GUARD_MODES: readonly CostGuardMode[] = ["off", "observe", "en
 export function isAllowlistEntry(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(value.trim());
 }
+
+/** ENG-1171: what a custom API hostname may look like (DNS name of at most 253 characters). */
+const HOSTNAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** ENG-1171: one hostname for CUSTOM_API_HOSTS: letters, digits, dots and hyphens, no empty labels, hostname length. */
+export function isCustomApiHost(value: unknown): value is string {
+  return typeof value === "string" && HOSTNAME.test(value);
+}
+
+/** ENG-1171: the comma-separated CUSTOM_API_HOSTS: trimmed, lowercased, deduplicated, bad entries ignored. */
+export function parseCustomApiHosts(value: unknown): string[] {
+  const entries = (typeof value === "string" ? value : "").split(",").map((entry) => entry.trim().toLowerCase()).filter(Boolean);
+  return [...new Set(entries.filter((entry) => isCustomApiHost(entry)))];
+}
 export const ACCESS_REQUEST_ALERT_MODES: readonly AccessRequestAlerts[] = ["each", "daily", "off"];
 
 /** Who served a request: a provider (providers.ts), or OpenRouter, the old upstream. */
@@ -725,6 +747,7 @@ export const DEFAULTS = {
   basicDeepseekWeeklyUsdCap: 8,
   networkSignupsPerDay: 3,
   blockedEmails: [],
+  customApiHosts: [] as string[],
   pilotSignup: false,
   pilotEmails: [] as string[],
   e2eAllowlist: [] as string[],
@@ -908,8 +931,8 @@ export function luminalFirstByteTimeoutForPrompt(baseSeconds: number, promptEsti
 export const PAID_FIRST_BYTE_BASE_SECONDS = 5;
 export const PAID_FIRST_BYTE_MAX_SECONDS = 40;
 
-export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShare?: number | null): number {
-  return firstByteTimeoutForPrompt(PAID_FIRST_BYTE_BASE_SECONDS, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
+export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShare?: number | null, floorSeconds: number = PAID_FIRST_BYTE_BASE_SECONDS): number {
+  return firstByteTimeoutForPrompt(floorSeconds, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
 }
 
 // ENG-1101: on the free and internal tiers the streaming first-byte and first-content waits
@@ -1128,6 +1151,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     publicUrl: text(env.PUBLIC_URL)?.replace(/\/+$/, ""),
     webSignupUrl: webSignupUrl(env.WEB_SIGNUP_URL),
     webApiUrl: webSignupUrl(env.WEB_API_URL, "WEB_API_URL", DEFAULT_WEB_API_URL),
+    customApiHosts: parseCustomApiHosts(env.CUSTOM_API_HOSTS),
     resendApiKey: text(env.RESEND_API_KEY),
     broadcastEmailProvider: broadcastEmailProvider(env.BROADCAST_EMAIL_PROVIDER),
     emailFrom: sender(env.EMAIL_FROM) ?? DEFAULTS.emailFrom,

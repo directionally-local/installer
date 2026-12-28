@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, errorCode, startBrowserFlow, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, type SessionResponse } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
@@ -23,13 +23,13 @@ async function world(vars: Record<string, string> = {}): Promise<{ service: Serv
 
 async function googleSession(service: Service, fragment: string, extra: Record<string, unknown> = {}): Promise<Response> {
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  return service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 async function githubSession(service: Service, user: { id: number; login: string; email?: string | null }, extra: Record<string, unknown> = {}): Promise<Response> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/, fragment);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 function accountNumber(body: SessionResponse): number {

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service, openRelayCompletion, openRelayUsage } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { readFreeConfig } from "../src/config.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
 import { countedFactor, countedLimit } from "../src/plans.js";
@@ -83,7 +83,7 @@ function assertPackWeekRefusal(body: Record<string, any>, now: number): void {
 async function webSession(service: Service, user: { id: number; login: string; email?: string }): Promise<string> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
   assert.match(fragment, /^signin=/);
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   return ((await response.json()) as { token: string }).token;
 }

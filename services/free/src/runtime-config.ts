@@ -1,5 +1,5 @@
 import { ALLOCATOR_MODES } from "./allocator.js";
-import { ACCESS_REQUEST_ALERT_MODES, COST_GUARD_MODES, COUPON_ID, GPT6_CLIENTS, GUARD_MODES, isAllowlistEntry, MAX_FIRST_BYTE_TIMEOUT_SECONDS, isKeepDays, legacyKeepDays, MAX_HOST_COOLDOWN_MINUTES, MODERATION_MODES, RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, PRO_MULTIPLIER_MAX, PRO_MULTIPLIER_MIN, UPSTREAMS, parseInstant, type FreeConfig } from "./config.js";
+import { ACCESS_REQUEST_ALERT_MODES, COST_GUARD_MODES, COUPON_ID, GPT6_CLIENTS, GUARD_MODES, isAllowlistEntry, isCustomApiHost, MAX_FIRST_BYTE_TIMEOUT_SECONDS, isKeepDays, legacyKeepDays, MAX_HOST_COOLDOWN_MINUTES, MODERATION_MODES, RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, PRO_MULTIPLIER_MAX, PRO_MULTIPLIER_MIN, UPSTREAMS, parseInstant, type FreeConfig } from "./config.js";
 import { isEmailBlocklistEntry } from "./email-guard.js";
 import { BROADCAST_EMAIL_PROVIDERS } from "./email-budget.js";
 import { MAX_TRIAL_DAYS } from "./trials.js";
@@ -123,6 +123,8 @@ export const RUNTIME_SETTINGS = {
   networkSignupsPerDay: { kind: "count", env: "NETWORK_SIGNUPS_PER_DAY" },
   /** Inboxes and domains that can't sign up for the free tier. */
   blockedEmails: { kind: "emails", env: "BLOCKED_EMAILS" },
+  /** ENG-1171: customers' own API hostnames (e.g. api.example.com); each serves only /v1/* and /anthropic/*. */
+  customApiHosts: { kind: "hosts", env: "CUSTOM_API_HOSTS" },
   /** New accounts a day from one company or custom email domain. */
   domainSignupsPerDay: { kind: "count", env: "DOMAIN_SIGNUPS_PER_DAY" },
   /** Past domainSignupsPerDay, refuse the sign-up instead of placing a new account below Full at Starter. */
@@ -620,7 +622,7 @@ export const RUNTIME_SETTINGS = {
   autoTopupRealTokens: { kind: "tokens", env: "AUTO_TOPUP_REAL_TOKENS" },
   /** Real tokens (95.5% caching applied) a referral gives each side, once (default 0 = off; enforced as counted; ENG-99). */
   referralRewardRealTokens: { kind: "tokens", env: "REFERRAL_REWARD_REAL_TOKENS" },
-  /** The most referral rewards one referrer gets (default 10). */
+  /** The most referral rewards one referrer gets (default 3). */
   referralRewardMax: { kind: "count", env: "REFERRAL_REWARD_MAX" },
   /** Referral free months (ENG-695): a referred person's first paid invoice gives them their 2nd month and the inviter 1 month free, at most this many paid referrals per inviter (default 3). */
   referralMonthsMax: { kind: "count", env: "REFERRAL_MONTHS_MAX" },
@@ -734,6 +736,8 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return Array.isArray(value) && value.every(isTopupPack) && new Set(value.map((pack) => (pack as { id: string }).id)).size === value.length ? (value as unknown as Array<Record<string, number | string>>) : "invalid";
     case "emails":
       return Array.isArray(value) && value.length <= 500 && value.every(isEmailBlocklistEntry) ? value.map((v) => v.trim().toLowerCase()) : "invalid";
+    case "hosts":
+      return Array.isArray(value) && value.length <= 500 && value.every((entry) => typeof entry === "string" && entry === entry.trim().toLowerCase() && isCustomApiHost(entry)) ? [...new Set(value)] : "invalid";
     case "slugs":
       return Array.isArray(value) && isProviderSlugList(value) ? value.map((slug) => slug.toLowerCase()) : "invalid";
     case "quantizations":
@@ -864,6 +868,7 @@ const RULES: Record<Kind, string> = {
   packs: "a JSON array of {id, usd, realDeepseekTokens, days} with unique ids, or [] for none",
   weight: "a number from 0 to 1",
   emails: 'a list of up to 500 inboxes or domains, e.g. ["name@gmail.com", "@example.com"], or [] for none',
+  hosts: 'a list of up to 500 lowercased hostnames (letters, digits, "." and "-"), e.g. ["api.example.com"], or [] for none',
   slugs: 'a list of up to 10 OpenRouter provider slugs, e.g. ["deepinfra", "novita"], or [] for none',
   quantizations: 'a list of OpenRouter quantization levels, e.g. ["fp8", "bf16"], or [] for no filter',
   dataCollection: '"deny" or "allow"',

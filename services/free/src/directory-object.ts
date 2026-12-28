@@ -38,6 +38,7 @@ import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedR
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
+import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals } from "./supplier-cost-daily.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -114,14 +115,14 @@ import {
   CHECKOUT_BLOCKLIST_SCHEMA,
 } from "./checkout-blocklist-store.js";
 import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
-import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName } from "./internal-accounts.js";
+import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName, syntheticAccounts, type SyntheticAccountRow } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
-import { FREE_PLAN_DEFAULTS, FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanNoSeat, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanPool, type FreePlanSettingsConfig } from "./free-plan.js";
+import { FREE_PLAN_DEFAULTS, FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanNoSeat, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool, type FreePlanSettingsConfig } from "./free-plan.js";
 import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
@@ -2008,6 +2009,14 @@ const REQUEST_FINANCE_TICK_ERRORS = "request_finance:tick_errors";
 const REQUEST_FINANCE_LAST_ERROR_AT = "request_finance:last_error_at";
 /** Rows of the retained raw request log one batched request_finance backfill call copies at most. */
 export const REQUEST_FINANCE_BACKFILL_ROWS = 5000;
+/** ENG-1148: first request id counted live by recordSupplierCostDaily (set once, when the table is created). */
+const SUPPLIER_COST_LIVE_FROM_ID = "supplier_cost_daily:live_from_id";
+/** ENG-1148: last request id copied into supplier_cost_daily by the batched backfill. */
+const SUPPLIER_COST_BACKFILL_CURSOR = "supplier_cost_daily:backfill_cursor";
+/** ENG-1148: set in settings once the pre-deploy raw log has been copied into supplier_cost_daily. */
+const SUPPLIER_COST_BACKFILLED = "supplier_cost_daily:backfilled";
+/** Rows of the retained raw request log one batched supplier_cost_daily backfill call copies at most. */
+export const SUPPLIER_COST_BACKFILL_ROWS = 2000;
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
 const MODERATION_NO_QUOTES = "privacy:moderation_no_quotes";
 /** Rows of each raw table one `pruneRawLogs` call deletes at most: a short write, so requests queue behind it briefly. */
@@ -2096,7 +2105,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -2159,7 +2168,24 @@ export class DirectoryObject extends DurableObject {
       this.#backfillRawRollups();
       this.#backfillBurnDaily();
       this.#dropModerationQuotes();
+      this.#seedSupplierCostLiveFromId();
     });
+  }
+
+  /**
+   * ENG-1148: the watermark between pre-deploy raw requests (copied by backfillSupplierCostDaily)
+   * and live ones (counted by recordSupplierCostDaily in recordRequest). Stored once, the first
+   * time the Directory starts with the supplier_cost_daily table: every request id from here on
+   * is counted live; ids below it are copied by the backfill.
+   */
+  #seedSupplierCostLiveFromId(): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", SUPPLIER_COST_LIVE_FROM_ID).toArray().length > 0) return;
+    const next = sql.exec<{ id: number }>("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM requests").one().id;
+    sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", SUPPLIER_COST_LIVE_FROM_ID, String(next));
+    // A fresh Directory (no requests yet: a new database, a test) has nothing below the watermark
+    // to copy: the backfill is done, so pruning is never held back.
+    if (next === 1) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", SUPPLIER_COST_BACKFILLED);
   }
 
 
@@ -2422,6 +2448,64 @@ export class DirectoryObject extends DurableObject {
       const done = rows.length < bounded;
       if (done) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", REQUEST_FINANCE_READY);
       return { done, copied };
+    });
+  }
+
+  /**
+   * ENG-1148: copies one bounded batch of the pre-deploy retained raw request log into
+   * supplier_cost_daily, resuming from the last copied request id. Only ids below the live
+   * watermark (supplier_cost_daily:live_from_id) and still inside the keep window are copied;
+   * ids at or above the watermark are counted live by recordRequest. The cursor update and the
+   * rollup writes share one transaction, so retries are idempotent and resumable. Called from
+   * the periodic tick, never at startup or from pruneRawLogs.
+   */
+  async backfillSupplierCostDaily(now: number, limit = SUPPLIER_COST_BACKFILL_ROWS): Promise<{ done: boolean; copied: number }> {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", SUPPLIER_COST_BACKFILLED).toArray().length > 0) return { done: true, copied: 0 };
+    const bounded = Math.max(1, Math.min(20000, Math.floor(Number.isFinite(limit) ? limit : SUPPLIER_COST_BACKFILL_ROWS)));
+    return this.ctx.storage.transactionSync(() => {
+      const setting = (key: string): string | undefined => sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", key).toArray()[0]?.value;
+      const liveRaw = setting(SUPPLIER_COST_LIVE_FROM_ID);
+      const liveParsed = liveRaw === undefined ? Number.NaN : Number(liveRaw);
+      const liveFromId = Number.isFinite(liveParsed) ? Math.floor(liveParsed) : 0;
+      const cursorRaw = setting(SUPPLIER_COST_BACKFILL_CURSOR);
+      const cursorParsed = cursorRaw === undefined ? Number.NaN : Number(cursorRaw);
+      const cursor = Number.isFinite(cursorParsed) ? Math.floor(cursorParsed) : 0;
+      const keepCutoffMs = (Math.floor(now / DAY_MS) - SUPPLIER_COST_KEEP_DAYS) * DAY_MS;
+      const rows = sql
+        .exec<{ id: number; at: number; github_id: number; is_admin: number; model: string; cost_usd: number; credit_usd: number | null; upstream: string }>(
+          `SELECT id, at, github_id, is_admin, model, cost_usd, credit_usd, COALESCE(upstream, 'openrouter') AS upstream
+             FROM requests
+            WHERE id < ? AND id > ? AND at >= ?
+            ORDER BY id LIMIT ?`,
+          liveFromId,
+          cursor,
+          keepCutoffMs,
+          bounded,
+        )
+        .toArray();
+      for (const row of rows) {
+        recordSupplierCostDaily(sql, {
+          at: row.at,
+          githubId: row.github_id,
+          isAdmin: row.is_admin !== 0,
+          upstream: row.upstream,
+          model: row.model,
+          costUsd: row.cost_usd,
+          creditUsd: row.credit_usd,
+        });
+      }
+      if (rows.length > 0) {
+        const maxId = rows[rows.length - 1]!.id;
+        sql.exec(
+          "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+          SUPPLIER_COST_BACKFILL_CURSOR,
+          String(maxId),
+        );
+      }
+      const done = rows.length < bounded;
+      if (done) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", SUPPLIER_COST_BACKFILLED);
+      return { done, copied: rows.length };
     });
   }
 
@@ -4474,6 +4558,23 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-1115: the synthetic new-user monitor's accounts old enough to clean (see syntheticAccounts).
+   */
+  async syntheticAccountsToClean(input: { now: number; keepEmails?: string[]; limit?: number }): Promise<SyntheticAccountRow[]> {
+    return syntheticAccounts(this.ctx.storage.sql, input);
+  }
+
+  /**
+   * ENG-1115: which of `accounts` are flagged internal synthetic monitor accounts old enough to
+   * clean (only flagged ones; an unflagged person is not an internal account).
+   */
+  async syntheticInternalAmong(accounts: readonly number[], now: number, keepEmails: readonly string[] = []): Promise<number[]> {
+    return syntheticAccounts(this.ctx.storage.sql, { now, accounts, keepEmails })
+      .filter((row) => row.name !== null)
+      .map((row) => row.account);
+  }
+
+  /**
    * Deletes one person from the Directory (`POST /admin/people/:githubId/delete`), so the GitHub
    * account signs up again as someone new: every row of every table with a `github_id` column for
    * the GitHub id or its accounts (people, devices, queue, referral code, event code uses, user
@@ -4483,6 +4584,9 @@ export class DirectoryObject extends DurableObject {
    * up with (a referral they gave stays, without them as referrer) and their per-person alert
    * marks. Invites they used stay used. One config log line records who deleted whom; `audit`
    * (what the account and auth objects removed) goes in it. Returns rows removed per table.
+   * An internal service account is refused (InternalAccountError) unless `synthetic` is true and
+   * it is one of the synthetic new-user monitor's own accounts old enough to clean, honoring
+   * `keepEmails` (ENG-1115).
    */
   async deletePerson(input: {
     githubId: number;
@@ -4496,13 +4600,23 @@ export class DirectoryObject extends DurableObject {
      * rows of these Stripe customers and subscriptions (personStripeRefs). Logged as person_reset.
      */
     money?: { customers: string[]; subscriptions: string[]; stripe: Record<string, number> };
+    /** ENG-1115: allow deleting the synthetic new-user monitor's own old internal accounts. */
+    synthetic?: boolean;
+    /** ENG-1115: addresses the synthetic cleanup must keep (the monitor's existing-account email). */
+    keepEmails?: string[];
   }): Promise<Record<string, number>> {
     const sql = this.ctx.storage.sql;
     const ids = [...new Set([input.githubId, ...input.accounts])];
     const marks = ids.map(() => "?").join(", ");
     // app.ts refuses an internal service account first; this is the last line, should a caller not.
     const internal = internalAmong(sql, ids);
-    if (internal.length > 0) throw new InternalAccountError(internal[0]!);
+    if (internal.length > 0) {
+      const allowed = input.synthetic === true
+        ? syntheticAccounts(sql, { now: input.actor.now, accounts: internal, keepEmails: input.keepEmails }).filter((row) => row.name !== null).map((row) => row.account)
+        : [];
+      const refused = internal.find((id) => !allowed.includes(id));
+      if (refused !== undefined) throw new InternalAccountError(refused);
+    }
     return this.ctx.storage.transactionSync(() => {
       const removed: Record<string, number> = {};
       const count = (table: string, n: number) => {
@@ -4525,6 +4639,8 @@ export class DirectoryObject extends DurableObject {
       remove("funnel_events", `account IN (${marks})`, ...ids);
       remove("free_plans", `account IN (${marks})`, ...ids);
       remove("trials", `account IN (${marks})`, ...ids);
+      // internal_accounts is keyed by account, not github_id, so personTables doesn't find it.
+      remove("internal_accounts", `account IN (${marks})`, ...ids);
       remove("referrals", `referred_id IN (${marks})`, ...ids);
       count("referrals_unlinked", sql.exec(`UPDATE referrals SET referrer_id = NULL WHERE referrer_id IN (${marks}) RETURNING 1`, ...ids).toArray().length);
       for (const id of ids) remove("alerts_sent", "key LIKE ?", `use-high:${id}:%`);
@@ -5055,6 +5171,24 @@ export class DirectoryObject extends DurableObject {
   /** This week's Free plan totals (the global cap's spend), how many Free accounts there are, and the seats' reserved worst-case. */
   async freePlanWeek(now: number, config: Pick<FreePlanSettingsConfig, "freePlanWeeklyRealTokens">): Promise<{ usd: number; counted: number; requests: number; accounts: number; reservedUsd: number; committedUsd: number }> {
     return freePlanWeek(this.ctx.storage.sql, now, config);
+  }
+
+  /**
+   * ENG-1148: the Free pool's spend per UTC day (free_plan_spend_daily): the last `days` days up
+   * to and including `now`'s UTC day, oldest first. Days before the table existed have no rows.
+   */
+  async freePlanDaily(now: number, days: number): Promise<FreePlanDailySpend[]> {
+    const today = Math.floor(now / DAY_MS);
+    return freePlanDailySpend(this.ctx.storage.sql, today - Math.max(1, days) + 1, today + 1);
+  }
+
+  /**
+   * ENG-1148: the Free pool's spend per UTC day in the half-open day range [fromDay, untilDay)
+   * (whole UTC days, as Math.floor(at / DAY_MS)), oldest first; GET /v1/admin/metrics uses it
+   * so the series lines up with the requested `from`..`to`.
+   */
+  async freePlanDailyRange(fromDay: number, untilDay: number): Promise<FreePlanDailySpend[]> {
+    return freePlanDailySpend(this.ctx.storage.sql, fromDay, untilDay);
   }
 
   /**
@@ -6697,9 +6831,37 @@ export class DirectoryObject extends DurableObject {
     return { rows, totals, attempts };
   }
 
-  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number; by?: "account" }) {
+  async customerSupplierCost(input: { since: number; until: number; adminIds: number[]; rawLogKeepDays: number; by?: "account"; githubId?: number }) {
     const report = readCustomerSupplierCost(this.ctx.storage.sql, input);
-    return { ...report, coverage: { ...report.coverage, rawLogKeepDays: this.#keepDays(input.rawLogKeepDays), pruned: this.#pruned() } };
+    // ENG-1148: the per-account supplier cost kept past the raw log's pruning (supplier_cost_daily,
+    // SUPPLIER_COST_KEEP_DAYS UTC days). Same figures as the raw-log rows for the days both cover.
+    const fromDay = Math.floor(input.since / DAY_MS);
+    const untilDay = Math.floor(input.until / DAY_MS) + 1;
+    const kept = supplierCostDailyRows(this.ctx.storage.sql, { fromDay, untilDay, ...(input.githubId !== undefined ? { githubId: input.githubId } : {}), excludeAdmins: input.adminIds });
+    const keptOldest = supplierCostDailyOldestDay(this.ctx.storage.sql);
+    return {
+      ...report,
+      coverage: {
+        ...report.coverage,
+        rawLogKeepDays: this.#keepDays(input.rawLogKeepDays),
+        pruned: this.#pruned(),
+        // ENG-1148: the kept rollup (supplier_cost_daily) beside the raw-log rows above.
+        kept: {
+          days: SUPPLIER_COST_KEEP_DAYS,
+          oldestDay: keptOldest === null ? null : new Date(keptOldest).toISOString(),
+          rows: kept,
+          source: "supplier_cost_daily (per account, provider and model per UTC day; same supplier figure as the raw-log rows)",
+        },
+      },
+    };
+  }
+
+  /** ENG-1148: the kept per-account supplier cost per UTC day in [fromDay, untilDay) for GET /v1/admin/metrics. */
+  async supplierCostDaily(input: { fromDay: number; untilDay: number; adminIds: number[] }): Promise<{ rows: ReturnType<typeof supplierCostDailyRows>; totals: ReturnType<typeof supplierCostDailyTotals> }> {
+    return {
+      rows: supplierCostDailyRows(this.ctx.storage.sql, { ...input, excludeAdmins: input.adminIds }),
+      totals: supplierCostDailyTotals(this.ctx.storage.sql, { ...input, excludeAdmins: input.adminIds }),
+    };
   }
 
   async priceDrift(since: number, until: number): Promise<PriceDriftRow[]> {
@@ -7575,6 +7737,29 @@ export class DirectoryObject extends DurableObject {
       );
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
+      // ENG-1148: per-account supplier cost per UTC day, kept SUPPLIER_COST_KEEP_DAYS days past the
+      // raw log's pruning. The same supplier figure the Free pool and customerSupplierCost sum:
+      // OpenRouter cash for OpenRouter, else requests.credit_usd. The attempt ledger's actual_usd
+      // is kept beside it.
+      recordSupplierCostDaily(this.ctx.storage.sql, {
+        at: record.at,
+        githubId: record.githubId,
+        isAdmin: record.isAdmin === true,
+        upstream: financeProvider,
+        model: record.model,
+        costUsd: record.costUsd,
+        creditUsd: record.creditUsd,
+      });
+      if (record.providerAttempt) {
+        addSupplierCostDailyAttempt(this.ctx.storage.sql, {
+          at: record.at,
+          githubId: record.githubId,
+          isAdmin: record.isAdmin === true,
+          upstream: financeProvider,
+          model: record.model,
+          actualUsd: record.providerAttempt.actualUsd,
+        });
+      }
       const admin = record.isAdmin ? 1 : 0;
       // Three buckets: admins; paid usage (Pro, top-ups); and free usage, the only one the caps count.
       const paid = !admin && record.paid === true;
@@ -8944,10 +9129,17 @@ export class DirectoryObject extends DurableObject {
     const cutoff = (Math.floor(now / DAY_MS) - keepDays) * DAY_MS;
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
+      // ENG-1148: while the supplier_cost_daily backfill is not done, only requests ids at or
+      // below its cursor (already copied) may be pruned; ids above it wait for the backfill.
+      const backfilled = sql.exec("SELECT 1 FROM settings WHERE key = ?", SUPPLIER_COST_BACKFILLED).toArray().length > 0;
+      const cursorRaw = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", SUPPLIER_COST_BACKFILL_CURSOR).toArray()[0]?.value;
+      const cursorParsed = cursorRaw === undefined ? Number.NaN : Number(cursorRaw);
+      const backfilledId = backfilled ? Number.MAX_SAFE_INTEGER : Number.isFinite(cursorParsed) ? Math.floor(cursorParsed) : 0;
       const rows = sql
         .exec<{ id: number; github_id: number; at: number; is_admin: number; paid: number; via_key: number }>(
-          "SELECT id, github_id, at, is_admin, paid, via_key FROM requests WHERE at < ? ORDER BY at LIMIT ?",
+          "SELECT id, github_id, at, is_admin, paid, via_key FROM requests WHERE at < ? AND id <= ? ORDER BY at LIMIT ?",
           cutoff,
+          backfilledId,
           PRUNE_BATCH_ROWS,
         )
         .toArray();
@@ -8981,6 +9173,11 @@ export class DirectoryObject extends DurableObject {
           DL_ONLY_MIN_REQUESTS,
         );
       }
+      // ENG-1148: the per-account supplier cost rollup (supplier_cost_daily) keeps
+      // SUPPLIER_COST_KEEP_DAYS UTC days (60), longer than the raw log. Pre-deploy requests are
+      // copied by backfillSupplierCostDaily (the tick), which the id cap above waits for. Whole
+      // days older than the keep window are dropped here too, independent of keepDays.
+      pruneSupplierCostDaily(sql, now);
       if (rows.length > 0) {
         // ENG-902: preserve the selected rows' financial detail before deleting them. The selected
         // ids are copied and verified; if any row is not preserved, throw so the transaction rolls
@@ -9010,6 +9207,7 @@ export class DirectoryObject extends DurableObject {
       // ENG-514: the provider-attempt ledger is raw log too, with no rollup to fall back on.
       const attempts = sql.exec("DELETE FROM provider_attempts WHERE id IN (SELECT id FROM provider_attempts WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
       const events = sql.exec("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE at < ? ORDER BY at LIMIT ?) RETURNING 1", cutoff, PRUNE_BATCH_ROWS).toArray().length;
+      const more = rows.length === PRUNE_BATCH_ROWS || attempts === PRUNE_BATCH_ROWS || events === PRUNE_BATCH_ROWS;
       if (rows.length > 0 || events > 0) {
         const before = this.#pruned();
         sql.exec(
@@ -9017,7 +9215,7 @@ export class DirectoryObject extends DurableObject {
           JSON.stringify({ at: now, requests: before.requests + rows.length, events: before.events + events }),
         );
       }
-      return { keepDays, requests: rows.length, attempts, events, more: rows.length === PRUNE_BATCH_ROWS || attempts === PRUNE_BATCH_ROWS || events === PRUNE_BATCH_ROWS };
+      return { keepDays, requests: rows.length, attempts, events, more };
     });
   }
 

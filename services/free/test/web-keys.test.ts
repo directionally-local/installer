@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, completion, createService, errorCode, finishGitHub, luminalUsage, MODEL, type GitHubUserFixture, type Service } from "./harness.js";
 import { allowedReturn, webCors } from "../src/web-signup.js";
 import { adminCookie } from "./admin-web.js";
+import { TEST_PKCE_QUERY, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -23,7 +24,7 @@ const fromApi = { origin: API_ORIGIN };
 
 /** The web sign-in started from api.dl.new: the redirect back there with the one-time code. */
 async function signInFromApiPage(service: Service, user: GitHubUserFixture): Promise<Response> {
-  const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(API_PAGE)}&state=${STATE}`);
+  const start = await service.request("GET", `/web/signin?return=${encodeURIComponent(API_PAGE)}&state=${STATE}${TEST_PKCE_QUERY}`);
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   const cookie = start.headers.get("set-cookie")!.split(";")[0]!;
@@ -39,7 +40,7 @@ async function webToken(service: Service, user: GitHubUserFixture): Promise<stri
   assert.equal(back.status, 303);
   const location = back.headers.get("location")!;
   assert.ok(location.startsWith(`${API_PAGE}#signin=`), location);
-  const response = await service.request("POST", "/web/session", { body: { code: location.slice(`${API_PAGE}#signin=`.length), state: STATE }, headers: fromApi });
+  const response = await service.request("POST", "/web/session", { body: { code: location.slice(`${API_PAGE}#signin=`.length), state: STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: fromApi });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("access-control-allow-origin"), API_ORIGIN);
   return ((await response.json()) as { token: string }).token;
@@ -107,7 +108,7 @@ describe("api.dl.new: sign-in and CORS", () => {
     // WEB_API_URL moves it, and then only there.
     const staging = await createService({ ...VARS, WEB_API_URL: "https://api.staging.dl.new/" });
     assert.equal((await staging.request("GET", `/web/signin?return=${encodeURIComponent(API_PAGE)}&state=${STATE}`)).status, 400);
-    assert.equal((await staging.request("GET", `/web/signin?return=${encodeURIComponent("https://api.staging.dl.new/")}&state=${STATE}`)).status, 302);
+    assert.equal((await staging.request("GET", `/web/signin?return=${encodeURIComponent("https://api.staging.dl.new/")}&state=${STATE}${TEST_PKCE_QUERY}`)).status, 302);
   });
 
   it("answers CORS for api.dl.new and dl.new, DELETE included, and refuses other sites", async () => {
