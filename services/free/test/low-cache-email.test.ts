@@ -629,3 +629,127 @@ describe("c1_low_cache: config", () => {
     assert.equal(WEEK, Date.parse("2026-12-14T00:00:00Z"));
   });
 });
+
+describe("c1_low_cache: ENG-1179 bounded tick", () => {
+  // Node's sqlite compares some 15-digit integer bindings as REAL against the integer column
+  // (1800000000000 > 1797382800000), so these tests tick at an hour-aligned time: TRUN is
+  // 01:00 UTC on Wed 16 Dec.
+  const TRUN = Date.parse("2026-12-16T01:00:00Z");
+
+  /**
+   * 30 requests at 75% cached over two UTC days with the 30th at `end`: 15 at 00:10..00:24 UTC
+   * on Tue 15 Dec and 15 ending at `end` (on Wed 16 Dec), inside the week (Mon 14 Dec onward).
+   */
+  async function history(s: Service, id: number, end: number): Promise<void> {
+    await requestsAt(s, id, 15, 0.75, Date.parse("2026-12-15T00:10:00Z"));
+    await requestsAt(s, id, 15, 0.75, end - 14 * 60_000);
+  }
+
+  it("lowCacheTickDueSince is false when nobody newly crossed 30 requests, true when one does", async () => {
+    const s = await world();
+    const a = await idWithVariant(s, "email", 6000);
+    const b = await idWithVariant(s, "email", 6100);
+    // a has 30 requests before the first tick, the last 1 minute before it; b has 29 (its last
+    // was hours earlier, so only a is in the tick's 15-minute window).
+    await history(s, a, TRUN - 60_000);
+    await requestsAt(s, b, 13, 0.75, Date.parse("2026-12-15T00:10:00Z"));
+    await requestsAt(s, b, 16, 0.75, TRUN - 5 * 3_600_000 - 15 * 60_000);
+    const dir = s.directory();
+    assert.equal(await dir.lowCacheTickAt(), null, "no tick recorded yet");
+    // Before any tick (no saved tick time) the window starts at the week start: a crossed 30.
+    assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 1, since: WEEK }), true, "a crossed 30 this week");
+    await tick(s, TRUN);
+    assert.equal(c1Sent(s).length, 1, "the first tick emailed a");
+    assert.equal(await dir.lowCacheTickAt(), TRUN, "the tick saved its time");
+    // No new requests: nobody newly crossed 30 since the last tick, so the next tick does no
+    // candidate query and sends nothing; it still saves its time.
+    assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 10 * 60_000 + 1, since: TRUN }), false, "nothing new crossed 30");
+    await tick(s, TRUN + 10 * 60_000);
+    assert.equal(c1Sent(s).length, 1, "the gated tick sent nothing");
+    assert.equal(await dir.lowCacheTickAt(), TRUN + 10 * 60_000, "the gated tick still saved its time");
+    // b's 30th request brings it to 30: the tick is due again, and the next tick emails it.
+    await usage(s, b, TRUN + 15 * 60_000, 100_000, 75_000);
+    assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 20 * 60_000 + 1, since: TRUN + 10 * 60_000 }), true, "b newly crossed 30");
+    await tick(s, TRUN + 20 * 60_000);
+    assert.deepEqual(c1Sent(s).map((call) => String((call.body.to as string[])[0])), [`u${a}@example.com`, `u${b}@example.com`], "the third tick emailed b");
+  });
+
+  it("emails an account that crosses 30 requests between tick 1 and tick 2", async () => {
+    const s = await world();
+    const id = await idWithVariant(s, "email", 6200);
+    // 29 requests before tick 1 (14 + 15), the last 1 minute before it, spread over two UTC days:
+    // under the 30-request rule, so no email.
+    await requestsAt(s, id, 14, 0.75, Date.parse("2026-12-15T00:10:00Z"));
+    await requestsAt(s, id, 15, 0.75, TRUN - 29 * 60_000);
+    await tick(s, TRUN);
+    assert.equal(c1Sent(s).length, 0, "29 requests: not emailed at tick 1");
+    // The 30th request lands 5 minutes later, inside the tick 2 active window.
+    await usage(s, id, TRUN + 5 * 60_000, 100_000, 75_000);
+    await tick(s, TRUN + 10 * 60_000);
+    assert.equal(c1Sent(s).length, 1, "the 30th request is emailed at tick 2");
+  });
+
+  it("the tick emails only accounts with a request in its 15-minute window; the daily run catches the quiet ones", async () => {
+    const s = await world();
+    const active = await idWithVariant(s, "email", 6050);
+    const late = await idWithVariant(s, "email", 6150);
+    const early = await idWithVariant(s, "email", 6200);
+    const quiet = await idWithVariant(s, "email", 6400);
+    // All four have 30 requests at 75% cached over two UTC days.
+    // `early` and `quiet` crossed 30 on Mon 14 Dec 23:10 and have had no request for more than a
+    // day: two UTC days (Mon 14 Dec 00:10 and 23:10), so the daily run judges them.
+    for (const id of [early, quiet]) {
+      await requestsAt(s, id, 15, 0.75, Date.parse("2026-12-14T00:10:00Z"));
+      await requestsAt(s, id, 15, 0.75, Date.parse("2026-12-15T00:10:00Z"));
+    }
+    // `active` makes its 30th request 1 minute before tick 1 (inside the tick's 15-minute
+    // window); `late` makes its 30th 1 minute before tick 2.
+    await history(s, active, TRUN - 60_000);
+    // `late` has 29 requests on Tue 15 Dec and crosses 30 with one request 5 minutes before
+    // tick 2 (inside tick 2's 15-minute window), so only tick 2 can judge it.
+    await requestsAt(s, late, 29, 0.75, Date.parse("2026-12-15T00:10:00Z"));
+    await usage(s, late, TRUN + 10 * 60_000 - 5 * 60_000, 100_000, 75_000);
+
+    await tick(s, TRUN);
+    assert.deepEqual(c1Sent(s).map((call) => String((call.body.to as string[])[0])), [`u${active}@example.com`], "tick 1 emails only the account with a request in its 15-minute window");
+
+    await tick(s, TRUN + 10 * 60_000);
+    assert.deepEqual(
+      c1Sent(s).map((call) => String((call.body.to as string[])[0])),
+      [`u${active}@example.com`, `u${late}@example.com`],
+      "tick 2 emails the account that newly crossed 30 and is active; early and quiet wait for the daily run",
+    );
+
+    await daily(s, TRUN + 10 * 60_000);
+    assert.deepEqual(
+      c1Sent(s).map((call) => String((call.body.to as string[])[0])),
+      [`u${active}@example.com`, `u${late}@example.com`, `u${early}@example.com`, `u${quiet}@example.com`],
+      "the daily run catches the quiet accounts",
+    );
+  });
+
+  it("lowCacheCandidates with activeSince returns the same rows as the full query for the active accounts", async () => {
+    const s = await world();
+    const active = await idWithVariant(s, "email", 6500);
+    const quiet = await idWithVariant(s, "email", 6600);
+    await history(s, active, TRUN - 60_000);
+    await requestsAt(s, quiet, 15, 0.75, Date.parse("2026-12-14T00:10:00Z"));
+    await requestsAt(s, quiet, 15, 0.75, Date.parse("2026-12-15T00:10:00Z"));
+    const dir = s.directory();
+    const base = {
+      weekFrom: WEEK,
+      weekTo: TRUN + 1,
+      cooldownDay: Math.floor(TRUN / DAY) - 28,
+      period: String(WEEK),
+      models: [MODEL],
+      adminIds: [ADMIN_ID],
+      includeAdmins: false,
+      minRequests: 30,
+    };
+    const full = await dir.lowCacheCandidates(base);
+    const bounded = await dir.lowCacheCandidates({ ...base, activeSince: TRUN - 15 * 60_000 });
+    const fullActive = full.filter((row: { githubId: number }) => row.githubId === active);
+    assert.equal(full.length, 2, "the full query returns both accounts");
+    assert.deepEqual(bounded, fullActive, "activeSince returns exactly the active account's row");
+  });
+});
