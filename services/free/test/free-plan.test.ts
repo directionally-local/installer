@@ -1306,6 +1306,19 @@ describe("the Free plan: the weekly pool exposed for ENG-980", () => {
     // A range before the spend returns no rows (not zeros).
     const earlier = (await (await service.request("GET", `/v1/admin/metrics?from=${new Date(t0 - 5 * DAY_MS).toISOString()}&to=${new Date(t0 - DAY_MS).toISOString()}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: unknown[] };
     assert.deepEqual(earlier.freePlanDaily, []);
+    // Mid-day range: exactly the UTC days `from`..`to` cover, first day included.
+    const fromMid = (dayStart: number) => new Date(dayStart + 12 * 3_600_000).toISOString();
+    const mid = async (fromDayStart: number, toDayStart: number) =>
+      ((await (await service.request("GET", `/v1/admin/metrics?from=${fromMid(fromDayStart)}&to=${fromMid(toDayStart)}`, { headers: { cookie: await adminCookie(service) } })).json()) as { freePlanDaily: Array<{ date: string }> }).freePlanDaily;
+    // The day with spend is the first of a 3-day range: it is returned (not dropped).
+    const three = await mid(t0, t0 + 2 * DAY_MS);
+    assert.deepEqual(three, [{ date: day, usd: 3.75, countedTokens: 300, requests: 2 }]);
+    // The day before it: empty.
+    assert.deepEqual(await mid(t0 - 2 * DAY_MS, t0 - DAY_MS), []);
+    // The day after it (a 2-day range starting the day after the spend): empty, not pulled forward.
+    assert.deepEqual(await mid(t0 + DAY_MS, t0 + 2 * DAY_MS), []);
+    // `from` mid-way through the spend day (12:00 UTC): the day is covered and returned.
+    assert.deepEqual(await mid(t0, t0), [{ date: day, usd: 3.75, countedTokens: 300, requests: 2 }]);
   });
 
   it("alerts the owner once per threshold per week at 80% and at full (100%) of the Free pool", async () => {

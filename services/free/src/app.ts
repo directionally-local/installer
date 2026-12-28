@@ -28,7 +28,7 @@ import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
-import { PROVIDER_REPORT_MAX_WINDOW_MS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
+import { PROVIDER_REPORT_MAX_WINDOW_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
@@ -687,6 +687,12 @@ export function createHandler(options: HandlerOptions = {}): {
           } catch (noteError) {
             console.error("request finance backfill: tick note failed", noteError instanceof Error ? noteError.name : "error");
           }
+        }
+        // ENG-1148: copy one bounded batch of pre-deploy retained raw requests into supplier_cost_daily.
+        try {
+          await backfillSupplierCostDaily(env, now());
+        } catch (error) {
+          console.error("supplier cost daily backfill: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-926: refresh the cached admin dashboard CSVs (referrals, upstreams) once per tick.
         try {
@@ -5008,6 +5014,12 @@ async function backfillRequestFinance(env: Env, at: number): Promise<void> {
   const directoryStub = env.DIRECTORY.getByName("directory");
   const result = await directoryStub.backfillRequestFinance(REQUEST_FINANCE_BACKFILL_ROWS);
   await directoryStub.noteRequestFinanceTick({ at, copied: result.copied });
+}
+
+/** ENG-1148: one bounded batch of the pre-deploy retained raw request log into supplier_cost_daily per tick. */
+async function backfillSupplierCostDaily(env: Env, at: number): Promise<void> {
+  const directoryStub = env.DIRECTORY.getByName("directory");
+  await directoryStub.backfillSupplierCostDaily(at, PRUNE_BATCH_ROWS);
 }
 
 /** ENG-926: builds the cached admin dashboard CSVs (referrals, upstreams) from one dashboard() read. */
@@ -12216,7 +12228,7 @@ async function adminMetrics(c: Ctx): Promise<Response> {
     // The Monday "tokens reset" email per week (its Monday): sent and failed.
     directory(c).weeklyResetCounts(from, to),
     // ENG-1148: the Free plan pool's spend per UTC day (free_plan_spend_daily, kept unpruned).
-    directory(c).freePlanDaily(Math.floor(to) - 1, Math.min(366, Math.ceil((to - from) / DAY_MS) + 1)),
+    directory(c).freePlanDailyRange(Math.floor(from / DAY_MS), Math.floor(to / DAY_MS) + 1),
     // ENG-1148: per-account supplier cost per UTC day (supplier_cost_daily, kept 60 days), the
     // whole days the range covers, excluding admins.
     directory(c).supplierCostDaily({ fromDay: Math.floor(from / DAY_MS), untilDay: Math.floor(to / DAY_MS) + 1, adminIds: [...c.config.adminGithubIds] }),

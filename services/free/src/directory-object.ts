@@ -2009,6 +2009,14 @@ const REQUEST_FINANCE_TICK_ERRORS = "request_finance:tick_errors";
 const REQUEST_FINANCE_LAST_ERROR_AT = "request_finance:last_error_at";
 /** Rows of the retained raw request log one batched request_finance backfill call copies at most. */
 export const REQUEST_FINANCE_BACKFILL_ROWS = 5000;
+/** ENG-1148: first request id counted live by recordSupplierCostDaily (set once, when the table is created). */
+const SUPPLIER_COST_LIVE_FROM_ID = "supplier_cost_daily:live_from_id";
+/** ENG-1148: last request id copied into supplier_cost_daily by the batched backfill. */
+const SUPPLIER_COST_BACKFILL_CURSOR = "supplier_cost_daily:backfill_cursor";
+/** ENG-1148: set in settings once the pre-deploy raw log has been copied into supplier_cost_daily. */
+const SUPPLIER_COST_BACKFILLED = "supplier_cost_daily:backfilled";
+/** Rows of the retained raw request log one batched supplier_cost_daily backfill call copies at most. */
+export const SUPPLIER_COST_BACKFILL_ROWS = 2000;
 /** Set in `settings` once stored moderation evidence bullets are emptied and quotes cut from stored reasons. */
 const MODERATION_NO_QUOTES = "privacy:moderation_no_quotes";
 /** Rows of each raw table one `pruneRawLogs` call deletes at most: a short write, so requests queue behind it briefly. */
@@ -2160,7 +2168,24 @@ export class DirectoryObject extends DurableObject {
       this.#backfillRawRollups();
       this.#backfillBurnDaily();
       this.#dropModerationQuotes();
+      this.#seedSupplierCostLiveFromId();
     });
+  }
+
+  /**
+   * ENG-1148: the watermark between pre-deploy raw requests (copied by backfillSupplierCostDaily)
+   * and live ones (counted by recordSupplierCostDaily in recordRequest). Stored once, the first
+   * time the Directory starts with the supplier_cost_daily table: every request id from here on
+   * is counted live; ids below it are copied by the backfill.
+   */
+  #seedSupplierCostLiveFromId(): void {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", SUPPLIER_COST_LIVE_FROM_ID).toArray().length > 0) return;
+    const next = sql.exec<{ id: number }>("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM requests").one().id;
+    sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", SUPPLIER_COST_LIVE_FROM_ID, String(next));
+    // A fresh Directory (no requests yet: a new database, a test) has nothing below the watermark
+    // to copy: the backfill is done, so pruning is never held back.
+    if (next === 1) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", SUPPLIER_COST_BACKFILLED);
   }
 
 
@@ -2423,6 +2448,64 @@ export class DirectoryObject extends DurableObject {
       const done = rows.length < bounded;
       if (done) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", REQUEST_FINANCE_READY);
       return { done, copied };
+    });
+  }
+
+  /**
+   * ENG-1148: copies one bounded batch of the pre-deploy retained raw request log into
+   * supplier_cost_daily, resuming from the last copied request id. Only ids below the live
+   * watermark (supplier_cost_daily:live_from_id) and still inside the keep window are copied;
+   * ids at or above the watermark are counted live by recordRequest. The cursor update and the
+   * rollup writes share one transaction, so retries are idempotent and resumable. Called from
+   * the periodic tick, never at startup or from pruneRawLogs.
+   */
+  async backfillSupplierCostDaily(now: number, limit = SUPPLIER_COST_BACKFILL_ROWS): Promise<{ done: boolean; copied: number }> {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM settings WHERE key = ?", SUPPLIER_COST_BACKFILLED).toArray().length > 0) return { done: true, copied: 0 };
+    const bounded = Math.max(1, Math.min(20000, Math.floor(Number.isFinite(limit) ? limit : SUPPLIER_COST_BACKFILL_ROWS)));
+    return this.ctx.storage.transactionSync(() => {
+      const setting = (key: string): string | undefined => sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", key).toArray()[0]?.value;
+      const liveRaw = setting(SUPPLIER_COST_LIVE_FROM_ID);
+      const liveParsed = liveRaw === undefined ? Number.NaN : Number(liveRaw);
+      const liveFromId = Number.isFinite(liveParsed) ? Math.floor(liveParsed) : 0;
+      const cursorRaw = setting(SUPPLIER_COST_BACKFILL_CURSOR);
+      const cursorParsed = cursorRaw === undefined ? Number.NaN : Number(cursorRaw);
+      const cursor = Number.isFinite(cursorParsed) ? Math.floor(cursorParsed) : 0;
+      const keepCutoffMs = (Math.floor(now / DAY_MS) - SUPPLIER_COST_KEEP_DAYS) * DAY_MS;
+      const rows = sql
+        .exec<{ id: number; at: number; github_id: number; is_admin: number; model: string; cost_usd: number; credit_usd: number | null; upstream: string }>(
+          `SELECT id, at, github_id, is_admin, model, cost_usd, credit_usd, COALESCE(upstream, 'openrouter') AS upstream
+             FROM requests
+            WHERE id < ? AND id > ? AND at >= ?
+            ORDER BY id LIMIT ?`,
+          liveFromId,
+          cursor,
+          keepCutoffMs,
+          bounded,
+        )
+        .toArray();
+      for (const row of rows) {
+        recordSupplierCostDaily(sql, {
+          at: row.at,
+          githubId: row.github_id,
+          isAdmin: row.is_admin !== 0,
+          upstream: row.upstream,
+          model: row.model,
+          costUsd: row.cost_usd,
+          creditUsd: row.credit_usd,
+        });
+      }
+      if (rows.length > 0) {
+        const maxId = rows[rows.length - 1]!.id;
+        sql.exec(
+          "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+          SUPPLIER_COST_BACKFILL_CURSOR,
+          String(maxId),
+        );
+      }
+      const done = rows.length < bounded;
+      if (done) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", SUPPLIER_COST_BACKFILLED);
+      return { done, copied: rows.length };
     });
   }
 
@@ -5057,6 +5140,15 @@ export class DirectoryObject extends DurableObject {
   async freePlanDaily(now: number, days: number): Promise<FreePlanDailySpend[]> {
     const today = Math.floor(now / DAY_MS);
     return freePlanDailySpend(this.ctx.storage.sql, today - Math.max(1, days) + 1, today + 1);
+  }
+
+  /**
+   * ENG-1148: the Free pool's spend per UTC day in the half-open day range [fromDay, untilDay)
+   * (whole UTC days, as Math.floor(at / DAY_MS)), oldest first; GET /v1/admin/metrics uses it
+   * so the series lines up with the requested `from`..`to`.
+   */
+  async freePlanDailyRange(fromDay: number, untilDay: number): Promise<FreePlanDailySpend[]> {
+    return freePlanDailySpend(this.ctx.storage.sql, fromDay, untilDay);
   }
 
   /**
@@ -8997,10 +9089,17 @@ export class DirectoryObject extends DurableObject {
     const cutoff = (Math.floor(now / DAY_MS) - keepDays) * DAY_MS;
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
+      // ENG-1148: while the supplier_cost_daily backfill is not done, only requests ids at or
+      // below its cursor (already copied) may be pruned; ids above it wait for the backfill.
+      const backfilled = sql.exec("SELECT 1 FROM settings WHERE key = ?", SUPPLIER_COST_BACKFILLED).toArray().length > 0;
+      const cursorRaw = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", SUPPLIER_COST_BACKFILL_CURSOR).toArray()[0]?.value;
+      const cursorParsed = cursorRaw === undefined ? Number.NaN : Number(cursorRaw);
+      const backfilledId = backfilled ? Number.MAX_SAFE_INTEGER : Number.isFinite(cursorParsed) ? Math.floor(cursorParsed) : 0;
       const rows = sql
         .exec<{ id: number; github_id: number; at: number; is_admin: number; paid: number; via_key: number }>(
-          "SELECT id, github_id, at, is_admin, paid, via_key FROM requests WHERE at < ? ORDER BY at LIMIT ?",
+          "SELECT id, github_id, at, is_admin, paid, via_key FROM requests WHERE at < ? AND id <= ? ORDER BY at LIMIT ?",
           cutoff,
+          backfilledId,
           PRUNE_BATCH_ROWS,
         )
         .toArray();
@@ -9035,12 +9134,9 @@ export class DirectoryObject extends DurableObject {
         );
       }
       // ENG-1148: the per-account supplier cost rollup (supplier_cost_daily) keeps
-      // SUPPLIER_COST_KEEP_DAYS UTC days (60), longer than the raw log. Requests recorded before
-      // the rollup counted them (e.g. before the table existed) are added once, by request id,
-      // before the batch's `requests` rows go (their raw rows are gone once deleted, so this runs
-      // on every batch, ahead of the delete). Whole days older than the keep window are dropped
-      // here too, independent of keepDays.
-      this.#fillSupplierCostDailyFromRawLog(now);
+      // SUPPLIER_COST_KEEP_DAYS UTC days (60), longer than the raw log. Pre-deploy requests are
+      // copied by backfillSupplierCostDaily (the tick), which the id cap above waits for. Whole
+      // days older than the keep window are dropped here too, independent of keepDays.
       pruneSupplierCostDaily(sql, now);
       if (rows.length > 0) {
         // ENG-902: preserve the selected rows' financial detail before deleting them. The selected
@@ -9142,49 +9238,6 @@ export class DirectoryObject extends DurableObject {
       days,
       accounts,
     };
-  }
-
-  /**
-   * ENG-1148: adds, once per request id, the supplier cost of raw `requests` rows the
-   * supplier_cost_daily rollup has not counted and still keeps (at or after the keep cutoff, UTC
-   * day). A row is "counted" when a supplier_cost_daily row for its day, account and provider
-   * already has a request count at or above the rollup's own count of `requests` rows up to and
-   * including that id; request ids are assigned in `at` order, so `id <= MAX(id)` is the same
-   * "up to and including that id". The first run (the deploy that adds the table) copies the
-   * retained log; pruneRawLogs runs it again on its last batch so rows recoded before the table
-   * existed never disappear uncounted. Idempotent; bounded by the retained log (rawLogKeepDays).
-   */
-  #fillSupplierCostDailyFromRawLog(now: number): void {
-    const cutoffDay = Math.floor(now / DAY_MS) - SUPPLIER_COST_KEEP_DAYS;
-    const rows = this.ctx.storage.sql
-      .exec<{ id: number; at: number; github_id: number; is_admin: number; model: string; cost_usd: number; credit_usd: number | null; upstream: string }>(
-        `SELECT id, at, github_id, is_admin, model, cost_usd, credit_usd, COALESCE(upstream, 'openrouter') AS upstream
-           FROM requests r
-          WHERE r.at >= ?
-            AND NOT EXISTS (
-              SELECT 1 FROM supplier_cost_daily d
-               WHERE d.day = r.at / ${DAY_MS} AND d.github_id = r.github_id AND d.upstream = COALESCE(r.upstream, 'openrouter')
-                 AND d.requests >= (SELECT COUNT(*) FROM requests r2
-                                     WHERE r2.at >= d.day * ${DAY_MS} AND r2.at < (d.day + 1) * ${DAY_MS}
-                                       AND r2.github_id = r.github_id AND r2.is_admin = r.is_admin
-                                       AND COALESCE(r2.upstream, 'openrouter') = d.upstream AND r2.id <= r.id)
-            )
-          ORDER BY r.id`,
-        cutoffDay * DAY_MS,
-      )
-      .toArray();
-    if (rows.length === 0) return;
-    for (const row of rows) {
-      recordSupplierCostDaily(this.ctx.storage.sql, {
-        at: row.at,
-        githubId: row.github_id,
-        isAdmin: row.is_admin !== 0,
-        upstream: row.upstream,
-        model: row.model,
-        costUsd: row.cost_usd,
-        creditUsd: row.credit_usd,
-      });
-    }
   }
 
   /** Raw log rows pruned so far, and when the last were. */

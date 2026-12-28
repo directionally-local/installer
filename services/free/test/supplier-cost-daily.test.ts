@@ -101,13 +101,22 @@ describe("supplier_cost_daily (ENG-1148)", () => {
     await record(10, old, 0.5);
     await record(10, old + 60_000, 0.25);
     await record(11, old + 1000, 0.4, "openrouter");
-    await record(10, NOW - 2 * DAY, 0.1);
-    // Simulate rows recorded before the table existed: the rollup has nothing for the old day yet.
+    // Simulate the deploy here: these three rows were recorded before supplier_cost_daily existed
+    // (the watermark sits after them; the rollup has nothing for the old day; the backfill cursor
+    // is unset). The rows recorded from now on are live and counted by recordRequest.
+    const splitId = (db(service).prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM requests").get() as { id: number }).id;
     db(service).exec(`DELETE FROM supplier_cost_daily WHERE day = ${Math.floor(old / DAY)}`);
-    // The tick prunes the raw log (35 days): the 50-day-old requests go, the rollup keeps them.
+    db(service).exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:live_from_id', '${splitId}')`);
+    db(service).exec("INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:backfill_cursor', '0')");
+    db(service).exec("DELETE FROM settings WHERE key = 'supplier_cost_daily:backfilled'");
+    await record(10, NOW - 2 * DAY, 0.1);
+    // The tick backfills the pre-deploy rows (one bounded batch) and only then may prune their raw
+    // rows: the first tick copies them but prunes nothing above the cursor, the second prunes them.
+    await scheduled(service, PROBE_CRON, NOW);
+    assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests WHERE at < ?").get(NOW - 35 * DAY) as { n: number }).n, 3, "rows above the backfill cursor wait");
     await scheduled(service, PROBE_CRON, NOW);
     assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests WHERE at < ?").get(NOW - 35 * DAY) as { n: number }).n, 0, "raw log pruned at 35 days");
-    // Filled once: a second prune adds nothing to the kept rollup.
+    // Filled once: a further tick adds nothing to the kept rollup.
     const before = (db(service).prepare("SELECT COUNT(*) AS n FROM supplier_cost_daily").get() as { n: number }).n;
     await scheduled(service, PROBE_CRON, NOW);
     assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM supplier_cost_daily").get() as { n: number }).n, before, "idempotent fill");
@@ -141,6 +150,96 @@ describe("supplier_cost_daily (ENG-1148)", () => {
     service.clock.now = NOW + 30 * DAY;
     await scheduled(service, PROBE_CRON, service.clock.now);
     assert.equal(supplierCostDailyRows(fakeSql(db(service)) as never, { fromDay: 0, untilDay: Math.floor(service.clock.now / DAY) + 1, excludeAdmins: [ADMIN_ID] }).some((row) => row.day === oldDay), false, "older than 60 days dropped");
+  });
+
+  it("backfills the deploy day split: pre-deploy raw rows plus live rows add up to every request on that day", async () => {
+    const service = await createService({ SPEED_PROBES: "false" });
+    service.clock.now = NOW;
+    const directory = service.directory();
+    await directory.admit({ githubId: 10, login: "p10", isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: NOW - 10 * DAY });
+    const day = Math.floor(NOW / DAY);
+    const at = day * DAY + 3_600_000;
+    const record = (charge: number) =>
+      directory.recordRequest({ githubId: 10, isAdmin: false, at, model: MODEL, promptTokens: 1000, completionTokens: 10, cachedTokens: 100, chargedTokens: 1010, costUsd: charge, creditUsd: charge, upstream: "openrelay", status: "ok", latencyMs: 100 });
+    // Two requests recorded before the deploy (the table did not exist yet).
+    await record(0.1);
+    await record(0.2);
+    // Deploy: watermark after those two, rollup row for the day removed, backfill cursor unset.
+    const splitId = (db(service).prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM requests").get() as { id: number }).id;
+    db(service).exec(`DELETE FROM supplier_cost_daily WHERE day = ${day}`);
+    db(service).exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:live_from_id', '${splitId}')`);
+    db(service).exec("INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:backfill_cursor', '0')");
+    db(service).exec("DELETE FROM settings WHERE key = 'supplier_cost_daily:backfilled'");
+    // One live request, same day and key, counted by recordRequest as it is written.
+    await record(0.4);
+    // Backfill adds the two pre-deploy rows to the same day row: 3 requests, 0.1 + 0.2 + 0.4.
+    const result = await directory.backfillSupplierCostDaily(NOW, 100);
+    assert.deepEqual(result, { done: true, copied: 2 });
+    const rows = supplierCostDailyRows(fakeSql(db(service)) as never, { fromDay: day, untilDay: day + 1, excludeAdmins: [ADMIN_ID] });
+    assert.deepEqual(rows.map((row) => [row.githubId, row.requests, row.usd]), [[10, 3, 0.7]]);
+  });
+
+  it("backfills in bounded batches (one per call) and the pruner waits for the backfill cursor", async () => {
+    const service = await createService({ SPEED_PROBES: "false" });
+    service.clock.now = NOW;
+    const directory = service.directory();
+    await directory.admit({ githubId: 10, login: "p10", isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: NOW - 10 * DAY });
+    const old = NOW - 45 * DAY; // inside the 60-day keep window, outside the 35-day raw log
+    const record = (charge: number) =>
+      directory.recordRequest({ githubId: 10, isAdmin: false, at: old, model: MODEL, promptTokens: 1000, completionTokens: 10, cachedTokens: 100, chargedTokens: 1010, costUsd: charge, creditUsd: charge, upstream: "openrelay", status: "ok", latencyMs: 100 });
+    for (let i = 1; i <= 5; i++) await record(0.1 * i);
+    // Deploy: watermark after all five, rollup rows gone, cursor unset, not backfilled.
+    const splitId = (db(service).prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM requests").get() as { id: number }).id;
+    db(service).exec(`DELETE FROM supplier_cost_daily WHERE day = ${Math.floor(old / DAY)}`);
+    db(service).exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:live_from_id', '${splitId}')`);
+    db(service).exec("INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:backfill_cursor', '0')");
+    db(service).exec("DELETE FROM settings WHERE key = 'supplier_cost_daily:backfilled'");
+    // Pruning while the backfill is not done deletes nothing above the cursor (0): the raw rows stay.
+    await directory.pruneRawLogs(NOW, 35);
+    assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests WHERE at < ?").get(NOW - 35 * DAY) as { n: number }).n, 5, "no raw row pruned before the backfill reaches it");
+    // Limit 2: 2, 2, 1, then done with 0.
+    assert.deepEqual(await directory.backfillSupplierCostDaily(NOW, 2), { done: false, copied: 2 });
+    // After the first batch the pruner may delete only ids <= cursor (2 of 5): 3 remain.
+    await directory.pruneRawLogs(NOW, 35);
+    assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests WHERE at < ?").get(NOW - 35 * DAY) as { n: number }).n, 3, "pruner stops at the backfill cursor");
+    assert.deepEqual(await directory.backfillSupplierCostDaily(NOW, 2), { done: false, copied: 2 });
+    assert.deepEqual(await directory.backfillSupplierCostDaily(NOW, 2), { done: true, copied: 1 });
+    assert.deepEqual(await directory.backfillSupplierCostDaily(NOW, 2), { done: true, copied: 0 });
+    const rows = supplierCostDailyRows(fakeSql(db(service)) as never, { fromDay: Math.floor(old / DAY), untilDay: Math.floor(old / DAY) + 1, excludeAdmins: [ADMIN_ID] });
+    assert.deepEqual(rows.map((row) => [row.requests, row.usd]), [[5, 1.5]]);
+    // Backfill done: the pruner can now delete the remaining raw rows.
+    await directory.pruneRawLogs(NOW, 35);
+    assert.equal((db(service).prepare("SELECT COUNT(*) AS n FROM requests WHERE at < ?").get(NOW - 35 * DAY) as { n: number }).n, 0, "backfill done: raw log pruned");
+  });
+
+  it("backfill keys by day, account, is_admin, upstream and model", async () => {
+    const service = await createService({ SPEED_PROBES: "false" });
+    service.clock.now = NOW;
+    const directory = service.directory();
+    await directory.admit({ githubId: 10, login: "p10", isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: NOW - 10 * DAY });
+    const day = Math.floor(NOW / DAY);
+    const at = day * DAY + 3_600_000;
+    const record = (model: string, isAdmin: boolean, charge: number) =>
+      directory.recordRequest({ githubId: 10, isAdmin, at, model, promptTokens: 1000, completionTokens: 10, cachedTokens: 100, chargedTokens: 1010, costUsd: charge, creditUsd: charge, upstream: "openrelay", status: "ok", latencyMs: 100 });
+    // Same day, account and upstream: two models and one admin row (the admin row has its own key).
+    await record(MODEL, false, 0.1);
+    await record("other-model", false, 0.2);
+    await record(MODEL, true, 0.3);
+    const splitId = (db(service).prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM requests").get() as { id: number }).id;
+    db(service).exec(`DELETE FROM supplier_cost_daily WHERE day = ${day}`);
+    db(service).exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:live_from_id', '${splitId}')`);
+    db(service).exec("INSERT OR REPLACE INTO settings (key, value) VALUES ('supplier_cost_daily:backfill_cursor', '0')");
+    db(service).exec("DELETE FROM settings WHERE key = 'supplier_cost_daily:backfilled'");
+    assert.deepEqual(await directory.backfillSupplierCostDaily(NOW, 100), { done: true, copied: 3 });
+    const rows = supplierCostDailyRows(fakeSql(db(service)) as never, { fromDay: day, untilDay: day + 1, excludeAdmins: [] });
+    assert.deepEqual(
+      rows.map((row) => [row.model, row.isAdmin, row.requests, row.usd]).sort(),
+      [
+        [MODEL, false, 1, 0.1],
+        [MODEL, true, 1, 0.3],
+        ["other-model", false, 1, 0.2],
+      ].sort(),
+    );
   });
 
   it("keeps the kept rollup out of the user-data export (admin-only financial detail)", async () => {
