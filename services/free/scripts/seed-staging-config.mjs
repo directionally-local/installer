@@ -54,6 +54,8 @@ export const STRIP_KEYS = {
   // GitHub login / id allowlists
   moderationAllowlist: "account allowlist",
   freePlanAllowlist: "account allowlist",
+  // ENG-1171: a customer's own API hostname list (prod-only; staging has no Cloudflare for SaaS hostnames)
+  customApiHosts: "customer hostnames",
   // email address lists
   blockedEmails: "emails",
   pilotEmails: "emails",
