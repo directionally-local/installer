@@ -27,7 +27,7 @@ import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
-import { ConfigError, luminalFirstByteTimeoutForPrompt, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
+import { ConfigError, luminalFirstByteTimeoutForPrompt, PAID_FIRST_BYTE_BASE_SECONDS, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
 import { PROVIDER_REPORT_MAX_WINDOW_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
@@ -1722,7 +1722,9 @@ export function firstByteTimeoutMsFor(provider: Upstream, model: FreeModel, conf
   // ENG-1038: paid-tier streaming first-byte timeouts grow with the uncached prompt on the paid
   // first-choice providers, capped at 40 s.
   if (context?.tier === "paid" && stream && tieredSpeedRules(config).priority.paid.includes(provider)) {
-    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, cachedShare);
+    // ENG-1164: never undercut the provider's own streaming floor (e.g. Relace's 12 s).
+    const floor = Math.max(PAID_FIRST_BYTE_BASE_SECONDS, seconds);
+    seconds = paidFirstByteTimeoutForPrompt(promptEstimate, cachedShare, floor);
   } else if (context?.tier !== "paid" && stream && PROMPT_SIZED_FIRST_BYTE_PROVIDERS.has(provider)) {
     // ENG-1101: on the free and internal tiers the standard providers' streaming first-byte wait
     // (and so the first-content wait under alwaysStreamUpstream) grows with the prompt, capped at

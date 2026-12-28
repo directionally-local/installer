@@ -908,8 +908,8 @@ export function luminalFirstByteTimeoutForPrompt(baseSeconds: number, promptEsti
 export const PAID_FIRST_BYTE_BASE_SECONDS = 5;
 export const PAID_FIRST_BYTE_MAX_SECONDS = 40;
 
-export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShare?: number | null): number {
-  return firstByteTimeoutForPrompt(PAID_FIRST_BYTE_BASE_SECONDS, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
+export function paidFirstByteTimeoutForPrompt(promptEstimate: number, cachedShare?: number | null, floorSeconds: number = PAID_FIRST_BYTE_BASE_SECONDS): number {
+  return firstByteTimeoutForPrompt(floorSeconds, promptEstimate, { maxSeconds: PAID_FIRST_BYTE_MAX_SECONDS, cachedShare });
 }
 
 // ENG-1101: on the free and internal tiers the streaming first-byte and first-content waits

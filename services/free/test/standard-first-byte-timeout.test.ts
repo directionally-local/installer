@@ -64,8 +64,8 @@ describe("ENG-1101: free and internal first-byte timeout grows with the uncached
     assert.equal(firstByteTimeoutMsFor("relace", model, config, 200_000, false, { tier: "free" }), 12_000);
     // Luminal keeps its own size-aware helper with the 60 s cap (ENG-511).
     assert.equal(firstByteTimeoutMsFor("luminal", model, config, 1_800_000, true, { tier: "free" }), 60_000);
-    // Paid first-choice keeps the 5 s paid base (ENG-1038); paid backups stay fixed.
-    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 16_500);
+    // Paid first-choice grows from its own 12 s floor (ENG-1164); paid backups stay fixed.
+    assert.equal(firstByteTimeoutMsFor("inferact", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 23_500);
     assert.equal(firstByteTimeoutMsFor("openrelay", model, config, 200_000, true, { tier: "paid", cachedShare: 0 }), 12_000);
     // Other providers are untouched.
     assert.equal(firstByteTimeoutMsFor("openai", model, config, 1_800_000, true, { tier: "free" }), 30_000);
