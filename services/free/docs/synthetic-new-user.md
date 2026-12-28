@@ -35,6 +35,16 @@ waiting for a user report. Admin calls (`POST /admin/session`, `POST /admin/e2e/
 retry HTTP 429 `rate_limited` responses with backoff (honouring `Retry-After`) within a
 90-second budget before the run is declared failed.
 
+ENG-1172: the key step is safe to repeat. Key names are unique per account, so if a previous
+run's `DELETE /web/api-keys/{id}` failed and left a `synthetic-new-user` key behind, the next
+`POST /web/api-keys` answers `409 key_name_taken`. The script then lists the account's keys
+(`GET /web/api-keys`), deletes every key whose name is exactly `synthetic-new-user`, and retries
+the create once; a failure in the list or delete returns a failure detail without throwing. The
+key created by the run is revoked in a `finally` block around the chat request, so it is
+attempted even if the chat step throws. The chat `POST /v1/chat/completions` is retried once
+when it answers HTTP 5xx (not 4xx, not 200); a second 5xx fails the run with that response's
+detail.
+
 ## Scheduling, state and alerting
 
 A systemd timer on dl-test runs the script every 15 minutes. Each run:

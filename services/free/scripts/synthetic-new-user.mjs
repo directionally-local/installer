@@ -281,16 +281,52 @@ export async function runCheck(options) {
 
   // 2c + 2d: create one tool key with the web session, then make the tiny chat request.
   const createKeyAndChat = async (sessionToken) => {
-    let keyRes;
-    try {
-      keyRes = await fetchJson(
+    const keyName = "synthetic-new-user";
+    const createKey = () =>
+      fetchJson(
         fetchImpl,
         joinUrl(apiBase, "/web/api-keys"),
-        { method: "POST", headers: { authorization: `Bearer ${sessionToken}`, ...jsonHeaders }, body: JSON.stringify({ name: "synthetic-new-user" }) },
+        { method: "POST", headers: { authorization: `Bearer ${sessionToken}`, ...jsonHeaders }, body: JSON.stringify({ name: keyName }) },
         timeoutMs,
       );
+    let keyRes;
+    try {
+      keyRes = await createKey();
     } catch (error) {
       return { ok: false, detail: `POST /web/api-keys failed: ${failureDetail(error, timeoutMs)}` };
+    }
+    // ENG-1172: key names are unique per account. A previous run whose DELETE failed leaves a
+    // "synthetic-new-user" key behind, so every later run gets 409 key_name_taken. Delete the
+    // stale key(s) with that exact name and retry the create once.
+    if (keyRes.response.status === 409 && keyRes.body?.error?.code === "key_name_taken") {
+      let listRes;
+      try {
+        listRes = await fetchJson(fetchImpl, joinUrl(apiBase, "/web/api-keys"), { headers: { authorization: `Bearer ${sessionToken}`, accept: "application/json" } }, timeoutMs);
+      } catch (error) {
+        return { ok: false, detail: `GET /web/api-keys failed: ${failureDetail(error, timeoutMs)}` };
+      }
+      if (listRes.response.status !== 200) {
+        return { ok: false, detail: `GET /web/api-keys ${listRes.response.status} ${errorSummary(listRes.body, listRes.text)}`.trim() };
+      }
+      const keys = Array.isArray(listRes.body?.keys) ? listRes.body.keys : [];
+      const stale = keys.filter((k) => k && k.name === keyName && typeof k.id === "string" && k.id);
+      for (const staleKey of stale) {
+        let del;
+        try {
+          del = await fetchJson(fetchImpl, joinUrl(apiBase, `/web/api-keys/${encodeURIComponent(staleKey.id)}`), { method: "DELETE", headers: { authorization: `Bearer ${sessionToken}` } }, timeoutMs);
+        } catch (error) {
+          return { ok: false, detail: `DELETE /web/api-keys/:id failed: ${failureDetail(error, timeoutMs)}` };
+        }
+        if (del.response.status < 200 || del.response.status >= 300) {
+          return { ok: false, detail: `DELETE /web/api-keys/:id ${del.response.status} ${errorSummary(del.body, del.text)}`.trim() };
+        }
+      }
+      if (stale.length > 0) log(`cleanup: deleted ${stale.length} stale synthetic-new-user key(s)`);
+      try {
+        keyRes = await createKey();
+      } catch (error) {
+        return { ok: false, detail: `POST /web/api-keys failed: ${failureDetail(error, timeoutMs)}` };
+      }
     }
     if (keyRes.response.status !== 200 && keyRes.response.status !== 201) {
       return { ok: false, detail: `POST /web/api-keys ${keyRes.response.status} ${errorSummary(keyRes.body, keyRes.text)}`.trim() };
@@ -302,37 +338,44 @@ export async function runCheck(options) {
 
     let outcome;
     try {
-      const chat = await fetchJson(
-        fetchImpl,
-        joinUrl(apiBase, "/v1/chat/completions"),
-        {
-          method: "POST",
-          headers: { authorization: `Bearer ${key}`, ...jsonHeaders },
-          body: JSON.stringify({ model: CHAT_MODEL, messages: [{ role: "user", content: "Say OK." }], max_tokens: 1, stream: false }),
-        },
-        timeoutMs,
-      );
-      if (chat.response.status !== 200) {
-        outcome = { ok: false, detail: `POST /v1/chat/completions ${chat.response.status} ${errorSummary(chat.body, chat.text)}`.trim() };
-      } else if (!chat.body || typeof chat.body !== "object" || Array.isArray(chat.body)) {
-        outcome = { ok: false, detail: "POST /v1/chat/completions 200 but body is not a JSON object" };
-      } else if ("error" in chat.body) {
-        outcome = { ok: false, detail: `POST /v1/chat/completions 200 but body has error: ${safeDetail(chat.body.error?.code || chat.body.error?.message || "error")}` };
-      } else {
-        outcome = { ok: true, keyId };
+      // ENG-1172: retry the chat POST once on HTTP 5xx (one retry only; 4xx and 200 are not retried).
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const chat = await fetchJson(
+          fetchImpl,
+          joinUrl(apiBase, "/v1/chat/completions"),
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${key}`, ...jsonHeaders },
+            body: JSON.stringify({ model: CHAT_MODEL, messages: [{ role: "user", content: "Say OK." }], max_tokens: 1, stream: false }),
+          },
+          timeoutMs,
+        );
+        if (chat.response.status >= 500 && chat.response.status < 600 && attempt === 0) continue;
+        if (chat.response.status !== 200) {
+          outcome = { ok: false, detail: `POST /v1/chat/completions ${chat.response.status} ${errorSummary(chat.body, chat.text)}`.trim() };
+        } else if (!chat.body || typeof chat.body !== "object" || Array.isArray(chat.body)) {
+          outcome = { ok: false, detail: "POST /v1/chat/completions 200 but body is not a JSON object" };
+        } else if ("error" in chat.body) {
+          outcome = { ok: false, detail: `POST /v1/chat/completions 200 but body has error: ${safeDetail(chat.body.error?.code || chat.body.error?.message || "error")}` };
+        } else {
+          outcome = { ok: true, keyId };
+        }
+        break;
       }
     } catch (error) {
       outcome = { ok: false, detail: `POST /v1/chat/completions failed: ${failureDetail(error, timeoutMs)}` };
-    }
-    // Revoke the key after the request (best effort): a run leaves no live key behind, and the
-    // optional existing-account check cannot fill that account's key slots.
-    try {
-      const revoke = await fetchJson(fetchImpl, joinUrl(apiBase, `/web/api-keys/${encodeURIComponent(keyId)}`), { method: "DELETE", headers: { authorization: `Bearer ${sessionToken}` } }, timeoutMs);
-      if (revoke.response.status < 200 || revoke.response.status >= 300) {
-        log(`warning: DELETE /web/api-keys/:id ${revoke.response.status}; key not revoked`);
+    } finally {
+      // Revoke the key after the request (best effort): a run leaves no live key behind, and the
+      // optional existing-account check cannot fill that account's key slots. Runs even if the
+      // chat step throws.
+      try {
+        const revoke = await fetchJson(fetchImpl, joinUrl(apiBase, `/web/api-keys/${encodeURIComponent(keyId)}`), { method: "DELETE", headers: { authorization: `Bearer ${sessionToken}` } }, timeoutMs);
+        if (revoke.response.status < 200 || revoke.response.status >= 300) {
+          log(`warning: DELETE /web/api-keys/:id ${revoke.response.status}; key not revoked`);
+        }
+      } catch (error) {
+        log(`warning: DELETE /web/api-keys/:id failed: ${failureDetail(error, timeoutMs)}; key not revoked`);
       }
-    } catch (error) {
-      log(`warning: DELETE /web/api-keys/:id failed: ${failureDetail(error, timeoutMs)}; key not revoked`);
     }
     return outcome;
   };
