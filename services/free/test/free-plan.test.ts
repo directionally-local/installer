@@ -113,7 +113,7 @@ describe("the Free plan: settings, math and copy", () => {
       autoTopupOn: false,
       autoTopupRealTokens: 50_000_000,
       referralRewardRealTokens: 0,
-      referralRewardMax: 10,
+      referralRewardMax: 3,
       referralMonthsMax: 3,
       referralInviterOnPromoPath: false,
     });
@@ -269,9 +269,9 @@ describe("the Free plan: settings, math and copy", () => {
     assert.ok(lowCache.includes(FREE_SPEED_LINE), lowCache);
     assert.ok(highCache.includes(FREE_SPEED_LINE), highCache);
     assert.ok(message.includes(FREE_SPEED_LINE), message);
-    const withReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realUsed: 9_900_000, cachedShare: 0.98, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 100M tokens." });
+    const withReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, realUsed: 9_900_000, cachedShare: 0.98, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 10M tokens." });
     assert.ok(withReferral.includes(`${FREE_SPEED_LINE} invite a friend:`), withReferral);
-    const missingWithReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 100M tokens." });
+    const missingWithReferral = freePlanLimitMessage({ counted: 641_000, limit: 641_000, config, referralLine: "invite a friend: https://dl.new/r/ref. you both get 10M tokens." });
     assert.ok(missingWithReferral.includes(`${FREE_SPEED_LINE} invite a friend:`), missingWithReferral);
     // The emails carry the same own numbers: 80% their real tokens, cache share and the one-line tip;
     // 100% is the exact 402 text, so the tool and the email agree.

@@ -15,7 +15,7 @@ import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip, lastCode } from "./paid-fix
  */
 
 const OLD = "2015-01-01T00:00:00Z";
-const REWARD = 100_000_000;
+const REWARD = 10_000_000;
 
 type Request = Service["request"];
 const from = (service: Service, ip: string): Request => (method, path, options = {}) => service.request(method, path, { ...options, ip });
@@ -72,8 +72,8 @@ describe("ENG-479: the invite line at the end of a session", () => {
     const body = (await response.json()) as { show: boolean; line?: string; link?: string };
     assert.equal(body.show, true);
     assert.match(body.line!, /https:\/\/dl\.new\/r\//);
-    assert.equal(body.line, referralInviteLine(body.link!, REWARD, 30));
-    assert.match(body.line!, /100M tokens/);
+    assert.equal(body.line, referralInviteLine(body.link!, REWARD, 30, 3));
+    assert.match(body.line!, /10M tokens/);
     // ENG-479's line names the reward's expiry; the amount and expiry both come from config/code.
     assert.match(body.line!, /valid for 30 days/);
     assert.equal(body.link, "https://dl.new/r/invitee");
@@ -163,7 +163,7 @@ describe("ENG-699: dl invite and the /invite page surfaces", () => {
     const first = (await (await ask()).json()) as { show: boolean; line?: string; link?: string };
     assert.equal(first.show, true);
     assert.equal(first.link, "https://dl.new/r/explicit");
-    assert.equal(first.line, referralInviteLine(first.link!, REWARD, 30));
+    assert.equal(first.line, referralInviteLine(first.link!, REWARD, 30, 3));
     const second = (await (await ask()).json()) as { show: boolean };
     assert.equal(second.show, true, "no 7-day throttle on the explicit ask");
     const rows = inviteRows(service);
@@ -262,7 +262,7 @@ describe("ENG-172: the referral page's joined friends, credit earned and named l
     const body = (await lookup.json()) as Record<string, unknown>;
     assert.equal(body.valid, true);
     assert.equal(body.login, "lookupref");
-    assert.equal(body.rewardLine, "you both get 100M tokens, valid for 30 days.");
+    assert.equal(body.rewardLine, "you both get 10M tokens, valid for 30 days, up to 3 friends.");
     assert.equal((await service.request("GET", "/v1/referrals/nobodyhere")).status, 404);
 
     const { service: off } = await openService();
