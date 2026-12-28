@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, allowServerKeys, completion, createService, luminalUsage, MODEL, NOW, sse, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -321,7 +321,7 @@ describe("POST /anthropic/v1/messages", () => {
   it("lists only DeepSeek for a Free plan account, as /v1/models does", async () => {
     const service = await createService({ ...PAID_VARS, PAID_PLANS: "true", FREE_PLAN: "on" }, { userEmail: true, email: true });
     const fragment = await githubRoundTrip(service, { id: 8031, login: "listfree", email: "listfree@example.com" });
-    const signedIn = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    const signedIn = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(signedIn.status, 200, await signedIn.clone().text());
     const session = (await signedIn.json()) as { token: string };
     const made = await service.request("POST", "/web/api-keys", { token: session.token, body: { name: "cc" }, headers: DL });

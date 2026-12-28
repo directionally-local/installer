@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, errorCode, type Service } from "./harness.js";
-import { buy, DL, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, webhook, type SessionResponse } from "./paid-fixtures.js";
+import { buy, DL, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, webhook, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 import { PROBE_CRON } from "../src/probes.js";
@@ -117,7 +117,7 @@ describe("ENG-675: paid Checkout drop-offs", () => {
     await webhook(service, "checkout.session.completed", stripe.sessionObject(session, false), "evt_ghbuyer_1");
     const fragment = await githubRoundTrip(service, { id: 9101, login: "ghbuyer", email: "ghbuyer@example.com" }, "https://dl.new/signin");
     assert.match(fragment, /^signin=/);
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
     assert.equal(body.claimed?.plan, "plus");

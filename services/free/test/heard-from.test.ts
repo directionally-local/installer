@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { DL, PAID_VARS, PAGE_STATE, githubRoundTrip, type SessionResponse } from "./paid-fixtures.js";
+import { DL, PAID_VARS, PAGE_STATE, TEST_PKCE_VERIFIER, githubRoundTrip, type SessionResponse } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
@@ -25,7 +25,7 @@ async function signIn(service: Service, user: { id: number; login: string }) {
   const fragment = await githubRoundTrip(service, user);
   assert.match(fragment, /^signin=/);
   const response = await service.request("POST", "/web/auth/github/session", {
-    body: { code: fragment.slice("signin=".length), state: PAGE_STATE },
+    body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER },
     headers: DL,
   });
   assert.equal(response.status, 200, await response.clone().text());

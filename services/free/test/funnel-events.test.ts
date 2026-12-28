@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, approveTerminal, authorize, completion, createService, FakeState, finishGitHub, luminalUsage, MODEL, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { countCopyMethods, freeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, FUNNEL_PROPS_MAX_BYTES, funnelJoins, funnelReport, recordFunnelEvent, refusalRows, type FunnelEvent, type FunnelProps } from "../src/funnel-events.js";
 import { parseAccountId } from "../src/accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA } from "../src/internal-accounts.js";
@@ -53,7 +53,7 @@ type GithubUser = { id: number; login: string; email?: string; createdAt?: strin
 async function github(service: Service, user: GithubUser, page = "/signin", extra: Record<string, unknown> = {}) {
   const fragment = await githubRoundTrip(service, user, `https://dl.new${page}`);
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra }, headers: DL });
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 async function funnel(service: Service, query = ""): Promise<any> {

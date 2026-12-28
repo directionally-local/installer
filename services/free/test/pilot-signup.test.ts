@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, errorCode, luminalUsage, type Service } from "./harness.js";
-import { DL, emailSignIn, PAID_VARS, PAGE_STATE, type SessionResponse } from "./paid-fixtures.js";
+import { DL, emailSignIn, PAID_VARS, PAGE_STATE, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
 
 /**
@@ -19,7 +19,7 @@ async function world(vars: Record<string, string> = PILOT): Promise<{ service: S
 
 async function session(service: Service, fragment: string): Promise<Response> {
   assert.match(fragment, /^signin=/);
-  return service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  return service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
 }
 
 const ANA = { sub: "110169484474386276334", email: "ana@example.com", name: "Ana Example" };

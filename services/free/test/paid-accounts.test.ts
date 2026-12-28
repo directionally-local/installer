@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, createService, errorCode, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, PRICES, webhook, type SessionResponse } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, PRICES, webhook, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { accountIdOf, formatApiKey, isPaidAccountNumber, PAID_ACCOUNT_BASE, parseAccountId, parseApiKey } from "../src/accounts.js";
 import { isDisposableDomain } from "../src/email-guard.js";
 import { countedTokens, planDescription, realToCounted } from "../src/plan-prices.js";
@@ -407,7 +407,7 @@ describe("the account step: GitHub", () => {
     const session = await buy(service, stripe, "max");
     const fragment = await githubRoundTrip(service, { id: 5005, login: "octo", email: "octo@example.com" });
     assert.match(fragment, /^signin=/);
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id }, headers: DL });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, sessionId: session.id, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
     assert.equal(body.created, true);
@@ -418,7 +418,7 @@ describe("the account step: GitHub", () => {
     assert.deepEqual(body.account.upgrade, []);
     // Signing in again finds the same account, with no payment.
     const again = await githubRoundTrip(service, { id: 5005, login: "octo", email: "octo@example.com" });
-    const second = (await (await service.request("POST", "/web/auth/github/session", { body: { code: again.slice(7), state: PAGE_STATE } })).json()) as SessionResponse;
+    const second = (await (await service.request("POST", "/web/auth/github/session", { body: { code: again.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER } })).json()) as SessionResponse;
     assert.equal(second.account.accountId, body.account.accountId);
     assert.equal(second.created, false);
   });
@@ -432,7 +432,7 @@ describe("the account step: GitHub", () => {
     assert.equal((await service.request("GET", "/web/auth/github?return=https%3A%2F%2Fdl.new%2Faccount&state=short")).status, 400);
     // The one-time code needs the page's own state.
     const fragment = await githubRoundTrip(service, { id: 6007, login: "x" });
-    assert.equal(await errorCode(await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: "another-state-0123456789" } })), "invalid_grant");
+    assert.equal(await errorCode(await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: "another-state-0123456789", code_verifier: TEST_PKCE_VERIFIER } })), "invalid_grant");
   });
 
   it("signs a free-tier GitHub account straight in: same number, linked identity, old keys untouched", async () => {
@@ -442,7 +442,7 @@ describe("the account step: GitHub", () => {
     assert.equal(old.status, 201, await old.clone().text());
     const oldKey = ((await old.json()) as { key: string }).key;
     const fragment = await githubRoundTrip(service, { id: 4242, login: "olduser" });
-    const body = (await (await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE } })).json()) as SessionResponse;
+    const body = (await (await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER } })).json()) as SessionResponse;
     assert.equal(body.account.accountId, accountIdOf(4242));
     assert.equal(body.created, false);
     assert.deepEqual(body.account.legacy, { plan: "free" });
@@ -471,7 +471,7 @@ describe("the account step: GitHub", () => {
   it("refuses sign-in for an unknown GitHub account with no payment", async () => {
     const { service } = await world();
     const fragment = await githubRoundTrip(service, { id: 7007, login: "stranger" });
-    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE } });
+    const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER } });
     assert.equal(response.status, 403);
     assert.equal(await errorCode(response), "no_account");
   });
@@ -479,7 +479,7 @@ describe("the account step: GitHub", () => {
   it("holds an unknown GitHub sign-in (pending, an hour) and finishes it after the payment, without signing in again", async () => {
     const { service, stripe } = await world();
     const fragment = await githubRoundTrip(service, { id: 7100, login: "newbie", email: "newbie@example.com" }, "https://dl.new/signin");
-    const refused = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE }, headers: DL });
+    const refused = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(refused.status, 403);
     const error = ((await refused.json()) as any).error;
     assert.equal(error.code, "no_account");
@@ -503,7 +503,7 @@ describe("the account step: GitHub", () => {
     assert.equal(body.account.email, "newbie@example.com");
     assert.equal((await service.request("GET", "/web/account", { token: body.token, headers: DL })).status, 200);
     // GitHub sign-in now finds that account.
-    const again = await service.request("POST", "/web/auth/github/session", { body: { code: (await githubRoundTrip(service, { id: 7100, login: "newbie", email: "newbie@example.com" })).slice(7), state: PAGE_STATE }, headers: DL });
+    const again = await service.request("POST", "/web/auth/github/session", { body: { code: (await githubRoundTrip(service, { id: 7100, login: "newbie", email: "newbie@example.com" })).slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(((await again.json()) as SessionResponse).account.accountId, body.account.accountId);
   });
 
@@ -511,7 +511,7 @@ describe("the account step: GitHub", () => {
     const { service } = await world();
     const tryOnce = async () => {
       const fragment = await githubRoundTrip(service, { id: 7300, login: "fresh", email: "fresh@example.com" }, "https://dl.new/signin");
-      const refused = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE }, headers: DL });
+      const refused = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
       assert.equal(await errorCode(refused), "no_account");
       await service.settle();
     };
@@ -534,7 +534,7 @@ describe("the account step: GitHub", () => {
   it("refuses a pending sign-in after an hour", async () => {
     const { service, stripe } = await world();
     const fragment = await githubRoundTrip(service, { id: 7200, login: "slow", email: "slow@example.com" }, "https://dl.new/signin");
-    const pending = ((await (await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE }, headers: DL })).json()) as any).error.pending.token;
+    const pending = ((await (await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL })).json()) as any).error.pending.token;
     const paid = await buy(service, stripe);
     service.clock.now += 3600_000;
     assert.equal(await errorCode(await service.request("POST", "/web/auth/pending/session", { body: { token: pending, sessionId: paid.id }, headers: DL })), "invalid_grant");
@@ -544,7 +544,7 @@ describe("the account step: GitHub", () => {
     const { service } = await world();
     await service.signIn({ id: ADMIN_ID, login: "owner" });
     const fragment = await githubRoundTrip(service, { id: ADMIN_ID, login: "owner" });
-    const body = (await (await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE } })).json()) as SessionResponse;
+    const body = (await (await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice(7), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER } })).json()) as SessionResponse;
     assert.equal(body.account.accountId, accountIdOf(ADMIN_ID));
   });
 });

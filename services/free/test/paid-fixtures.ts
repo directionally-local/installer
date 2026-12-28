@@ -34,6 +34,17 @@ export const PAID_VARS = {
 };
 export const DL = { origin: "https://dl.new" };
 export const PAGE_STATE = "page-state-0123456789abcdef";
+/**
+ * ENG-1097: WEB_PKCE_REQUIRED is on, so every web sign-in start must carry an S256 code_challenge
+ * and the session POST its code_verifier (base64url(SHA-256(verifier)) === challenge). Tests use
+ * this fixed pair (RFC 7636 shape: 43 base64url chars).
+ */
+export const TEST_PKCE_VERIFIER = "v".repeat(43);
+export const TEST_PKCE_CHALLENGE = "7w_YNF9DSfIdPf_pRjSq646_kPr-2-o9NAl16JGghdM";
+/** The query suffix a start sends so the required PKCE path is happy. */
+export const TEST_PKCE_QUERY = `&code_challenge=${TEST_PKCE_CHALLENGE}&code_challenge_method=S256`;
+/** What a session POST adds as its code_verifier. */
+export const TEST_PKCE_BODY = { code_verifier: TEST_PKCE_VERIFIER };
 
 export interface FakeSession {
   id: string;
@@ -587,7 +598,7 @@ export async function githubRoundTrip(
 ): Promise<string> {
   const ip = options.ip === undefined ? {} : { ip: options.ip };
   const ref = options.ref ? `&ref=${encodeURIComponent(options.ref)}` : "";
-  const start = await service.request("GET", `/web/auth/github?return=${encodeURIComponent(returnTo)}&state=${PAGE_STATE}${ref}`, ip);
+  const start = await service.request("GET", `/web/auth/github?return=${encodeURIComponent(returnTo)}&state=${PAGE_STATE}${ref}${TEST_PKCE_QUERY}`, ip);
   assert.equal(start.status, 302, await start.clone().text());
   const location = new URL(start.headers.get("location")!);
   assert.equal(location.origin, "https://github.com");

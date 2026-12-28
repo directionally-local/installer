@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /**
  * ENG-477 / ENG-549: dl.new's sign-in pages use the account OAuth flow (`/web/auth/github` →
@@ -28,7 +28,7 @@ async function signUp(service: Awaited<ReturnType<typeof world>>, user: { id: nu
   const fragment = await githubRoundTrip(service, user, "https://dl.new/account");
   assert.match(fragment, /^signin=/);
   const response = await service.request("POST", "/web/auth/github/session", {
-    body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra },
+    body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER, ...extra },
     headers: DL,
   });
   assert.equal(response.status, 200, await response.clone().text());

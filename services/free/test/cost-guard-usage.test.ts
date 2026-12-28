@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, completion, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, PAID_VARS, githubRoundTrip, PAGE_STATE } from "./paid-fixtures.js";
+import { DL, PAID_VARS, githubRoundTrip, PAGE_STATE, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 
 /**
  * ENG-993: `GET /v1/usage` (the payload `dl usage` renders) carries the weekly real-token guard
@@ -30,7 +30,7 @@ async function subscribe(service: Service, tier: "starter" | "plus" | "max" | "f
 
 async function webSession(service: Service, user: { id: number; login: string; email?: string }): Promise<string> {
   const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
-  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+  const response = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
   assert.equal(response.status, 200, await response.clone().text());
   return ((await response.json()) as { token: string }).token;
 }

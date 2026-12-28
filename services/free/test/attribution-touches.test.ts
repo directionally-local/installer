@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { DL, FakeStripe, PAID_VARS, PAGE_STATE, githubRoundTrip, webhook, type SessionResponse } from "./paid-fixtures.js";
+import { DL, FakeStripe, PAID_VARS, PAGE_STATE, githubRoundTrip, webhook, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { parseTouch, touchFromCampaign, touchFromFlat } from "../src/web-signup.js";
@@ -40,7 +40,7 @@ async function githubSession(service: Service, user: { id: number; login: string
   const fragment = await githubRoundTrip(service, user, returnTo);
   assert.match(fragment, /^signin=/);
   const response = await service.request("POST", "/web/auth/github/session", {
-    body: { code: fragment.slice("signin=".length), state: PAGE_STATE, ...extra },
+    body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER, ...extra },
     headers: DL,
   });
   assert.equal(response.status, 200, await response.clone().text());
@@ -241,7 +241,7 @@ describe("pilot and team touches (ENG-607)", () => {
     const first = touch({ campaign: "pilot-first", at: NOW - 2 * DAY });
     const last = touch({ campaign: "pilot-last", at: NOW - DAY });
     const fragment = await googleRoundTrip(service, google, { sub: "110169484474386276334", email: "ana@example.com", name: "Ana Example" });
-    const response = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, firstTouch: first, lastTouch: last }, headers: DL });
+    const response = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, firstTouch: first, lastTouch: last, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as SessionResponse;
     const account = Number.parseInt(body.account.accountId.slice(5), 36);
@@ -267,7 +267,7 @@ describe("pilot and team touches (ENG-607)", () => {
 
     const older = touch({ campaign: "join-first", at: NOW - 2 * DAY });
     const fragment = await googleRoundTrip(service, google, { sub: "110169484474386276334", email: "ana@example.com", name: "Ana Example" });
-    const signed = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, firstTouch: older, lastTouch: older }, headers: DL });
+    const signed = await service.request("POST", "/web/auth/google/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, firstTouch: older, lastTouch: older, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(signed.status, 200, await signed.clone().text());
     const session = (await signed.json()) as SessionResponse;
     const account = Number.parseInt(session.account.accountId.slice(5), 36);

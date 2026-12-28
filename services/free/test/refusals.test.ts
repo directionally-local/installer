@@ -8,7 +8,7 @@ import {
   requestRefusalReason,
 } from "../src/refusals.js";
 import { DAY_MS } from "../src/week.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -259,6 +259,7 @@ describe("refusal counts: web sign-in", () => {
       body: {
         code: fragment.slice("signin=".length),
         state: PAGE_STATE,
+        code_verifier: TEST_PKCE_VERIFIER,
         ...extra,
       },
       headers: DL,
@@ -439,7 +440,7 @@ describe("refusal counts: web sign-in", () => {
       "POST",
       "/web/auth/github/session",
       {
-        body: { code: fragment.slice("signin=".length), state: PAGE_STATE },
+        body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER },
         headers: DL,
       },
     );

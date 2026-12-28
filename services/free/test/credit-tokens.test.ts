@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, completion, createInvite, createService, errorCode, luminalUsage, MODEL, usage, type Service } from "./harness.js";
-import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS } from "./paid-fixtures.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
@@ -66,7 +66,7 @@ describe("crediting tokens back", () => {
     const admin = await adminCookie(service);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { freePlan: "on" } })).status, 200);
     const fragment = await githubRoundTrip(service, { id: 8031, login: "junk", email: "junk@example.com" }, "https://dl.new/signin");
-    const signedIn = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE }, headers: DL });
+    const signedIn = await service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
     assert.equal(signedIn.status, 200, await signedIn.clone().text());
     const session = ((await signedIn.json()) as any).token as string;
     const made = await service.request("POST", "/web/api-keys", { token: session, body: { name: "cc" }, headers: DL });
