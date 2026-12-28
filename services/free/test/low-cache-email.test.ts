@@ -752,4 +752,17 @@ describe("c1_low_cache: ENG-1179 bounded tick", () => {
     assert.equal(full.length, 2, "the full query returns both accounts");
     assert.deepEqual(bounded, fullActive, "activeSince returns exactly the active account's row");
   });
+
+  it("lowCacheTickDueSince is false when many accounts have full week history but none has a request since the last tick", async () => {
+    const s = await world();
+    const ids: number[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await idWithVariant(s, "email", 6700 + i * 100));
+    // Every account has 30 requests at 75% cached over two UTC days, all before TRUN: full week
+    // history, but no request at or after `since` (TRUN).
+    for (const id of ids) await history(s, id, TRUN - 60_000);
+    const dir = s.directory();
+    assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 10 * 60_000 + 1, since: TRUN }), false, "no account has a request since the last tick");
+    // The positive case still holds: with `since` at the week start, every account crossed 30.
+    assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 10 * 60_000 + 1, since: WEEK }), true, "all five crossed 30 this week");
+  });
 });

@@ -3997,22 +3997,26 @@ export class DirectoryObject extends DurableObject {
    * at least one account that could become a candidate (active, has an email, not unsubscribed,
    * not internal, no c1_low_cache pending/sent in the last 4 weeks, never c1_assigned) has
    * >= 30 requests in [weekFrom, weekTo) and did NOT have >= 30 in [weekFrom, since) — i.e. it
-   * crossed the 30-request threshold since the last tick. A newly active account only ever
-   * goes from <30 to >=30 once, and an account that crossed earlier was already judged on the
-   * tick that followed, so the tick only needs to query on the tick that follows a crossing.
-   * Still, to be safe when a tick's run failed or the account was not active at the crossing,
-   * also true when `force` is set (the caller passes it when the last tick is not from this
-   * week, or the last tick run does not exist). The daily run (no activeSince) stays ungated.
+   * crossed the 30-request threshold since the last tick. The 30-request crossing rule is judged
+   * on the tick after it crosses, but the low-cache verdict also depends on cache share, which
+   * keeps moving within the week: an account that passed 30 requests with a good cache share and
+   * later drops in the same week is no longer re-checked by the 10-minute tick and is only caught
+   * by the daily run (01:00 UTC). Up to a day late is the accepted trade (it is a nudge email, not
+   * an enforcement); the point of the gate is that the Directory DO is not stalled every 10
+   * minutes. Still, to be safe when a tick's run failed or the account was not active at the
+   * crossing, also true when `force` is set (the caller passes it when the last tick is not from
+   * this week, or the last tick run does not exist). The daily run (no activeSince) stays ungated.
    * One SQL query, no await.
    */
   lowCacheTickDueSince(input: { weekFrom: number; weekTo: number; since: number; force?: boolean }): boolean {
     if (input.force === true) return true;
     const row = this.ctx.storage.sql
       .exec<{ due: number }>(
-        `SELECT EXISTS (
+        `WITH recent AS MATERIALIZED (SELECT DISTINCT github_id FROM requests WHERE at >= ?)
+         SELECT EXISTS (
            SELECT 1
              FROM people p
-             JOIN (SELECT github_id, COUNT(*) AS n FROM requests WHERE at >= ? AND at < ? GROUP BY github_id) w ON w.github_id = p.github_id
+             JOIN (SELECT r.github_id, COUNT(*) AS n FROM requests r WHERE r.at >= ? AND r.at < ? AND r.github_id IN (SELECT github_id FROM recent) GROUP BY r.github_id) w ON w.github_id = p.github_id
             WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
               AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
               AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.day >= ? AND e.status IN ('pending', 'sent'))
@@ -4020,6 +4024,7 @@ export class DirectoryObject extends DurableObject {
               AND w.n >= ?
               AND (SELECT COUNT(*) FROM requests r WHERE r.github_id = p.github_id AND r.at >= ? AND r.at < ?) < ?
          ) AS due`,
+        input.since,
         input.weekFrom,
         input.weekTo,
         Math.floor(input.weekTo / DAY_MS) - 28,
