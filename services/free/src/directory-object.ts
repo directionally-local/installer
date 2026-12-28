@@ -871,20 +871,28 @@ export const PROVIDERS_ADMIN_CACHE_MS = 60_000;
  * A short fingerprint of the policy GET /admin/providers' answer depends on (provider status,
  * credit, model lists, routing rules), so a cached view is only reused while the settings that
  * shape it are unchanged: a settings change shows on the next call, never up to a minute later.
+ * Nested objects (`providerModels`, `providerCredit`, `providerStatus`…) are serialised too,
+ * with sorted keys, so a change inside one of them is a different fingerprint (Ash review).
  */
 function providersAdminPolicyFingerprint(policy: Policy): string {
+  const stable = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(stable);
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+        const entry = (value as Record<string, unknown>)[key];
+        if (entry !== undefined && typeof entry !== "function") out[key] = stable(entry);
+      }
+      return out;
+    }
+    return value;
+  };
   const record = policy as unknown as Record<string, unknown>;
   const all: Record<string, unknown> = {};
   for (const key of Object.keys(record).sort()) {
     const value = record[key];
     if (value === undefined || value === null || typeof value === "function") continue;
-    if (Array.isArray(value)) {
-      all[key] = value;
-    } else if (typeof value === "object") {
-      continue;
-    } else {
-      all[key] = value;
-    }
+    all[key] = stable(value);
   }
   return JSON.stringify(all);
 }
@@ -2155,7 +2163,7 @@ export class DirectoryObject extends DurableObject {
    * of identical calls runs the queries once, and the policy-independent halves of it (the
    * provider spend and routing views), reused for the same minute.
    */
-  #providersAdminCache?: { at: number; since: number; usageDays: number; policyFingerprint: string; view: Omit<ProvidersAdminView, "since" | "usageDays"> };
+  #providersAdminCache?: { at: number; since: number; usageDays: number; policyFingerprint: string; view: ProvidersAdminView };
   #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
 
   constructor(ctx: DurableObjectState, env: unknown) {
@@ -7066,20 +7074,29 @@ export class DirectoryObject extends DurableObject {
    * The response reports the window actually read (`since`, `usageDays`).
    */
   async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = 7): Promise<ProvidersAdminView> {
+    // ENG-1173 memo: key on the minute, not the millisecond: two real admin calls never share
+    // a millisecond, so an exact `now`/`since` match never hits (Ash review, 28 Dec). `now` is
+    // the caller's real time and still bounds the queries (rows written later in the same
+    // minute, like a conversation switch, are in the window); only the cache key is bucketed.
+    const bucket = Math.floor(now / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
     const days = Number.isFinite(usageDays) ? Math.max(1, Math.min(PROVIDERS_ADMIN_MAX_USAGE_DAYS, Math.trunc(usageDays))) : PROVIDERS_ADMIN_MAX_USAGE_DAYS;
+    // The probe window: at most 24h ending at `now`, and bucketed to the minute for the memo
+    // key (a default hours=24 call clamps to now-24h, which moves every millisecond).
     const sinceClamped = Math.max(since, now - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS);
+    const sinceKey = Math.floor(sinceClamped / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
     const policy = this.#policy(envPolicy);
     const fp = providersAdminPolicyFingerprint(policy);
-    // A call inside the memo window with the same (still valid) inputs answers from memory.
+    // A call in the same minute with the same clamped window, days and settings answers from
+    // memory (at most a minute old).
     const memo = this.#providersAdminCache;
-    if (memo && now >= memo.at && now - memo.at < PROVIDERS_ADMIN_CACHE_MS && memo.since === sinceClamped && memo.usageDays === days && memo.policyFingerprint === fp) {
-      return { ...memo.view, since: sinceClamped, usageDays: days };
+    if (memo && bucket === memo.at && memo.since === sinceKey && memo.usageDays === days && memo.policyFingerprint === fp) {
+      return { ...memo.view };
     }
     const fromDay = Math.floor(now / DAY_MS) - (days - 1);
     // The provider and performance-routing halves depend on the policy and the minute only:
     // reuse the last minute's work when the policy is unchanged (same rule as publicSpeed).
     const minute = this.#providersAdminMinute;
-    const reuse = minute && now >= minute.at && now - minute.at < PROVIDERS_ADMIN_CACHE_MS && minute.policyFingerprint === fp;
+    const reuse = minute && bucket === minute.at && minute.policyFingerprint === fp;
     const providers = reuse ? minute.providers : this.#providersAdmin(now, policy);
     const routingBase = reuse ? minute.routing : this.#performanceAdmin(now, policy);
     const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
@@ -7089,10 +7106,12 @@ export class DirectoryObject extends DurableObject {
       probes: probeHistory(this.ctx.storage.sql, sinceClamped),
       usage: upstreamModelUsage(this.ctx.storage.sql, fromDay),
       routing: { ...routingBase, tiered: this.#tieredSpeedAdmin(now, policy, days, tieredDeps) },
+      since: sinceClamped,
+      usageDays: days,
     };
-    this.#providersAdminMinute = { at: now, policyFingerprint: fp, providers, routing: routingBase, tieredDeps };
-    this.#providersAdminCache = { at: now, since: sinceClamped, usageDays: days, policyFingerprint: fp, view };
-    return { ...view, since: sinceClamped, usageDays: days };
+    this.#providersAdminMinute = { at: bucket, policyFingerprint: fp, providers, routing: routingBase, tieredDeps };
+    this.#providersAdminCache = { at: bucket, since: sinceKey, usageDays: days, policyFingerprint: fp, view };
+    return { ...view };
   }
 
   /** ENG-815: GET /admin/routing-shadow: the shadow selector's rules and recent logged decisions. */

@@ -24,6 +24,8 @@ function policyFor(service: Service) {
  */
 
 const DAY = 86_400_000;
+/** The minute the route buckets `now` to (ENG-1173): the memo and the reported `since` key on it. */
+const minuteOf = (at: number) => Math.floor(at / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
 
 function dbOf(service: Service): DatabaseSync {
   service.directory();
@@ -63,6 +65,37 @@ async function seeded(vars: Record<string, string> = {}): Promise<Service> {
 }
 
 describe("ENG-1173: GET /admin/providers is clamped and memoised", () => {
+  it("runs the queries once for two calls 1–30s apart with the default hours=24", async () => {
+    const service = await seeded();
+    const object = service.directory();
+    // Spy on the DO's own work: the heavy reads run inside providersAdmin, so the second call
+    // answering the same memoised view must not reach the queries again. Count `providersAdmin`
+    // bodies that actually did work by wrapping the SQL exec on probeHistory's table read.
+    let probeReads = 0;
+    const db = dbOf(service);
+    const sql = object.ctx.storage.sql as { exec: (query: string, ...rest: unknown[]) => unknown };
+    const originalExec = sql.exec.bind(sql);
+    sql.exec = (query: string, ...rest: unknown[]) => {
+      if (typeof query === "string" && /FROM provider_probes WHERE at >= \?/.test(query)) probeReads++;
+      return originalExec(query, ...rest);
+    };
+    // First call at t0: runs the probes query once.
+    const first = await adminProviders(service);
+    assert.equal(probeReads, 1, "the first call runs the probes query");
+    // A second call 1–30s later with the default query: same minute bucket, memo hits.
+    for (const offset of [1_000, 15_000, 30_000]) {
+      service.clock.now = NOW + offset;
+      const again = await adminProviders(service);
+      assert.deepEqual(again, first);
+      assert.equal(probeReads, 1, `no new probes query at +${offset}ms`);
+    }
+    // The next minute recomputes.
+    service.clock.now = NOW + PROVIDERS_ADMIN_CACHE_MS + 1_000;
+    const next = await adminProviders(service);
+    assert.equal(next.usageDays, PROVIDERS_ADMIN_MAX_USAGE_DAYS);
+    assert.ok(probeReads >= 2, "the next minute runs the queries again");
+  });
+
   it("clamps usage to 2 UTC days and probes to 24h, and reports what it read", async () => {
     const service = await seeded();
     // ?days=7 (the old default) reads 2 days: days 0 and 1 back from today; the probe window is 24h.
@@ -70,13 +103,13 @@ describe("ENG-1173: GET /admin/providers is clamped and memoised", () => {
     assert.equal(view.days, 7);
     assert.equal(view.hours, 48);
     assert.equal(view.usageDays, PROVIDERS_ADMIN_MAX_USAGE_DAYS);
-    assert.equal(view.since, new Date(NOW - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
+    assert.equal(view.since, new Date(minuteOf(NOW) - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
     assert.equal(view.usage.length, 1);
     assert.equal(view.probes.length, 30);
     // No query at all: the same clamp.
     const defaults = await adminProviders(service);
     assert.equal(defaults.usageDays, PROVIDERS_ADMIN_MAX_USAGE_DAYS);
-    assert.equal(defaults.since, new Date(NOW - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
+    assert.equal(defaults.since, new Date(minuteOf(NOW) - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
     // A day-2 row is outside the 2-day usage window and an older probe is outside the 24h window.
     const db = dbOf(service);
     db.prepare(
@@ -130,7 +163,7 @@ describe("ENG-1173: GET /admin/providers is clamped and memoised", () => {
     );
     for (const body of bodies) assert.equal(body, bodies[0]);
     const view = JSON.parse(bodies[0]!) as AdminProviders;
-    assert.equal(view.since, new Date(NOW - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
+    assert.equal(view.since, new Date(minuteOf(NOW) - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
     assert.equal(view.usageDays, PROVIDERS_ADMIN_MAX_USAGE_DAYS);
     assert.equal(view.usage.length, 1);
     assert.equal(view.usage[0]!.requests, 3);
@@ -148,7 +181,7 @@ describe("ENG-1173: GET /admin/providers is clamped and memoised", () => {
     const fresh = await adminProviders(service, query);
     assert.equal(fresh.usage[0]!.requests, 7);
     assert.equal(fresh.usageDays, PROVIDERS_ADMIN_MAX_USAGE_DAYS);
-    assert.equal(fresh.since, new Date(NOW + PROVIDERS_ADMIN_CACHE_MS - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
+    assert.equal(fresh.since, new Date(minuteOf(NOW + PROVIDERS_ADMIN_CACHE_MS) - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS).toISOString());
   });
 
   it("shows a settings change on the next call, not after a minute", async () => {

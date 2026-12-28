@@ -28,7 +28,7 @@ import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
 import type { KeyFormat } from "./account-object.js";
 import { ConfigError, luminalFirstByteTimeoutForPrompt, PAID_FIRST_BYTE_BASE_SECONDS, paidFirstByteTimeoutForPrompt, readFreeConfig, standardFirstByteTimeoutForPrompt, type FreeConfig, type Upstream } from "./config.js";
-import { PROVIDER_REPORT_MAX_WINDOW_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type ProvidersAdminView, type SpendSummary, type UseClient } from "./directory-object.js";
+import { PROVIDER_REPORT_MAX_WINDOW_MS, PROVIDERS_ADMIN_CACHE_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type ProvidersAdminView, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
@@ -1563,11 +1563,18 @@ export function directory(c: Ctx) {
  * one is running share that call instead of queueing a second 13–15s RPC on the single DO. The
  * map is per Worker isolate and only joins calls with the same arguments inside the call's
  * own duration (each caller builds its own plain copy).
+ *
+ * The DO memoises the view by the minute bucket of `now` and of the clamped `since` (Ash
+ * review, 28 Dec: a per-millisecond `now`/`since` never matched, so neither the join nor the
+ * memo ever fired). The route passes the real `now` (so rows written later in the same minute
+ * are inside the window) and keys the in-flight join on the minute.
  */
 const providersAdminInFlight = new Map<string, Promise<ProvidersAdminView>>();
-async function providersAdminView(c: Ctx, policy: Policy, since: number, days: number): Promise<ProvidersAdminView> {
+async function providersAdminView(c: Ctx, policy: Policy, hours: number, days: number): Promise<ProvidersAdminView> {
   const now = c.now();
-  const key = `${now}|${since}|${days}`;
+  const minute = Math.floor(now / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
+  const since = now - hours * 3_600_000;
+  const key = `${minute}|${hours}|${days}`;
   const running = providersAdminInFlight.get(key);
   if (running) return running.then((view) => ({ ...view }));
   const call = directory(c).providersAdmin(now, policy, since, days).finally(() => {
@@ -10751,7 +10758,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const rawDays = c.url.searchParams.get("days");
     const days = rawDays === null ? 7 : Number(rawDays);
     if (!Number.isInteger(days) || days < 1 || days > 60) return apiError(400, "invalid_request", "Use ?days=1 to 60.");
-    const view = await providersAdminView(c, policyOf(c.config), now - hours * 3_600_000, days);
+    const view = await providersAdminView(c, policyOf(c.config), hours, days);
     const readSince = view.since;
     return json({
       hours,
