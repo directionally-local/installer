@@ -359,4 +359,58 @@ describe("a custom API host serves the API only (ENG-1171)", () => {
       directory.overrides = original;
     }
   });
+
+  it("the SaaS CNAME target fallback.dl.new is always API-only, whatever customApiHosts says (ENG-1171 review)", async () => {
+    const FALLBACK_ORIGIN = "https://fallback.dl.new";
+    const variants: Array<Record<string, string>> = [{}, { CUSTOM_API_HOSTS: "dl-api.senna.works" }];
+    for (const vars of variants) {
+      const service = await createService(vars);
+      assert.equal((await service.request("GET", "/v1/plans", { origin: FALLBACK_ORIGIN })).status, 200, "no list needed: /v1/plans 200");
+      for (const [method, path] of [
+        ["GET", "/admin"],
+        ["GET", "/admin/signin"],
+        ["GET", "/device"],
+        ["GET", "/web/plans"],
+        ["GET", "/"],
+        ["GET", "/health"],
+      ] as Array<[string, string]>) {
+        await assertNotFound(await service.request(method, path, { origin: FALLBACK_ORIGIN }), method, path, "fallback.dl.new");
+      }
+      // Even an admin override listing it (or an unreadable overrides()) keeps it API-only, without any overrides read.
+      const directory = service.directory() as { overrides: () => Promise<unknown> };
+      const original = directory.overrides;
+      let calls = 0;
+      directory.overrides = () => {
+        calls += 1;
+        return original.call(directory);
+      };
+      try {
+        assert.equal((await service.request("GET", "/v1/plans", { origin: FALLBACK_ORIGIN })).status, 200);
+        await assertNotFound(await service.request("GET", "/admin", { origin: FALLBACK_ORIGIN }), "GET", "/admin", "fallback.dl.new");
+        assert.equal(calls, 0, "no Directory overrides() call for fallback.dl.new");
+      } finally {
+        directory.overrides = original;
+      }
+    }
+  });
+
+  it("isFirstPartyApiHost: fallback.dl.new is not first-party, its siblings under *.dl.new are", async () => {
+    // Load app.ts after the harness's cloudflare:workers hook is installed (createService above did that).
+    await createService({});
+    const { isFirstPartyApiHost } = await import("../src/app.js");
+    const config = readFreeConfig({
+      OPENROUTER_API_KEY: "sk-or-test",
+      GITHUB_CLIENT_ID: "gh-client",
+      GITHUB_CLIENT_SECRET: "gh-secret",
+      TOKEN_SIGNING_KEY: "test-signing-key-0123456789abcdef",
+      ADMIN_GITHUB_IDS: "1",
+      WEB_API_URL: "https://api.dl.new/",
+    });
+    assert.equal(isFirstPartyApiHost("fallback.dl.new", config), false);
+    assert.equal(isFirstPartyApiHost("FALLBACK.DL.NEW.", config), false);
+    for (const host of ["api.dl.new", "api-staging.dl.new", "free.directionallylocal.com", "admin.directionallylocal.com", "dl.new", "www.dl.new", "staging.dl.new", "x.workers.dev", "localhost", "free.test"]) {
+      assert.equal(isFirstPartyApiHost(host, config), true, host);
+    }
+    assert.equal(isFirstPartyApiHost("dl-api.senna.works", config), false);
+  });
 });
