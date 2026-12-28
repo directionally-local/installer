@@ -2,8 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, createService, MODEL, NOW, SIGNING_KEY, sse, type Service } from "./harness.js";
-import { readFreeConfig } from "../src/config.js";
-import { modelById } from "../src/models.js";
+import { readFreeConfig, type Upstream } from "../src/config.js";
+import { modelById, onUpstream } from "../src/models.js";
 import { isUpstreamFailure } from "../src/routing-safety.js";
 import { applyOverrides } from "../src/runtime-config.js";
 import { adminCookie } from "./admin-web.js";
@@ -26,7 +26,7 @@ function decode(raw: string): { subject: string; body: string } {
  */
 
 // After the harness, which stubs the cloudflare: modules app.ts imports.
-const { routeServing, runUpstreamSafety } = await import("../src/app.js");
+const { avoidProviderForClient, routeServing, runUpstreamSafety } = await import("../src/app.js");
 
 const PERCENT_KEY = "firstChoicePercent.openrelay.deepseek-v4.1-flash-1214";
 const FORCE_KEY = "percent.force.openrelay.deepseek-v4.1-flash-1214";
@@ -536,5 +536,47 @@ describe("ENG-588 the last upstream is never paused", () => {
     const setting = override(service, "providerStatus.fireworks");
     assert.ok(setting);
     assert.equal(JSON.parse(setting!.value), "paused");
+  });
+});
+
+/**
+ * ENG-1164: GitHub Copilot's requests are refused (400) by Relace. When Relace is the first
+ * choice, the router starts them on the next upstream instead, so the refusal is not recorded
+ * as an attempt error; with no other upstream the route stands.
+ */
+describe("ENG-1164 Copilot avoids Relace", () => {
+  const routed = (provider: Upstream, backups?: Upstream[], fallback = false) =>
+    avoidProviderForClient({ model: onUpstream(deepseek, provider), provider, fallback, backups }, deepseek, "relace");
+
+  it("starts a Relace-first request on the next upstream and drops Relace", () => {
+    const served = routed("relace", ["openrelay"])!;
+    assert.equal(served.provider, "openrelay");
+    assert.equal(served.model.provider, "openrelay");
+    assert.equal(served.model.upstreamModel, "openrelay/deepseek-v4.1-flash");
+    assert.deepEqual(served.backups, []);
+  });
+
+  it("drops Relace from the backups when another upstream is first", () => {
+    const served = routed("openrelay", ["relace", "deepinfra"])!;
+    assert.equal(served.provider, "openrelay");
+    assert.deepEqual(served.backups, ["deepinfra"]);
+  });
+
+  it("returns a route without Relace unchanged", () => {
+    const original = { model: onUpstream(deepseek, "openrelay"), provider: "openrelay" as Upstream, fallback: false, backups: ["deepinfra"] as Upstream[] };
+    assert.equal(avoidProviderForClient(original, deepseek, "relace"), original);
+  });
+
+  it("keeps Relace when it is the only upstream", () => {
+    const original = { model: onUpstream(deepseek, "relace"), provider: "relace" as Upstream, fallback: false };
+    const served = avoidProviderForClient(original, deepseek, "relace");
+    assert.equal(served, original);
+    assert.equal(served!.provider, "relace");
+    const withRelaceBackup = { ...original, backups: ["relace"] as Upstream[] };
+    assert.equal(avoidProviderForClient(withRelaceBackup, deepseek, "relace"), withRelaceBackup, "a backup that is Relace too is no way out");
+  });
+
+  it("keeps the fallback flag", () => {
+    assert.equal(routed("relace", ["openrelay"], true)!.fallback, true);
   });
 });

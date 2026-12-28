@@ -1996,6 +1996,24 @@ export function withoutCooledDown<S extends { model: FreeModel; provider: Upstre
   return { ...serving, model: onUpstream(requested, next), provider: next, backups: rest, cooledFrom: serving.provider };
 }
 
+/**
+ * ENG-1164: a client a provider refuses outright (GitHub Copilot's requests get a 400 from
+ * Relace) starts on another upstream instead, so the refusal is not recorded as an attempt
+ * error. The avoided provider is dropped from the backups too; with no other upstream the
+ * route stands unchanged (never a request without a provider).
+ */
+export function avoidProviderForClient(serving: RoutedServing | undefined, requestedModel: FreeModel, avoid: Upstream): RoutedServing | undefined {
+  if (!serving) return serving;
+  const backups = serving.backups ?? [];
+  if (serving.provider !== avoid) {
+    if (!backups.includes(avoid)) return serving;
+    return { ...serving, backups: backups.filter((provider) => provider !== avoid) };
+  }
+  const picked = backups.find((provider) => provider !== avoid);
+  if (!picked) return serving;
+  return { ...serving, model: onUpstream(requestedModel, picked), provider: picked, backups: backups.filter((provider) => provider !== picked && provider !== avoid) };
+}
+
 /** Whether `provider` is cooling down for `modelId`: a provider-wide wait ("deepinfra"), or one for that model ("deepinfra:tencent/hy4-flash"). */
 export function isCooledDown(cooled: readonly string[], provider: string, modelId: string): boolean {
   return cooled.includes(provider) || cooled.includes(`${provider}:${modelId}`);
@@ -7786,6 +7804,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // Which model actually serves: the requested one when its provider has a key and credit left,
   // else its fallback (GPT-6 Luna → DeepSeek). Never another model.
   let serving = servingModel(effective, gate, gate.config, identity.githubId, effective.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+  // ENG-1164: GitHub Copilot's requests are refused (400) by Relace; start them on another upstream.
+  if (recordedClient === "tool:copilot") serving = avoidProviderForClient(serving, effective, "relace");
   if (!serving) {
     // ENG-898: say why no provider can serve instead of blaming a top-up whenever the credit
     // pool is at 0. The credit pause is only the answer when every configured provider is out of
@@ -8002,7 +8022,8 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       conversation = await conversationFor(nextModel.id);
       conversationModelId = nextModel.id;
     }
-    const nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+    let nextServing = servingModel(nextModel, gate, gate.config, identity.githubId, nextModel.id === ULTRAFAST_MODEL && fastTier !== undefined, planState?.team !== undefined, promptTokens, speedTier, conversation?.home ?? null);
+    if (recordedClient === "tool:copilot") nextServing = avoidProviderForClient(nextServing, nextModel, "relace");
     if (!nextServing) {
       return apiError(503, "upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, { retryable: true }, quotaHeaders(reservation.allowance));
     }

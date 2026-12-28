@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
 import { ADMIN_ID, adminSignIn, completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
 import { forTool, toolClient, toolLabel, toolName } from "../src/tool-keys.js";
 import { AUTOPILOT_ONLY_REASON } from "../src/gpt6-clients.js";
@@ -308,5 +309,72 @@ describe("tool-keys.ts", () => {
   it("rewords Autopilot's refusals for a tool", () => {
     assert.equal(forTool("Out of GLM, switch with /model."), "Out of GLM, pick it in the tool's model setting.");
     assert.equal(forTool("Try later, or use your own key: /provider."), "Try later, or use your own provider key in the tool.");
+  });
+});
+
+/**
+ * ENG-1164: GitHub Copilot's requests are refused (400) by Relace. A tool key whose User-Agent
+ * names Copilot starts on the next upstream even when Relace is the tier's first choice; an
+ * ordinary tool (Cursor) is still served by Relace.
+ */
+describe("tool keys: ENG-1164 Copilot avoids Relace", () => {
+  const REGISTRY = {
+    OPENRELAY_API_KEY: "openrelay-test-key",
+    OPENRELAY_STATUS: "on",
+    OPENRELAY_MODELS: MODEL,
+    DEEPINFRA_API_KEY: "deepinfra-test-key",
+    DEEPINFRA_STATUS: "on",
+    DEEPINFRA_MODELS: MODEL,
+    RELACE_API_KEY: "relace-test-key",
+    RELACE_STATUS: "on",
+    RELACE_MODELS: MODEL,
+    RELACE_CREDIT_USD: "50",
+    RELACE_WEEKLY_CREDIT_USD: "50",
+  };
+
+  function db(service: Service): DatabaseSync {
+    service.directory();
+    return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
+  }
+
+  /** Recent speed probes, as the Directory's tiered routing reads them (three samples per provider). */
+  function setProbes(service: Service, entries: Record<string, number>): void {
+    const database = db(service);
+    database.prepare("DELETE FROM provider_probes").run();
+    const insert = database.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, 1, 200, ?, 50, 0, NULL)");
+    for (const [provider, tps] of Object.entries(entries)) for (let index = 0; index < 3; index++) insert.run(service.clock.now - index * 60_000, provider, MODEL, tps);
+  }
+
+  it("starts a Copilot tool key on the next upstream while Cursor keeps Relace", async () => {
+    const service = await createService({
+      OPEN_ADMISSION: "true",
+      ...BOTH,
+      ...REGISTRY,
+      TIERED_SPEED_ROUTING: "true",
+      // Relace first for the free tier (its default priority is Open Relay, DeepInfra; Relace is
+      // excluded from the free first choice), so the Copilot avoidance is what moves the request.
+      TIER_PRIORITY_FREE: "relace,openrelay,deepinfra",
+      TIER_EXCLUDE_FROM_FIRST_FREE: "none",
+    });
+    // Relace is the free tier's first choice: recent probes put it at 260 tok/s, above the 60 floor.
+    setProbes(service, { relace: 260, openrelay: 75, deepinfra: 140 });
+    service.setRelace(() => completion(luminalUsage(1_000, 10)));
+    service.setOpenRelay(() => completion(luminalUsage(1_000, 10)));
+    service.setDeepInfra(() => completion(luminalUsage(1_000, 10)));
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const { key } = await makeKey(service, token);
+    // GitHub Copilot's User-Agent is tool:copilot (tool-keys.ts): Relace would refuse it with a 400.
+    const copilot = await chat(service, key, { messages: [{ role: "user", content: "hello from copilot" }] }, { "user-agent": "GitHubCopilotChat/0.26" });
+    assert.equal(copilot.status, 200, await copilot.clone().text());
+    // A different conversation (so no cache affinity) from an ordinary tool keeps Relace.
+    const cursor = await chat(service, key, { messages: [{ role: "user", content: "hello from cursor" }] });
+    assert.equal(cursor.status, 200, await cursor.clone().text());
+    const upstreams = db(service)
+      .prepare("SELECT upstream FROM requests WHERE github_id = 100 ORDER BY id")
+      .all()
+      .map((row) => (row as { upstream: string }).upstream);
+    assert.deepEqual(upstreams, ["openrelay", "relace"]);
+    assert.notEqual(upstreams[0], "relace", "Copilot is not served by Relace");
+    assert.equal(upstreams[1], "relace", "Cursor is served by Relace");
   });
 });
