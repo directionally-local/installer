@@ -10,7 +10,7 @@ import { autopilotOnKey, main } from "../cli.js";
 import { launchHarness, type HarnessLaunch, type LaunchDeps } from "./harness-launch.js";
 import { t3SetupCommand } from "./t3-setup.js";
 import { acpCommand } from "./zed.js";
-import { launchDlKey } from "./launch-auth.js";
+import { CHECK_KEY_TIMEOUT_MS, launchDlKey } from "./launch-auth.js";
 import { claudeCommand } from "./claude.js";
 import { opencodeCommand, FREE_TIER_MODELS } from "./opencode.js";
 import { piCommand } from "./pi.js";
@@ -181,7 +181,7 @@ it("a stalled key check aborts within its bounded deadline without signing in", 
   const started = Date.now();
   let aborted = false;
   const key = await launchDlKey(KEY, { out: () => {}, err: () => {} }, {
-    terminal: true, signIn: async () => assert.fail("no login on timeout"),
+    terminal: true, timeoutMs: 1_500, signIn: async () => assert.fail("no login on timeout"),
     fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
       const guard = setTimeout(() => reject(new Error("unbounded request")), 5_000);
       init.signal!.addEventListener("abort", () => { aborted = true; clearTimeout(guard); reject(new Error("timeout")); }, { once: true });
@@ -190,6 +190,18 @@ it("a stalled key check aborts within its bounded deadline without signing in", 
   assert.equal(key, undefined);
   assert.equal(aborted, true);
   assert.ok(Date.now() - started < 4_000);
+});
+
+it("default key check tolerates >2s /v1/me latency without failing launch", async () => {
+  assert.ok(CHECK_KEY_TIMEOUT_MS >= 10_000);
+  const key = await launchDlKey(KEY, { out: () => {}, err: () => {} }, {
+    terminal: true, signIn: async () => assert.fail("no login on slow /v1/me"),
+    fetch: async (_url, init) => new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(new Response(JSON.stringify({ login: "u" }), { status: 200 })), 2_200);
+      init.signal!.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted too early")); }, { once: true });
+    }),
+  });
+  assert.equal(key, KEY);
 });
 
 it("unavailable check preserves the exact saved file in a disposable HOME", async () => {
