@@ -404,6 +404,8 @@ export interface Env {
   OPENROUTER_HOST_COOLDOWN_MINUTES?: string;
   PAUSED?: string;
   PUBLIC_URL?: string;
+  /** ENG-1171: comma-separated customers' API hostnames (each served as /v1/* and /anthropic/* only). */
+  CUSTOM_API_HOSTS?: string;
   QUEUE_THRESHOLD?: string;
   QUEUE_REFERRAL_PLACES?: string;
   REFERRAL_BONUS_TOKENS?: string;
@@ -561,6 +563,12 @@ export interface Ctx {
   config: FreeConfig;
   /** This request's runtime view, read once (see `runtime`). */
   runtimeState?: Promise<Runtime>;
+  /**
+   * ENG-1171: whether the request's host is one of `customApiHosts` (decided before routing,
+   * for non-first-party hosts with the admin override applied): only /v1/* and /anthropic/*;
+   * everything else is 404.
+   */
+  customApiHost?: boolean;
   /** The signed-in caller, set before `runtime` so it also reads their queue place and bonus. */
   callerId?: number;
   now: () => number;
@@ -585,6 +593,72 @@ export interface Ctx {
 export const DIGEST_CRON = "0 1 * * *";
 /** Where the digest's dashboard link points when PUBLIC_URL isn't set (a cron run has no request URL). */
 const DEFAULT_PUBLIC_URL = "https://free.directionallylocal.com";
+
+/**
+ * The origin links made from a request use (`c.base`): PUBLIC_URL when set; the service's own
+ * web address on api.dl.new (Cloudflare routes only its API paths here; its other paths are
+ * dl.new's key page); ENG-1171: the service's own API origin (`webApiUrl`'s origin) on a
+ * customer's custom API host, so sign-in and device links never leak the customer's domain; the
+ * request's own origin anywhere else (local and test setups).
+ */
+export function baseForRequest(origin: string, publicUrl: string | undefined, webApiUrl: string, customApiHost: boolean): string {
+  if (publicUrl !== undefined) return publicUrl;
+  const apiOrigin = new URL(webApiUrl).origin;
+  if (origin === apiOrigin) return DEFAULT_PUBLIC_URL;
+  if (customApiHost) return apiOrigin;
+  return origin;
+}
+
+/**
+ * ENG-1171: hosts this service owns: admin console, the configured API origin (`webApiUrl`),
+ * PUBLIC_URL's host when set, the dl.new / directionallylocal.com sites and their subdomains
+ * (api.dl.new, api-staging.dl.new, free.directionallylocal.com, ...), Cloudflare Workers
+ * previews (`*.workers.dev`), local hosts and the test harness origin
+ * (`free.test`). A first-party host is never a customer's custom API host, never consults the
+ * admin override, and makes no extra Directory call before routing.
+ */
+export function isFirstPartyApiHost(hostname: string, config: Pick<FreeConfig, "webApiUrl" | "publicUrl" | "webSignupUrl">): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host === "127.0.0.1" || host === "free.test") return true;
+  const own = new Set<string>([ADMIN_HOST, "free.directionallylocal.com", "dl.new", "www.dl.new", "directionallylocal.com"]);
+  try {
+    own.add(new URL(config.webApiUrl).hostname.toLowerCase());
+  } catch {
+    // an unparseable webApiUrl is rejected by readFreeConfig; ignore here
+  }
+  if (config.publicUrl !== undefined) {
+    try {
+      own.add(new URL(config.publicUrl).hostname.toLowerCase());
+    } catch {
+      // likewise
+    }
+  }
+  if (own.has(host)) return true;
+  for (const suffix of [".dl.new", ".directionallylocal.com", ".workers.dev"]) {
+    if (host.endsWith(suffix)) return true;
+  }
+  return false;
+}
+
+/**
+ * ENG-1171: whether `hostname` is one of the customer API hosts (`customApiHosts`); compared
+ * lowercased, since Host headers and URL.hostname are case-insensitive.
+ */
+export function isCustomApiHostName(customApiHosts: readonly string[], hostname: string): boolean {
+  return customApiHosts.includes(hostname.toLowerCase());
+}
+
+/**
+ * ENG-1171: on a custom API host only the API (/v1/* and /anthropic/*) is served, OPTIONS
+ * preflights included; every other path is a plain 404. /v1/admin/* is the admin API (route()
+ * sends it to admin() alongside /admin/*), so it is not a customer's API either. The check runs
+ * on the normalised pathname of the parsed URL (which resolves "..").
+ */
+export function isCustomApiHostPath(pathname: string): boolean {
+  const path = pathname.replace(/\/+$/, "");
+  if (path === "/v1/admin" || path.startsWith("/v1/admin/")) return false;
+  return path.startsWith("/v1/") || path.startsWith("/anthropic/");
+}
 
 /** What a cron trigger hands the Worker: the cron expression that fired and when it was due. */
 export interface ScheduledController {
@@ -843,10 +917,26 @@ export function createHandler(options: HandlerOptions = {}): {
       const url = new URL(request.url);
       const ip = clientIp(request, config.trustForwardedFor);
       const background = options.background ?? backgroundOf(execution);
-      // api.dl.new serves only the API (Cloudflare routes its /v1/* and /anthropic/* here; its
-      // other paths are dl.new's key page), so links made from a request there use the service's own address.
-      const base = config.publicUrl ?? (url.origin === new URL(config.webApiUrl).origin ? DEFAULT_PUBLIC_URL : url.origin);
-      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(background ? { background } : {}) };
+      // ENG-1171: a custom API host (customApiHosts) is API-only. Only hosts that are not
+      // first-party are ever considered, so api.dl.new and the other first-party hosts make no
+      // Directory read here (exactly as before). The choice is made before route() from env
+      // config + the admin override only; runtime() is never called here (it must first see the
+      // signed-in caller, or every later runtime(c) would get a caller-less cached gate).
+      let customApiHost = false;
+      if (!isFirstPartyApiHost(url.hostname, config)) {
+        try {
+          const overrides = await env.DIRECTORY.getByName("directory").overrides();
+          const override = overrides.customApiHosts;
+          const effective = Array.isArray(override) && override.every((host) => typeof host === "string") ? override : config.customApiHosts;
+          customApiHost = isCustomApiHostName(effective, url.hostname);
+        } catch (error) {
+          // Fail closed: an unreadable override means an unknown host gets API paths only, not 500.
+          console.error("custom api host: overrides read failed", error instanceof Error ? error.name : "error");
+          customApiHost = true;
+        }
+      }
+      const base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
       const response = await route(ctx);
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
@@ -867,6 +957,13 @@ export default createHandler();
 async function route(c: Ctx): Promise<Response> {
   const path = c.url.pathname.replace(/\/+$/, "") || "/";
   const method = c.request.method;
+  // ENG-1171: a customer's custom API host (Cloudflare for SaaS in the dl.new zone) sends every
+  // path to this Worker: serve only the API (/v1/* and /anthropic/*, OPTIONS included), and a
+  // plain 404 everywhere else. Checked on the normalised pathname of the URL itself (it already
+  // resolves ".."), so /v1/../admin/... can't reach another host's routes.
+  if (c.customApiHost && !isCustomApiHostPath(c.url.pathname)) {
+    return apiError(404, "not_found", `${method} ${c.url.pathname} isn't a route.`);
+  }
   if (c.url.hostname === ADMIN_HOST && path === "/" && (method === "GET" || method === "HEAD")) {
     return new Response(null, { status: 302, headers: { location: "/admin", "cache-control": "no-store" } });
   }
