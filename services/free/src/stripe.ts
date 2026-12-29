@@ -112,9 +112,10 @@ export function checkoutParams(input: {
     // USD is the presentment currency dl.new/pricing quotes; Adaptive Pricing would show the
     // visitor's local currency instead.
     adaptive_pricing: { enabled: false },
-    // "auto": Checkout asks only for what tax and the card need (often just the country).
-    // "required" asked for a full street address, and most people left at that step.
-    billing_address_collection: "auto",
+    // ENG-1135: "required" makes Stripe collect the billing postal address, so the postal
+    // check runs. The card-testing wave (29 Dec) used US Amex cards billed to country-only
+    // addresses; the full address lets Stripe check it.
+    billing_address_collection: "required",
     ...(input.customerId
       ? // Stripe Tax needs the address saved on an existing customer.
         { customer: input.customerId, customer_update: { address: "auto", name: "auto" } }
@@ -378,7 +379,7 @@ export function planCheckoutParams(input: { plan: string; price: string; success
       // USD is the presentment currency dl.new/pricing quotes; Adaptive Pricing would show the
       // visitor's local currency instead.
       adaptive_pricing: { enabled: false },
-      billing_address_collection: "auto",
+      billing_address_collection: "required",
       metadata: input.coupon ? { ...trialMeta, promo: input.coupon } : trialMeta,
       subscription_data: { metadata: trialMeta, trial_period_days: input.trial.days, trial_settings: { end_behavior: { missing_payment_method: "cancel" } } },
       ...(input.termsConsent ? { consent_collection: { terms_of_service: "required" } } : {}),
@@ -408,7 +409,7 @@ export function planCheckoutParams(input: { plan: string; price: string; success
     // USD is the presentment currency dl.new/pricing quotes; Adaptive Pricing would show the
     // visitor's local currency instead.
     adaptive_pricing: { enabled: false },
-    billing_address_collection: "auto",
+    billing_address_collection: "required",
     metadata: input.coupon ? { ...metadata, promo: input.coupon } : metadata,
     subscription_data: { metadata },
     ...(input.termsConsent

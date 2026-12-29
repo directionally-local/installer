@@ -74,6 +74,7 @@ import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFER
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { blocklistView, CHECKOUT_BLOCK_MS, CHECKOUT_FAIL_LIMIT, CHECKOUT_FAIL_WINDOW_MS, checkoutFailKeys, cleanBlockEmail } from "./checkout-blocklist.js";
+import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { cancelPlanLine } from "./user-emails.js";
 import { campaignFromMetadata, campaignMetadata, parseCampaign, parseTouch, touchFromCampaign, touchFromFlat, type Touch } from "./web-signup.js";
 import { newAddressCodeEmail, noAccountWelcomeEmail, type NoAccountOffer } from "./no-account-emails.js";
@@ -148,6 +149,9 @@ const LIVE_ROWS = 5;
 
 const PAID_LIMITS = {
   checkoutIp: { capacity: 20, perHour: 20 },
+  // ENG-1135: at most 2 Checkout sessions per network per hour and 3 per signed-in account per day.
+  checkoutNet: { capacity: CHECKOUT_SESSIONS_PER_NETWORK_HOUR, perHour: CHECKOUT_SESSIONS_PER_NETWORK_HOUR },
+  checkoutAccount: { capacity: CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, perHour: CHECKOUT_SESSIONS_PER_ACCOUNT_DAY / 24 },
   checkoutLookupIp: { capacity: 120, perHour: 600 },
   emailAddress: { capacity: 5, perHour: 5 },
   emailIp: { capacity: 20, perHour: 20 },
@@ -379,6 +383,27 @@ async function checkoutBlock(c: Ctx, email: unknown, visitorId: string | null): 
 }
 
 /**
+ * ENG-1135: checkout guards that don't depend on Stripe Radar only:
+ *  - a throwaway email domain on the runtime list (`checkoutBlockedDomains`) is refused;
+ *  - a network may open at most CHECKOUT_SESSIONS_PER_NETWORK_HOUR Checkout sessions an hour;
+ *  - a signed-in account may open at most CHECKOUT_SESSIONS_PER_ACCOUNT_DAY a day.
+ * Returns the refusal, or undefined when the Checkout may proceed.
+ */
+async function checkoutGuards(c: Ctx, config: FreeConfig, email: string | undefined, accountNumber: number | undefined): Promise<Response | undefined> {
+  if (domainBlocked(email, config.checkoutBlockedDomains)) {
+    return apiError(403, "checkout_domain_blocked", "This email domain can't be used to buy a plan. Use a different email, or contact support.", { retryable: false });
+  }
+  const keys = checkoutSessionKeys({ network: c.ipNet, account: accountNumber });
+  const netRetry = await limited(c, keys.networkKey, PAID_LIMITS.checkoutNet);
+  if (netRetry !== undefined) return rateLimited(netRetry);
+  if (keys.accountKey !== undefined) {
+    const acctRetry = await limited(c, keys.accountKey, PAID_LIMITS.checkoutAccount);
+    if (acctRetry !== undefined) return rateLimited(acctRetry);
+  }
+  return undefined;
+}
+
+/**
  * POST /web/checkout/plan {plan, quantity?, campaign?} → {url, sessionId, trial, seats}: Stripe
  * Checkout, no account needed. With a web session (Authorization: Bearer), an account that had a
  * card trial gets none, and one already on an active paid plan gets no card trial and no launch
@@ -465,6 +490,12 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
     const blocked = await checkoutBlock(c, body.email, visitorId);
     if (blocked !== undefined) return blocked;
   }
+  // ENG-1135: checkout guards — a thrown-away email domain is refused, and the per-network and
+  // per-account Checkout-session caps apply (at most 2 per network an hour, 3 per signed-in
+  // account a day). The email checked is the typed one, or the signed-in account's own address.
+  const guardEmail = cleanBlockEmail(body.email) ?? (signedIn !== undefined ? ((await directory(c).getPerson(signedIn))?.email ?? undefined) : undefined);
+  const guardRefusal = await checkoutGuards(c, config, guardEmail, signedIn);
+  if (guardRefusal !== undefined) return guardRefusal;
   // The launch offer: inside its window the coupon goes on the Checkout, no code to type — on the
   // Standard plans only. The Fast plans are never discounted: their route costs about 10% of the
   // price at full use, so 50% off loses money (Sina, 6 Dec). Lite is excluded too (ENG-454): $3 is

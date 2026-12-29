@@ -6,6 +6,7 @@ import { ConfigError, readFreeConfig } from "../src/config.js";
 const { ADMIN_PEOPLE_CONCURRENCY, mapLimited, offers, proDeepseekWeeklyUsd, topupUsage, usdLabel } = await import("../src/app.js");
 import type { Limits } from "../src/account-object.js";
 import { adminCookie } from "./admin-web.js";
+import { freshCheckoutIp } from "./paid-fixtures.js";
 
 /** The admin dashboard's session cookie (ENG-410: admins only through the browser session). */
 
@@ -306,7 +307,7 @@ describe("dollar top-ups through Stripe", () => {
 
   it("opens Checkout with an adjustable quantity of 2 to 20, starting where asked", async () => {
     const { svc, access } = await setup();
-    assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "topup" } })).status, 200);
+    assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "topup" }, ip: freshCheckoutIp() })).status, 200);
     let form = svc.calls.stripe.at(-1)!.form;
     assert.equal(form.get("line_items[0][price]"), "price_topup123");
     assert.equal(form.get("line_items[0][quantity]"), "2");
@@ -314,14 +315,14 @@ describe("dollar top-ups through Stripe", () => {
     assert.equal(form.get("line_items[0][adjustable_quantity][minimum]"), "2");
     assert.equal(form.get("line_items[0][adjustable_quantity][maximum]"), "20");
     assert.equal(form.get("metadata[topup_kind]"), "usd");
-    assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "topup", quantity: 10 } })).status, 200);
+    assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "topup", quantity: 10 }, ip: freshCheckoutIp() })).status, 200);
     form = svc.calls.stripe.at(-1)!.form;
     assert.equal(form.get("line_items[0][quantity]"), "10");
     for (const quantity of [1, 21, 2.5, "five"]) {
-      assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "topup", quantity } })).status, 400, `quantity ${quantity}`);
+      assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "topup", quantity }, ip: freshCheckoutIp() })).status, 400, `quantity ${quantity}`);
     }
     // Pro is still one subscription.
-    assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "pro" } })).status, 200);
+    assert.equal((await svc.request("POST", "/v1/billing/checkout", { token: access, body: { product: "pro" }, ip: freshCheckoutIp() })).status, 200);
     assert.equal(svc.calls.stripe.at(-1)!.form.get("line_items[0][quantity]"), "1");
     assert.equal(svc.calls.stripe.at(-1)!.form.get("line_items[0][adjustable_quantity][enabled]"), null);
   });

@@ -9,6 +9,7 @@ import { detectionRulesFrom, type DetectionRules, type DetectionRulesStatus, typ
 import { DEFAULT_WEB_API_URL, DEFAULT_WEB_SIGNUP_URL } from "./web-signup.js";
 import { invalidProviderStatusMessage, isFirstChoicePercent, isProviderId, isRegistryModelList, PROVIDER_PLANS, PROVIDER_STATUSES, REGISTRY_DEFAULTS, type ProviderId, type ProviderPlans, type ProviderStatus, type RegistrySettingsConfig } from "./providers.js";
 import { canonicalModelId } from "./models.js";
+import { cleanDomainList } from "./checkout-guards.js";
 import { FULL_PRECISION, isProviderSlugList, isQuantizationList, splitList, type DataCollection, type Quantization } from "./routing.js";
 
 import { PLAN_COST_DEFAULTS, PLAN_COST_ENV, PLAN_DEFAULTS, PLAN_SETTING_ENV, type HolidayBoostConfig, type PlanCostKey, type PlanSettingsConfig, type StandardPlan } from "./plans.js";
@@ -172,6 +173,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
   networkSignupsPerDay: number;
   /** Inboxes (`name@domain`) and domains (`@domain`) that can't sign up (BLOCKED_EMAILS, comma-separated). */
   blockedEmails: string[];
+  /** ENG-1135: throwaway email domains refused at Checkout (CHECKOUT_BLOCKED_DOMAINS, comma-separated bare hostnames). */
+  checkoutBlockedDomains: string[];
   /** New accounts a day from one company or custom email domain; public providers are exempt (DOMAIN_SIGNUPS_PER_DAY). */
   domainSignupsPerDay: number;
   /**
@@ -755,6 +758,7 @@ export const DEFAULTS = {
   basicDeepseekWeeklyUsdCap: 8,
   networkSignupsPerDay: 3,
   blockedEmails: [],
+  checkoutBlockedDomains: [],
   customApiHosts: [] as string[],
   pilotSignup: false,
   pilotEmails: [] as string[],
@@ -1011,6 +1015,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     basicDeepseekWeeklyUsdCap: usd(env.BASIC_DEEPSEEK_WEEKLY_USD_CAP, DEFAULTS.basicDeepseekWeeklyUsdCap, "BASIC_DEEPSEEK_WEEKLY_USD_CAP"),
     networkSignupsPerDay: whole(env.NETWORK_SIGNUPS_PER_DAY, DEFAULTS.networkSignupsPerDay, "NETWORK_SIGNUPS_PER_DAY"),
     blockedEmails: env.BLOCKED_EMAILS === undefined ? [...DEFAULTS.blockedEmails] : String(env.BLOCKED_EMAILS).split(",").map((v) => v.trim()).filter(Boolean),
+    checkoutBlockedDomains: env.CHECKOUT_BLOCKED_DOMAINS === undefined ? [...DEFAULTS.checkoutBlockedDomains] : cleanDomainList(String(env.CHECKOUT_BLOCKED_DOMAINS).split(",")),
     domainSignupsPerDay: threshold("domainSignupsPerDay", "DOMAIN_SIGNUPS_PER_DAY"),
     domainLimitRefuse: flag(env.DOMAIN_LIMIT_REFUSE, DEFAULTS.domainLimitRefuse, "DOMAIN_LIMIT_REFUSE"),
     openAdmission: flag(env.OPEN_ADMISSION, DEFAULTS.openAdmission, "OPEN_ADMISSION"),
