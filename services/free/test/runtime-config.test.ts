@@ -252,6 +252,7 @@ describe("runtime settings (units)", () => {
       burnAlertBaselineMultiple: 3,
       burnAlertMinHourTokens: 10_000_000,
       keySafetyAlerts: false,
+      heartbeatWatch: true,
       useDescriptions: true,
       useDescriptionDailyCap: 2000,
       rawLogKeepDays: 35,

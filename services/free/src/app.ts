@@ -46,6 +46,7 @@ import { KEY_SAFETY_SUBJECT } from "./key-safety.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
 import { summarizeSupplierCostDailyRows } from "./supplier-cost-daily.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
+import { HEARTBEAT_CRON, parseHeartbeat, runHeartbeatWatch } from "./heartbeat.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -320,6 +321,9 @@ const LIMITS = {
   // ENG-1050: account-wide ceiling across all of an admin's sessions, so one busy script
   // cannot exhaust the per-session buckets for the monitors.
   adminAccount: perMinute(600),
+  // ENG-1204: the dl-test heartbeat beat (1/min) and the on-demand watcher check, own bucket so
+  // they never eat the shared admin session bucket (ENG-1050).
+  adminHeartbeat: perMinute(30),
   // An internal service account (internal-accounts.ts) is one account for many machine callers
   // (every team.dl.new team plus Aaron): its own per-person limit, and no per-key limit.
   apiInternal: perMinute(600),
@@ -952,6 +956,18 @@ export function createHandler(options: HandlerOptions = {}): {
           await runStatusProbes(env as unknown as Record<string, unknown>, fetcher, now);
         } catch (error) {
           console.error("status probe: run failed", error instanceof Error ? error.name : "error");
+        }
+        return;
+      }
+      // ENG-1204: the off-box dead-man watcher for dl-test, every 2 minutes. HEARTBEAT_WATCH=false
+      // (staging) skips the cron; POST /admin/heartbeat/check stays available on demand.
+      if (controller.cron === HEARTBEAT_CRON) {
+        try {
+          const heartbeatConfig = readFreeConfig(env as unknown as Record<string, unknown>);
+          if (!heartbeatConfig.heartbeatWatch) return;
+          await runHeartbeatWatch({ ...env, staging: heartbeatConfig.signinEmailCapture }, fetcher, now);
+        } catch (error) {
+          console.error("dl-test heartbeat: run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -10897,11 +10913,12 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // control calls (config, e2e shortcuts, internal flag) get their own buckets, so a scan
   // sharing the CLI session cannot 429 a broadcast dry run or a monitor either.
   const broadcast = rest === "emails/broadcast";
+  const heartbeat = rest === "heartbeat" || rest.startsWith("heartbeat/");
   const control = !broadcast && (rest === "config" || rest.startsWith("e2e/") || rest === "synthetic-accounts/cleanup" || /^people\/[^/]+\/internal$/.test(rest));
-  const prefix = broadcast ? "admin:broadcast" : control ? "admin:ctl" : "admin";
+  const prefix = broadcast ? "admin:broadcast" : heartbeat ? "admin:heartbeat" : control ? "admin:ctl" : "admin";
   const sessionKey = `${prefix}:sid:${session.sid}`;
   const accountKey = `${prefix}:gh:${identity.githubId}`;
-  const retry = (await limited(c, sessionKey, LIMITS.apiPerson)) ?? (await limited(c, accountKey, LIMITS.adminAccount));
+  const retry = (await limited(c, sessionKey, heartbeat ? LIMITS.adminHeartbeat : LIMITS.apiPerson)) ?? (await limited(c, accountKey, LIMITS.adminAccount));
   if (retry !== undefined) return rateLimited(retry);
   const now = c.now();
   const { config, paused } = await runtime(c);
@@ -11296,6 +11313,29 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "POST" && rest === "provider-low-balance/check") return json({ checks: await runProviderLowBalance(c.env, c.fetch, c.now, true) });
   // ENG-986: run the burn-rate check now (the 10-minute cron runs it too), even with burnAlert off.
   if (method === "POST" && rest === "burn-alert/check") return json({ flagged: await runBurnAlert(c.env, c.fetch, () => now, true) });
+  // ENG-1204: run the off-box dl-test heartbeat watcher now (the 2-minute cron runs it too),
+  // regardless of HEARTBEAT_WATCH: this is how staging proves the alert and recovery lines.
+  if (method === "POST" && rest === "heartbeat/check") return json(await runHeartbeatWatch({ ...c.env, staging: config.signinEmailCapture }, c.fetch, () => now));
+  // ENG-1204: dl-test's 1-minute heartbeat beat: {source, ts, checks:{name:passed}, bootId?, detail?}.
+  // 200 stored, 429 a beat inside the 30-second floor (ignored), 400 an invalid body.
+  if (method === "POST" && rest === "heartbeat") {
+    const payload = parseHeartbeat(await readJson(c));
+    if (!payload) return apiError(400, "invalid_request", "Send {source, ts, checks:{name:true|false}, bootId?, detail?}.");
+    const stored = await directory(c).storeHeartbeat({
+      at: now,
+      record: {
+        source: payload.source,
+        receivedAt: now,
+        clientTs: payload.ts,
+        ...(payload.bootId !== undefined ? { bootId: payload.bootId } : {}),
+        checks: payload.checks,
+        ...(payload.detail !== undefined ? { detail: payload.detail } : {}),
+      },
+    });
+    return json({ ok: stored.accepted, ...(stored.previousReceivedAt !== undefined ? { previousReceivedAt: stored.previousReceivedAt } : {}) }, stored.accepted ? 200 : 429);
+  }
+  // ENG-1204: the last stored beat and the open heartbeat incident (for the dashboard and tests).
+  if (method === "GET" && rest === "heartbeat") return json(await directory(c).heartbeatState());
   if (method === "GET" && rest === "emails/weekly-reset") return adminWeeklyResetPreview(c, config, identity.githubId);
   // Experiment C1: a dry run of the low-cache warning (sends nothing, records nothing).
   if (method === "GET" && rest === "emails/low-cache") return adminLowCachePreview(c, config);

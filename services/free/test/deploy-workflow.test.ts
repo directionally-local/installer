@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROD_OPTIONAL_CI_VARS, REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, ciPreflightWarnings, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
-import { STAGING_NAME, STAGING_ROUTES, STAGING_SIGNIN_EMAIL_CAPTURE, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, STAGING_TEST_EMAIL_ALLOWLIST, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
+import { STAGING_HEARTBEAT_WATCH, STAGING_NAME, STAGING_ROUTES, STAGING_SIGNIN_EMAIL_CAPTURE, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, STAGING_TEST_EMAIL_ALLOWLIST, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
 
 /**
  * ENG-405 step 2: the deploy preflight (CI secrets + Worker secrets), the staging config derived
@@ -140,6 +140,8 @@ describe("staging config derived from prod", () => {
     assert.equal(staging.vars.STATUS_PROBE_ORIGIN, "https://api-staging.dl.new", "staging status probes must not call the prod API");
     assert.equal(staging.vars.SIGNIN_EMAIL_CAPTURE, STAGING_SIGNIN_EMAIL_CAPTURE);
     assert.equal(staging.vars.SIGNIN_EMAIL_CAPTURE, "true");
+    assert.equal(staging.vars.HEARTBEAT_WATCH, STAGING_HEARTBEAT_WATCH);
+    assert.equal(staging.vars.HEARTBEAT_WATCH, "false", "ENG-1204: staging's heartbeat cron never posts real alerts");
     assert.equal(staging.vars.PILOT_SIGNUP, "1");
     assert.equal(staging.vars.PILOT_EMAILS, STAGING_TEST_EMAIL_ALLOWLIST);
     assert.equal(staging.vars.PILOT_EMAILS, "@staging.dl.new");
@@ -154,12 +156,13 @@ describe("staging config derived from prod", () => {
       SITE_BASE_URL: STAGING_SITE_URL,
       STATUS_PROBE_ORIGIN: STAGING_STATUS_PROBE_ORIGIN,
       SIGNIN_EMAIL_CAPTURE: STAGING_SIGNIN_EMAIL_CAPTURE,
+      HEARTBEAT_WATCH: STAGING_HEARTBEAT_WATCH,
       PILOT_SIGNUP: "1",
       PILOT_EMAILS: STAGING_TEST_EMAIL_ALLOWLIST,
       E2E_ALLOWLIST: STAGING_TEST_EMAIL_ALLOWLIST,
     };
     assert.deepEqual(staging.vars, prodVars);
-    for (const key of ["SIGNIN_EMAIL_CAPTURE", "PILOT_SIGNUP", "PILOT_EMAILS", "E2E_ALLOWLIST"]) {
+    for (const key of ["SIGNIN_EMAIL_CAPTURE", "HEARTBEAT_WATCH", "PILOT_SIGNUP", "PILOT_EMAILS", "E2E_ALLOWLIST"]) {
       assert.equal(Object.prototype.hasOwnProperty.call(prod.vars, key), false, `prod must not set ${key}`);
     }
   });
@@ -193,6 +196,7 @@ describe("staging config derived from prod", () => {
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, SITE_BASE_URL: "https://dl.new" } }).join("; "), /SITE_BASE_URL/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, STATUS_PROBE_ORIGIN: "https://api.dl.new" } }).join("; "), /STATUS_PROBE_ORIGIN/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, SIGNIN_EMAIL_CAPTURE: "false" } }).join("; "), /SIGNIN_EMAIL_CAPTURE/);
+    assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, HEARTBEAT_WATCH: "true" } }).join("; "), /HEARTBEAT_WATCH/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, PILOT_SIGNUP: "0" } }).join("; "), /PILOT_SIGNUP/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, PILOT_EMAILS: "@example.com" } }).join("; "), /PILOT_EMAILS/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, E2E_ALLOWLIST: "@example.com" } }).join("; "), /E2E_ALLOWLIST/);
