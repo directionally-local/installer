@@ -23,6 +23,7 @@ import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYN
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
 import { GOOGLE_CALLBACK_PATH } from "./google.js";
@@ -336,6 +337,9 @@ const LIMITS = {
   refreshIp: { capacity: 600, perHour: 600 },
   inviteAttemptIp: { capacity: 10, perHour: 10 },
   signupIp: { capacity: 3, perHour: 3 / 24 },
+  // ENG-1135: at most 2 Checkout sessions per network per hour, 3 per signed-in account per day.
+  checkoutNet: { capacity: CHECKOUT_SESSIONS_PER_NETWORK_HOUR, perHour: CHECKOUT_SESSIONS_PER_NETWORK_HOUR },
+  checkoutAccount: { capacity: CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, perHour: CHECKOUT_SESSIONS_PER_ACCOUNT_DAY / 24 },
   referralLookupIp: perMinute(60),
   statusIp: perMinute(120),
   // Download counts come from the dl.new and directionallylocal.run Workers, which share a few
@@ -5896,6 +5900,19 @@ async function checkoutFor(c: Ctx, identity: Identity, product: Product, quantit
   const { config } = await runtime(c);
   const allowance = await person.allowance(c.now(), limitsFor(config));
   if (!allowance.exists) return apiError(403, "not_invited", "This GitHub account isn't on the free tier.");
+  // ENG-1135: checkout guards — a throwaway email domain is refused, and the per-network and
+  // per-account Checkout-session caps apply (2 per network an hour, 3 per signed-in account a day).
+  const checkoutPerson = await directory(c).getPerson(identity.githubId);
+  if (domainBlocked(checkoutPerson?.email ?? undefined, config.checkoutBlockedDomains)) {
+    return apiError(403, "checkout_domain_blocked", "This email domain can't be used to buy a plan. Use a different email, or contact support.", { retryable: false });
+  }
+  const guardKeys = checkoutSessionKeys({ network: c.ipNet, account: identity.githubId });
+  const netRetry = await limited(c, guardKeys.networkKey, LIMITS.checkoutNet);
+  if (netRetry !== undefined) return rateLimited(netRetry);
+  if (guardKeys.accountKey !== undefined) {
+    const acctRetry = await limited(c, guardKeys.accountKey, LIMITS.checkoutAccount);
+    if (acctRetry !== undefined) return rateLimited(acctRetry);
+  }
   if (allowance.status === "blocked") return blockedError();
   if (allowance.status === "suspended") return apiError(403, "suspended", "This account is suspended from the free tier.");
   if (product === "pro" && allowance.plan === "pro") return apiError(409, "already_pro", "This account already has Pro. Manage it from the billing portal.");
@@ -5959,6 +5976,18 @@ async function topupPackCheckout(c: Ctx): Promise<Response> {
   }
   const unavailable = billingReady(c, "topup_pack");
   if (unavailable) return unavailable;
+  // ENG-1135: the same per-network Checkout-session cap and throwaway-domain refusal as the plan Checkout.
+  const packPerson = await directory(c).getPerson(identity.githubId);
+  if (domainBlocked(packPerson?.email ?? undefined, config.checkoutBlockedDomains)) {
+    return apiError(403, "checkout_domain_blocked", "This email domain can't be used to buy a plan. Use a different email, or contact support.", { retryable: false });
+  }
+  const packKeys = checkoutSessionKeys({ network: c.ipNet, account: identity.githubId });
+  const packNetRetry = await limited(c, packKeys.networkKey, LIMITS.checkoutNet);
+  if (packNetRetry !== undefined) return rateLimited(packNetRetry);
+  if (packKeys.accountKey !== undefined) {
+    const packAcctRetry = await limited(c, packKeys.accountKey, LIMITS.checkoutAccount);
+    if (packAcctRetry !== undefined) return rateLimited(packAcctRetry);
+  }
   const billing = await person.billing();
   try {
     const session = await createCheckout(c.fetch, {

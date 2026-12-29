@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
+import { DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook, freshCheckoutIp } from "./paid-fixtures.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { BUDGET_UNITS, PLAN_DEFAULTS, capacityBudget, capacityCostCeiling, capacityLimits } from "../src/plans.js";
 import { ULTRAFAST_MODEL } from "../src/models.js";
@@ -34,7 +34,7 @@ async function world(vars: Record<string, string> = {}) {
 }
 
 async function buyPlan(service: Service, stripe: FakeStripe, plan: string, email = "payer@example.com", quantity?: number) {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL });
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL, ip: freshCheckoutIp() });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };
   return stripe.pay(sessionId, email);
@@ -49,7 +49,7 @@ async function paidAccount(service: Service, stripe: FakeStripe, plan: string, e
 
 async function claimPlan(service: Service, stripe: FakeStripe, token: string, plan: string, email = "pat@example.com", quantity?: number) {
   // ENG-753: an additional subscription is bought signed-in (list price, existing customer).
-  const response = await service.request("POST", "/web/checkout/plan", { token, body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL });
+  const response = await service.request("POST", "/web/checkout/plan", { token, body: { plan, ...(quantity !== undefined ? { quantity } : {}) }, headers: DL, ip: freshCheckoutIp() });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };
   const session = stripe.pay(sessionId, email);
@@ -230,7 +230,7 @@ describe("ENG-753: the claim path", () => {
   it("claims a second plan without cancelling or refunding, with both periods present", async () => {
     const { service, stripe } = await world();
     const { session: first, account, token } = await paidAccount(service, stripe, "plus", "claim2@example.com");
-    const checkout = await service.request("POST", "/web/checkout/plan", { token, body: { plan: "starter" }, headers: DL });
+    const checkout = await service.request("POST", "/web/checkout/plan", { token, body: { plan: "starter" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(checkout.status, 200, await checkout.clone().text());
     const { sessionId } = (await checkout.json()) as { sessionId: string };
     const second = stripe.pay(sessionId, "claim2@example.com");
@@ -276,7 +276,7 @@ describe("ENG-753: the claim path", () => {
     // Quantity 2 skips the card trial, so this first Checkout is a paid active Plus subscription.
     const paid = await paidAccount(service, stripe, "plus", "trialpay@example.com", 2);
     const person = accountObject(service, paid.account);
-    const checkout = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL });
+    const checkout = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(checkout.status, 200, await checkout.clone().text());
     const { sessionId, trial } = (await checkout.json()) as { sessionId: string; trial: boolean };
     assert.equal(trial, true);
@@ -300,7 +300,7 @@ describe("ENG-753: Checkout for a signed-in paying account", () => {
     const paid = await paidAccount(service, stripe, "plus", "buyer@example.com", 2);
     const customerId = paid.session.customer!;
     assert.ok(customerId);
-    const response = await service.request("POST", "/web/checkout/plan", { token: paid.token, body: { plan: "starter" }, headers: DL });
+    const response = await service.request("POST", "/web/checkout/plan", { token: paid.token, body: { plan: "starter" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(response.status, 200, await response.clone().text());
     const body = (await response.json()) as { url: string; sessionId: string; trial: boolean };
     assert.ok(body.url.includes(body.sessionId), "a normal Checkout URL");
@@ -311,7 +311,7 @@ describe("ENG-753: Checkout for a signed-in paying account", () => {
     assert.equal(form.get("metadata[promo]"), null);
     assert.equal(form.get("subscription_data[trial_period_days]"), null);
     // Control: a signed-out buyer still gets the launch coupon and the card trial.
-    const anon = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL });
+    const anon = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(anon.status, 200);
     const anonBody = (await anon.json()) as { sessionId: string; trial: boolean };
     assert.equal(anonBody.trial, true);

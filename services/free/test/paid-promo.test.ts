@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, webhook } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, webhook, freshCheckoutIp } from "./paid-fixtures.js";
 import { activePromoCoupon, PROMO_DEFAULTS, promoPrice, promoView, welcomePromoLine } from "../src/plan-prices.js";
 import { checkoutPromo } from "../src/stripe.js";
 import { readFreeConfig } from "../src/config.js";
@@ -39,7 +39,7 @@ async function plans(service: Service): Promise<Record<string, any>> {
 }
 
 async function checkoutForm(service: Service, stripe: FakeStripe, plan = "plus"): Promise<URLSearchParams> {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL, ip: freshCheckoutIp() });
   assert.equal(response.status, 200, await response.clone().text());
   return stripe.sessions.get(((await response.json()) as { sessionId: string }).sessionId)!.form;
 }
@@ -252,7 +252,7 @@ describe("the launch offer: Checkout", () => {
   it("still fails as before on other Stripe errors", async () => {
     const { service } = await world();
     service.setStripe(() => Response.json({ error: { message: "Something else went wrong" } }, { status: 500 }));
-    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(response.status, 502);
   });
 });

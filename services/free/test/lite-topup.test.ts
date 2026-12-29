@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, WEBHOOK_SECRET, webhook, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
+import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, WEBHOOK_SECRET, webhook, TEST_PKCE_VERIFIER, freshCheckoutIp } from "./paid-fixtures.js";
 import { countedLimit } from "../src/plans.js";
 import { checkoutParams, signatureHeader } from "../src/stripe.js";
 import { LITE_TOPUP_PACK, packMetadata, packSellsTo, TOPUP_PACK_DEFAULTS } from "../src/topup-pack.js";
@@ -236,7 +236,7 @@ describe("ENG-454: a Lite card trial holds no GPT-6 launch bonus", () => {
     for (const [plan, granted] of [["lite", false], ["starter", true]] as const) {
       const service = await createService({ ...PAID_VARS, ...KEYS, ...BILLING, PAID_PLANS: "true", GPT6_BONUS: "true", GPT6_PRESEND_GUARD: "enforce" }, { userEmail: true });
       const stripe = new FakeStripe(service);
-      const started = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
+      const started = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL, ip: freshCheckoutIp() });
       assert.equal(started.status, 200, await started.clone().text());
       const { sessionId, trial } = (await started.json()) as { sessionId: string; trial: boolean };
       assert.equal(trial, true, `${plan} offers the card trial`);

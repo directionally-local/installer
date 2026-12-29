@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
-import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
+import { DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, PRICES, webhook, TEST_PKCE_VERIFIER, freshCheckoutIp } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { readFreeConfig } from "../src/config.js";
 import { cardTrialLine, noCardTrialLine, noCardUsedUpMessage, trialCountedLimit, trialWarningNotice, TRIAL_DEFAULTS } from "../src/trials.js";
@@ -37,7 +37,7 @@ async function plans(service: Service): Promise<Record<string, any>> {
 }
 
 async function startCheckout(service: Service, plan = "starter"): Promise<{ sessionId: string; trial: boolean }> {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL });
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan }, headers: DL, ip: freshCheckoutIp() });
   assert.equal(response.status, 200, await response.clone().text());
   return (await response.json()) as { sessionId: string; trial: boolean };
 }
@@ -413,7 +413,7 @@ describe("trials: a card trial in use", () => {
     const first = await trialAccount(service, stripe, "starter", "again@example.com");
     // ENG-753: a signed-in account active on one plan buying another gets a Checkout, but no card
     // trial and no launch coupon: both are for a first subscription.
-    const active = await service.request("POST", "/web/checkout/plan", { token: first.token, body: { plan: "plus" }, headers: DL });
+    const active = await service.request("POST", "/web/checkout/plan", { token: first.token, body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(active.status, 200, await active.clone().text());
     const activeBody = (await active.json()) as { sessionId: string; trial: boolean };
     assert.equal(activeBody.trial, false);
@@ -423,14 +423,14 @@ describe("trials: a card trial in use", () => {
     // Once the trial's subscription has ended, it can buy a plan again and gets no second trial.
     stripe.subscriptions.get(first.subscriptionId)!.status = "canceled";
     await webhook(service, "customer.subscription.deleted", stripe.subscriptionObject(stripe.subscriptions.get(first.subscriptionId)!));
-    const signedIn = await service.request("POST", "/web/checkout/plan", { token: first.token, body: { plan: "plus" }, headers: DL });
+    const signedIn = await service.request("POST", "/web/checkout/plan", { token: first.token, body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(signedIn.status, 200, await signedIn.clone().text());
     const { sessionId, trial } = (await signedIn.json()) as { sessionId: string; trial: boolean };
     assert.equal(trial, false);
     assert.equal(stripe.sessions.get(sessionId)!.form.get("subscription_data[trial_period_days]"), null);
     // Signed out, or a bad token: the trial is offered as before.
     assert.equal((await startCheckout(service, "plus")).trial, true);
-    const stale = await service.request("POST", "/web/checkout/plan", { token: "not-a-token", body: { plan: "plus" }, headers: DL });
+    const stale = await service.request("POST", "/web/checkout/plan", { token: "not-a-token", body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(((await stale.json()) as any).trial, true);
   });
 

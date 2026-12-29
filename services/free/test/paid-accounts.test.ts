@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, adminSignIn, createService, errorCode, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, PRICES, webhook, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, lastCode, PAGE_STATE, PAID_VARS, PRICES, webhook, type SessionResponse, TEST_PKCE_VERIFIER, freshCheckoutIp } from "./paid-fixtures.js";
 import { accountIdOf, formatApiKey, isPaidAccountNumber, PAID_ACCOUNT_BASE, parseAccountId, parseApiKey } from "../src/accounts.js";
 import { isDisposableDomain } from "../src/email-guard.js";
 import { countedTokens, planDescription, realToCounted } from "../src/plan-prices.js";
@@ -61,7 +61,7 @@ describe("plans and Checkout", () => {
 
   it("starts a subscription Checkout with no account: the plan's price, no promotion codes, back to dl.new", async () => {
     const { service, stripe } = await world();
-    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("access-control-allow-origin"), "https://dl.new");
     const { url, sessionId } = (await response.json()) as { url: string; sessionId: string };
@@ -81,14 +81,14 @@ describe("plans and Checkout", () => {
       form.get("custom_text[terms_of_service_acceptance][message]"),
       "I want my dl.new plan to start right away and understand I lose my 14-day right to withdraw once it starts. [Terms](https://dl.new/terms).",
     );
-    assert.equal(await errorCode(await service.request("POST", "/web/checkout/plan", { body: { plan: "pro" } })), "invalid_plan");
+    assert.equal(await errorCode(await service.request("POST", "/web/checkout/plan", { body: { plan: "pro" }, ip: freshCheckoutIp() })), "invalid_plan");
     const off = await createService({ ...PAID_VARS, STRIPE_PRICE_PLUS: "" });
-    assert.equal(await errorCode(await off.request("POST", "/web/checkout/plan", { body: { plan: "plus" } })), "billing_unavailable");
+    assert.equal(await errorCode(await off.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, ip: freshCheckoutIp() })), "billing_unavailable");
   });
 
   it("tells the account page whether a Checkout is paid, unpaid or claimed", async () => {
     const { service, stripe } = await world();
-    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL });
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL, ip: freshCheckoutIp() });
     const { sessionId } = (await response.json()) as { sessionId: string };
     const status = async () => (await (await service.request("GET", `/web/checkout/${sessionId}`, { headers: DL })).json()) as any;
     assert.equal((await status()).status, "unpaid");
@@ -138,7 +138,7 @@ describe("the terms consent at Checkout", () => {
     console.warn = (...args: unknown[]) => void warned.push(args);
     let response: Response;
     try {
-      response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+      response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     } finally {
       console.warn = warn;
     }
@@ -152,12 +152,12 @@ describe("the terms consent at Checkout", () => {
     assert.equal(config.effective.checkoutTermsConsent, false);
     // The next Checkout goes straight through without asking Stripe for the consent again.
     const before = service.calls.stripe.filter((call) => call.path === "/v1/checkout/sessions").length;
-    assert.equal((await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL })).status, 200);
+    assert.equal((await service.request("POST", "/web/checkout/plan", { body: { plan: "starter" }, headers: DL, ip: freshCheckoutIp() })).status, 200);
     assert.equal(service.calls.stripe.filter((call) => call.path === "/v1/checkout/sessions").length, before + 1);
     // Back on once the owner has set the terms URL.
     stripe.refuseTermsConsent = false;
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { checkoutTermsConsent: true } })).status, 200);
-    const again = (await (await service.request("POST", "/web/checkout/plan", { body: { plan: "max" }, headers: DL })).json()) as { sessionId: string };
+    const again = (await (await service.request("POST", "/web/checkout/plan", { body: { plan: "max" }, headers: DL, ip: freshCheckoutIp() })).json()) as { sessionId: string };
     assert.equal(stripe.sessions.get(again.sessionId)!.form.get("consent_collection[terms_of_service]"), "required");
   });
 });
