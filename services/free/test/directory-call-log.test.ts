@@ -175,7 +175,8 @@ describe("ENG-1180 Directory call log", () => {
     const stub = { async gate() { return "ok"; } };
     const capture = captureLogs();
     try {
-      const cases: Array<[string, string]> = [
+      // [method, request path, the key it must log as]
+      const cases: Array<[string, string, string]> = [
         ["POST", "/v1/claim/abc123token", "POST /v1/claim/:id"],
         ["POST", "/v1/cli-login/ab12cd34", "POST /v1/cli-login/:id"],
         ["GET", "/admin/people/100", "GET /admin/people/:id"],
@@ -194,9 +195,9 @@ describe("ENG-1180 Directory call log", () => {
       assert.equal(capture.lines.length, 1);
       const line = capture.lines[0] ?? "";
       assert.match(line, / total=10: /);
-      assert.ok(line.includes("POST /v1/claim/:id gate=1"), line);
-      assert.ok(line.includes("GET /v1/plans gate=1"), line);
-      assert.ok(line.includes("POST /anthropic/v1/messages gate=1"), line);
+      for (const [, , expected] of cases) {
+        assert.ok(line.includes(`${expected} gate=1`), `${expected} missing from ${line}`);
+      }
       assert.ok(!line.includes("abc123token"), line);
       assert.ok(!line.includes("ab12cd34"), line);
       assert.ok(!line.includes("/admin/people/100"), line);
