@@ -144,4 +144,12 @@ describe("dashboard CSV cache (ENG-926)", () => {
     assert.ok(rows.every((row) => row.built_at === service.clock.now));
     assert.ok(rows.every((row) => row.body.length > 0));
   });
+
+  it("skips the heavy build while adminReportsOff is on (ENG-1180 step 2)", async () => {
+    const { service, cookie } = await openService();
+    const set = await service.request("POST", "/admin/config", { headers: { cookie }, body: { adminReportsOff: true } });
+    assert.equal(set.status, 200, await set.clone().text());
+    await scheduled(service, PROBE_CRON);
+    assert.deepEqual(cacheRows(service), [], "the tick built nothing while reports are off");
+  });
 });

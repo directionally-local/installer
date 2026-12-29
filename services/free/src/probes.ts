@@ -21,8 +21,13 @@ import { isRegistryProvider, openRouterPayload, openRelayPayload, providerKey, p
 import { costAtPrices } from "./quota.js";
 import { meterStream, type StreamOutcome } from "./sse.js";
 
-/** Every 10 minutes. Must be in `triggers.crons` in both wrangler configs. */
-export const PROBE_CRON = "*/10 * * * *";
+/**
+ * Every 10 minutes, at minutes 5, 15, 25, ... (ENG-1180 step 2): staggered off the top of the
+ * hour and off STATUS_CRON's minutes, so the 10-minute tick (speed probes, runway, safety and
+ * the other jobs, each reading the Directory) never lands on the same minute as the status
+ * probes or the 01:00 digest. Must be in `triggers.crons` in both wrangler configs.
+ */
+export const PROBE_CRON = "5-59/10 * * * *";
 export const PROBE_INTERVAL_MS = 10 * 60_000;
 export const PROBE_PROMPT = "Count from 1 to 40.";
 export const PROBE_MAX_TOKENS = 120;

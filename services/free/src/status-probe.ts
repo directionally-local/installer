@@ -27,12 +27,15 @@ import { countedDirectory } from "./directory-rpc.js";
  */
 
 /**
- * Every 5 minutes. Must be in `triggers.crons` in both wrangler configs. 1/min costs ~$25-35/mo in
- * Cron CPU; 5 minutes is the agreed cadence pending Sina (Ash's line). Each run is one slot
- * (status-object.ts STATUS_SLOT_MS): an hour counts up to 12 slots, and the page computes % from
- * probes/ok, so it stays correct.
+ * Every 5 minutes, at minutes 2, 7, 12, ... (ENG-1180 step 2): staggered off PROBE_CRON's
+ * minutes (5, 15, 25, ...), so the status probes never run on the same minute as the 10-minute
+ * Directory-reading tick. Must be in `triggers.crons` in both wrangler configs. 1/min costs
+ * ~$25-35/mo in Cron CPU; 5 minutes is the agreed cadence pending Sina (Ash's line). Each run is
+ * one slot (status-object.ts STATUS_SLOT_MS): running at minute 2 of a slot still lands in that
+ * slot (slotOf floors to the 5-minute slot), an hour counts up to 12 slots, and the page computes
+ * % from probes/ok, so it stays correct.
  */
-export const STATUS_CRON = "*/5 * * * *";
+export const STATUS_CRON = "2-59/5 * * * *";
 /** Where the probe goes when STATUS_PROBE_ORIGIN isn't set: the public API. */
 export const STATUS_PROBE_DEFAULT_ORIGIN = "https://api.dl.new";
 /** How long a probe waits for its answer. */
