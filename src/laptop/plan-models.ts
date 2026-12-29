@@ -2,7 +2,7 @@ import { DL_DEFAULT_MODEL, planName } from "./dl-key.js";
 
 /**
  * The models on the person's dl plan, as each agent dl sets up shows them. Every plan has
- * DeepSeek V4.1 Flash 1214; paid plans may add Kimi K3.1, Hy4 Flash and GLM 5.3 Flash
+ * DeepSeek V4.1 Flash 1214; paid plans may add Kimi K3.1, Hy4.1 Flash and GLM 5.3 Flash
  * (services/free/src/plans.ts). What a key may use is what the service's GET /v1/models lists
  * for it (opencode.ts freeTierModels reads it): each is offered in an agent only when it's
  * listed there.
@@ -10,20 +10,22 @@ import { DL_DEFAULT_MODEL, planName } from "./dl-key.js";
 
 /** Kimi K3.1 Pro's id on the service (Plus and Max). */
 export const KIMI_MODEL = "moonshotai/kimi-k3.1-pro";
-/** Hy4 Flash's id on the service (paid plans whose GET /v1/models lists it). */
-export const HY4_MODEL = "tencent/hy4-flash";
+/** Hy4.1 Flash's id on the service (paid plans whose GET /v1/models lists it). */
+export const HY4_MODEL = "tencent/hy4.1-flash";
+/** ENG-1187: Hy4's old id, a hidden accepted alias of HY4_MODEL on the service. */
+export const HY4_ALIAS_MODEL = "tencent/hy4-flash";
 /** GLM 5.3 Flash's id on the service (paid plans whose GET /v1/models lists it). */
 export const GLM_MODEL = "z-ai/glm-5.3-flash";
 export const DEEPSEEK_MODEL = DL_DEFAULT_MODEL;
 /** ENG-751: the Ultra Fast entry's id (Fireworks ultra-fast route, a Fast plan's weekly allowance). */
 export const ULTRAFAST_MODEL = "deepseek/deepseek-v4.1-flash-ultrafast";
 
-/** The names users see, as on dl.new: "DeepSeek V4.1 Flash 1214", "Kimi K3.1", "Hy4 Flash", "GLM 5.3 Flash"; else the service's name. */
+/** The names users see, as on dl.new: "DeepSeek V4.1 Flash 1214", "Kimi K3.1", "Hy4.1 Flash", "GLM 5.3 Flash"; else the service's name. */
 export function planModelName(model: { id: string; name?: string }): string {
   if (model.id === DEEPSEEK_MODEL) return "DeepSeek V4.1 Flash 1214";
   if (model.id === ULTRAFAST_MODEL) return "DeepSeek V4.1 Flash Ultra Fast";
   if (model.id === KIMI_MODEL) return "Kimi K3.1";
-  if (model.id === HY4_MODEL) return "Hy4 Flash";
+  if (isHy4Model(model.id)) return "Hy4.1 Flash";
   if (model.id === GLM_MODEL) return "GLM 5.3 Flash";
   return model.name || model.id;
 }
@@ -43,9 +45,19 @@ export function hasKimi(models: readonly { id: string }[]): boolean {
   return hasModel(models, KIMI_MODEL);
 }
 
-/** Whether the key's models include Hy4 Flash. */
+/** Whether the key's models include Hy4.1 Flash (either its current id or the old alias). */
 export function hasHy4(models: readonly { id: string }[]): boolean {
-  return hasModel(models, HY4_MODEL);
+  return models.some((model) => isHy4Model(model.id));
+}
+
+/** Whether an id is Hy4.1 Flash's current id or its old accepted alias. */
+export function isHy4Model(id: string): boolean {
+  return id === HY4_MODEL || id === HY4_ALIAS_MODEL;
+}
+
+/** The id dl writes for a model: Hy4's old alias becomes its current id; others unchanged. */
+export function canonicalModelId(id: string): string {
+  return id === HY4_ALIAS_MODEL ? HY4_MODEL : id;
 }
 
 /** Whether the key's models include GLM 5.3 Flash. */
@@ -87,7 +99,7 @@ export function planModelsLine(names: readonly string[], switchHow?: string): st
 
 /** The plan's models in the order users know them: DeepSeek, Kimi, Hy4, GLM, then the rest. */
 export function planOrder<T extends { id: string }>(models: readonly T[]): T[] {
-  const rank = (id: string) => (id === DEEPSEEK_MODEL ? 0 : id === ULTRAFAST_MODEL ? 1 : id === KIMI_MODEL ? 2 : id === HY4_MODEL ? 3 : id === GLM_MODEL ? 4 : 5);
+  const rank = (id: string) => (id === DEEPSEEK_MODEL ? 0 : id === ULTRAFAST_MODEL ? 1 : id === KIMI_MODEL ? 2 : isHy4Model(id) ? 3 : id === GLM_MODEL ? 4 : 5);
   return [...models].sort((a, b) => rank(a.id) - rank(b.id));
 }
 
@@ -96,7 +108,7 @@ export type ClaudeRole = "opus" | "sonnet" | "haiku" | "fable";
 
 /**
  * Which of the key's models each Claude Code row is: Opus is Kimi K3.1 when the key lists it,
- * Haiku is Hy4 Flash when listed, Fable is GLM 5.3 Flash when listed, and Sonnet is always
+ * Haiku is Hy4.1 Flash when listed, Fable is GLM 5.3 Flash when listed, and Sonnet is always
  * DeepSeek. A row whose model isn't listed falls back to DeepSeek. ENG-751: a Fast-only account
  * (the Ultra Fast entry listed, no Standard DeepSeek) gets the Ultra Fast entry on all four rows;
  * an account listing both keeps the standard rows and claude.ts adds Ultra Fast as its own row.

@@ -157,7 +157,7 @@ describe("dl grok", () => {
     const all: FreeTierModel[] = [
       FREE_TIER_MODELS[0]!,
       KIMI,
-      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: HY4_MODEL, name: "Hy4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
     ];
     const service = fakeService({ models: all });
@@ -192,6 +192,14 @@ describe("dl grok", () => {
     assert.ok(plus.includes('name = "dl / Kimi K3.1 (Plus)"'));
     assert.equal(plus.includes("(Free)"), false);
     assert.equal(mergeGrokConfig(plus, { origin: ORIGIN, models: [FREE_TIER_MODELS[0]!, KIMI], plan: "plus" }), plus, "merging twice is the same text");
+  });
+
+  it("canonicalises the legacy Hy4 alias in dl's tables", () => {
+    const legacy = { id: "tencent/hy4-flash", name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true };
+    const tables = dlModelTables({ origin: ORIGIN, models: [legacy], plan: "plus" });
+    assert.match(tables, /^\[model\.dl-tencent\]$/m);
+    assert.ok(tables.includes('model = "tencent/hy4.1-flash"'));
+    assert.ok(tables.includes('name = "dl / Hy4.1 Flash (Plus)"'));
   });
 
   it("merges into a file with no trailing newline, or only the person's table", () => {

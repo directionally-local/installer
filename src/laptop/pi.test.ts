@@ -117,7 +117,7 @@ describe("dl pi", () => {
     const all = [
       { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
-      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: HY4_MODEL, name: "Hy4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
     ];
     const fetch = async (url: string): Promise<Response> =>
@@ -279,5 +279,14 @@ describe("Pi's provider for a run", () => {
 
   it("falls back to the first listed model when DeepSeek isn't listed", () => {
     assert.deepEqual(piArgs([], "/x.js", [LUNA]), ["-e", "/x.js", "--provider", "dl", "--model", "dl/gpt-6-luna"]);
+  });
+
+  it("canonicalises the legacy Hy4 alias in the provider and arguments", () => {
+    const legacy = { id: "tencent/hy4-flash", name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true };
+    const provider = piProvider({ origin: ORIGIN, models: [legacy], plan: "plus" }) as any;
+    const hy4 = provider.models.find((model: any) => model.id === "tencent/hy4.1-flash");
+    assert.ok(hy4);
+    assert.equal(hy4.name, "dl / Hy4.1 Flash (Plus)");
+    assert.deepEqual(piArgs([], "/x.js", [legacy]), ["-e", "/x.js", "--provider", "dl", "--model", "dl/tencent/hy4.1-flash"]);
   });
 });

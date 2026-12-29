@@ -96,6 +96,14 @@ describe("dl status's free model line", () => {
     const line = await freeModelStatus(options(() => new Response("", { status: 404 })));
     assert.equal(line, "DeepSeek V4.1 Flash 1214 (default) · Luminal");
   });
+
+  it("canonicalises the legacy Hy4 alias in the not-found fallback and finds the canonical model", () => {
+    const listWithoutHy4 = parseProviders(BODY)!;
+    assert.equal(freeModelLine("tencent/hy4-flash", listWithoutHy4), "tencent/hy4.1-flash");
+    const hy4 = { id: "tencent/hy4-flash", name: "Hy4 Flash", family: "hy4", contextWindow: 1_048_576, access: "plan", status: "paused", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null };
+    const listWithHy4 = parseProviders({ ...BODY, providers: [...BODY.providers, { id: "deepinfra", name: "DeepInfra", models: [hy4] }] })!;
+    assert.equal(freeModelLine("tencent/hy4-flash", listWithHy4), "Hy4.1 Flash · DeepInfra · plan · paused");
+  });
 });
 
 describe("dl models", () => {
@@ -125,10 +133,13 @@ describe("dl models", () => {
     const list = parseProviders({ ...BODY, providers: [...BODY.providers, { id: "deepinfra", name: "DeepInfra", models: [glm, hy4] }] })!;
     const table = formatProvidersTable(list);
     assert.match(table, /DeepInfra\s+GLM 5\.3 Flash\s+1M\s+plan\s+on\s+~160 tok\/s\s+~0\.4 s/);
-    assert.match(table, /DeepInfra\s+Hy4 Flash\s+1M\s+plan\s+paused\n/);
+    assert.match(table, /DeepInfra\s+Hy4\.1 Flash\s+1M\s+plan\s+paused\n/);
+    assert.equal(list.providers.find((p) => p.id === "deepinfra")!.models[1]!.id, "tencent/hy4.1-flash");
+    assert.match(formatProvidersTable(list, { chosen: "tencent/hy4-flash" }), /✓\s+DeepInfra\s+Hy4\.1 Flash/);
     assert.match(table, /plan: on Starter, Plus and Max plans, a weekly allowance, then DeepSeek\. Upgrade: https:\/\/dl\.new\/upgrade/);
     assert.equal(freeModelLine("z-ai/glm-5.3-flash", list), "GLM 5.3 Flash · DeepInfra · ~160 tok/s · plan");
-    assert.equal(freeModelLine("tencent/hy4-flash", list), "Hy4 Flash · DeepInfra · plan · paused");
+    assert.equal(freeModelLine("tencent/hy4-flash", list), "Hy4.1 Flash · DeepInfra · plan · paused");
+    assert.equal(freeModelLine("tencent/hy4.1-flash", list), "Hy4.1 Flash · DeepInfra · plan · paused");
     // A model on a paid plan isn't unknown: --json keeps access "plan" as the server sent it.
     assert.equal(list.providers.find((p) => p.id === "deepinfra")!.models[0]!.access, "plan");
   });
@@ -147,5 +158,12 @@ describe("dl models", () => {
     assert.equal(parsed.live, true);
     assert.equal(parsed.chosen, "gpt-6-luna");
     assert.equal(parsed.providers.length, 2);
+  });
+
+  it("canonicalises a saved legacy Hy4 chosen id in --json", async () => {
+    let out = "";
+    await modelsCommand({ out: (t) => (out += t) }, { ...options(() => Response.json(BODY), { providers: { "directionally-local": { model: "tencent/hy4-flash" } } }), json: true });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.chosen, "tencent/hy4.1-flash");
   });
 });

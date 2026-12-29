@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
-import { planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { canonicalModelId, planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
 /**
@@ -84,7 +84,7 @@ export function piProvider(input: { origin: string; models: readonly FreeTierMod
     headers: { "x-dl-harness": HARNESS },
     models: input.models.map((model) => ({
       type: "chat",
-      id: model.id,
+      id: canonicalModelId(model.id),
       name: planModelLabel(model, input.plan),
       reasoning: REASONING(model.id),
       input: model.vision ? ["text", "image"] : ["text"],
@@ -113,7 +113,7 @@ function picksModel(args: readonly string[]): boolean {
 
 /** Pi's arguments: the extension, then dl's provider and model unless the person chose, then theirs. */
 export function piArgs(args: readonly string[], extension: string, models: readonly FreeTierModel[]): string[] {
-  const ids = models.map((model) => model.id);
+  const ids = models.map((model) => canonicalModelId(model.id));
   const main = ids.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : ids[0]!;
   return ["-e", extension, ...(picksModel(args) ? [] : ["--provider", PROVIDER_ID, "--model", `${PROVIDER_ID}/${main}`]), ...args];
 }

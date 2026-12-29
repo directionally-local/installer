@@ -210,7 +210,7 @@ describe("dl opencode", () => {
     const all = [
       { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: KIMI_MODEL, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true },
-      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: HY4_MODEL, name: "Hy4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
     ];
     const fetch = async (url: string): Promise<Response> =>
@@ -323,6 +323,14 @@ describe("OpenCode's config for a run", () => {
     assert.deepEqual(provider.models["gpt-6-luna"], { name: "dl / GPT-6 Luna (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 128_000 } });
     assert.deepEqual(provider.models["deepseek/deepseek-v4.1-flash-1214"], { name: "dl / DeepSeek V4.1 Flash 1214 (Free)", tool_call: true, attachment: true, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: OPENCODE_CONTEXT_LIMIT, output: 65_536 } });
     assert.deepEqual(Object.keys(provider.models), ["gpt-6-luna", "deepseek/deepseek-v4.1-flash-1214"]);
+  });
+
+  it("canonicalises the legacy Hy4 alias in the provider's models", () => {
+    const legacy = { id: "tencent/hy4-flash", name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true };
+    const config = opencodeConfig({ origin: ORIGIN, models: [legacy], plan: "plus" });
+    const provider = (config.provider as Record<string, any>).dl;
+    assert.equal(provider.models["tencent/hy4.1-flash"].name, "dl / Hy4.1 Flash (Plus)");
+    assert.equal("tencent/hy4-flash" in provider.models, false);
   });
 
   it("passes plugins through when given, and omits the key when not", () => {

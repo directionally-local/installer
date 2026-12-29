@@ -272,7 +272,7 @@ unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
 
 `dl t3` sets up and opens the [T3 Code](https://github.com/pingdotgg/t3code) desktop app on macOS
 on your dl plan. The first time it adds "dl claude" to the app (your plan's models: DeepSeek V4.1
-Flash, plus Kimi K3.1, Hy4 Flash and GLM 5.3 Flash when your plan lists them), signs in if needed
+Flash, plus Kimi K3.1, Hy4.1 Flash and GLM 5.3 Flash when your plan lists them), signs in if needed
 (nothing to paste), and opens it; new threads start on DeepSeek. Running it again brings an
 already set-up app to the front.
 

@@ -8,7 +8,7 @@ import type { AgentPickReport } from "./agent-pick.js";
 import { agentRequest, DL_DEFAULT_MODEL, keyUrls, type AgentRequest, type DlKey } from "./dl-key.js";
 import { COLLECTION_AT, COLLECTION_TEXT, scanStep } from "./onboarding.js";
 import { oneLine } from "./printable.js";
-import { KIMI_MODEL, planModelName, planModelsLine, planOrder } from "./plan-models.js";
+import { canonicalModelId, KIMI_MODEL, planModelName, planModelsLine, planOrder } from "./plan-models.js";
 import { CODEX_INSTALL, codexConfigToml } from "./codex.js";
 import { sayTryKey } from "./try-key.js";
 
@@ -454,7 +454,7 @@ export function keyCard(key: DlKey, c: Colors, models: readonly string[] = [DL_D
 
 /** The ids, DeepSeek first then Kimi; DeepSeek alone when there are none. */
 function orderedIds(models: readonly string[]): string[] {
-  const ids = planOrder(models.map((id) => ({ id }))).map((model) => model.id);
+  const ids = planOrder(models.map((id) => ({ id: canonicalModelId(id) }))).map((model) => model.id);
   return ids.length ? ids : [DL_DEFAULT_MODEL];
 }
 

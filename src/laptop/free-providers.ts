@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { palette } from "../ui.js";
 import { oneLine } from "./printable.js";
 import { autopilotConfigFile, FREE_TIER_PROVIDER, serviceOrigin } from "./free-tier.js";
+import { canonicalModelId, isHy4Model } from "./plan-models.js";
 
 /**
  * The free tier's providers and their models, with the speeds the service measures every
@@ -110,9 +111,11 @@ export function parseProviders(body: unknown): FreeProviders | undefined {
     const models: FreeModel[] = [];
     for (const rawModel of item.models) {
       const model = record(rawModel);
-      const modelId = text(model.id);
-      const modelName = text(model.name, 80);
-      if (!modelId || !modelName) continue;
+      const rawId = text(model.id);
+      const rawName = text(model.name, 80);
+      if (!rawId || !rawName) continue;
+      const modelId = canonicalModelId(rawId);
+      const modelName = isHy4Model(modelId) ? "Hy4.1 Flash" : rawName;
       const contextWindow = measure(model.contextWindow);
       const measuredAt = text(model.measuredAt, 40);
       models.push({
@@ -158,8 +161,9 @@ export async function chosenFreeModel(options: FreeProvidersOptions = {}): Promi
 
 /** The provider and model for an id, when the list has it. */
 export function findModel(list: FreeProviders, id: string): { provider: FreeProvider; model: FreeModel } | undefined {
+  const wanted = canonicalModelId(id);
   for (const provider of list.providers) {
-    const model = provider.models.find((entry) => entry.id === id);
+    const model = provider.models.find((entry) => entry.id === wanted);
     if (model) return { provider, model };
   }
   return undefined;
@@ -175,7 +179,7 @@ const formatContext = (tokens?: number) => (!tokens ? "" : tokens >= 1_000_000 ?
 
 const STATUS_TEXT: Record<ModelStatus, string> = { on: "on", paused: "paused", out_of_credit: "out of credit" };
 
-/** The Access column: "Plus/Max" for a model only the Plus and Max plans include (Kimi K3.1 Pro), which free and Starter accounts can't use; "plan" for a paid plan's model (GLM 5.3 Flash, Hy4 Flash). */
+/** The Access column: "Plus/Max" for a model only the Plus and Max plans include (Kimi K3.1 Pro), which free and Starter accounts can't use; "plan" for a paid plan's model (GLM 5.3 Flash, Hy4.1 Flash). */
 const ACCESS_TEXT: Record<ModelAccess, string> = { free: "free", trusted: "trusted", "opt-in": "opt-in", pro: "Plus/Max", plan: "plan" };
 
 /** Where the paid plans are bought (dl.new's upgrade page). */
@@ -186,7 +190,7 @@ export const PRO_UPGRADE_URL = "https://dl.new/upgrade";
  * out when unmeasured), or the bare id when the list doesn't have it.
  */
 export function freeModelLine(id: string | undefined, list: FreeProviders): string {
-  const chosen = id ?? FREE_DEFAULT_MODEL_ID;
+  const chosen = canonicalModelId(id ?? FREE_DEFAULT_MODEL_ID);
   const found = findModel(list, chosen);
   const suffix = id ? "" : " (default)";
   if (!found) return `${chosen}${suffix}`;
@@ -212,7 +216,7 @@ export function formatProvidersTable(list: FreeProviders, options: { color?: boo
   const rows: string[][] = [];
   for (const provider of list.providers) {
     for (const model of provider.models) {
-      rows.push([model.id === options.chosen ? "✓" : "", provider.name, model.name, formatContext(model.contextWindow), ACCESS_TEXT[model.access], STATUS_TEXT[model.status], formatSpeed(model), formatTtft(model)]);
+      rows.push([model.id === (options.chosen === undefined ? undefined : canonicalModelId(options.chosen)) ? "✓" : "", provider.name, model.name, formatContext(model.contextWindow), ACCESS_TEXT[model.access], STATUS_TEXT[model.status], formatSpeed(model), formatTtft(model)]);
     }
   }
   const widths = header.map((title, index) => Math.max(title.length, ...rows.map((row) => row[index]!.length)));
@@ -242,7 +246,7 @@ export function formatProvidersTable(list: FreeProviders, options: { color?: boo
 export async function modelsCommand(io: { out: (text: string) => void; color?: boolean }, options: FreeProvidersOptions & { json?: boolean } = {}): Promise<number> {
   const [list, chosen] = await Promise.all([freeProviders(options), chosenFreeModel(options)]);
   if (options.json) {
-    io.out(`${JSON.stringify({ ...(list.updatedAt ? { updatedAt: list.updatedAt } : {}), live: list.live, ...(chosen ? { chosen } : {}), providers: list.providers }, null, 2)}\n`);
+    io.out(`${JSON.stringify({ ...(list.updatedAt ? { updatedAt: list.updatedAt } : {}), live: list.live, ...(chosen ? { chosen: canonicalModelId(chosen) } : {}), providers: list.providers }, null, 2)}\n`);
     return 0;
   }
   io.out(formatProvidersTable(list, { color: io.color === true, ...(chosen ? { chosen } : {}) }));

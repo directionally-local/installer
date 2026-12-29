@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
-import { KIMI_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-models.js";
+import { canonicalModelId, KIMI_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
 /**
@@ -104,7 +104,7 @@ export function dlModelTables(input: GrokModelsInput): string {
       [
         DL_TABLE_MARKER,
         `[model.${modelTableId(model)}]`,
-        `model = ${toml(model.id)}`,
+        `model = ${toml(canonicalModelId(model.id))}`,
         `base_url = ${toml(`${input.origin}/v1`)}`,
         `name = ${toml(planModelLabel(model, input.plan))}`,
         `env_key = ${toml(KEY_ENV)}`,

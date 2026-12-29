@@ -14,6 +14,8 @@ import {
   removeT3SetupQuietly,
   t3OpenCommand,
   t3RemoveCommand,
+  dlClaudeInstance,
+  dlClaudePreferences,
   t3SetupCommand,
   t3SetupSettingsPath,
   type RunResult,
@@ -27,7 +29,7 @@ const KEY = `dl_sk_${"k".repeat(40)}`;
 const KEY2 = `dl_sk_${"q".repeat(40)}`;
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const ROOT = mkdtempSync(join(tmpdir(), "dl-t3-setup-test-"));
 let homes = 0;
@@ -69,6 +71,21 @@ function expectedInstance(key: string, kimi: boolean, plan: string | null = kimi
 }
 const expectedPrefs = (kimi: boolean) => ({ hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: kimi ? [DEEPSEEK, KIMI] : [DEEPSEEK] });
 const OUR_DEFAULT = { instanceId: "dl-claude", model: DEEPSEEK };
+
+describe("dl claude's T3 setup with the legacy Hy4 alias", () => {
+  it("canonicalises the legacy Hy4 model id in customModels, the Haiku env and modelOrder", () => {
+    const legacy = { id: "tencent/hy4-flash", name: "Hy4 Flash" };
+    const instance = dlClaudeInstance({ key: KEY, origin: "https://api.dl.new", models: [{ id: DEEPSEEK }, legacy], plan: "plus" });
+    const config = instance.config as { customModels: Array<{ slug: string; name: string }> };
+    const hy4 = config.customModels.find((model) => model.slug === "tencent/hy4.1-flash");
+    assert.ok(hy4);
+    assert.equal(hy4.name, "Hy4.1 Flash");
+    const env = instance.environment as Array<{ name: string; value: string }>;
+    assert.equal(env.find((entry) => entry.name === "ANTHROPIC_DEFAULT_HAIKU_MODEL")?.value, "tencent/hy4.1-flash");
+    const prefs = dlClaudePreferences([{ id: DEEPSEEK }, legacy]);
+    assert.ok((prefs.modelOrder as string[]).includes("tencent/hy4.1-flash"));
+  });
+});
 
 function capture() {
   let out = "";
@@ -161,7 +178,7 @@ describe("dl t3 setup", () => {
     assert.deepEqual(saved.providerInstances["dl-claude"].config.customModels, [
       { slug: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", capabilities: {} },
       { slug: KIMI, name: "Kimi K3.1", capabilities: {} },
-      { slug: HY4, name: "Hy4 Flash", capabilities: {} },
+      { slug: HY4, name: "Hy4.1 Flash", capabilities: {} },
       { slug: GLM, name: "GLM 5.3 Flash", capabilities: {} },
     ]);
     const env = Object.fromEntries(saved.providerInstances["dl-claude"].environment.map((entry: { name: string; value: string }) => [entry.name, entry.value]));
@@ -172,7 +189,7 @@ describe("dl t3 setup", () => {
     // The names T3 Code's picker shows, as `dl claude` names its rows.
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "dl / Kimi K3.1 (Plus)");
     assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "dl / DeepSeek V4.1 Flash 1214 (Plus)");
-    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "dl / Hy4 Flash (Plus)");
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "dl / Hy4.1 Flash (Plus)");
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "dl / GLM 5.3 Flash (Plus)");
     assert.deepEqual(saved.providerModelPreferences["dl-claude"].modelOrder, [DEEPSEEK, KIMI, HY4, GLM]);
   });

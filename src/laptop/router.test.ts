@@ -9,11 +9,12 @@ import type { AgentRequest, DlKey } from "./dl-key.js";
 import type { AgentPickReport } from "./agent-pick.js";
 import { DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 import {
-  AGAIN_QUESTION, ALSO_FOUND, AUTOPILOT_PITCH, AUTOPILOT_ROW, autopilotKeyEnv, FIRST_QUESTION, markFirstTokensShown, OUR_AGENT, ANOTHER_AGENT, keyCard, setupText, NOTHING_FOUND, orderAgents, pickerOptions, readAgentHistory, recordAgentUse, routerHome, setupSteps, THANKS,
+  AGAIN_QUESTION, ALSO_FOUND, AUTOPILOT_PITCH, AUTOPILOT_ROW, autopilotKeyEnv, FIRST_QUESTION, markFirstTokensShown, OUR_AGENT, ANOTHER_AGENT, keyCard, setupModelsLine, setupText, NOTHING_FOUND, orderAgents, pickerOptions, readAgentHistory, recordAgentUse, routerHome, setupSteps, THANKS,
   type RouterDeps,
   NEW_SESSION,
 } from "./router.js";
 import { FREE_SPEED_LINE, freeSpeedLine } from "./free-speed.js";
+import { palette } from "../ui.js";
 
 const KEY: DlKey = { key: "dl_sk_0123456789abcdef", plan: "starter", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" };
 const CLAUDE: DetectedAgent = { id: "claude-code", name: "Claude Code", how: ["claude"], path: "/bin/claude", dl: "claude" };
@@ -169,6 +170,18 @@ describe("bare dl: the router", () => {
     assert.match(free.text(), /Add a custom model named deepseek\/deepseek-v4\.1-flash-1214 and pick it in the chat/);
     assert.match(free.text(), /\n {2}Model on your plan: DeepSeek V4\.1 Flash 1214\n/);
     assert.doesNotMatch(free.text(), /kimi/);
+  });
+
+  it("ENG-1187: writes the new Hy4 id and name even when /v1/models lists the old alias", () => {
+    const legacy = ["deepseek/deepseek-v4.1-flash-1214", "tencent/hy4-flash"];
+    const card = keyCard(KEY, palette(false), legacy);
+    assert.match(card, /tencent\/hy4\.1-flash/);
+    assert.doesNotMatch(card, /tencent\/hy4-flash/);
+    assert.match(card, /\(Hy4\.1 Flash\)/);
+    const steps = setupSteps(AGENT_CATALOG.find((spec) => spec.id === "cursor")!, KEY, legacy).join("\n");
+    assert.match(steps, /tencent\/hy4\.1-flash/);
+    assert.doesNotMatch(steps, /tencent\/hy4-flash/);
+    assert.match(setupModelsLine(legacy), /Hy4\.1 Flash/);
   });
 
   it("every by-hand agent's steps name Kimi K3.1's id when the plan has it, or point at the key card's", () => {
