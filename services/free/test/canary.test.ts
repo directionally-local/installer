@@ -1076,7 +1076,7 @@ describe("runProbeRound", () => {
   });
 });
 
-function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput?: unknown; deployFails?: boolean; uploadFails?: boolean } = {}) {
+function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput?: unknown; deployFails?: boolean; uploadFails?: boolean; migrationDeployFails?: boolean; migrationDeployOutput?: string } = {}) {
   const calls: string[][] = [];
   const status = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
   const uploadOutput = options.uploadOutput ?? `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\n`;
@@ -1087,6 +1087,12 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
     if (args.includes("versions") && args.includes("upload")) {
       if (options.uploadFails) return { code: 1, stdout: "", stderr: "migration v4 cannot be skipped" };
       return { code: 0, stdout: uploadOutput, stderr: "" };
+    }
+    if (args.includes("deploy") && !args.includes("versions")) {
+      // ENG-1207: the full/migration deploy (`wrangler deploy`): uploads, applies migrations, live at 100%.
+      if (options.migrationDeployFails) return { code: 1, stdout: "", stderr: "This Worker has a pending Durable Object migration" };
+      const out = options.migrationDeployOutput ?? `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\nDeployed directionallylocal-free triggers\n`;
+      return { code: 0, stdout: out, stderr: "" };
     }
     if (args.includes("versions") && args.includes("list")) return { code: 0, stdout: JSON.stringify(listOutput), stderr: "" };
     if (args.includes("versions") && args.includes("deploy")) {
@@ -1702,15 +1708,106 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.mode, "full");
+    // ENG-1207: a full deploy is one `wrangler deploy` (applies the pending DO migration, live at
+    // 100%); no versions upload and no versions deploy unless a rollback happens.
+    const migrationDeploys = calls.filter((args) => args.includes("deploy") && !args.includes("versions"));
+    assert.equal(migrationDeploys.length, 1, "one wrangler deploy applies the migration");
+    assert.ok(migrationDeploys[0]!.includes("--message"));
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("upload")), false, "no versions upload while a migration may be pending");
     const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
-    assert.equal(deploys.length, 1, "a full deploy needs no promote step");
-    assert.ok(deploys[0]!.includes(`${NEW}@100%`));
-    assert.equal(deploys[0]!.some((arg) => arg.includes("@5%")), false);
+    assert.equal(deploys.length, 0, "no split or promote step after wrangler deploy");
     assert.equal(graphqlCalls, 0, "no traffic comparison without a split");
     assert.equal(result.gate!.probeRounds, 3, "probes at 0s, 1s, 2s for the 3s gate");
     assert.equal(smokeCalls, 1);
     assert.equal(slack.length, 1);
     assert.match(slack[0]!, /full deploy/);
+  });
+
+  // ENG-1207: a full/migration deploy is `wrangler deploy` (applies pending DO migrations); a
+  // migration is never uploaded with versions upload (Cloudflare refuses that), and a failed
+  // gate or smoke after it rolls back to the old version at 100%.
+  it("migrations changed: a failed wrangler deploy posts, rolls back to the old version and runs no smoke", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=1", "--probe-interval-seconds=1"]));
+    const { exec, calls } = makeExec({ migrationDeployFails: true });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed deploy"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "deploy");
+    const migrationDeploys = calls.filter((args) => args.includes("deploy") && !args.includes("versions"));
+    assert.equal(migrationDeploys.length, 1);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("upload")), false);
+    const rollbacks = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`));
+    assert.equal(rollbacks.length, 1, "rolled back to the old version at 100%");
+    assert.equal(slack.length, 1);
+    assert.ok(slack[0]!.includes(ASH_MENTION));
+    assert.match(slack[0]!, /ROLLED BACK \(prod\)/);
+    assert.match(slack[0]!, /pending Durable Object migration/);
+  });
+
+  it("migrations changed: a failed forced-probe gate after wrangler deploy rolls back to current@100%", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=3", "--probe-interval-seconds=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ plansStatus: (call: number) => (call >= 2 ? 503 : 200), onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed gate"); },
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "gate");
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.length, 1, "only the rollback after the migration deploy");
+    assert.ok(deploys[0]!.includes(`${OLD}@100%`));
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /ROLLED BACK/);
+  });
+
+  it("migrations changed: the new version id falls back to versions list --json when wrangler deploy prints no id", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=1", "--probe-interval-seconds=1"]));
+    const { exec, calls } = makeExec({ migrationDeployOutput: "Uploaded, no id printed" });
+    const clock = makeClock();
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.newVersionId, NEW);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("list") && args.includes("--json")), true);
+  });
+
+  it("migrations changed: version message carries the canary sha/run so deployment provenance still matches", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=1", "--probe-interval-seconds=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: () => {},
+      sha: "abc1234",
+      env: {},
+    });
+    const migrationDeploys = calls.filter((args) => args.includes("deploy") && !args.includes("versions"));
+    const i = migrationDeploys[0]!.indexOf("--message");
+    assert.ok(i >= 0 && /^canary abc1234/.test(migrationDeploys[0]![i + 1]!), "the wrangler deploy carries the canary message");
   });
 
   it("smoke failure after promotion rolls back to current@100% and posts to #product-eng", async () => {
@@ -1759,6 +1856,10 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     const noDeploy = async (args: string[]) => {
       if (args.includes("deployments") && args.includes("status")) return { code: 1, stdout: "", stderr: "no deployments" };
       if (args.includes("versions") && args.includes("upload")) return { code: 0, stdout: `Worker Version ID: ${NEW}`, stderr: "" };
+      if (args.includes("deploy") && !args.includes("versions")) {
+        calls.push(args);
+        return { code: 0, stdout: `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\nDeployed triggers\n`, stderr: "" };
+      }
       calls.push(args);
       return { code: 0, stdout: "", stderr: "" };
     };
@@ -1776,9 +1877,9 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.mode, "full");
     assert.equal(result.currentVersionId, null);
-    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
-    assert.equal(deploys.length, 1);
-    assert.ok(deploys[0]!.includes(`${NEW}@100%`));
+    const migrationDeploys = calls.filter((args) => args.includes("deploy") && !args.includes("versions"));
+    assert.equal(migrationDeploys.length, 1);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("upload")), false);
   });
 
   it("deployments status exit non-zero (403) aborts before upload or any traffic move", async () => {
@@ -3288,7 +3389,7 @@ describe("Directory DO drain and warm (ENG-1180)", () => {
     const joined = logs.join("\n");
     assert.match(joined, /canary: pre-full drain ok after \d+s \(\d+ attempts\)/);
     assert.match(joined, /canary: post-full warm ok after \d+s \(\d+ attempts\)/);
-    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    const deploys = calls.filter((args) => args.includes("deploy") && !args.includes("versions"));
     assert.equal(deploys.length, 1);
   });
 });
