@@ -461,6 +461,14 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   lowCacheWarning: boolean;
   /**
+   * ENG-1180: refuse switch for the heavy admin report reads (app.ts admin()/adminWeb()). While on,
+   * GET /admin/metrics, /admin/providers, /admin/funnel, /admin/provider-report.json, /admin/requests,
+   * /admin/people, /admin/queries and the /admin dashboard/CSV views answer 503 admin_reports_off
+   * before touching the Directory DO. Control (/admin/config, /admin/session, emails, grants, paid,
+   * teams) stays up.
+   */
+  adminReportsOff: boolean;
+  /**
    * ENG-1003: the three transactional renewal emails for dl.new plan subscriptions
    * (renewal_payment_failed, renewal_downgrade_soon, renewal_paid; renewal-emails.ts) on or off
    * (RENEWAL_EMAILS, default off); also a runtime setting. Off until Sina approves the copy via
@@ -1164,6 +1172,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     onboardingNudgeD1: flag(env.ONBOARDING_NUDGE_D1, false, "ONBOARDING_NUDGE_D1"),
     nudgeExperimentStartsAt: env.NUDGE_EXPERIMENT_STARTS_AT === undefined ? 0 : instant(env.NUDGE_EXPERIMENT_STARTS_AT, "NUDGE_EXPERIMENT_STARTS_AT") ?? 0,
     lowCacheWarning: flag(env.LOW_CACHE_WARNING, false, "LOW_CACHE_WARNING"),
+    adminReportsOff: flag(env.ADMIN_REPORTS_OFF, false, "ADMIN_REPORTS_OFF"),
     renewalEmails: flag(env.RENEWAL_EMAILS, false, "RENEWAL_EMAILS"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
