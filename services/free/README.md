@@ -20,11 +20,12 @@ and sign in to GitHub there. The terminal polls every 5 seconds.
 | `deepseek/deepseek-v4.1-flash-1214` | Luminal | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | DeepSeek | `deepseek`, no token cap |
 | `moonshotai/kimi-k3.1-pro` (Pro perk) | Open Relay | `openrelay/kimi-k3.1-pro` | DeepSeek (open models) | `deepseek`, no token cap |
 | `z-ai/glm-5.3-flash` | DeepInfra | `zai-org/GLM-5.3-Flash` | DeepSeek (open models) | `deepseek`, no token cap |
-| `tencent/hy4-flash` | DeepInfra | `tencent/Hy4-flash` | DeepSeek (open models) | `deepseek`, no token cap |
+| `tencent/hy4.1-flash` | DeepInfra | `tencent/Hy4.1-flash` | DeepSeek (open models) | `deepseek`, no token cap |
 
 The old Standard DeepSeek id `deepseek/deepseek-v4.1-flash-1017` is a hidden alias: requests that
 name it are served and metered as `deepseek/deepseek-v4.1-flash-1214`, and it is not listed in
-`/v1/models` or `/v1/providers`.
+`/v1/models` or `/v1/providers`. ENG-1185: the old Hy4 Flash id `tencent/hy4-flash` is likewise a
+hidden alias of `tencent/hy4.1-flash`.
 
 - **Two weekly dollar budgets.** Every person has a GPT-6 budget (all GPT-6 models together) and a
   DeepSeek budget. DeepSeek is much cheaper per token for us and fast, so we give far more of it:
@@ -85,7 +86,7 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   | `providerOptIn.<id>` | `false` | `false` | served only to people who pick its models, never a default or fallback |
   | `providerPersonWeeklyUsd.<id>` | 0.5 | 0.5 | one person's weekly spend on its models at most (their specs have `capsEveryone`). Not GLM 5.3 Flash or Kimi K3.1 Pro: their caps are their own (below) |
   | `providerPlans.<id>` | `"all"` | `"all"` | `"pro"`: dl Pro subscribers (and admins, for testing) only; `"all"`: every plan |
-  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
+  | `providerModels.<id>` | `["moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"]` | `["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "tencent/hy4.1-flash"]` | the models that are on there (for GLM 5.3 Flash, each upstream separately) |
 
   Each also reads from env (`OPENRELAY_*` for Open Relay; `DEEPINFRA_STATUS`,
   `DEEPINFRA_CREDIT_USD`, `DEEPINFRA_WEEKLY_CREDIT_USD`, `DEEPINFRA_OPT_IN`,
@@ -765,7 +766,7 @@ website's: `logo` is only the path.
   provider id (no order promise), each with its own status and speed. There is no `backups`.
 - `family`: what the model is (`gpt6`, `deepseek`, `kimi`, `glm`), not the budget.
 - `access`: `trusted` (GPT-6), `free` (DeepSeek V4.1 Flash, the Free plan), `opt-in` (a
-  credit-limited provider), `pro` (dl Pro only), `plan` (a paid-plan model: GLM 5.3 Flash, Hy4
+  credit-limited provider), `pro` (dl Pro only), `plan` (a paid-plan model: GLM 5.3 Flash, Hy4.1
   Flash; never on Free).
 - `clients`: the coding agents the model can be used in, of `autopilot`, `claude-code`, `opencode`
   and `pi`. GPT-6 is `["autopilot"]` while `gpt6Clients` is `autopilot`; DeepSeek is every agent;

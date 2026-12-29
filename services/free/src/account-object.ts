@@ -4,7 +4,7 @@ import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.j
 import type { DirectoryObject, RequestRecord } from "./directory-object.js";
 import type { Policy } from "./queue.js";
 import type { Alert, ServingContext } from "./alerts.js";
-import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, ULTRAFAST_MODEL, attemptListPrices, canonicalModelId, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
+import { DEEPSEEK_MODEL, DEFAULT_MODEL, FAMILIES, POOLS, POOL_TOKENS, RATE_VERSION, ULTRAFAST_MODEL, attemptListPrices, canonicalModelId, creditPrices, familyOfPool, modelById, type Family, type Pool } from "./models.js";
 import type { ProviderAttempt } from "./provider-ledger.js";
 import type { StopLossObject } from "./stop-loss-object.js";
 import type { CostGuardMode, FreeConfig, Upstream } from "./config.js";
@@ -29,7 +29,7 @@ import {
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
-import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_1214_V2, migrateAccountModelId } from "./model-id-migration.js";
+import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_MIGRATIONS, migrateAccountModelId } from "./model-id-migration.js";
 import { InternalAccountError, SYNTHETIC_ACCOUNT_NAME } from "./internal-accounts.js";
 import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, cacheHealthThisWeek, cacheSignal, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, lapseCountedThisWeek, lapseMeterSnapshot, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, priorConversationCache, pruneMeters, readMeta, recordCacheHealth, recordConversationCache, recordCostGuard, recordKeyUsage, recordLapseMeter, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type CacheSignal, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
@@ -796,21 +796,24 @@ export class AccountObject extends DurableObject<AccountEnv> {
   }
 
   /**
-   * ENG-807: the account half of the 1017 → 1214 merge (model-id-migration.ts). On the first
-   * constructor before this shipped, rows may sit under both ids for one (week_start, model) or
-   * (day, model) key, and a plain rename collided on the primary key and threw from
+   * ENG-807/ENG-1185: the account half of the model-id merges (model-id-migration.ts): 1017 ->
+   * 1214 for Standard DeepSeek, tencent/hy4-flash -> tencent/hy4.1-flash for Hy4.1 Flash. On the
+   * first constructor before this shipped, rows may sit under both ids for one (week_start, model)
+   * or (day, model) key, and a plain rename collided on the primary key and threw from
    * blockConcurrencyWhile. A failure here is logged and retried later (`#modelIdMigrationDue`),
    * never thrown: one bad row must not take every request down.
    */
   #migrateModelId(): void {
     const sql = this.ctx.storage.sql;
     try {
-      // Rollback/deploy skew can write legacy rows after a previous successful merge.
-      if (readMeta(sql, MODEL_ID_1214_V2) === "1" && !hasStoredModelId(sql, ACCOUNT_MODEL_COLUMNS, DEEPSEEK_ALIAS_MODEL)) return;
-      this.ctx.storage.transactionSync(() => {
-        migrateAccountModelId(sql, DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL);
-        writeMeta(sql, MODEL_ID_1214_V2, "1");
-      });
+      for (const migration of MODEL_ID_MIGRATIONS) {
+        // Rollback/deploy skew can write legacy rows after a previous successful merge.
+        if (readMeta(sql, migration.marker) === "1" && !hasStoredModelId(sql, ACCOUNT_MODEL_COLUMNS, migration.oldId)) continue;
+        this.ctx.storage.transactionSync(() => {
+          migrateAccountModelId(sql, migration.oldId, migration.newId);
+          writeMeta(sql, migration.marker, "1");
+        });
+      }
     } catch (error) {
       this.#modelIdMigrationDue = true;
       console.error("model id migration failed", error instanceof Error ? `${error.name}: ${error.message}` : "error");

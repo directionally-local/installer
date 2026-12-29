@@ -29,14 +29,14 @@ import { healthData, type HealthData, type HealthWindow } from "./health-data.js
 import { adminHomeData, type AdminHomeData } from "./admin-home-data.js";
 import { CREDIT_THRESHOLDS, providerCreditAlert, flaggedUseAlert, moderationAlert, milestoneCrossed, paymentAlert, spendMilestoneAlert, creditAlert, creditPausedAlert, crossed, dailyDigestAlert, DIGEST_MAX_LOGINS, firstSignupAlert, signupVia, GITHUB_CHECK_ERROR_ALERT, githubCheckErrorAlert, HOST_FAILURE_RATE, HOST_MIN_REQUESTS, HOST_WINDOW_MS, hostFailureAlert, queueStartedAlert, totalSpendAlert, weeklySpendAlert, freePlanPoolAlert, type Alert, type DigestUsage, type ServingContext, type SignupHow, type UpstreamOutcome } from "./alerts.js";
 import { RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, type Upstream } from "./config.js";
-import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, MODEL_ID_1214_V2, keepNewerAtRows, mergeModelRows, mergeNewerAt, renameModelRows } from "./model-id-migration.js";
+import { DIRECTORY_MODEL_COLUMNS, hasLegacyDirectoryKeys, hasStoredModelId, migrateDirectoryModelId, MODEL_ID_MIGRATIONS } from "./model-id-migration.js";
 import { addBurnDailyUsage, addProviderCharge, addUpstreamModelUsage, upstreamModelUsage, insertProbe, measureKey, modelMeasures, modelWeekSpend, modelWeeks, observedSpeedMedian, observedTierSpeed, personProviderWeek, probeHistory, PROVIDER_SCHEMA, providerSpend, providerWeeks, recentMeasures, CONVERSATION_KEEP_MS, SELECTOR_SHADOW_KEEP_MS, selectorMetricsApproximate, selectorMetricsPerAttempt, TRAFFIC_MIN_REQUESTS, type ModelMeasure, type ProbeRecord, type SpeedMeasure, type TierSpeedStat, type UpstreamModelUsage } from "./provider-store.js";
 import type { ConversationServe } from "./conversation-affinity.js";
 import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, PROVIDERS, providerModels, providerSettings, providerSpec, type ProviderConfig, type ProviderId, type ProviderSpend, type RegistrySettingsConfig } from "./providers.js";
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierMeasureAboveFloor, tierOrder, tierStateKey, tierTtftQualifies, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
-import { DEEPSEEK_ALIAS_MODEL, DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals } from "./supplier-cost-daily.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
@@ -2323,76 +2323,29 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-785/ENG-807: one-time move of the Standard DeepSeek model id from 1017 to 1214 in every
-   * stored row that names a model (requests, probes, rollups, routing state, shares, cooldowns),
-   * so no measure, cap or stat resets. It MERGES instead of renaming (model-id-migration.ts):
-   * counters are summed, state keeps the newer timestamp, and the 1017 rows are dropped. A
-   * failure is logged and retried on the next call, never thrown from blockConcurrencyWhile.
+   * ENG-785/ENG-807/ENG-1185: one-time moves of a model id in every stored row that names one
+   * (requests, probes, rollups, routing state, shares, cooldowns): 1017 -> 1214 for Standard
+   * DeepSeek, tencent/hy4-flash -> tencent/hy4.1-flash for Hy4.1 Flash, so no measure, cap or stat
+   * resets. Each MERGES instead of renaming (model-id-migration.ts): counters are summed, state
+   * keeps the newer timestamp, and the old rows are dropped. A failure is logged and retried on
+   * the next call, never thrown from blockConcurrencyWhile.
    */
   #migrateModelId(): void {
     const sql = this.ctx.storage.sql;
-    const oldId = DEEPSEEK_ALIAS_MODEL;
-    const newId = DEEPSEEK_MODEL;
     try {
-      // A completed migration can acquire legacy rows again during rollback/deploy skew.
-      const legacyOverrides = Object.keys(ALIASES).filter((alias) => alias.includes("deepseek-v4.1-flash-1017"));
-      if (sql.exec("SELECT 1 FROM settings WHERE key = ?", MODEL_ID_1214_V2).toArray().length > 0
-        && !hasStoredModelId(sql, DIRECTORY_MODEL_COLUMNS, oldId)
-        && !hasLegacyDirectoryKeys(sql, oldId, legacyOverrides)) return;
-      this.ctx.storage.transactionSync(() => {
-        // Tables keyed by an id alone: a plain rename.
-        renameModelRows(sql, "requests", "model", oldId, newId);
-        renameModelRows(sql, "requests", "asked_model", oldId, newId);
-        renameModelRows(sql, "provider_probes", "model", oldId, newId);
-        renameModelRows(sql, "use_descriptions", "model", oldId, newId);
-        renameModelRows(sql, "moderation_decisions", "model", oldId, newId);
-        renameModelRows(sql, "provider_attempts", "model", oldId, newId);
-        // Counters keyed with the model: summed onto the 1214 row.
-        mergeModelRows(sql, "upstream_model_daily", ["day", "upstream"], ["requests", "errors", "prompt_tokens", "cached_tokens", "completion_tokens", "credit_usd"], oldId, newId);
-        mergeModelRows(sql, "burn_daily", ["day", "github_id", "provider"], ["requests", "prompt_tokens", "cached_tokens", "completion_tokens", "cost_usd"], oldId, newId, ["is_admin"]);
-        mergeModelRows(sql, "provider_refusals_daily", ["day", "upstream", "status", "reason", "github_id"], ["n"], oldId, newId);
-        mergeModelRows(sql, "upstream_failure_minutes", ["minute", "upstream"], ["requests", "failures"], oldId, newId);
-        mergeModelRows(sql, "user_error_minutes", ["minute"], ["requests", "failures"], oldId, newId);
-        // State keyed with the model: the newer timestamp stays.
-        mergeNewerAt(sql, "upstream_last_ok", ["upstream"], "at", [], oldId, newId);
-        mergeNewerAt(sql, "auto_pause", ["upstream"], "at", ["queue_id"], oldId, newId);
-        mergeNewerAt(sql, "auto_pause_lift", ["upstream"], "lifted_at", [], oldId, newId);
-        mergeNewerAt(sql, "performance_routing", [], "evaluated_at", ["active", "pending", "streak"], oldId, newId);
-        mergeNewerAt(sql, "poor_model_alert", [], "at", [], oldId, newId);
-        keepNewerAtRows(sql, "user_error_notices", "at", oldId, newId);
-        // share_weeks.share is "<provider>:<model id>": merge the week's totals onto the 1214 share.
-        const suffix = `:${oldId}`;
-        for (const row of sql.exec<{ week_start: number; share: string; credit_usd: number; user_usd: number }>("SELECT week_start, share, credit_usd, user_usd FROM share_weeks WHERE share LIKE ?", `%${suffix}`).toArray()) {
-          if (!row.share.endsWith(suffix)) continue;
-          const newShare = row.share.slice(0, -suffix.length) + `:${newId}`;
-          const exists = sql.exec("SELECT 1 FROM share_weeks WHERE week_start = ? AND share = ?", row.week_start, newShare).toArray().length > 0;
-          if (exists) sql.exec("UPDATE share_weeks SET credit_usd = credit_usd + ?, user_usd = user_usd + ? WHERE week_start = ? AND share = ?", row.credit_usd, row.user_usd, row.week_start, newShare);
-          else sql.exec("INSERT INTO share_weeks (week_start, share, credit_usd, user_usd) VALUES (?, ?, ?, ?)", row.week_start, newShare, row.credit_usd, row.user_usd);
-          sql.exec("DELETE FROM share_weeks WHERE week_start = ? AND share = ?", row.week_start, row.share);
-        }
-        // Cooldown keys in settings: "cooldown:<provider>:<model id>"; keep the later time when both exist.
-        for (const row of sql.exec<{ key: string; value: string }>("SELECT key, value FROM settings WHERE key LIKE ?", `cooldown:%${suffix}`).toArray()) {
-          if (!row.key.endsWith(suffix)) continue;
-          const newKey = row.key.slice(0, -oldId.length) + newId;
-          const existing = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", newKey).toArray()[0];
-          if (existing) {
-            sql.exec("UPDATE settings SET value = ? WHERE key = ?", String(Math.max(Number(existing.value) || 0, Number(row.value) || 0)), newKey);
-            sql.exec("DELETE FROM settings WHERE key = ?", row.key);
-          } else {
-            sql.exec("UPDATE settings SET key = ? WHERE key = ?", newKey, row.key);
-          }
-        }
-        // Stored overrides under the old 1017 setting names move to the 1214 names.
-        for (const [alias, canonical] of Object.entries(ALIASES)) {
-          if (!alias.includes("deepseek-v4.1-flash-1017")) continue;
-          const oldKey = `override:${alias}`;
-          const newKey = `override:${canonical}`;
-          if (sql.exec("SELECT 1 FROM settings WHERE key = ?", oldKey).toArray().length === 0) continue;
-          if (sql.exec("SELECT 1 FROM settings WHERE key = ?", newKey).toArray().length > 0) sql.exec("DELETE FROM settings WHERE key = ?", oldKey);
-          else sql.exec("UPDATE settings SET key = ? WHERE key = ?", newKey, oldKey);
-        }
-        sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", MODEL_ID_1214_V2);
-      });
+      for (const migration of MODEL_ID_MIGRATIONS) {
+        // A completed migration can acquire legacy rows again during rollback/deploy skew.
+        const overrideKeys = Object.entries(ALIASES).filter(([alias]) => migration.aliasKeyNeedle !== undefined && alias.includes(migration.aliasKeyNeedle)) as Array<[string, string]>;
+        if (
+          sql.exec("SELECT 1 FROM settings WHERE key = ?", migration.marker).toArray().length > 0
+          && !hasStoredModelId(sql, DIRECTORY_MODEL_COLUMNS, migration.oldId)
+          && !hasLegacyDirectoryKeys(sql, migration.oldId, overrideKeys.map(([alias]) => alias))
+        ) continue;
+        this.ctx.storage.transactionSync(() => {
+          migrateDirectoryModelId(sql, migration.oldId, migration.newId, overrideKeys);
+          sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", migration.marker);
+        });
+      }
     } catch (error) {
       this.#modelIdMigrationDue = true;
       console.error("model id migration failed", error instanceof Error ? `${error.name}: ${error.message}` : "error");

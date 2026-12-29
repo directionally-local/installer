@@ -20,7 +20,7 @@ import { adminCookie } from "./admin-web.js";
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const SOL = "gpt-6.1-sol";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
@@ -125,8 +125,8 @@ describe("paid plans: the numbers", () => {
     );
     // On a standard plan's one budget a model cap is a safety net, not a weekly limit of its own.
     assert.equal(
-      limitMessage("Hy4 Flash", NOW, undefined, true),
-      "Hy4 Flash safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h).",
+      limitMessage("Hy4.1 Flash", NOW, undefined, true),
+      "Hy4.1 Flash safety cap reached for this week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h).",
     );
     // The way back in, as a refusal writes it (ENG-369).
     assert.equal(switchHint(KIMI), "switch your model to moonshotai/kimi-k3.1-pro");
@@ -164,13 +164,13 @@ describe("paid plans: the numbers", () => {
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
       starter.kind === "refuse" && starter.message,
-      "Kimi K3.1 isn't in your Starter plan, which includes DeepSeek V4.1 Flash 1214 and Hy4 Flash and GLM 5.3 Flash. Upgrade to Plus to use it: dl.new/upgrade",
+      "Kimi K3.1 isn't in your Starter plan, which includes DeepSeek V4.1 Flash 1214 and Hy4.1 Flash and GLM 5.3 Flash. Upgrade to Plus to use it: dl.new/upgrade",
     );
     // A launch model at its cap falls back to DeepSeek with the notice; with fallback off, it refuses.
     // At the cap the budget is exactly spent (ENG-334), so this is the per-model path with the budget off.
     const noBudget = { ...base, config: { ...cfg, planBudgetOn: false } };
     const hy4 = decide({ ...noBudget, requested: HY4, counted: { [HY4]: 28_845_000 } });
-    assert.deepEqual(hy4.kind === "serve" && [hy4.model, hy4.fellBack, hy4.fallbackNotice], [MODEL, true, "Hy4 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214."]);
+    assert.deepEqual(hy4.kind === "serve" && [hy4.model, hy4.fellBack, hy4.fallbackNotice], [MODEL, true, "Hy4.1 Flash used up until Mon 00:00 UTC, now using DeepSeek V4.1 Flash 1214."]);
     const hy4Off = decide({ ...noBudget, fallback: false, requested: HY4, counted: { [HY4]: 28_845_000 } });
     assert.equal(hy4Off.kind === "refuse" && hy4Off.code, "plan_limit");
   });
@@ -574,7 +574,7 @@ describe("paid plans: through the API", () => {
           "starter",
           [
             "DeepSeek V4.1 Flash 1214: up to 62M a week from the shared budget (95.5% caching applied)",
-            "Hy4 Flash: up to 100M a week from the shared budget (95.5% caching applied)",
+            "Hy4.1 Flash: up to 100M a week from the shared budget (95.5% caching applied)",
             "GLM 5.3 Flash: up to 20M a week from the shared budget (95.5% caching applied)",
           ],
         ],
@@ -583,7 +583,7 @@ describe("paid plans: through the API", () => {
           [
             "DeepSeek V4.1 Flash 1214: up to 300M a week from the shared budget (95.5% caching applied)",
             "Kimi K3.1: 1.5M a week on top (95.5% caching applied)",
-            "Hy4 Flash: up to 450M a week from the shared budget (95.5% caching applied)",
+            "Hy4.1 Flash: up to 450M a week from the shared budget (95.5% caching applied)",
             "GLM 5.3 Flash: up to 90M a week from the shared budget (95.5% caching applied)",
           ],
         ],
@@ -592,7 +592,7 @@ describe("paid plans: through the API", () => {
           [
             "DeepSeek V4.1 Flash 1214: up to 1B a week from the shared budget (95.5% caching applied)",
             "Kimi K3.1: 4M a week on top (95.5% caching applied)",
-            "Hy4 Flash: up to 1.5B a week from the shared budget (95.5% caching applied)",
+            "Hy4.1 Flash: up to 1.5B a week from the shared budget (95.5% caching applied)",
             "GLM 5.3 Flash: up to 300M a week from the shared budget (95.5% caching applied)",
           ],
         ],

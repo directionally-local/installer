@@ -92,7 +92,7 @@ import { readFileSync } from "node:fs";
 export const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214";
 export const ULTRAFAST = "deepseek/deepseek-v4.1-flash-ultrafast";
 export const KIMI = "moonshotai/kimi-k3.1-pro";
-export const HY4 = "tencent/hy4-flash";
+export const HY4 = "tencent/hy4.1-flash";
 export const GLM = "z-ai/glm-5.3-flash";
 
 /** The decisions log's plan table (company/context.md + company/decisions.md, checked 18 Dec 2026; the Fast line lists Ultra Fast per ENG-751). */

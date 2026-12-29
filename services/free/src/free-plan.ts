@@ -23,7 +23,7 @@
  */
 
 import { allowanceTokens, approxTokens, countedFactor, countedLimit, PLAN_CACHED_SHARE, PLAN_MIX, PLAN_MIX_LABEL, WEEKS_PER_MONTH, type PlanSettingsConfig } from "./plans.js";
-import { DEEPSEEK_MODEL } from "./models.js";
+import { DEEPSEEK_MODEL, HY4_MODEL } from "./models.js";
 import { PLANS, PLAN_GUIDE_URL } from "./plan-prices.js";
 import { DAY_MS, weekEnd, weekStart } from "./week.js";
 
@@ -37,7 +37,7 @@ export type FreePlanSettingsConfig = {
   freePlanWeeklyRealTokens: number;
   /**
    * The other models the Free plan serves (ENG-287), each with its own weekly cap in real tokens
-   * (95.5% caching applied; enforced as counted): Hy4 Flash 16M, GLM 5.3 Flash 3M. DeepSeek
+   * (95.5% caching applied; enforced as counted): Hy4.1 Flash 16M, GLM 5.3 Flash 3M. DeepSeek
    * stays on `freePlanWeeklyRealTokens`.
    */
   "freePlanTokens.hy4": number;
@@ -151,7 +151,7 @@ export function cacheCostMultiple(cachedShare: number, cachedTokenWeight: number
 
 /** The Free plan's other models (ENG-287), by their setting name. Each has its own weekly cap. */
 export const FREE_PLAN_MODEL_KEYS = {
-  hy4: "tencent/hy4-flash",
+  hy4: HY4_MODEL,
   glm: "z-ai/glm-5.3-flash",
 } as const;
 export type FreePlanModelKey = keyof typeof FREE_PLAN_MODEL_KEYS;

@@ -9,27 +9,27 @@ import { DEEPSEEK_MODEL, modelById } from "../src/models.js";
 import { offeredModels } from "../src/providers.js";
 
 /**
- * ENG-287: Hy4 Flash and GLM 5.3 Flash, each on its own weekly cap per plan (the way Kimi works),
+ * ENG-287: Hy4.1 Flash and GLM 5.3 Flash, each on its own weekly cap per plan (the way Kimi works),
  * with DeepSeek as the fallback when a cap is spent. Both are served by DeepInfra, which lists
  * both live on 2026-12-05; Free keeps its own cap per model (freePlanTokens.*), the paid plans'
  * are planTokens.<plan>.<model>. Nothing about DeepSeek's or Kimi's allowances changes.
  */
 
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), DEEPINFRA_API_KEY: "di_test_secret", DEEPINFRA_STATUS: "on", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...vars });
 
 describe("ENG-287: the catalogue entries", () => {
-  it("adds Hy4 Flash on DeepInfra, with DeepSeek as the fallback", () => {
+  it("adds Hy4.1 Flash on DeepInfra, with DeepSeek as the fallback", () => {
     const hy4 = modelById(HY4)!;
     assert.deepEqual(
       [hy4.id, hy4.name, hy4.provider, hy4.upstreamModel, hy4.pool, hy4.family, hy4.fallback, hy4.line],
-      [HY4, "Hy4 Flash", "deepinfra", "tencent/Hy4-flash", "deepseek", "deepseek", DEEPSEEK_MODEL, "hy4"],
+      [HY4, "Hy4.1 Flash", "deepinfra", "tencent/Hy4.1-flash", "deepseek", "deepseek", DEEPSEEK_MODEL, "hy4"],
     );
-    // DeepInfra's list prices, USD per million tokens (input / cached input / output), 2026-12-05.
-    assert.deepEqual(hy4.prices, { input: 0.07, cached: 0.003, output: 0.281 });
+    // DeepInfra's Hy4.1 list $0.07 / $0.003 / $0.281, billed 20% off (ENG-1185; checked 2026-12-29).
+    assert.deepEqual(hy4.prices, { input: 0.056, cached: 0.0024, output: 0.2248 });
     assert.deepEqual([hy4.contextWindow, hy4.maxOutputTokens, hy4.vision, hy4.reasoning], [1_048_576, 65_536, false, true]);
   });
 

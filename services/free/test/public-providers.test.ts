@@ -12,7 +12,7 @@ import { createService, MODEL, type Service } from "./harness.js";
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const GLM_FLASH = "z-ai/glm-5.3-flash";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 
 const LIVE = {
   OPENAI_API_KEY: "sk-openai-test",

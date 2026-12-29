@@ -256,7 +256,7 @@ describe("a custom API host serves the API only (ENG-1171)", () => {
     assert.equal(made.status, 201, await made.clone().text());
     const key = ((await made.json()) as { key: string }).key;
     const cookie = await adminCookie(service);
-    const HY4 = "tencent/hy4-flash";
+    const HY4 = "tencent/hy4.1-flash";
     const chatOn = (model: string, ip: string, origin = CUSTOM_ORIGIN) =>
       service.request("POST", "/v1/chat/completions", { token: key, origin, ip, body: { model, messages: [{ role: "user", content: "hello" }] } });
 

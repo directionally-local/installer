@@ -13,7 +13,7 @@ import { weekEnd } from "../src/week.js";
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 
 /** Small caps for the limit test (World B): Team is 2,000 real DeepSeek tokens a seat a week. */

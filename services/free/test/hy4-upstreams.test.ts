@@ -9,7 +9,7 @@ import { modelById, upstreamsOf } from "../src/models.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
- * ENG-604: Hy4 Flash gets Fireworks as its second upstream, and Fireworks' prepaid balance gets a
+ * ENG-604: Hy4.1 Flash gets Fireworks as its second upstream, and Fireworks' prepaid balance gets a
  * low-balance alert. Hy4 is still DeepInfra's model (same id, wire id and list prices); Fireworks
  * is a backup every plan fails over to when DeepInfra fails or is paused, and the Fireworks
  * allowlist (the Fast DeepSeek pilot) does not gate that failover. The alert is checked on the
@@ -17,9 +17,9 @@ import { adminCookie } from "./admin-web.js";
  * `providerLowBalance.fireworks` ($10 by default), and can be forced through the admin endpoint.
  */
 
-const HY4 = "tencent/hy4-flash";
-const HY4_WIRE = "tencent/Hy4-flash";
-const FIREWORKS_HY4_WIRE = "accounts/fireworks/models/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
+const HY4_WIRE = "tencent/Hy4.1-flash";
+const FIREWORKS_HY4_WIRE = "accounts/fireworks/models/hy4p1-flash";
 const DEEPSEEK_FIREWORKS_WIRE = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 const DI_KEY = "di_test_secret";
 const FW_KEY = "fw_test_secret";
@@ -27,8 +27,10 @@ const HOOK = "https://hooks.slack.com/services/test";
 const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 /** DeepInfra and Fireworks with a key and on. */
 const ON = { DEEPINFRA_API_KEY: DI_KEY, DEEPINFRA_STATUS: "on", FIREWORKS_API_KEY: FW_KEY, FIREWORKS_STATUS: "on" };
-/** 100 fresh in at $0.07, 10 out at $0.281 per million tokens (the harness's default completion). */
-const EXPECTED_CREDIT = (100 * 0.07 + 10 * 0.281) / 1e6;
+/** 100 fresh in at $0.056, 10 out at $0.2248 per million tokens (DeepInfra's 20%-off Hy4.1 bill). */
+const EXPECTED_CREDIT = (100 * 0.056 + 10 * 0.2248) / 1e6;
+/** The same request on Fireworks, billed at list: $0.07 in, $0.281 out. */
+const FIREWORKS_CREDIT = (100 * 0.07 + 10 * 0.281) / 1e6;
 
 let ips = 0;
 const ip = () => `10.21.${Math.floor(++ips / 250) % 250}.${ips % 250}`;
@@ -89,11 +91,12 @@ const lowBalanceTexts = (service: Service) => slackTexts(service).filter((text) 
 
 const rateLimited = () => Response.json({ error: { message: "busy" } }, { status: 429, headers: { "retry-after": "3" } });
 
-describe("Hy4 Flash upstreams: settings", () => {
-  it("keeps DeepInfra as its own provider and adds Fireworks second, at the same list prices", () => {
+describe("Hy4.1 Flash upstreams: settings", () => {
+  it("keeps DeepInfra as its own provider and adds Fireworks second", () => {
     const hy4 = modelById(HY4)!;
+    assert.equal(hy4.name, "Hy4.1 Flash");
     assert.deepEqual([hy4.provider, hy4.upstreamModel], ["deepinfra", HY4_WIRE]);
-    assert.deepEqual(hy4.prices, { input: 0.07, cached: 0.003, output: 0.281 });
+    assert.deepEqual(hy4.prices, { input: 0.056, cached: 0.0024, output: 0.2248 });
     const upstreams = upstreamsOf(hy4);
     assert.deepEqual(upstreams.map((upstream) => upstream.provider), ["deepinfra", "fireworks"]);
     const fireworks = upstreams[1]!;
@@ -107,7 +110,7 @@ describe("Hy4 Flash upstreams: settings", () => {
   });
 });
 
-describe("Hy4 Flash upstreams: routing", () => {
+describe("Hy4.1 Flash upstreams: routing", () => {
   it("DeepInfra serves Hy4 normally, at its own wire id and list prices", async () => {
     const { service, token } = await member(ON);
     const response = await chat(service, token, HY4);
@@ -132,10 +135,10 @@ describe("Hy4 Flash upstreams: routing", () => {
     assert.equal(service.calls.fireworks[0]!.headers.authorization, `Bearer ${FW_KEY}`);
     const served = rows(service).find((row) => row.status === "ok")!;
     assert.deepEqual([served.model, served.upstream, served.status], [HY4, "fireworks", "ok"]);
-    assert.ok(Math.abs(served.credit_usd - EXPECTED_CREDIT) < 1e-12);
+    assert.ok(Math.abs(served.credit_usd - FIREWORKS_CREDIT) < 1e-12);
     const spend = db(service).prepare("SELECT provider, SUM(credit_usd) AS used FROM provider_credit_weeks GROUP BY provider").all() as Array<{ provider: string; used: number }>;
     const fireworks = spend.find((row) => row.provider === "fireworks");
-    assert.ok(fireworks && Math.abs(fireworks.used - EXPECTED_CREDIT) < 1e-12, JSON.stringify(spend));
+    assert.ok(fireworks && Math.abs(fireworks.used - FIREWORKS_CREDIT) < 1e-12, JSON.stringify(spend));
   });
 
   it("DeepInfra paused: Fireworks serves all Hy4 traffic", async () => {

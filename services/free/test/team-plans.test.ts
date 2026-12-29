@@ -11,7 +11,7 @@ import { TEAM_TIER_DEFAULTS, TEAM_TIERS, isTeamTier, isTeamTiersSetting, teamMrr
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const config = { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
 

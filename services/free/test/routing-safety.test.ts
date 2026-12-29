@@ -391,7 +391,7 @@ describe("ENG-385 Directory auto-rollback", () => {
 });
 
 describe("ENG-588 the last upstream is never paused", () => {
-  const HY4 = "tencent/hy4-flash";
+  const HY4 = "tencent/hy4.1-flash";
   // DeepInfra configured and on: it is Hy4's only upstream, so its pause is what the guard refuses.
   const WITH_DEEPINFRA = { ...BASE_ENV, DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" };
 
@@ -417,7 +417,7 @@ describe("ENG-588 the last upstream is never paused", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(override(service, "providerStatus.deepinfra"), undefined, "DeepInfra is still on");
     assert.equal((await service.directory().takeAutoPauseQueue(NOW)).length, 0, "the queue row is dropped");
-    assert.match(posts.join("\n"), /left deepinfra on \(last upstream for .*Hy4 Flash\)/);
+    assert.match(posts.join("\n"), /left deepinfra on \(last upstream for .*Hy4.1 Flash\)/);
   });
 
   it("Open Relay and DeepInfra failing in the same check pause neither: it is likely our side", async () => {
@@ -499,7 +499,7 @@ describe("ENG-588 the last upstream is never paused", () => {
     assert.equal(refused.status, 409);
     const body = (await refused.json()) as { error: { code: string; message: string } };
     assert.equal(body.error.code, "last_upstream");
-    assert.match(body.error.message, /hy4|Hy4 Flash/);
+    assert.match(body.error.message, /hy4|Hy4.1 Flash/);
     assert.equal(override(service, "providerStatus.deepinfra"), undefined, "nothing was written");
     // Forced: the operator means it.
     assert.equal((await post({ "providerStatus.deepinfra": "paused", force: true })).status, 200);
@@ -508,7 +508,7 @@ describe("ENG-588 the last upstream is never paused", () => {
     assert.equal(JSON.parse(setting!.value), "paused");
   });
 
-  it("with DeepInfra paused, Fireworks is Hy4 Flash's last upstream: pausing Fireworks is refused (ENG-604)", async () => {
+  it("with DeepInfra paused, Fireworks is Hy4.1 Flash's last upstream: pausing Fireworks is refused (ENG-604)", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", ...WITH_DEEPINFRA, FIREWORKS_API_KEY: "fw_test_secret", GITHUB_CLIENT_ID: "gh-client", GITHUB_CLIENT_SECRET: "gh-secret", TOKEN_SIGNING_KEY: SIGNING_KEY });
     const admin = await adminCookie(service);
     const post = (body: Record<string, unknown>) => service.request("POST", "/admin/config", { headers: { cookie: admin }, body });
@@ -526,8 +526,8 @@ describe("ENG-588 the last upstream is never paused", () => {
     assert.equal(refused.status, 409);
     const body = (await refused.json()) as { error: { code: string; message: string } };
     assert.equal(body.error.code, "last_upstream");
-    // Hy4 Flash, and GLM 5.3 Flash too: DeepInfra is its only upstream.
-    assert.match(body.error.message, /Hy4 Flash/);
+    // Hy4.1 Flash, and GLM 5.3 Flash too: DeepInfra is its only upstream.
+    assert.match(body.error.message, /Hy4.1 Flash/);
     const unchanged = override(service, "providerStatus.fireworks");
     assert.ok(unchanged);
     assert.equal(JSON.parse(unchanged!.value), "on", "the refused pause wrote nothing: Fireworks is still on");

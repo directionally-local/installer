@@ -21,7 +21,7 @@ const { DIGEST_CRON } = await import("../src/app.js");
 
 const SOL = "gpt-6.1-sol";
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -403,7 +403,7 @@ describe("the Monday email to paying accounts (plan_reset)", () => {
     assert.equal(values.tokens, "~300M");
     assert.equal(
       values.models,
-      "- DeepSeek V4.1 Flash 1214, cap ~300M from the shared budget (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~1.5M (95.5% caching applied): not used last week\n- Hy4 Flash, cap ~450M from the shared budget (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M from the shared budget (95.5% caching applied): not used last week",
+      "- DeepSeek V4.1 Flash 1214, cap ~300M from the shared budget (95.5% caching applied): not used last week\n- Kimi K3.1, cap ~1.5M (95.5% caching applied): not used last week\n- Hy4.1 Flash, cap ~450M from the shared budget (95.5% caching applied): not used last week\n- GLM 5.3 Flash, cap ~90M from the shared budget (95.5% caching applied): not used last week",
     );
   });
 });

@@ -2,7 +2,7 @@
  * The models the free tier serves, and the weekly allowance each one draws from.
  *
  * The providers (providers.ts), each on its own prepaid credit: OpenAI (the default), Luminal,
- * which serves DeepSeek, DeepInfra, which serves Hy4 Flash and GLM 5.3 Flash while its credit
+ * which serves DeepSeek, DeepInfra, which serves Hy4.1 Flash and GLM 5.3 Flash while its credit
  * lasts, and Open Relay, which serves Kimi K3.1 Pro, is GLM 5.3 Flash's backup upstream and,
  * when on for them, the first-choice upstream of DeepSeek and Kimi (`firstChoice`). A model's
  * `family` is the weekly dollar budget it spends: every GPT-6 model shares the GPT-6 budget, and
@@ -11,7 +11,7 @@
  * Astra each have one; DeepSeek has no token cap, only its dollar budget.
  *
  * Prices are USD per million tokens, from the providers' own pages on 2026-11-06 (DeepInfra's on
- * 2026-12-05):
+ * 2026-12-29):
  *   - OpenAI: https://developers.openai.com/api/docs/models/<id> (input / cached input / output)
  *   - Luminal: https://luminal.com/pricing
  * `prices` is what the person's weekly dollar allowance is charged; `creditPrices` is what the
@@ -313,22 +313,25 @@ export const FREE_MODELS: readonly FreeModel[] = [
     plans: "all",
     ownCaps: true,
   },
-  // Hy4 Flash, in every standard plan with its own weekly cap (ENG-287). Served by DeepInfra
-  // (https://deepinfra.com/tencent/Hy4-flash), which lists it live on 2026-12-05; its list prices,
-  // USD per million tokens: $0.07 / $0.003 / $0.281, about $0.0075 per million real tokens at the
-  // plan mix (plans.ts). Falls back to DeepSeek when its cap is spent (plan-limits.ts).
-  // ENG-604: Fireworks is its second upstream, so a DeepInfra failure or pause still serves Hy4.
-  // Fireworks' regular tier (never the cheaper `hy4-flash-spot`, which carries no uptime promise),
-  // at the same list prices DeepInfra charges. It is a backup, not a gated first choice: every plan
-  // fails over to it, and `providerAllowlist.fireworks` (the Fast DeepSeek pilot) does not gate it.
+  // Hy4.1 Flash, in every standard plan with its own weekly cap (ENG-287). Served by DeepInfra
+  // (https://deepinfra.com/tencent/Hy4.1-flash), which lists it on 2026-12-29; its list prices,
+  // USD per million tokens: $0.07 / $0.003 / $0.281, billed 20% off ($0.056 / $0.0024 / $0.2248;
+  // DeepInfra's live `estimated_cost` matches), about $0.0060 per million real tokens at the plan
+  // mix (plans.ts). Falls back to DeepSeek when its cap is spent (plan-limits.ts).
+  // ENG-1185: DeepInfra deprecates `tencent/Hy4-flash` on 5 Jan 2027 02:20 UTC and redirects it to
+  // this model at its price. The old id stays a hidden alias of HY4_MODEL.
+  // ENG-604: Fireworks is its second upstream, so a DeepInfra failure or pause still serves Hy4.1.
+  // Fireworks' regular tier (`hy4p1-flash`; never the cheaper spot route, which carries no uptime
+  // promise), at list prices. It is a backup, not a gated first choice: every plan fails over to
+  // it, and `providerAllowlist.fireworks` (the Fast DeepSeek pilot) does not gate it.
   {
-    id: "tencent/hy4-flash",
-    name: "Hy4 Flash",
+    id: "tencent/hy4.1-flash",
+    name: "Hy4.1 Flash",
     provider: "deepinfra",
-    upstreamModel: "tencent/Hy4-flash",
+    upstreamModel: "tencent/Hy4.1-flash",
     pool: "deepseek",
     family: "deepseek",
-    prices: { input: 0.07, cached: 0.003, output: 0.281 },
+    prices: { input: 0.056, cached: 0.0024, output: 0.2248 },
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     // DeepInfra lists image input; not tried with an image yet.
@@ -337,9 +340,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
     fallback: "deepseek/deepseek-v4.1-flash-1214",
     line: "hy4",
     backups: [
-      // ENG-604: Fireworks, second, while `providerModels.fireworks` lists this model. Its list
-      // prices, USD per million tokens (input / cached input / output), the same as DeepInfra's.
-      { provider: "fireworks", upstreamModel: "accounts/fireworks/models/hy4-flash", creditPrices: { input: 0.07, cached: 0.003, output: 0.281 } },
+      // ENG-604/ENG-1185: Fireworks, second, while `providerModels.fireworks` lists this model. Its
+      // list prices, USD per million tokens (input / cached input / output): $0.07 / $0.003 / $0.281.
+      { provider: "fireworks", upstreamModel: "accounts/fireworks/models/hy4p1-flash", creditPrices: { input: 0.07, cached: 0.003, output: 0.281 } },
     ],
   },
 ];
@@ -389,9 +392,15 @@ export const DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 /** ENG-785: the old Standard DeepSeek id, kept as a hidden accepted alias of DEEPSEEK_MODEL. */
 export const DEEPSEEK_ALIAS_MODEL = "deepseek/deepseek-v4.1-flash-1017";
 
-/** The canonical model id: the old 1017 alias resolves to the 1214 model, every other id is itself. */
+/** ENG-1185: the Hy4.1 Flash model and the old Hy4 Flash id, kept as a hidden accepted alias. */
+export const HY4_MODEL = "tencent/hy4.1-flash";
+export const HY4_ALIAS_MODEL = "tencent/hy4-flash";
+
+/** The canonical model id: the old 1017 and Hy4 Flash aliases resolve to their models, every other id is itself. */
 export function canonicalModelId(id: string): string {
-  return id === DEEPSEEK_ALIAS_MODEL ? DEEPSEEK_MODEL : id;
+  if (id === DEEPSEEK_ALIAS_MODEL) return DEEPSEEK_MODEL;
+  if (id === HY4_ALIAS_MODEL) return HY4_MODEL;
+  return id;
 }
 
 /** ENG-751: the Ultra Fast DeepSeek entry (Fireworks ultra-fast route, a Fast plan's weekly allowance). */
@@ -448,7 +457,7 @@ export function creditPrices(model: FreeModel): Prices {
  * The version of the price table. Bump it in the same change whenever any model's `prices` or
  * `creditPrices` change, so a ledger row says which rates it was costed at.
  */
-export const RATE_VERSION = "2026-12-17a";
+export const RATE_VERSION = "2026-12-29a";
 
 /**
  * What one provider attempt costs at list rate: OpenRouter is billed at the model's own list

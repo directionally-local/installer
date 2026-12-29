@@ -143,7 +143,7 @@ describe("status targets", () => {
     assert.equal(servingProviders(cfg, deepseek, spend, [], [{ upstream: "openrelay", model: deepseek.id }])[0], "openrelay");
   });
 
-  it("probes Hy4 Flash on DeepInfra's wire id when DeepInfra serves it", async () => {
+  it("probes Hy4.1 Flash on DeepInfra's wire id when DeepInfra serves it", async () => {
     // statusService keys Luminal, so DeepSeek is a target too. DeepInfra starts paused
     // (REGISTRY_DEFAULTS), so a key alone isn't enough: it is switched on.
     const service = await statusService({ DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" });
@@ -152,22 +152,22 @@ describe("status targets", () => {
     assert.equal(hy4.providers[0], "deepinfra", "its own provider, not OpenRouter");
     const hy4Call = service.calls.statusProbes[service.calls.statusProbes.length - 1]!;
     // The service takes its own model id and routes it to its upstream (DeepInfra's is
-    // "tencent/Hy4-flash"): the probe names the id a person sends, and the service picks the wire id.
-    assert.equal(hy4Call.body.model, "tencent/hy4-flash", "the probe names the model's own id");
+    // "tencent/Hy4.1-flash"): the probe names the id a person sends, and the service picks the wire id.
+    assert.equal(hy4Call.body.model, "tencent/hy4.1-flash", "the probe names the model's own id");
     assert.equal(hy4Call.headers.authorization, "Bearer dlp_test");
     // It is probed every minute, and recorded under its own id.
     await scheduled(service, NOW + MINUTE);
-    assert.equal(service.calls.statusProbes.filter((call) => call.body.model === "tencent/hy4-flash").length, 2);
+    assert.equal(service.calls.statusProbes.filter((call) => call.body.model === "tencent/hy4.1-flash").length, 2);
     assert.ok(rows<{ target_id: string }>(service, "SELECT target_id FROM status_minute WHERE at_minute = ?", slotOf(NOW + MINUTE)).some((row) => row.target_id === "hy4"));
   });
 
-  it("leaves Hy4 Flash out when DeepInfra is paused and no other upstream has a key", () => {
+  it("leaves Hy4.1 Flash out when DeepInfra is paused and no other upstream has a key", () => {
     // DEEPINFRA_API_KEY set, DeepInfra at its default (paused), and no Fireworks key: Hy4 has no
     // upstream left, so no hy4 row rather than a failed probe.
     assert.equal(statusTargets(config({ DEEPINFRA_API_KEY: "di-test" })).some((entry) => entry.id === "hy4"), false);
   });
 
-  it("probes Hy4 Flash's Fireworks backup, and leaves it out when Fireworks can't serve (ENG-604)", () => {
+  it("probes Hy4.1 Flash's Fireworks backup, and leaves it out when Fireworks can't serve (ENG-604)", () => {
     // DeepInfra on and keyed: Hy4's own provider first, then its backup.
     const both = statusTargets(config({ DEEPINFRA_API_KEY: "di_test", DEEPINFRA_STATUS: "on", FIREWORKS_API_KEY: "fw_test_secret" }));
     assert.deepEqual(both.find((entry) => entry.id === "hy4")!.providers, ["deepinfra", "fireworks"]);
@@ -181,9 +181,9 @@ describe("status targets", () => {
 
   it("never names a hidden upstream on the public view: counts only, no provider", () => {
     // The public view carries each target's id, name and counts, never a provider (PublicUptimeView):
-    // with DeepInfra paused and Fireworks serving Hy4, the page still says "Hy4 Flash", not "fireworks".
+    // with DeepInfra paused and Fireworks serving Hy4, the page still says "Hy4.1 Flash", not "fireworks".
     const view = publicUptimeJson({ now: NOW, fromDay: dayOf(NOW) - 89, toDay: dayOf(NOW), days: [], targets: [{ id: "hy4", probes: 3, ok: 3 }] }, config({ DEEPINFRA_API_KEY: "di_test", DEEPINFRA_STATUS: "paused", FIREWORKS_API_KEY: "fw_test_secret" }));
-    assert.deepEqual(view.targets.find((entry) => entry.id === "hy4"), { id: "hy4", name: "Hy4 Flash", probes: 3, ok: 3 });
+    assert.deepEqual(view.targets.find((entry) => entry.id === "hy4"), { id: "hy4", name: "Hy4.1 Flash", probes: 3, ok: 3 });
     assert.doesNotMatch(JSON.stringify(view), /fireworks/i);
   });
 
@@ -562,7 +562,7 @@ describe("status cron reads the live routing (runtime-config.ts), not the env de
     return statusTargets(applyOverrides(readFreeConfig(service.env), gate.overrides), gate.providerSpend, gate.cooledDown ?? []);
   }
 
-  it("probes DeepSeek, Kimi, Hy4 Flash and GLM 5.3 Flash once the Directory switches their providers on", async () => {
+  it("probes DeepSeek, Kimi, Hy4.1 Flash and GLM 5.3 Flash once the Directory switches their providers on", async () => {
     const { service, admin } = await adminService({ OPENRELAY_API_KEY: "or-test", DEEPINFRA_API_KEY: "di-test" });
     // The env defaults alone would leave every one of them paused: the override is what turns them on.
     assert.deepEqual((await liveTargets(service)).map((entry) => entry.id), ["deepseek"]);

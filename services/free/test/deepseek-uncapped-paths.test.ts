@@ -11,7 +11,7 @@ import { deepseekTestExemptCounted } from "../src/deepseek-test.js";
  * Each case notes what #769 did instead, so a regression fails here for the same reason.
  */
 
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
 const KEYS = { OPENAI_API_KEY: "sk_test_dummy", LUMINAL_API_KEY: "sk_test_dummy" };
 const DAY = 86_400_000;

@@ -265,8 +265,8 @@ describe("planCatalogErrors: /v1/plans against the decisions log", () => {
     assert.match(planCatalogErrors(wrongPrice).join("\n"), /plan starter: priceUsd is 8, expected 7/);
 
     const wrongTokens = validCatalog();
-    wrongTokens.plans[2]!.models.find((m) => m.model === "tencent/hy4-flash")!.realTokensPerWeek = 400_000_000;
-    assert.match(planCatalogErrors(wrongTokens).join("\n"), /plan plus: tencent\/hy4-flash is 400000000 real tokens\/week, expected 450000000/);
+    wrongTokens.plans[2]!.models.find((m) => m.model === "tencent/hy4.1-flash")!.realTokensPerWeek = 400_000_000;
+    assert.match(planCatalogErrors(wrongTokens).join("\n"), /plan plus: tencent\/hy4.1-flash is 400000000 real tokens\/week, expected 450000000/);
 
     const missingKimi = validCatalog();
     missingKimi.plans[3]!.models = missingKimi.plans[3]!.models.filter((m) => m.model !== "moonshotai/kimi-k3.1-pro");
@@ -321,8 +321,8 @@ describe("planCatalogErrors: /v1/plans against the decisions log", () => {
       for (const model of plan.models) model.realTokensPerWeek *= 2;
     }
     boosted.holidayBoost = { multiplier: 2, endsAt: "2027-01-01T16:00:00.000Z" };
-    boosted.plans[2].models.find((m: any) => m.model === "tencent/hy4-flash").realTokensPerWeek = 400_000_000;
-    assert.match(planCatalogErrors(boosted).join("\n"), /plan plus: tencent\/hy4-flash is 400000000 real tokens\/week, expected 900000000/);
+    boosted.plans[2].models.find((m: any) => m.model === "tencent/hy4.1-flash").realTokensPerWeek = 400_000_000;
+    assert.match(planCatalogErrors(boosted).join("\n"), /plan plus: tencent\/hy4.1-flash is 400000000 real tokens\/week, expected 900000000/);
   });
 
   it("rejects a malformed holidayBoost and still reports the rest of the catalogue at 1x", () => {
@@ -484,8 +484,8 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(fullCalls.length, 6, "ENG-766: reasoning models need room before content; ENG-1106: the GLM plan probe also uses 256");
     // Every model id /v1/plans lists gets a 1-token request on both routes (ENG-802/ENG-828), Fast ids with the Fast key.
     // GLM is the exception: its plan probes use 256 tokens on both routes (ENG-1106).
-    assert.deepEqual(oneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash"].sort());
-    assert.deepEqual(anthropicOneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4-flash"].sort());
+    assert.deepEqual(oneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4.1-flash"].sort());
+    assert.deepEqual(anthropicOneTokenCalls.map((c) => c.body?.model).sort(), [DEEPSEEK, ULTRAFAST, "moonshotai/kimi-k3.1-pro", "tencent/hy4.1-flash"].sort());
     assert.equal(anthropicContentCalls.length, 2, "models:anthropic:content calls DEEPSEEK with 256 tokens, and the ENG-1106 GLM plan probe uses 256");
     assert.equal(anthropicContentCalls.filter((c) => c.body?.model === DEEPSEEK).length, 1);
     assert.equal(anthropicContentCalls.filter((c) => c.body?.model === GLM).length, 1);
@@ -548,7 +548,7 @@ describe("runSmoke: full suite against a fake dl.new", () => {
   });
 
   it("fails a model that is down, falls back, or when the Fast key is not on a Fast plan", async () => {
-    const downSite = fakeSite({ failModel: "tencent/hy4-flash" });
+    const downSite = fakeSite({ failModel: "tencent/hy4.1-flash" });
     const down = await runSmoke(downSite.cfg, { fetchImpl: downSite.fetchImpl, now: NOW });
     assert.equal(down.ok, false);
     assert.match(down.checks.find((c) => c.name === "models:hy4")!.detail, /503/);
@@ -675,14 +675,14 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.match(fallbackCheck.detail, /fell back to deepseek/);
 
     // Removing a model's provider fails both routes and names the model.
-    const providerGone = fakeSite({ failModel: "tencent/hy4-flash" });
+    const providerGone = fakeSite({ failModel: "tencent/hy4.1-flash" });
     const goneResult = await runSmoke(providerGone.cfg, { fetchImpl: providerGone.fetchImpl, now: NOW });
     assert.equal(goneResult.ok, false);
     for (const route of ["openai", "anthropic"]) {
-      const check = goneResult.checks.find((c) => c.name === `models:plan:${route}:tencent/hy4-flash`)!;
+      const check = goneResult.checks.find((c) => c.name === `models:plan:${route}:tencent/hy4.1-flash`)!;
       assert.equal(check.ok, false);
       assert.equal(check.status, 503);
-      assert.ok(check.detail.includes("tencent/hy4-flash"));
+      assert.ok(check.detail.includes("tencent/hy4.1-flash"));
     }
   });
 
@@ -874,7 +874,7 @@ describe("planModelIds: every model id /v1/plans lists", () => {
   it("collects each unique id once, marking Fast-plan ids", () => {
     assert.deepEqual(planModelIds(validCatalog()), [
       { model: DEEPSEEK, fast: false },
-      { model: "tencent/hy4-flash", fast: false },
+      { model: "tencent/hy4.1-flash", fast: false },
       { model: "z-ai/glm-5.3-flash", fast: false },
       { model: "moonshotai/kimi-k3.1-pro", fast: false },
       { model: ULTRAFAST, fast: true },

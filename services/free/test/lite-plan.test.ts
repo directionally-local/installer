@@ -19,7 +19,7 @@ const { welcomeValues } = await import("../src/paid-web.js");
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const config = { ...PLAN_DEFAULTS, ...GPT6_BONUS_DEFAULTS, cachedTokenWeight: 0.02, paidPlans: true };
 const NOW = Date.parse("2026-12-12T09:00:00Z");

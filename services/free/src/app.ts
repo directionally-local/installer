@@ -4838,7 +4838,7 @@ export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () =>
   await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [alert]);
   const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
   if (slack) {
-    const text = `${PRODUCT_ENG_OWNER_MENTION} Fireworks balance low: ${usdLabel(balanceUsd)} left of ${usdLabel(creditUsd)} (${usdLabel(usedUsd)} spent), under the ${usdLabel(thresholdUsd)} alert. Hy4 Flash fails over to Fireworks and the Fast plans ride it too. Top up, then raise providerCredit.fireworks (POST /admin/config).`;
+    const text = `${PRODUCT_ENG_OWNER_MENTION} Fireworks balance low: ${usdLabel(balanceUsd)} left of ${usdLabel(creditUsd)} (${usdLabel(usedUsd)} spent), under the ${usdLabel(thresholdUsd)} alert. Hy4.1 Flash fails over to Fireworks and the Fast plans ride it too. Top up, then raise providerCredit.fireworks (POST /admin/config).`;
     void postSlackText(slack, text, fetcher, 5000, "provider low balance");
   }
   check.posted = true;
@@ -6244,7 +6244,7 @@ async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, pers
 
 /**
  * Under paid plans, only what the account's plan serves: a paying account its plan's models
- * (Starter DeepSeek, Hy4 Flash and GLM 5.3 Flash; Plus and Max those and Kimi), a free trial or a
+ * (Starter DeepSeek, Hy4.1 Flash and GLM 5.3 Flash; Plus and Max those and Kimi), a free trial or a
  * Free plan account DeepSeek only. A client reading the list (dl claude maps Opus to Kimi only when
  * it's here) then never offers a model the plan refuses or serves in another model's place.
  * Admins and accounts without a plan see the list as it was.
@@ -6302,7 +6302,7 @@ function modelEntry(config: FreeConfig, model: FreeModel, weekUsd: Partial<Recor
     vision: model.vision,
     // "free" (DeepSeek: the Free plan), "trusted" (GPT-6), "opt-in" (a credit-limited provider,
     // with its own weekly cap), "pro" (dl Pro only; listed for Pro and admins, never for a free
-    // account) or "plan" (a paid-plan model: GLM 5.3 Flash, Hy4 Flash; never on Free).
+    // account) or "plan" (a paid-plan model: GLM 5.3 Flash, Hy4.1 Flash; never on Free).
     access: accessOf(config, model),
     // A capped model's weekly ration for this person (Pro-only, or GLM 5.3 Flash's cap), else
     // absent (see /v1/me `proModels` and `cappedModels`).

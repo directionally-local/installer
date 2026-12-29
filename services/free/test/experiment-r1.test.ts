@@ -24,7 +24,7 @@ function budgetRows(service: Service, githubId = 100): Array<{ model: string; un
 }
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const DAY = 86_400_000;
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
 const config = (vars: Record<string, string> = {}) => readFreeConfig({ ...BASE, ...vars });

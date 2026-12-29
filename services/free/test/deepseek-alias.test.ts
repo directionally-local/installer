@@ -293,8 +293,8 @@ describe("DeepSeek alias: runtime config compatibility", () => {
       "modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1017": 600,
       "luminalShortPromptPercent.deepseek-v4.1-flash-1017": 0,
       "providerModels.openrelay": [KIMI, ALIAS],
-      "providerModels.deepinfra": [ALIAS, KIMI, "tencent/hy4-flash", "z-ai/glm-5.3-flash"],
-      "providerModels.fireworks": [ALIAS, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4-flash"],
+      "providerModels.deepinfra": [ALIAS, KIMI, "tencent/hy4.1-flash", "z-ai/glm-5.3-flash"],
+      "providerModels.fireworks": [ALIAS, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4.1-flash"],
       "providerModels.autoloops": [ALIAS],
       "providerStatus.deepinfra": "on",
       "providerStatus.openrelay": "paused",
@@ -309,15 +309,15 @@ describe("DeepSeek alias: runtime config compatibility", () => {
     assert.equal(overrides["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214"], 600);
     assert.equal(overrides["luminalShortPromptPercent.deepseek-v4.1-flash-1214"], 0);
     assert.deepEqual(overrides["providerModels.openrelay"], [KIMI, DEEPSEEK_MODEL]);
-    assert.deepEqual(overrides["providerModels.deepinfra"], [DEEPSEEK_MODEL, KIMI, "tencent/hy4-flash", "z-ai/glm-5.3-flash"]);
-    assert.deepEqual(overrides["providerModels.fireworks"], [DEEPSEEK_MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4-flash"]);
+    assert.deepEqual(overrides["providerModels.deepinfra"], [DEEPSEEK_MODEL, KIMI, "tencent/hy4.1-flash", "z-ai/glm-5.3-flash"]);
+    assert.deepEqual(overrides["providerModels.fireworks"], [DEEPSEEK_MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", "tencent/hy4.1-flash"]);
     assert.deepEqual(overrides["providerModels.autoloops"], [DEEPSEEK_MODEL]);
     assert.equal(overrides["providerStatus.deepinfra"], "on");
     assert.equal(overrides["providerStatus.openrelay"], "paused");
     assert.equal(overrides.moderation, "enforce");
     assert.ok(!Object.keys(overrides).some((key) => key.includes("1017")), "no old 1017 key survives an alias mapping");
     const config = applyOverrides(readFreeConfig({ ...BASE_ENV, DEEPINFRA_API_KEY: "di", OPENRELAY_API_KEY: "or" }), overrides);
-    assert.deepEqual(providerSettings(config, "deepinfra").models, [DEEPSEEK_MODEL, KIMI, "tencent/hy4-flash", "z-ai/glm-5.3-flash"]);
+    assert.deepEqual(providerSettings(config, "deepinfra").models, [DEEPSEEK_MODEL, KIMI, "tencent/hy4.1-flash", "z-ai/glm-5.3-flash"]);
     assert.equal(config["modelWeeklyCredit.openrelay.deepseek-v4.1-flash-1214"], 600);
     const served = routeServing(modelById(DEEPSEEK_MODEL)!, { creditUsedUsd: 0, openaiCreditUsedUsd: 0, providerSpend: { usedUsd: {}, weekUsd: {} } }, config, 100, false);
     assert.equal(served?.provider, "deepinfra");
@@ -356,7 +356,7 @@ describe("DeepSeek alias: one-time stored-data migration (ENG-785/ENG-807)", () 
   it("budgetRate canonicalizes 1017 without changing other rates or undefined behavior", () => {
     assert.deepEqual(budgetRate(ALIAS), { model: DEEPSEEK_MODEL, rate: 1 });
     assert.deepEqual(budgetRate(DEEPSEEK_MODEL), { model: DEEPSEEK_MODEL, rate: 1 });
-    assert.deepEqual(budgetRate("tencent/hy4-flash"), { model: "tencent/hy4-flash", rate: 2 / 3 });
+    assert.deepEqual(budgetRate("tencent/hy4.1-flash"), { model: "tencent/hy4.1-flash", rate: 2 / 3 });
     assert.deepEqual(budgetRate("z-ai/glm-5.3-flash"), { model: "z-ai/glm-5.3-flash", rate: 10 / 3 });
     for (const model of [KIMI, "unknown", undefined]) assert.equal(budgetRate(model), undefined);
   });

@@ -329,7 +329,7 @@ describe("try keys: serving (/v1, /anthropic, /v1/models, /v1/me)", () => {
   it("refuses any other model with 402 try_model_limited, and keeps serving DeepSeek", async () => {
     const service = await world();
     const key = await issued(service);
-    for (const model of [KIMI, "gpt-6-luna", "tencent/hy4-flash"]) {
+    for (const model of [KIMI, "gpt-6-luna", "tencent/hy4.1-flash"]) {
       const response = await chat(service, key.key, { model });
       assert.equal(response.status, 402, model);
       const error = await errorOf(response);

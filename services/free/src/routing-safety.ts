@@ -172,7 +172,7 @@ export function userErrorRollup(rows: ReadonlyArray<{ model: string; notices: nu
  * least one protected caller class that could use it before (Free, Standard paid, Fast, and an
  * allowlisted caller when an allowlist is set). Route-aware: a provider only Fast plans or an
  * allowlist can reach (Fireworks for Standard DeepSeek) is not a Standard fallback, while a
- * genuinely ungated backup (Fireworks for Hy4 Flash) counts. `alsoPaused` holds other providers
+ * genuinely ungated backup (Fireworks for Hy4.1 Flash) counts. `alsoPaused` holds other providers
  * paused in the same request or run, treated as gone too. Empty means the pause takes no class's
  * last route away (it does not promise the remaining routes are healthy).
  */

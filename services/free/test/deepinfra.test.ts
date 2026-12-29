@@ -66,7 +66,7 @@ describe("DeepInfra: settings", () => {
     assert.equal(settings.weeklyCreditUsd, 25);
     assert.equal(settings.optIn, false);
     assert.equal(settings.plans, "all");
-    assert.deepEqual(settings.models, [MODEL, KIMI, "z-ai/glm-5.3-flash", "tencent/hy4-flash"]);
+    assert.deepEqual(settings.models, [MODEL, KIMI, "z-ai/glm-5.3-flash", "tencent/hy4.1-flash"]);
   });
 
   it("reads its env names", () => {
