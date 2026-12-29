@@ -967,6 +967,11 @@ export function applyOverrides<T extends Partial<FreeConfig>>(config: T, overrid
       case "holidayBoost":
         (next as unknown as Record<string, unknown>)[key] = value;
         break;
+      case "models":
+        (next as unknown as Record<string, unknown>)[key] = Array.isArray(value)
+          ? value.map((entry) => (typeof entry === "string" ? canonicalModelId(entry) : entry))
+          : value;
+        break;
       default:
         (next as unknown as Record<string, unknown>)[key] = value;
     }
