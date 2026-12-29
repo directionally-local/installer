@@ -385,9 +385,10 @@ export class FakeStripe {
         return Response.json({ ...invoice, payment_intent: intent?.id ?? `pi_for_${match[1]}`, ...(intent ? { charge: intent.charge } : {}) });
       }
       // An invoice with no stored object (an id made up by a test's webhook, or a payment with no
-      // charge) answers with its id and a payment intent, as before; a deleted real invoice is
-      // simulated by the test via stripe.invoices/charges.
-      return Response.json({ id: match[1], payment_intent: `pi_for_${match[1]}` });
+      // charge) answers with its id, its invoiceSubs subscription and a payment intent, as before;
+      // a deleted real invoice is simulated by the test via stripe.invoices/charges.
+      const subscription = this.invoiceSubs.get(match[1]!);
+      return Response.json({ id: match[1], ...(subscription ? { subscription } : {}), payment_intent: `pi_for_${match[1]}` });
     }
     if (method === "GET" && path === "/v1/invoice_payments") {
       // endive: an invoice's payments, each with its payment intent / charge. An invoice with no
