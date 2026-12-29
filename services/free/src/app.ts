@@ -10745,18 +10745,20 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     // Each provider's credit (balance, used, left, this week, the probes' share) and the speed
     // probes over ?hours= (1 to 360, default 24), newest first. Admins only: amounts live here,
     // never in the public /v1/providers.
-    // `usage`: per upstream and model over the last ?days= UTC days (1 to 60, default 7, today
+    // `usage`: per upstream and model over the last ?days= UTC days (1 to 60, default 2, today
     // included): requests, fresh, cached and output tokens, the cache hit rate and the credit.
     // ENG-1173: the view runs on the single Directory DO and cost 12.8–15.6s CPU per call; nine
     // calls in a burst on 28 Dec overloaded it (500/1101 on api.dl.new). The DO now reads at
-    // most PROVIDERS_ADMIN_MAX_USAGE_DAYS (2) days and the last PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS
-    // (24h) of probes, memoises the whole view for PROVIDERS_ADMIN_CACHE_MS (60s), and two calls
-    // at once get one view (the second joins the first). The answer reports the window read.
+    // most PROVIDERS_ADMIN_MAX_USAGE_DAYS (2) days for both usage and observed speed, and the
+    // last PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS (24h) of probes, memoises the whole view for
+    // PROVIDERS_ADMIN_CACHE_MS (60s), and two calls at once get one view (the second joins the
+    // first). The answer reports the window read; longer observed windows come back with
+    // ENG-1180 (reports off the hot DO).
     const raw = c.url.searchParams.get("hours");
     const hours = raw === null ? 24 : Number(raw);
     if (!Number.isInteger(hours) || hours < 1 || hours > 360) return apiError(400, "invalid_request", "Use ?hours=1 to 360.");
     const rawDays = c.url.searchParams.get("days");
-    const days = rawDays === null ? 7 : Number(rawDays);
+    const days = rawDays === null ? 2 : Number(rawDays);
     if (!Number.isInteger(days) || days < 1 || days > 60) return apiError(400, "invalid_request", "Use ?days=1 to 60.");
     const view = await providersAdminView(c, policyOf(c.config), hours, days);
     const readSince = view.since;
