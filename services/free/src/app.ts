@@ -1654,13 +1654,17 @@ export function account(c: Ctx, githubId: number) {
 
 // ENG-1180 / ENG-1201: the Directory proxy (overload retry + per-minute call log) lives in
 // ./directory-rpc.js so modules outside app.ts import it without loading `cloudflare:workers`.
-import { directory, directoryFor } from "./directory-rpc.js";
+import { directory, directoryFor, directoryGate, gateRetryPlan } from "./directory-rpc.js";
 export {
   DIRECTORY_RETRY_MAX_WAIT_MS,
   countedDirectory,
   directory,
   directoryFor,
+  directoryGate,
   directoryRetryDelays,
+  gateOverloadRetryDelays,
+  gateRetryPlan,
+  GATE_OVERLOAD_RETRY_MAX_WAIT_MS,
   isDoOverloadError,
   resetDirectoryCallLogForTests,
   retryDoOverload,
@@ -1824,19 +1828,21 @@ async function gateFor(c: Ctx): Promise<Gate> {
   const now = c.now();
   const cache = c.runtimeCache;
   const policy = policyOf(c.config);
-  // An async read: a synchronous throw from the stub (e.g. a broken binding) must not leave a
-  // dangling `pending` or skip the fallback below; await rejects for both sync and async throws.
-  const read = async () => await directory(c).gate(now, policy, c.callerId);
-  if (!cache) return read();
+  // ENG-1180 step 4: the gate read retries the DO overload error longer when this request has no
+  // usable cached fallback (a deploy-switch cold start), and with the default ~9 s schedule when
+  // a fallback can serve it, so the fallback is reached quickly (see gateRetryPlan).
+  const read = async (hasFallback: boolean) => await directoryGate<Gate>(c, [now, policy, c.callerId], hasFallback);
+  if (!cache) return read(false);
   if (c.callerId === undefined) {
     const hit = cache.gate;
     if (hit && cacheFresh(hit.at, now, RUNTIME_CACHE_MS)) return hit.gate;
+    const hasFallback = cache.stale !== undefined && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS);
     const busted = cache.busted;
     let pending = cache.pending;
     if (!pending) {
       pending = (async () => {
         try {
-          const gate = await read();
+          const gate = await read(hasFallback);
           if (cache.busted === busted) {
             cache.gate = { gate, at: now };
             cache.stale = { gate, at: now };
@@ -1855,18 +1861,21 @@ async function gateFor(c: Ctx): Promise<Gate> {
       throw error;
     }
   }
+  // The caller's own cached person plus the shared gate: the fallback the catch below would
+  // serve, checked before the read so the retry schedule matches what the request can fall back on.
+  const caller = cache.callers?.get(c.callerId);
+  const shared = cache.gate && cacheFresh(cache.gate.at, now, RUNTIME_STALE_MAX_MS)
+    ? cache.gate
+    : cache.stale && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS)
+      ? cache.stale
+      : undefined;
+  const hasFallback = Boolean(caller?.person && shared && cacheFresh(caller.at, now, CALLER_PERSON_CACHE_MS));
   try {
-    const gate = await read();
+    const gate = await read(hasFallback);
     rememberCaller(cache, c.callerId, gate, now);
     return gate;
   } catch (error) {
-    const caller = cache.callers?.get(c.callerId);
-    const shared = cache.gate && cacheFresh(cache.gate.at, now, RUNTIME_STALE_MAX_MS)
-      ? cache.gate
-      : cache.stale && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS)
-        ? cache.stale
-        : undefined;
-    if (caller?.person && shared && cacheFresh(caller.at, now, CALLER_PERSON_CACHE_MS)) {
+    if (hasFallback && caller?.person && shared) {
       // Serve the shared gate plus this caller's own cached person record (never a shared gate
       // without a person: blocked, level, queue and per-provider caps all read it).
       return {

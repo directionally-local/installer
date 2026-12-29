@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createInvite, createService, MODEL, usage, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
@@ -218,5 +218,77 @@ describe("ENG-1180 runtime gate cache", () => {
       assert.notEqual(response, 200, "stale beyond the cap is not served");
     }, /Directory unavailable/);
     object.gate = realGate;
+  });
+});
+
+/**
+ * ENG-1180 step 4: the gate read's overload retry schedule in production (no DO_OVERLOAD_RETRY_MS
+ * test override). With a usable cached fallback the default ~9 s schedule applies, so the fallback
+ * answer is reached quickly; with no fallback the long 30 s schedule applies (gateRetryPlan).
+ * Fake timers (node:test mock.timers) advance the retry waits, so the tests do not wait in real time.
+ */
+describe("ENG-1180 gate overload retry schedule (default env, fake timers)", () => {
+  const OVERLOAD = "Durable Object is overloaded. Requests queued for too long.";
+
+  /** Run fn() with fake setTimeout; tick fake time until the promise settles. */
+  async function runWithFakeTimers<T>(fn: () => Promise<T>): Promise<T> {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      let done = false;
+      const pending = fn().finally(() => { done = true; });
+      pending.catch(() => {});
+      for (let i = 0; i < 2000 && !done; i++) {
+        // Let the promise chain run to its next await of a timer, then advance fake time.
+        for (let j = 0; j < 4; j++) await new Promise((resolve) => setImmediate(resolve));
+        if (done) break;
+        mock.timers.tick(25);
+      }
+      return await pending;
+    } finally {
+      mock.timers.reset();
+    }
+  }
+
+  it("with a usable cached fallback the gate retries on the default ~9 s schedule and the cached answer is served", async () => {
+    const cache: Cache = { busted: 0 };
+    const service = await createService({}, { runtimeCache: cache });
+    service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
+    const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
+    // Warm: the caller-less gate and this caller's person record are cached.
+    assert.equal(await callerLess(service), 200);
+    assert.equal((await chat(service, token)).status, 200);
+    await service.settle();
+    // Overloaded Directory from here on; the caller is 31 s past the 30 s caller-less window but
+    // its person record (5 min cap) and the shared gate (10 min cap) are the fallback.
+    const object = directoryStub(service);
+    let attempts = 0;
+    object.gate = async () => {
+      attempts++;
+      throw new Error(OVERLOAD);
+    };
+    service.clock.now += 31_000;
+    const response = await runWithFakeTimers(() => chat(service, token));
+    assert.equal(response.status, 200, await response.clone().text());
+    // default schedule: 200,400,800,1500,2500,3500 -> 6 retries, 7 attempts (the long schedule
+    // would be 10 retries, 11 attempts).
+    assert.equal(attempts, 7, "the gate read used the default ~9 s schedule because a fallback exists");
+    await service.settle();
+  });
+
+  it("with no usable fallback the gate retries on the long 30 s schedule before failing", async () => {
+    const cache: Cache = { busted: 0 };
+    const service = await createService({}, { runtimeCache: cache });
+    const object = directoryStub(service);
+    let attempts = 0;
+    object.gate = async () => {
+      attempts++;
+      throw new Error(OVERLOAD);
+    };
+    // Cold isolate: nothing cached, so no fallback: the long schedule (10 retries, 11 attempts).
+    await assert.rejects(
+      runWithFakeTimers(() => service.request("GET", "/v1/plans")),
+      /overloaded|Directory/i,
+    );
+    assert.equal(attempts, 11, "the cold gate read retried on the long 30 s schedule");
   });
 });

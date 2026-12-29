@@ -158,21 +158,51 @@ function recordDirectoryCall(route: string, method: string, at: number): void {
   }
 }
 
-/** ENG-1180 step 4: the retry schedule used for a method, if it differs from the default. */
-export interface DirectoryMethodRetry {
-  /** Method name (e.g. "gate") that gets its own overload retry schedule. */
-  method: string;
+/** ENG-1180 step 4: the overload retry plan for one gate read. */
+export interface GateRetryPlan {
   delays: readonly number[];
   maxWaitMs?: number;
 }
 
 /**
+ * ENG-1180 step 4: the overload retry schedule for the gate read of a request (runtime(c)).
+ * - With no usable cached fallback: the long schedule (delays sum 30 s, hard cap 30 s), so a
+ *   deploy switch's cold start is waited out instead of failing the request: at the 29 Dec
+ *   12:19:51 UTC promote the Directory DO answered overloaded for ~18 s (12:20:40–12:20:58, 29
+ *   requests failed), longer than the default ~9 s budget.
+ * - With a usable cached fallback (the caller-less stale gate, or the caller's cached person
+ *   plus the shared gate): the default ~9 s schedule, so the fallback is served quickly instead
+ *   of the request hanging behind 30 s of retries (Ash review on #1192).
+ * - DO_OVERLOAD_RETRY_MS (tests) overrides both.
+ */
+export function gateRetryPlan(env: Pick<Env, "DO_OVERLOAD_RETRY_MS">, hasFallback: boolean): GateRetryPlan {
+  if (env.DO_OVERLOAD_RETRY_MS !== undefined) return { delays: directoryRetryDelaysFor(env) };
+  return hasFallback
+    ? { delays: directoryRetryDelays, maxWaitMs: DIRECTORY_RETRY_MAX_WAIT_MS }
+    : { delays: gateOverloadRetryDelays, maxWaitMs: GATE_OVERLOAD_RETRY_MAX_WAIT_MS };
+}
+
+/**
+ * ENG-1180 step 4: one `gate` read of the Directory stub for a request's runtime(c), counted in
+ * the per-minute call log under "gate" and retried through the DO overload error with the plan
+ * from `gateRetryPlan`. Only the runtime gate read (every chat, API and web request) uses the
+ * long schedule; other gate callers (admin views, personLimits) keep `directory(c)` unchanged.
+ */
+export function directoryGate<T>(c: Ctx, args: readonly unknown[], hasFallback: boolean): Promise<T> {
+  const now = () => (typeof c.now === "function" ? c.now() : Date.now());
+  const stub = c.env.DIRECTORY.getByName("directory");
+  recordDirectoryCall(directoryCallRoute(c), "gate", now());
+  const plan = gateRetryPlan(c.env, hasFallback);
+  // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
+  const value = Reflect.get(stub, "gate", stub) as (...a: unknown[]) => Promise<T>;
+  return retryDoOverload(() => Reflect.apply(value, stub, args as unknown[]), { delays: plan.delays, ...(plan.maxWaitMs !== undefined ? { maxWaitMs: plan.maxWaitMs } : {}) });
+}
+
+/**
  * ENG-1201: a Directory stub whose RPC calls are counted for the per-minute call log (grouped by
  * route label and method) and retried through the DO overload error with `delays` (empty: none).
- * ENG-1180 step 4: `longRetry` gives one method (the gate read) a longer retry window, so a chat
- * or API request waits out a deploy-switch cold start instead of failing with the overload error.
  */
-export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[], longRetry?: DirectoryMethodRetry): T {
+export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[]): T {
   return new Proxy(stub, {
     get(target, prop) {
       // Test hook: the raw stub below this proxy (a test fault injected on it reaches every call).
@@ -184,9 +214,6 @@ export function countedDirectory<T extends object>(stub: T, route: () => string,
       return (...args: unknown[]) => {
         // Count once per call, not per retry attempt inside retryDoOverload.
         recordDirectoryCall(route(), method, now());
-        if (longRetry !== undefined && method === longRetry.method && longRetry.delays.length > 0) {
-          return retryDoOverload(() => Reflect.apply(value, target, args), { delays: longRetry.delays, ...(longRetry.maxWaitMs !== undefined ? { maxWaitMs: longRetry.maxWaitMs } : {}) });
-        }
         return retryDoOverload(() => Reflect.apply(value, target, args), { delays });
       };
     },
@@ -199,13 +226,7 @@ export function directory(c: Ctx) {
   const cached = directoryProxies.get(c);
   if (cached) return cached;
   const now = () => (typeof c.now === "function" ? c.now() : Date.now());
-  // ENG-1180 step 4: the gate read retries longer (up to 30 s) so a deploy switch's cold start
-  // is waited out. DO_OVERLOAD_RETRY_MS (tests) overrides both schedules.
-  const testDelays = c.env.DO_OVERLOAD_RETRY_MS !== undefined ? directoryRetryDelaysFor(c.env) : undefined;
-  const gateRetry: DirectoryMethodRetry = testDelays !== undefined
-    ? { method: "gate", delays: testDelays }
-    : { method: "gate", delays: gateOverloadRetryDelays, maxWaitMs: GATE_OVERLOAD_RETRY_MAX_WAIT_MS };
-  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, testDelays ?? directoryRetryDelaysFor(c.env), gateRetry);
+  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, directoryRetryDelaysFor(c.env));
   directoryProxies.set(c, proxy);
   return proxy;
 }
