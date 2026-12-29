@@ -67,6 +67,8 @@ export interface Policy extends Partial<RegistrySettingsConfig> {
   freePlanWeeklyUsdCap?: number;
   /** ENG-980: the Free plan switch (`freePlan`), so the pool view shows whether it is on. Optional: off. */
   freePlan?: "off" | "on";
+  /** ENG-984: Free's weekly real tokens (`freePlanWeeklyRealTokens`), the seat reserve's size. Optional: the default. */
+  freePlanWeeklyRealTokens?: number;
 }
 
 /** Whether a prepaid-credit provider serves requests, so the queue and alerts watch its credit. */
@@ -119,6 +121,7 @@ export function policyOf(config: FreeConfig): Policy {
     runwayTotalCapShare: config.runwayTotalCapShare,
     freePlanWeeklyUsdCap: config.freePlanWeeklyUsdCap,
     freePlan: config.freePlan,
+    freePlanWeeklyRealTokens: config.freePlanWeeklyRealTokens,
     // The registry providers' settings (providers.ts), for their credit alerts and the digest.
     ...Object.fromEntries(Object.keys(REGISTRY_DEFAULTS).map((key) => [key, config[key as keyof RegistrySettingsConfig]])),
   };

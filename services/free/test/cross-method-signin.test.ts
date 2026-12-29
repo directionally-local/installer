@@ -4,6 +4,7 @@ import { createService, errorCode, startBrowserFlow, type Service } from "./harn
 import { buy, DL, emailSignIn, FakeStripe, githubRoundTrip, PAGE_STATE, PAID_VARS, type SessionResponse, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { FakeGoogle, GOOGLE_VARS, googleRoundTrip } from "./google-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
+import { FREE_PLAN_DEFAULTS } from "../src/free-plan.js";
 
 /**
  * ENG-1138: signing in by a different method than the account was created with lands on the
@@ -86,7 +87,7 @@ describe("sign-in links across methods by verified address (ENG-1138)", () => {
       { kind: "email", email: "joe@example.com" },
       { kind: "github", login: "joegit" },
     ]);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 0, "no Free account made");
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 0, "no Free account made");
     // Signing in again finds the same account by the linked GitHub identity.
     const again = await githubSession(service, { id: 8801, login: "joegit", email: "joe@example.com" });
     const second = (await again.json()) as SessionResponse;
@@ -112,7 +113,7 @@ describe("sign-in links across methods by verified address (ENG-1138)", () => {
       { kind: "google", email: "Joe.Smith@gmail.com" },
       { kind: "github", login: "googit" },
     ]);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 0, "no Free account made");
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 0, "no Free account made");
   });
 
   it("keeps an identity's own account when it is already linked to a different one (taken)", async () => {
@@ -237,14 +238,14 @@ describe("sign-in links across methods by verified address (ENG-1138)", () => {
     const code = await emailSignIn(service, "joe@example.com");
     assert.equal(code.created, false);
     assert.equal(code.account.accountId, made.account.accountId);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 1, "no second Free account");
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1, "no second Free account");
     // Google: lands on the same account too, no second account, no welcome email.
     const viaGoogle = await googleSession(service, await googleRoundTrip(service, google, { sub: "google-joefree", email: "joe@example.com" }));
     assert.equal(viaGoogle.status, 200, await viaGoogle.clone().text());
     const g = (await viaGoogle.json()) as SessionResponse;
     assert.equal(g.created, false);
     assert.equal(g.account.accountId, made.account.accountId);
-    assert.equal((await service.directory().freePlanWeek(service.clock.now)).accounts, 1);
+    assert.equal((await service.directory().freePlanWeek(service.clock.now, FREE_PLAN_DEFAULTS)).accounts, 1);
   });
 
   it("does not send the no-account welcome to a GitHub account made before its verified email was recorded (ENG-1138)", async () => {
