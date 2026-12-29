@@ -172,4 +172,115 @@ describe("ENG-1195: plan_tier on each request", () => {
     assert.equal(rows[0]!.plan_tier, "free");
     assert.equal(rows[0]!.paid, 0, "the expired path writes paid=0 as before");
   });
+
+  it("abandoned reservation swept by the alarm: a Free plan stream is logged plan_tier 'free' and byPaid counts it free", async () => {
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { account } = await freeAccount(service, { id: 9105, login: "aborted", email: "aborted@example.com" });
+    const person = service.account(account);
+    const reserved = await person.reserve({ pool: "deepseek", model: MODEL, promptEstimate: 100, requestedMaxTokens: 400, limits: { weeklyTokens: 50_000_000, weeklyUsd: 5 }, now: service.clock.now });
+    assert.equal(reserved.ok, true, JSON.stringify(reserved));
+    service.clock.now += 31 * 60_000;
+    assert.equal(await person.sweep(service.clock.now), 1, "the abandoned reservation was swept");
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "free", "the abandoned Free plan row names the plan, not NULL");
+    assert.equal(rows[0]!.paid, 0, "a Free plan weekly reservation is paid=0 as before");
+    const since = Math.floor(service.clock.now / DAY) * DAY;
+    service.clock.now += 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.free.requests, 1);
+    assert.equal(report.byPaid.paid.requests, 0);
+  });
+
+  it("card trial: logs plan_tier 'trial', byPaid counts it not paying", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
+    service.clock.now = NOW;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const person = service.account(100);
+    await person.applySubscription({ subscriptionId: "sub_trial", state: "active", periodEnd: NOW + 30 * DAY, eventAt: 1, tier: "plus", trial: { trialing: true, trialEnd: NOW + 30 * DAY } });
+    await person.startTrial({ kind: "card", limit: 100_000_000, realLimit: 20_000_000, startedAt: NOW, endsAt: NOW + 30 * DAY, plan: "plus", subscriptionId: "sub_trial" });
+    // A trial serves by its own trial meter; the request row names the trial plan.
+    assert.equal((await chat(service, token)).status, 200);
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "trial");
+    const since = Math.floor(service.clock.now / DAY) * DAY;
+    service.clock.now += 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.free.requests, 1);
+    assert.equal(report.byPaid.paid.requests, 0);
+    assert.equal(report.rows[0].planTier, "trial");
+  });
+
+  it("complimentary plan: logs plan_tier 'comp', byPaid counts it not paying", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
+    service.clock.now = NOW;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    await service.account(100).applySubscription({ subscriptionId: "complimentary_100", state: "active", periodEnd: NOW + 30 * DAY, eventAt: 1, tier: "plus", trial: { trialing: false, trialEnd: null } });
+    assert.equal((await chat(service, token)).status, 200);
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "comp");
+    const since = Math.floor(service.clock.now / DAY) * DAY;
+    service.clock.now += 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.free.requests, 1);
+    assert.equal(report.byPaid.paid.requests, 0);
+  });
+
+  it("several paying subscriptions: logs the highest plan on (planState's tier), not the primary's", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
+    service.clock.now = NOW;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    const person = service.account(100);
+    // Older subscription: Starter; newer: Max. planState picks Max.
+    await person.applySubscription({ subscriptionId: "sub_starter", state: "active", periodEnd: NOW + 60 * DAY, eventAt: 1, tier: "starter" });
+    await person.applySubscription({ subscriptionId: "sub_max", state: "active", periodEnd: NOW + 60 * DAY, eventAt: 2, tier: "max" });
+    assert.equal((await person.planState(NOW)).tier, "max");
+    assert.equal((await chat(service, token)).status, 200);
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "max");
+  });
+
+  it("one row per tier: lite, max, fast (any Fast plan), team, lapsed (free)", async () => {
+    const tiers: Array<{ tier: string; kind: "sub" | "team" | "lapse" }> = [
+      { tier: "lite", kind: "sub" },
+      { tier: "max", kind: "sub" },
+      { tier: "fast60", kind: "sub" },
+      { tier: "team", kind: "team" },
+      { tier: "lapse", kind: "lapse" },
+    ];
+    let id = 9200;
+    for (const entry of tiers) {
+      id += 1;
+      const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test", FIREWORKS_API_KEY: "fw_test" });
+      service.clock.now = NOW;
+      service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+      const key = (await service.signIn({ id: 100, login: "alice" })).access_token;
+      const person = service.account(100);
+      if (entry.kind === "sub") {
+        await person.applySubscription({ subscriptionId: `sub_${id}`, state: "active", periodEnd: NOW + 60 * DAY, eventAt: 1, tier: entry.tier });
+      } else if (entry.kind === "team") {
+        await person.setTeamSeat({ teamId: `team_${id}`, tier: "team" });
+      } else {
+        // ENG-872: a past_due subscription past its 3-day grace is on the Free plan (the lapse).
+        await person.applySubscription({ subscriptionId: `sub_${id}`, state: "active", periodEnd: NOW + DAY, eventAt: 1, tier: "plus" });
+        await person.applySubscription({ subscriptionId: `sub_${id}`, state: "past_due", periodEnd: NOW + DAY, eventAt: 2, paymentFailed: true });
+        service.clock.now = NOW + 4 * DAY + 60_000;
+        assert.equal(await person.lapsedFree(service.clock.now), true);
+      }
+      // The sign-in token expires in an hour: mint a fresh one when the clock moved past it.
+      const chatToken = (await service.signIn({ id: 100, login: "alice" })).access_token;
+      assert.equal((await chat(service, chatToken)).status, 200, `${entry.tier} request`);
+      const rows = requestRows(service);
+      assert.equal(rows.length, 1, `${entry.tier}: one row`);
+      const expected = entry.tier === "fast60" ? "fast" : entry.tier === "lapse" ? "free" : entry.tier;
+      assert.equal(rows[0]!.plan_tier, expected, `${entry.tier} -> ${expected}`);
+    }
+  });
 });
+

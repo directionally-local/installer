@@ -174,19 +174,21 @@ describe("customer supplier cost read", () => {
     // A Fast plan and a legacy Pro account are paying plans too.
     seed(service, { account: 200, paid: 1, planTier: "fast", credit: 4, at: SINCE + DAY });
     seed(service, { account: 200, paid: 1, planTier: "pro", credit: 5, at: SINCE + DAY });
-    // A trial (no plan) is not paying.
+    // A trial (no plan) is not paying; a trial bucket ("trial") and a complimentary plan ("comp") are not paying either.
     seed(service, { account: 300, paid: 1, planTier: "none", credit: 1 });
+    seed(service, { account: 300, paid: 1, planTier: "trial", credit: 6 });
+    seed(service, { account: 300, paid: 1, planTier: "comp", credit: 7 });
     // Legacy rows (plan_tier NULL) keep the old paid flag: paid=0 free, paid=1 paid.
     seed(service, { account: 400, paid: 0, planTier: null, credit: 0.5 });
     seed(service, { account: 400, paid: 1, planTier: null, credit: 0.75 });
     const result = await body(service);
-    assert.equal(result.totals.creditUsd, 16.25);
-    assert.equal(result.byPaid.free.creditUsd, 2 + 1 + 0.5);
+    assert.equal(result.totals.creditUsd, 29.25);
+    assert.equal(result.byPaid.free.creditUsd, 2 + 1 + 6 + 7 + 0.5);
     assert.equal(result.byPaid.paid.creditUsd, 3 + 4 + 5 + 0.75);
-    assert.equal(result.byPaid.free.requests, 3);
+    assert.equal(result.byPaid.free.requests, 5);
     assert.equal(result.byPaid.paid.requests, 4);
     assert.equal(result.byPaid.free.creditUsd + result.byPaid.paid.creditUsd, result.totals.creditUsd);
-    assert.deepEqual(result.rows.map((r) => [r.planTier, r.paid]).sort(), [["fast", true], ["free", true], ["none", true], ["plus", false], ["pro", true], [null, false], [null, true]].sort());
+    assert.deepEqual(result.rows.map((r) => [r.planTier, r.paid]).sort(), [["comp", true], ["fast", true], ["free", true], ["none", true], ["plus", false], ["pro", true], ["trial", true], [null, false], [null, true]].sort());
   });
 
   it("requires an admin browser session and validates the bounded window", async () => {

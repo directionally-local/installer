@@ -82,7 +82,9 @@ export function isPaidPlan(value: unknown): value is PaidPlan {
 
 /**
  * ENG-1195: whether a requests.plan_tier value is a paying plan: a paid plan tier, the grouped
- * "fast" label (any Fast plan), a legacy Pro account ("pro"), or a team tier.
+ * "fast" label (any Fast plan), a legacy Pro account ("pro"), or a team tier. "trial" (a card
+ * trial) and "comp" (a complimentary plan from the admin tools), like "free" and "none", are
+ * not paying: finance sees each as its own cost bucket.
  */
 export function isPaidPlanTierName(tier: string): boolean {
   return isPaidPlan(tier) || tier === "fast" || tier === "pro" || isTeamTier(tier);
