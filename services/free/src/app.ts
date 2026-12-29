@@ -695,12 +695,35 @@ const LOW_CACHE_TICK_ACTIVE_MS = 15 * 60_000;
  * An admin config write drops it at once (see `bustRuntimeCache`).
  */
 export const RUNTIME_CACHE_MS = 30_000;
+/**
+ * ENG-1180: how old a cached gate may be and still be served when the Directory call fails
+ * (ms). Beyond it the cached overrides and paused state are too old to trust, and the request
+ * fails (500) instead.
+ */
+export const RUNTIME_STALE_MAX_MS = 10 * 60_000;
+/**
+ * ENG-1180: how long a caller's last successful gate(person) answer (its person record and
+ * personProviderWeekUsd) may be used when that caller's own read fails (ms). While the Directory
+ * is overloaded, a request is never served a shared gate without its own person.
+ */
+export const CALLER_PERSON_CACHE_MS = 5 * 60_000;
+/** ENG-1180: most callers kept in the per-isolate person cache; the least recently read is dropped. */
+export const CALLER_PERSON_CACHE_MAX = 5_000;
+
+/** ENG-1180: what a caller's own gate(person) read is cached as, for the fallback when that caller's read fails. */
+export interface CachedCallerPerson {
+  person?: PersonState;
+  personProviderWeekUsd?: Partial<Record<string, number>>;
+  at: number;
+}
 
 /**
  * ENG-1180: the runtime gate cached per handler (one Worker isolate), shared by the requests
  * served by that module instance. Only a request without a caller reuses it: `gate(person)`
  * returns the caller's own person record, which two accounts must never share. A request that
- * does name a caller reuses the shared gate as a fallback only when the Directory call fails.
+ * does name a caller caches its own person record (per caller, CALLER_PERSON_CACHE_MS) and,
+ * when the Directory call fails, is served the shared gate plus that caller's cached person and
+ * provider spend. A caller with nothing cached fails closed (the Directory error is thrown).
  * A fresh isolate starts with an empty cache.
  */
 export interface RuntimeCache {
@@ -708,18 +731,27 @@ export interface RuntimeCache {
   gate?: { gate: Gate; at: number };
   /** A caller-less gate read in flight, so concurrent requests share one Directory call. */
   pending?: Promise<Gate>;
-  /** The last successful caller-less gate even if older than RUNTIME_CACHE_MS: served when the Directory call fails. */
+  /** The last successful caller-less gate even if older than RUNTIME_CACHE_MS: served when the Directory call fails, up to RUNTIME_STALE_MAX_MS old. */
   stale?: { gate: Gate; at: number };
+  /** Per-caller person records from successful gate(person) reads, for the fallback when the caller's own read fails. */
+  callers?: Map<number, CachedCallerPerson>;
   /** Bumped on an admin config write; a read in flight started before it is not cached. */
   busted: number;
 }
 function newRuntimeCache(): RuntimeCache {
-  return { busted: 0 };
+  return { busted: 0, callers: new Map() };
+}
+
+/** ENG-1180: drop one caller's cached person after a write that changes it (block, level, grant, plan). */
+export function bustCallerCache(c: Ctx, githubId: number): void {
+  c.runtimeCache?.callers?.delete(githubId);
 }
 
 /**
  * ENG-1180: drop the cached gate after an admin config write (POST /admin/config, the dashboard
- * upstream switch) so the next request reads the new overrides straight away, not 30 s later.
+ * upstream switch, pause/unpause, an override change) so the next request reads the new overrides
+ * straight away, not 30 s later. Cached per-caller person records are kept; a block or level
+ * change goes through `bustCallerCache` (setBlocked, suspend).
  */
 export function bustRuntimeCache(c: Ctx): void {
   const cache = c.runtimeCache;
@@ -1750,51 +1782,95 @@ export interface Runtime {
   tiered?: TieredRoutingView;
 }
 
+/** ENG-1180: true when a cache entry read at `at` may still be served at `now` (age strictly under `maxMs`, not from the future). */
+function cacheFresh(at: number, now: number, maxMs: number): boolean {
+  return now >= at && now - at < maxMs;
+}
+
+/** ENG-1180: keep a caller's person record in the per-isolate map (least recently read dropped past CALLER_PERSON_CACHE_MAX). */
+function rememberCaller(cache: RuntimeCache, callerId: number, gate: Gate, now: number): void {
+  const callers = (cache.callers ??= new Map<number, CachedCallerPerson>());
+  callers.delete(callerId);
+  // structuredClone: a caller may edit nested fields (allocator state, level) after runtime(c).
+  callers.set(callerId, {
+    ...(gate.person ? { person: structuredClone(gate.person) } : {}),
+    ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: { ...gate.personProviderWeekUsd } } : {}),
+    at: now,
+  });
+  while (callers.size > CALLER_PERSON_CACHE_MAX) {
+    const oldest = callers.keys().next().value;
+    if (oldest === undefined) break;
+    callers.delete(oldest);
+  }
+}
+
 /**
  * ENG-1180: the gate to read for this request. Without a caller the answer is shared through the
  * handler's runtime cache for RUNTIME_CACHE_MS (one Directory call per isolate per 30 s instead of
  * one per request), so a Directory reset or restart does not queue every request behind one cold
- * object. A request that names a caller still asks the Directory for its own person record; if
- * that call fails, the last caller-less gate (even a stale one) is served instead of an error.
- * An override changed mid-request applies from the next request: admin writes bust the cache.
+ * object. A request that names a caller still asks the Directory for its own person record (and
+ * caches it per caller); if that call fails, the request is served the last caller-less gate plus
+ * that caller's own cached person and provider spend, and only while both are at most
+ * RUNTIME_STALE_MAX_MS / CALLER_PERSON_CACHE_MS old. A caller with nothing cached fails closed
+ * (the Directory error is thrown). A shared gate is never served to a caller without its person:
+ * blocked, level, queue and per-provider caps all read the person record. An override changed
+ * mid-request applies from the next request: admin writes bust the cache.
  */
 async function gateFor(c: Ctx): Promise<Gate> {
   const now = c.now();
   const cache = c.runtimeCache;
   const policy = policyOf(c.config);
-  const read = () => directory(c).gate(now, policy, c.callerId);
+  // An async read: a synchronous throw from the stub (e.g. a broken binding) must not leave a
+  // dangling `pending` or skip the fallback below; await rejects for both sync and async throws.
+  const read = async () => await directory(c).gate(now, policy, c.callerId);
   if (!cache) return read();
   if (c.callerId === undefined) {
     const hit = cache.gate;
-    if (hit && now - hit.at < RUNTIME_CACHE_MS && now >= hit.at) return hit.gate;
+    if (hit && cacheFresh(hit.at, now, RUNTIME_CACHE_MS)) return hit.gate;
     const busted = cache.busted;
     let pending = cache.pending;
     if (!pending) {
-      pending = read()
-        .then((gate) => {
+      pending = (async () => {
+        try {
+          const gate = await read();
           if (cache.busted === busted) {
             cache.gate = { gate, at: now };
             cache.stale = { gate, at: now };
           }
           return gate;
-        })
-        .finally(() => {
+        } finally {
           if (cache.pending === pending) cache.pending = undefined;
-        });
+        }
+      })();
       cache.pending = pending;
     }
     try {
       return await pending;
     } catch (error) {
-      if (cache.stale) return cache.stale.gate;
+      if (cache.stale && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS)) return cache.stale.gate;
       throw error;
     }
   }
   try {
-    return await read();
+    const gate = await read();
+    rememberCaller(cache, c.callerId, gate, now);
+    return gate;
   } catch (error) {
-    if (cache.gate) return cache.gate.gate;
-    if (cache.stale) return cache.stale.gate;
+    const caller = cache.callers?.get(c.callerId);
+    const shared = cache.gate && cacheFresh(cache.gate.at, now, RUNTIME_STALE_MAX_MS)
+      ? cache.gate
+      : cache.stale && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS)
+        ? cache.stale
+        : undefined;
+    if (caller?.person && shared && cacheFresh(caller.at, now, CALLER_PERSON_CACHE_MS)) {
+      // Serve the shared gate plus this caller's own cached person record (never a shared gate
+      // without a person: blocked, level, queue and per-provider caps all read it).
+      return {
+        ...shared.gate,
+        person: structuredClone(caller.person),
+        ...(caller.personProviderWeekUsd ? { personProviderWeekUsd: { ...caller.personProviderWeekUsd } } : {}),
+      };
+    }
     throw error;
   }
 }
@@ -1825,7 +1901,7 @@ export async function runtime(c: Ctx): Promise<Runtime> {
         openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
         openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
         waiting: gate.waiting,
-        ...(gate.person ? { person: { ...gate.person } } : {}),
+        ...(gate.person ? { person: structuredClone(gate.person) } : {}),
         providerSpend: gate.providerSpend,
         ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
         ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
@@ -11681,6 +11757,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       const status = action === "suspend" ? "suspended" : "active";
       if (!(await directory(c).setPersonStatus(githubId, status))) return apiError(404, "not_found", "No such person.");
       await account(c, githubId).setStatus(status);
+      bustCallerCache(c, githubId);
       return json({ githubId, status });
     }
     if ((action === "block" || action === "unblock") && method === "POST") {
@@ -12253,6 +12330,7 @@ async function setBlocked(c: Ctx, githubId: number, blocked: boolean, actor: { g
   const status: PersonStatus = blocked ? "blocked" : "active";
   if (!(await directory(c).setPersonStatus(githubId, status, actor))) return undefined;
   await account(c, githubId).setStatus(status);
+  bustCallerCache(c, githubId);
   return status;
 }
 

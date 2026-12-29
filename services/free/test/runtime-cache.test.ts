@@ -3,15 +3,23 @@ import assert from "node:assert/strict";
 import { completion, createInvite, createService, MODEL, usage, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 
+// After the harness: app.js loads cloudflare:workers, which the harness's loader resolves.
+const { RUNTIME_STALE_MAX_MS } = await import("../src/app.js");
+
 /**
  * ENG-1180: the Worker keeps the last caller-less Directory gate() answer per handler/isolate for
  * 30 s (RUNTIME_CACHE_MS in app.ts), so a Directory reset or restart (Cloudflare-side or a deploy)
  * does not queue every request behind one cold object. An admin config write drops it at once;
  * a fresh isolate starts with no cache. A request that names a caller still reads its own person
- * from the Directory and only falls back to the cached gate when that read fails.
+ * from the Directory; when that read fails it is served the shared gate plus that caller's own
+ * cached person record (5 min), and a caller with nothing cached fails closed.
  */
 
-type Cache = { gate?: { gate: unknown; at: number }; stale?: { gate: unknown; at: number }; busted: number; pending?: unknown };
+type Cache = { gate?: { gate: unknown; at: number }; stale?: { gate: unknown; at: number }; busted: number; pending?: unknown; callers?: Map<number, unknown> };
+
+/** The fake Directory Durable Object behind the handler (fault injection on its RPC methods). */
+const directoryStub = (service: Service) =>
+  (service.env.DIRECTORY as unknown as { getByName(name: string): { gate: (...args: unknown[]) => Promise<unknown> } }).getByName("directory");
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; cookie: string; cache: Cache }> {
   const cache: Cache = { busted: 0 };
@@ -21,6 +29,7 @@ async function member(vars: Record<string, string> = {}): Promise<{ service: Ser
   // Signing in (and the invite) already exercised caller-less routes; start each test cold.
   cache.gate = undefined;
   cache.stale = undefined;
+  cache.callers?.clear();
   return { service, token, cookie, cache };
 }
 
@@ -47,22 +56,29 @@ describe("ENG-1180 runtime gate cache", () => {
     assert.ok(second && second !== first && second.at > (first as { at: number }).at, "after RUNTIME_CACHE_MS the gate is read again");
   });
 
-  it("chat returns 200 while the Directory gate throws overloaded, once a caller-less gate is cached", async () => {
+  it("chat returns 200 while the Directory gate throws overloaded, once a caller-less gate and the caller's person are cached", async () => {
     const { service, token, cache } = await member();
     service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
     assert.equal(await callerLess(service), 200);
     assert.ok(cache.gate, "cached");
+    // The caller signed in before the outage: their own gate(person) read is cached too.
+    assert.equal((await chat(service, token)).status, 200);
+    await service.settle();
     // The Directory now throws the overload error on every read (no retry helps).
     const object = (service.env.DIRECTORY as unknown as { getByName(name: string): { gate: (...a: unknown[]) => Promise<unknown> } }).getByName("directory");
     object.gate = async () => {
       throw new Error("Durable Object is overloaded. Requests queued for too long.");
     };
-    service.clock.now += 5_000;
-    // A caller request reads its own gate(person): that fails, the cached gate serves the request.
+    service.clock.now += 31_000;
+    // Past the 30 s window the caller-less gate is re-read and fails; the last successful gate is
+    // the stale fallback (10 min cap) and the caller's cached person is 31 s old (5 min cap).
+    // A caller request reads its own gate(person): that fails, the shared cached gate plus this
+    // caller's cached person serve the request.
     const response = await chat(service, token);
     assert.equal(response.status, 200, await response.clone().text());
     await service.settle();
-    // A caller-less request inside the window never touches the Directory.
+    // A caller-less request inside the window never touches the Directory, and after the window
+    // it is served the stale shared gate (within the 10 min cap).
     assert.equal(await callerLess(service), 200);
     assert.equal(await callerLessStatus(service), 200);
   });
@@ -96,17 +112,90 @@ describe("ENG-1180 runtime gate cache", () => {
     assert.ok(second && second !== first && second.at > (first as { at: number }).at, "the next caller-less request read the Directory again");
   });
 
-  it("a request with a caller still reads its own person from the Directory every time", async () => {
+  it("a caller request reads its own person from the Directory every time and never fills the shared caller-less gate", async () => {
     const { service, token, cache } = await member();
     service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
     assert.equal((await chat(service, token)).status, 200);
     await service.settle();
-    // A caller request never reads or fills the shared caller-less gate: the cache is untouched by
-    // both chats, so the next caller-less request still reads its own gate from the Directory.
+    // A caller request never reads or fills the shared caller-less gate.
     assert.equal(cache.gate, undefined, "a caller request never fills the shared caller-less gate");
     assert.equal(cache.stale, undefined);
-    // Prove the caller path really reads the Directory each time: fail the Directory and expect the
-    // second chat to go through the fallback path, not a cached gate.
-    assert.ok(cache.busted >= 0);
+    // Prove the caller path reads the Directory every time: count gate() calls over two caller
+    // reads (caller-authenticated /v1/me reads runtime(c) and settles nothing).
+    const object = directoryStub(service);
+    const realGate = object.gate.bind(object);
+    let calls = 0;
+    object.gate = async (...args: unknown[]) => {
+      calls++;
+      return realGate(...args);
+    };
+    const meRoute = async () => (await service.request("GET", "/v1/me", { token })).status;
+    assert.equal(await meRoute(), 200);
+    const afterFirst = calls;
+    assert.ok(afterFirst > 0, "the caller read asked the Directory for its own gate(person)");
+    assert.equal(await meRoute(), 200);
+    assert.ok(calls > afterFirst, "the next caller read asked the Directory again, not a shared cache");
+    object.gate = realGate;
+    assert.equal(cache.gate, undefined, "caller reads never filled the shared caller-less gate");
+    assert.equal(cache.stale, undefined);
+  });
+
+  it("with the Directory overloaded, a blocked caller is still refused (403 blocked), not served", async () => {
+    const { service, token, cookie, cache } = await member();
+    service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
+    assert.equal(await callerLess(service), 200);
+    // The account is blocked while the Directory is still up (the block write is by an admin).
+    assert.equal((await service.request("POST", "/admin/people/100/block", { headers: { cookie } })).status, 200);
+    // A caller read while the Directory is up caches the blocked person record for this caller.
+    const refused = await chat(service, token);
+    assert.equal(refused.status, 403, await refused.clone().text());
+    assert.equal(((await refused.json()) as { error?: { code?: string } }).error?.code, "blocked");
+    const cached = (cache.callers as Map<number, { person?: { blocked?: boolean }; gate?: unknown }> | undefined)?.get(100);
+    assert.equal(cached?.person?.blocked, true, "the caller's cached person is blocked (fallback material)");
+    // Now the Directory is overloaded: the caller's own gate(person) read fails and the fallback
+    // serves the shared gate plus this caller's cached blocked person, so the chat is still refused.
+    directoryStub(service).gate = async () => {
+      throw new Error("Durable Object is overloaded. Requests queued for too long.");
+    };
+    const response = await chat(service, token);
+    assert.equal(response.status, 403, await response.clone().text());
+    assert.equal(((await response.json()) as { error?: { code?: string } }).error?.code, "blocked");
+  });
+
+  it("with the Directory overloaded, a caller with no cached person gets an error, not a 200", async () => {
+    const { service, token } = await member();
+    service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
+    assert.equal(await callerLess(service), 200, "shared caller-less gate cached");
+    // The caller has never made a successful gate(person) read: nothing per-caller is cached.
+    directoryStub(service).gate = async () => {
+      throw new Error("Durable Object is overloaded. Requests queued for too long.");
+    };
+    await assert.rejects(async () => {
+      const response = await chat(service, token);
+      assert.notEqual(response.status, 200, "no cached person to fall back to while the Directory is down");
+    }, /overloaded|Directory/i);
+  });
+
+  it("the stale fallback expires after RUNTIME_STALE_MAX_MS", async () => {
+    const { service, token, cache } = await member();
+    service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
+    assert.equal(await callerLess(service), 200);
+    assert.ok(cache.stale, "stale copy cached");
+    // The Directory now fails on every read (a non-overload error, so no ~9 s retry loop).
+    const object = directoryStub(service);
+    const realGate = object.gate.bind(object);
+    object.gate = async () => {
+      throw new Error("Directory unavailable");
+    };
+    // Inside the cap the cached gate is still young enough to serve a caller-less request.
+    service.clock.now += RUNTIME_STALE_MAX_MS - 1_000;
+    assert.equal(await callerLess(service), 200, "inside the cap the fallback serves");
+    // Past the cap the cached gate is too old to trust and the request fails.
+    service.clock.now += 2_000;
+    await assert.rejects(async () => {
+      const response = await callerLess(service);
+      assert.notEqual(response, 200, "stale beyond the cap is not served");
+    }, /Directory unavailable/);
+    object.gate = realGate;
   });
 });
