@@ -2163,7 +2163,7 @@ export class DirectoryObject extends DurableObject {
    * of identical calls runs the queries once, and the policy-independent halves of it (the
    * provider spend and routing views), reused for the same minute.
    */
-  #providersAdminCache?: { at: number; since: number; usageDays: number; policyFingerprint: string; view: ProvidersAdminView };
+  #providersAdminCache?: { at: number; since: number; usageDays: number; observedDays: number; policyFingerprint: string; view: ProvidersAdminView };
   #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
 
   constructor(ctx: DurableObjectState, env: unknown) {
@@ -5875,7 +5875,7 @@ export class DirectoryObject extends DurableObject {
   }
 
   /** ENG-904: the admin view of tiered speed routing (#providersAdmin), computed on demand. */
-  #tieredSpeedAdmin(now: number, policy: Policy, usageDays = PROVIDERS_ADMIN_MAX_USAGE_DAYS, deps?: ProvidersAdminTieredDeps): TieredSpeedRoutingAdmin {
+  #tieredSpeedAdmin(now: number, policy: Policy, usageDays = 7, deps?: ProvidersAdminTieredDeps): TieredSpeedRoutingAdmin {
     const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
     const measures = deps?.recent ?? this.#recentMeasures(now, rules.measureWindowMs);
     const dayMeasures = deps?.day ?? this.#performanceMeasures(now);
@@ -7065,11 +7065,13 @@ export class DirectoryObject extends DurableObject {
    * RPC was rejected "Durable Object is overloaded" (500/1101 on api.dl.new). It is a read-only
    * admin view, so:
    * - `usageDays` is clamped to 1..PROVIDERS_ADMIN_MAX_USAGE_DAYS (2) and `since` to the last
-   *   PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS (24h): the reads are cheap however the caller asks.
+   *   PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS (24h): the usage and probe reads are cheap however
+   *   the caller asks. The observed speed window (`routing.tiered.observedSpeed.days`) stays
+   *   the caller's `days` (1..60): the admin view is where people read a week or a month.
    * - The whole view is memoised for PROVIDERS_ADMIN_CACHE_MS (60s) by (rounded now, since,
-   *   usageDays, policy fingerprint): a burst of identical calls inside that minute runs the
-   *   queries once and answers from memory, and the cached view never goes stale by more than
-   *   a minute.
+   *   usageDays, observed days, policy fingerprint): a burst of identical calls inside that
+   *   minute runs the queries once and answers from memory, and the cached view never goes
+   *   stale by more than a minute.
    * - The parts that do not change with `since`/`usageDays` are computed once per minute.
    * The response reports the window actually read (`since`, `usageDays`).
    */
@@ -7080,6 +7082,9 @@ export class DirectoryObject extends DurableObject {
     // minute, like a conversation switch, are in the window); only the cache key is bucketed.
     const bucket = Math.floor(now / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
     const days = Number.isFinite(usageDays) ? Math.max(1, Math.min(PROVIDERS_ADMIN_MAX_USAGE_DAYS, Math.trunc(usageDays))) : PROVIDERS_ADMIN_MAX_USAGE_DAYS;
+    // The observed speed window is the caller's ?days= (1..60), not the clamped usage window:
+    // the ENG-914 admin view reads a week by default and a month on request (CI, 28 Dec).
+    const observedDays = Number.isFinite(usageDays) ? Math.max(1, Math.min(60, Math.trunc(usageDays))) : 7;
     // The probe window: at most 24h ending at `now`, and bucketed to the minute for the memo
     // key (a default hours=24 call clamps to now-24h, which moves every millisecond).
     const sinceClamped = Math.max(since, now - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS);
@@ -7089,7 +7094,7 @@ export class DirectoryObject extends DurableObject {
     // A call in the same minute with the same clamped window, days and settings answers from
     // memory (at most a minute old).
     const memo = this.#providersAdminCache;
-    if (memo && bucket === memo.at && memo.since === sinceKey && memo.usageDays === days && memo.policyFingerprint === fp) {
+    if (memo && bucket === memo.at && memo.since === sinceKey && memo.usageDays === days && memo.observedDays === observedDays && memo.policyFingerprint === fp) {
       return { ...memo.view };
     }
     const fromDay = Math.floor(now / DAY_MS) - (days - 1);
@@ -7105,12 +7110,12 @@ export class DirectoryObject extends DurableObject {
       providers,
       probes: probeHistory(this.ctx.storage.sql, sinceClamped),
       usage: upstreamModelUsage(this.ctx.storage.sql, fromDay),
-      routing: { ...routingBase, tiered: this.#tieredSpeedAdmin(now, policy, days, tieredDeps) },
+      routing: { ...routingBase, tiered: this.#tieredSpeedAdmin(now, policy, observedDays, tieredDeps) },
       since: sinceClamped,
       usageDays: days,
     };
     this.#providersAdminMinute = { at: bucket, policyFingerprint: fp, providers, routing: routingBase, tieredDeps };
-    this.#providersAdminCache = { at: bucket, since: sinceKey, usageDays: days, policyFingerprint: fp, view };
+    this.#providersAdminCache = { at: bucket, since: sinceKey, usageDays: days, observedDays, policyFingerprint: fp, view };
     return { ...view };
   }
 
