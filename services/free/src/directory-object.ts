@@ -114,6 +114,7 @@ import {
   pruneCheckoutFails,
   CHECKOUT_BLOCKLIST_SCHEMA,
 } from "./checkout-blocklist-store.js";
+import { bindPaymentReviewAccount, listPaymentReview, paymentReviewRow, putPaymentReview, releasePaymentReview, reviewHeld, PAYMENT_REVIEW_SCHEMA, type PaymentReviewRow } from "./payment-review-store.js";
 import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName, syntheticAccounts, type SyntheticAccountRow } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
@@ -2169,7 +2170,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA, ...PAYMENT_REVIEW_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -7515,6 +7516,35 @@ export class DirectoryObject extends DurableObject {
   /** ENG-1135: the keys blocked from Checkout at `now` (GET /admin/paid/checkout-blocklist). */
   async checkoutBlocks(now: number): Promise<Array<{ key: string; blockedUntil: number }>> {
     return checkoutFailsBlocked(this.ctx.storage.sql, now);
+  }
+
+  // ─── ENG-1135: payment review (payment-review.ts) ─────────────────────────
+
+  /** Writes the payment-review evidence row once per subscription; true when this call wrote it (the alert posts once). */
+  async recordPaymentReview(input: { subscriptionId: string; chargeId: string | null; invoiceId: string | null; customerId: string | null; githubId: number | null; signals: string[]; hold: boolean; at: number }): Promise<boolean> {
+    return putPaymentReview(this.ctx.storage.sql, input);
+  }
+
+  /** ENG-1135: binds a verdict taken before any account existed to the account that claimed it. */
+  async bindPaymentReviewAccount(subscriptionId: string, githubId: number): Promise<void> {
+    bindPaymentReviewAccount(this.ctx.storage.sql, subscriptionId, githubId);
+  }
+
+  async paymentReviewRow(subscriptionId: string): Promise<PaymentReviewRow | undefined> {
+    return paymentReviewRow(this.ctx.storage.sql, subscriptionId);
+  }
+
+  /** ENG-1135: whether the subscription is on a payment-review hold right now (the plan grant is off). */
+  async paymentReviewHeld(subscriptionId: string): Promise<boolean> {
+    return reviewHeld(this.ctx.storage.sql, subscriptionId);
+  }
+
+  async paymentReviewRows(heldOnly: boolean): Promise<PaymentReviewRow[]> {
+    return listPaymentReview(this.ctx.storage.sql, heldOnly);
+  }
+
+  async releasePaymentReview(subscriptionId: string, now: number): Promise<boolean> {
+    return releasePaymentReview(this.ctx.storage.sql, subscriptionId, now);
   }
 
   async paidCheckouts(status: "unclaimed" | "claimed" | "all"): Promise<PaidCheckoutRow[]> {

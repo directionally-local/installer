@@ -88,6 +88,7 @@ import { METER_KEEP_DAYS } from "./plan-meter.js";
 import { planBudgetView, planExtraView } from "./plan-usage.js";
 import { deepseekCapStateView, deepseekTestEffective } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
+import { checkoutReviewable, isFirstPlanPayment, isReviewHeld, paymentReviewAdmin, releaseReviewHold, reviewCheckout, reviewFirstPlanPayment, timedFetch, type ReviewResult } from "./payment-review.js";
 import { policyOf } from "./queue.js";
 
 /** A dl.new web session lives this long (the old GitHub one: an hour). */
@@ -857,6 +858,16 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
     // claims this Checkout and inserts its subscription's own row.
   }
   const dir = directory(c);
+  // ENG-1135: before anything is claimed or granted, the Checkout's first payment goes through
+  // the payment review (one verdict per subscription; the webhook's later invoice.paid reuses it).
+  // A held payment is claimed but grants nothing (the account stays on Free) until released;
+  // when Stripe can't be read nothing is claimed, so the buyer can retry the claim.
+  let reviewHeld = false;
+  if (checkout.trial === null && checkout.amountCents > 0 && checkout.subscriptionId !== null && c.config.stripe.secretKey) {
+    const review = await reviewCheckoutForSession(c, checkout, accountNumber);
+    if (review.status === "unavailable") return apiError(503, "payment_review_unavailable", "We couldn't check the payment with Stripe just now. Try again in a minute.", { retryable: true });
+    reviewHeld = review.status === "decided" && review.held;
+  }
   await dir.recordPaidCheckout({ sessionId: checkout.sessionId, plan: checkout.plan, customerId: checkout.customerId, subscriptionId: checkout.subscriptionId, email: checkout.email, amountCents: checkout.amountCents, paidAt: checkout.paidAt, termsAcceptedAt: checkout.termsAcceptedAt, promo: checkout.promo, seats: checkout.seats, ...(checkout.trial ? { trial: true, promoEligible: checkout.trial.promoEligible ?? null } : {}) });
   const claimed = await dir.claimPaidCheckout(checkout.sessionId, accountNumber, c.now());
   if (claimed !== "claimed") return apiError(409, "checkout_claimed", "This payment is already linked to another dl.new account. Sign in with that one.");
@@ -900,6 +911,8 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   if (checkout.subscriptionId) {
     const state = subscription ? planState(subscription.status) : "active";
     const end = subscription ? periodEnd(subscription) : null;
+    // ENG-1135: a held payment (payment review) is recorded as active on the account, but the
+    // Account Object's grant stays off and the paid steps below are skipped until release.
     await person.applySubscription({
       subscriptionId: checkout.subscriptionId,
       state,
@@ -917,16 +930,18 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
     const invoiceId = idOf(subscription?.latest_invoice);
     // A card trial: nothing was paid (the $0 trial invoice is no payment); the trial's meter starts.
     const trialing = checkout.trial !== null && (subscription === null || subscription.status === "trialing");
-    if (trialing) {
-      trialOutcome = await startCardTrialOnClaim(c, accountNumber, { plan: checkout.plan, subscriptionId: checkout.subscriptionId, subscription, startedAt: checkout.paidAt, ...(checkout.trial?.promoEligible ? { promoEligible: checkout.trial.promoEligible } : {}) });
-    } else await endNoCardTrialForPlan(c, accountNumber);
-    if (invoiceId && !trialing && checkout.amountCents > 0) {
-      await person.noteFirstPayment({ invoiceId, at: checkout.paidAt });
-      // Recorded for the revenue numbers; the owner was emailed at Checkout (owner-payment-alerts.ts).
-      await dir.recordPayment({ id: invoiceId, githubId: accountNumber, kind: "pro", amountCents: checkout.amountCents, at: checkout.paidAt, product: PLANS[checkout.plan].name });
-      // ENG-695: a signed-out Checkout whose invoice.paid arrived before the claim was credited
-      // nowhere then; the ledger makes this a no-op when the webhook got there first.
-      await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents, checkout.referralPath, checkout.promo !== null);
+    if (!reviewHeld) {
+      if (trialing) {
+        trialOutcome = await startCardTrialOnClaim(c, accountNumber, { plan: checkout.plan, subscriptionId: checkout.subscriptionId, subscription, startedAt: checkout.paidAt, ...(checkout.trial?.promoEligible ? { promoEligible: checkout.trial.promoEligible } : {}) });
+      } else await endNoCardTrialForPlan(c, accountNumber);
+      if (invoiceId && !trialing && checkout.amountCents > 0) {
+        await person.noteFirstPayment({ invoiceId, at: checkout.paidAt });
+        // Recorded for the revenue numbers; the owner was emailed at Checkout (owner-payment-alerts.ts).
+        await dir.recordPayment({ id: invoiceId, githubId: accountNumber, kind: "pro", amountCents: checkout.amountCents, at: checkout.paidAt, product: PLANS[checkout.plan].name });
+        // ENG-695: a signed-out Checkout whose invoice.paid arrived before the claim was credited
+        // nowhere then; the ledger makes this a no-op when the webhook got there first.
+        await referralFreeMonth(c, invoiceId, accountNumber, checkout.plan, checkout.amountCents, checkout.referralPath, checkout.promo !== null);
+      }
     }
   }
   // Stripe's customer gets the verified email; the subscription and customer carry the account id.
@@ -941,12 +956,104 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
       console.error("paid: claim's Stripe update failed", error instanceof StripeError ? error.status : "error");
     }
   }
+  if (reviewHeld) return { plan: checkout.plan, sessionId: checkout.sessionId };
   // A trial's welcome went out with it (trial-web.ts); a plan's (once per payment): where the key is, the plan's limits, the bonus.
   if (checkout.trial !== null) return { plan: checkout.plan, sessionId: checkout.sessionId, ...(trialOutcome ? { trial: trialOutcome } : {}) };
   const welcome = sendPlanWelcome(c, accountNumber, checkout.plan, checkout.sessionId, checkout.promo, checkout.seats).catch((error) => console.error("paid: welcome failed", error instanceof Error ? error.message : "error"));
   if (c.background) c.background(welcome);
   else await welcome;
   return { plan: checkout.plan, sessionId: checkout.sessionId };
+}
+
+/**
+ * ENG-1135: thrown by the webhook path when the payment review couldn't read Stripe. billingWebhook
+ * catches it and answers 500: Stripe retries the event (the event isn't recorded as seen, nothing
+ * is granted meanwhile).
+ */
+export class PaymentReviewUnavailable extends Error {
+  constructor() {
+    super("payment review: Stripe could not be read");
+  }
+}
+
+/**
+ * ENG-1135: the claim path's payment review: the Checkout Session read fresh from Stripe with its
+ * subscription and the subscription's first invoice expanded, then the charge. The verdict is the
+ * one the webhook and every later claim reuse (one row per subscription id).
+ */
+async function reviewCheckoutForSession(c: Ctx, checkout: VerifiedCheckout, accountNumber: number): Promise<ReviewResult> {
+  const key = c.config.stripe.secretKey!;
+  // An existing verdict (the webhook reviewed this payment before the claim) is reused without
+  // reading the Checkout again; reviewCheckout binds it to this account and applies the hold.
+  if (checkout.subscriptionId !== null && (await directory(c).paymentReviewRow(checkout.subscriptionId)) !== undefined) {
+    return reviewCheckout(c, { subscription: checkout.subscriptionId }, accountNumber);
+  }
+  let session: Record<string, any>;
+  try {
+    session = await stripeRequest(timedFetch(c.fetch), key, "GET", `/v1/checkout/sessions/${encodeURIComponent(checkout.sessionId)}`, { expand: ["subscription", "subscription.latest_invoice"] });
+  } catch (error) {
+    console.error("payment review: checkout lookup failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
+    return { status: "unavailable" };
+  }
+  if (!checkoutReviewable(session)) {
+    // A paid Checkout that doesn't look like a first plan payment: nothing to check here; the
+    // webhook's invoice.paid still reviews it when it arrives.
+    return { status: "decided", held: false, signals: [], chargeId: null };
+  }
+  return reviewCheckout(c, session, accountNumber);
+}
+
+/**
+ * ENG-1135: the activation steps a held payment skipped for its first paid invoice, run by
+ * POST /admin/payment-review/release once the hold is lifted. Every step is idempotent: the
+ * first-payment note, a card trial's end, the payment row (keyed on the invoice id), the
+ * referral credit (ledger keyed on the invoice id), the subscription mirror and the welcome
+ * email (once per Checkout Session).
+ */
+export async function completeHeldRelease(c: Ctx, input: { owner: number; subscriptionId: string; invoice: Record<string, any>; paidAt: number }): Promise<void> {
+  const person = account(c, input.owner);
+  const dir = directory(c);
+  const invoiceId = idOf(input.invoice.id);
+  const amount = invoiceAmount(input.invoice);
+  if (invoiceId) await person.noteFirstPayment({ invoiceId, at: input.paidAt });
+  if (amount > 0) await trialFromInvoice(c, input.owner, input.invoice, input.subscriptionId);
+  const tier = invoiceChargedPrices(input.invoice).map((price) => planOfPrice(c.config.stripe.prices ?? {}, price)).find((plan): plan is PlanId => plan !== undefined);
+  const row = (await person.listSubscriptions()).find((sub) => sub.subscriptionId === input.subscriptionId);
+  const billed = tier ?? row?.tier ?? (await person.billing()).tier;
+  if (invoiceId) {
+    await dir.recordPayment({
+      id: invoiceId,
+      githubId: input.owner,
+      kind: "pro",
+      amountCents: Math.round(Number(input.invoice.total_excluding_tax ?? input.invoice.subtotal ?? input.invoice.amount_paid ?? 0)),
+      at: input.paidAt,
+      renewal: false,
+      ...(billed ? { product: PLANS[billed].name } : {}),
+    });
+  }
+  const summary = await person.subscriptionSummary();
+  await dir.mirrorSubscription({ githubId: input.owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: Math.floor(c.now() / 1000) });
+  const checkoutRow = await dir.paidCheckoutBySubscription(input.subscriptionId);
+  if (amount > 0 && invoiceId) {
+    const referralPath = referralPathChosen(invoiceSubscription(input.invoice).metadata) || (checkoutRow ? await subscriptionReferralPath(c, checkoutRow.subscription_id) : false);
+    await referralFreeMonth(c, invoiceId, input.owner, tier, amount, referralPath, invoiceDiscountPercent(input.invoice) > 0);
+  }
+  if (checkoutRow && billed && checkoutRow.claimed_by !== null) {
+    const promo = checkoutRow.promo_coupon !== null ? { coupon: checkoutRow.promo_coupon, discountCents: checkoutRow.discount_cents ?? 0, percentOff: checkoutRow.promo_percent_off ?? 0 } : null;
+    await sendPlanWelcome(c, input.owner, billed, checkoutRow.session_id, promo, row?.seats ?? 1);
+  }
+}
+
+/** ENG-932: whether the subscription carries the referral-path marker (the stored Checkout row has no flag of its own). */
+async function subscriptionReferralPath(c: Ctx, subscriptionId: string | null): Promise<boolean> {
+  const key = c.config.stripe.secretKey;
+  if (!key || !subscriptionId) return false;
+  try {
+    const subscription = await stripeRequest(c.fetch, key, "GET", `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`);
+    return referralPathChosen(subscription.metadata);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1862,8 +1969,9 @@ export async function accountView(c: Ctx, accountNumber: number) {
     (planTier === null ? PLAN_IDS.filter((id) => isPlanOnSale(id)) : (plansAfter(planTier) as readonly PlanId[])).map((id) => ({ plan: id, name: PLANS[id].name, priceUsd: PLANS[id].priceUsd }));
   // ENG-753: one entry per active/past_due subscription, each with its own tier, period and
   // upgrades; the top-level `plan` stays the primary subscription for back-compat.
+  // ENG-1135: a subscription held for payment review has no plan grant, so it is not listed as a plan.
   const plans = subscriptions
-    .filter((sub): sub is SubscriptionState & { tier: PlanId } => (sub.state === "active" || sub.state === "past_due") && sub.tier !== null)
+    .filter((sub): sub is SubscriptionState & { tier: PlanId } => (sub.state === "active" || sub.state === "past_due") && sub.tier !== null && !sub.reviewHeld)
     .map((sub) => ({
       subscriptionId: sub.subscriptionId,
       id: sub.tier,
@@ -3075,6 +3183,21 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
   if (method === "GET" && rest === "reconcile") return paidReconcile(c);
   // ENG-1135: who is blocked from starting a signed-out Checkout (read-only).
   if (method === "GET" && rest === "checkout-blocklist") return json(blocklistView(await directory(c).checkoutBlocks(c.now()), c.now()));
+  // ENG-1135: subscriptions held for payment review at their first paid invoice.
+  if (method === "GET" && rest === "payment-review") return json({ holds: await paymentReviewAdmin(c, c.url.searchParams.get("held") !== "0") });
+  if (method === "POST" && rest === "payment-review/release") {
+    // POST /admin/payment-review/release?subscription=sub_… or {subscription} in the JSON body.
+    const body = (await readJson(c)) as { subscription?: unknown } | undefined;
+    const fromBody = typeof body?.subscription === "string" ? body.subscription : "";
+    const subscription = (c.url.searchParams.get("subscription") ?? fromBody).trim();
+    if (!/^sub_[A-Za-z0-9]{1,64}$/.test(subscription)) return apiError(400, "invalid_request", "Use ?subscription=sub_… to name the subscription.");
+    const result = await releaseReviewHold(c, subscription);
+    if (!result.released) {
+      if (result.error) return apiError(409, "release_failed", result.error);
+      return apiError(404, "not_found", "No held subscription with that id.");
+    }
+    return json({ released: true, subscriptionId: result.subscriptionId });
+  }
   if (method === "GET" && rest === "subscriptions") return paidSubscriptions(c);
   if (method === "GET" && rest === "refund-requests") {
     return json({
@@ -3856,6 +3979,13 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
           if (campaign) await dir.countCampaignStepOnce(`paid:${subscriptionId}`, campaign, "paid", Math.floor((event.created * 1000) / DAY_MS), c.now());
         });
       }
+      // ENG-1135: the first payment of a new subscription nobody claimed yet is reviewed here,
+      // before any account exists: the verdict is stored against the subscription, so the claim
+      // that follows sees it and grants nothing on a hold. A lookup Stripe can't answer retries.
+      if (owner === undefined && event.type === "invoice.paid" && isFirstPlanPayment(event)) {
+        const review = await reviewFirstPlanPayment(c, event);
+        if (review.status === "unavailable") throw new PaymentReviewUnavailable();
+      }
       if (owner === undefined) return "plan_unclaimed";
       const person = account(c, owner);
       // The plan the invoice charges for: a prorated change's credit line for the old plan doesn't count.
@@ -3907,7 +4037,27 @@ export async function applyPlanEvent(c: Ctx, event: StripeEvent): Promise<string
       } else {
         confirmedTier = tier;
       }
+      // ENG-1135: the first payment of a new subscription (billing_reason subscription_create,
+      // money taken) is checked against the card's CVC check and country before the plan is
+      // granted. The claim usually checked it already (one verdict per subscription id); this
+      // covers a subscription nobody claimed and a claim whose lookup failed. When Stripe can't
+      // be read the event answers 500 so Stripe retries, and nothing is granted meanwhile.
+      if (isFirstPlanPayment(event)) {
+        const review = await reviewFirstPlanPayment(c, event);
+        if (review.status === "unavailable") throw new PaymentReviewUnavailable();
+      }
+      // ENG-1135: on a hold the plan is not granted and none of the paid steps run: no
+      // first-payment note, trial end, payment row, referral credit or emails. The subscription
+      // state is still recorded; release (POST /admin/payment-review/release) runs the rest.
       const applied = await person.applySubscription({ subscriptionId, state: "active", periodEnd: end, eventAt: event.created, paymentFailed: false, ...(confirmedTier ? { tier: confirmedTier } : {}) });
+      if (await isReviewHeld(c, subscriptionId)) {
+        if (applied) {
+          const summary = await person.subscriptionSummary();
+          await dir.mirrorSubscription({ githubId: owner, state: summary.state, periodEnd: summary.periodEnd, eventAt: event.created });
+        }
+        return applied ? "plan_payment_review" : "stale";
+      }
+
       // The first money taken (a trial's $0 invoice isn't a payment): it starts the refund window.
       if (amount > 0 && typeof object.id === "string") await person.noteFirstPayment({ invoiceId: object.id, at: event.created * 1000 });
       // Money taken while a card trial is open: the trial is over and the plan started (trials.ts).

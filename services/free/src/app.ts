@@ -22,7 +22,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, M
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYNTHETIC_ACCOUNT_RETENTION_DAYS, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
@@ -6242,7 +6242,15 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   if ("error" in verified) return apiError(400, "invalid_signature", `Webhook refused: ${verified.error}.`);
   const { event } = verified;
   if (await directory(c).billingEventSeen(event.id)) return json({ received: true, duplicate: true });
-  const outcome = await applyBillingEvent(c, event);
+  let outcome: string;
+  try {
+    outcome = await applyBillingEvent(c, event);
+  } catch (error) {
+    // ENG-1135: the payment review couldn't read Stripe. 500 so Stripe retries; the event is not
+    // recorded as seen, and nothing was granted.
+    if (error instanceof PaymentReviewUnavailable) return apiError(500, "review_unavailable", "Payment review couldn't read Stripe; retry.");
+    throw error;
+  }
   // The owner's email about dl.new plan money (trial, payment, plan change, cancellation): once per
   // event id, and never fails the webhook (owner-payment-alerts.ts).
   await sendOwnerPaymentAlert(c, event);
@@ -10985,6 +10993,10 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const actor = { githubId: identity.githubId, login: identity.login, now };
   // Team plans (ENG-189): the team object and the manual set-up path in /admin.
   if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
+  // ENG-1135: subscriptions held for payment review at their first paid invoice.
+  if ((method === "GET" && rest === "payment-review") || (method === "POST" && rest === "payment-review/release")) {
+    return paidAdmin(c, rest.endsWith("/release") ? "payment-review/release" : "payment-review", method);
+  }
   // dl.new's paid plans: unclaimed payments, refunds (paid-web.ts).
   if (rest.startsWith("paid/")) return paidAdmin(c, rest.slice("paid/".length), method);
   // The cancellation follow-up's backfill (paid-web.ts): POST /admin/cancel-emails.
