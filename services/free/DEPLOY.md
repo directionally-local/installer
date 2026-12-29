@@ -34,6 +34,10 @@ hand `wrangler deploy` for this service. Emergency rollback is the exception.
    ```
    This selects staging then production at 100%, with a 5-minute forced-probe
    gate and rollback, **not** a 5% canary. Confirm this behavior on staging first.
+   ENG-1207: the full path ships the new version with `wrangler deploy` (which
+   applies a pending Durable Object migration — Cloudflare refuses `wrangler
+   versions upload` while one is pending), then keeps the same forced-probe gate,
+   rollback (`wrangler versions deploy <old>@100%`) and #product-eng posts.
    ENG-807 rewrites DO rows: it must take this no-split path even though its
    wrangler migrations array is unchanged. Record it as an exception to the
    original ENG-801 5% acceptance, never claim a split occurred.

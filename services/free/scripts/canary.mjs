@@ -7,12 +7,14 @@
 //   node services/free/scripts/canary.mjs --config=... --cleanup --state-file=PATH
 //
 // What it does:
-//   1. Reads the current deployment's version id (`wrangler deployments status --json`), then
-//      `wrangler versions upload` for the new one. Prints the old version id and the rollback
-//      command at the top of the log. If the status cannot be read (non-zero exit such as 403,
-//      a thrown exec or non-JSON output) the run aborts before uploading or moving traffic: an
-//      unknown current state has no rollback target. A first-ever deploy with no current version
-//      must pass `--bootstrap` explicitly (otherwise it aborts too).
+//   1. Reads the current deployment's version id (`wrangler deployments status --json`). A split
+//      deploy then runs `wrangler versions upload` for the new version; a full/migration deploy
+//      runs `wrangler deploy` (ENG-1207: Cloudflare refuses `versions upload` while a Durable
+//      Object migration is pending; `wrangler deploy` applies it and goes live at 100%). Prints
+//      the old version id and the rollback command at the top of the log. If the status cannot be
+//      read (non-zero exit such as 403, a thrown exec or non-JSON output) the run aborts before
+//      uploading or moving traffic: an unknown current state has no rollback target. A first-ever
+//      deploy with no current version must pass `--bootstrap` explicitly (otherwise it aborts too).
 //   2. Split deploy (default): `wrangler versions deploy <new>@5% <current>@95% -y`.
 //   3. Gate for 10 min (CANARY_GATE_SECONDS, 600):
 //      - every 30s (CANARY_PROBE_INTERVAL_SECONDS), forced probes on the new version with
@@ -48,9 +50,10 @@
 //   6. If the diff touches `migrations` in the wrangler config, or the commit carries a
 //      `Deploy: full` trailer, or the dispatch input `full_deploy` is set (--migrations-changed)
 //      a split cannot be used (Durable Objects code can't run two versions safely across a
-//      migration or a new DO method): full deploy `<new>@100%`, forced probes for 5 min
-//      (CANARY_FULL_GATE_SECONDS, 300), same rollback. A `--bootstrap` first deploy with no
-//      current deployment also takes this path.
+//      migration or a new DO method): full deploy at 100% with `wrangler deploy` (uploads and
+//      applies any pending DO migration in one step, ENG-1207), forced probes for 5 min
+//      (CANARY_FULL_GATE_SECONDS, 300), same rollback (`versions deploy <old>@100%`). A
+//      `--bootstrap` first deploy with no current deployment also takes this path.
 //   7. A cancelled or timed-out job (SIGTERM/SIGINT) rolls back to `<current>@100%` and posts.
 //      `--cleanup` is the workflow's last-resort step: it reads the live deployment status and,
 //      for any state phase short of `done` where the live version is not the old id recorded in
@@ -1388,7 +1391,8 @@ async function readCurrentVersion(config, deps, log) {
   return { ok: true, versionId: parsed.versionId, raw: status.raw };
 }
 
-async function uploadVersion(config, currentVersionId, deps, log) {
+/** The version message both the upload and the migration deploy carry (sha, run, attempt, time). */
+function canaryVersionMessage(deps, log, verb) {
   const env = deps.env ?? process.env;
   const sourceSha = resolveCanarySourceSha(deps, env);
   const metadataSha = present(env.GITHUB_SHA) ? String(env.GITHUB_SHA).trim() : "";
@@ -1396,11 +1400,15 @@ async function uploadVersion(config, currentVersionId, deps, log) {
   const runAttempt = present(env.GITHUB_RUN_ATTEMPT) ? String(env.GITHUB_RUN_ATTEMPT).trim() : "";
   const message = buildCanaryUploadMessage({ sha: sourceSha, runId, runAttempt, now: deps.now() });
   const differs = sourceSha && metadataSha && sourceSha.toLowerCase() !== metadataSha.toLowerCase();
-  log(`canary: uploading version with message "${message}" (source sha ${sourceSha || "(none)"}, workflow metadata sha ${metadataSha || "(none)"}, run ${runId || "(none)"}, attempt ${runAttempt || "(none)"}${differs ? "; workflow metadata sha differs from source sha" : ""})`);
-  const result = await runWrangler(config, ["versions", "upload", "--message", message], deps, "wrangler versions upload");
-  let newId = parseUploadedVersionId(`${result.stdout}\n${result.stderr}`);
+  log(`canary: ${verb} with message "${message}" (source sha ${sourceSha || "(none)"}, workflow metadata sha ${metadataSha || "(none)"}, run ${runId || "(none)"}, attempt ${runAttempt || "(none)"}${differs ? "; workflow metadata sha differs from source sha" : ""})`);
+  return message;
+}
+
+/** The new version id from a command's output, else the newest version in wrangler versions list --json. */
+async function versionIdFromOutputOrList(output, config, currentVersionId, deps, log) {
+  let newId = parseUploadedVersionId(output);
   if (!newId) {
-    log("canary: version id not in the upload output; reading wrangler versions list --json");
+    log("canary: version id not in the output; reading wrangler versions list --json");
     const listed = await runWrangler(config, ["versions", "list", "--json"], deps, "wrangler versions list");
     try {
       newId = pickNewVersionId(parseVersionList(JSON.parse(listed.stdout)), currentVersionId);
@@ -1409,6 +1417,28 @@ async function uploadVersion(config, currentVersionId, deps, log) {
     }
   }
   if (!newId) throw new Error("could not determine the uploaded version id");
+  return newId;
+}
+
+async function uploadVersion(config, currentVersionId, deps, log) {
+  const message = canaryVersionMessage(deps, log, "uploading version");
+  const result = await runWrangler(config, ["versions", "upload", "--message", message], deps, "wrangler versions upload");
+  return versionIdFromOutputOrList(`${result.stdout}\n${result.stderr}`, config, currentVersionId, deps, log);
+}
+
+/**
+ * ENG-1207: the version for a full (migration) deploy. `wrangler deploy` uploads the new code and
+ * applies any pending Durable Object migration in one step (Cloudflare refuses `versions upload`
+ * while a migration is pending: "Durable Object migrations must be applied with `wrangler
+ * deploy`"), then puts it live at 100%. The forced-probe gate, the rollback (`versions deploy
+ * <old>@100%`) and the Slack posts are the same as any full deploy. Returns the new version id,
+ * read from the deploy output or else the newest entry in versions list --json.
+ */
+async function deployVersionWithMigration(config, currentVersionId, deps, log) {
+  const message = canaryVersionMessage(deps, log, "deploying version (wrangler deploy, applies migrations)");
+  const result = await runWrangler(config, ["deploy", "--message", message], deps, "wrangler deploy");
+  const newId = await versionIdFromOutputOrList(`${result.stdout}\n${result.stderr}`, config, currentVersionId, deps, log);
+  log(`canary: wrangler deploy applied any pending migrations and put version ${newId} live at 100%`);
   return newId;
 }
 
@@ -1972,22 +2002,28 @@ export async function runCanary(config, deps = {}) {
     return result;
   };
 
-  try {
-    newVersionId = await uploadVersion(config, currentVersionId, d, log);
-    log(`canary: uploaded new version id: ${newVersionId}`);
-    saveState({ newVersionId, phase: "uploaded" });
-  } catch (error) {
-    const message = error?.message || String(error);
-    log(`canary: upload failed: ${message}`);
-    await notifySlack("upload_failed", {
-      summary: "`wrangler versions upload` failed before any traffic moved (for example a Durable Object migration Cloudflare refuses to upload).",
-      failures: [{ check: "upload", detail: firstLine(message, 300) }],
-    });
-    return { ok: false, stage: "upload", error: message, currentVersionId, newVersionId: null };
-  }
-  if (cancel.requested) {
-    await cancelRun(cancel.signal);
-    return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+  // A split deploy uploads a version first (versions upload, then 5% split). A full deploy
+  // (migrations changed, Deploy: full, full_deploy, or a bootstrap) goes live at 100% with
+  // `wrangler deploy` in one step: Cloudflare refuses `versions upload` while a Durable Object
+  // migration is pending (ENG-1207).
+  if (mode === "split") {
+    try {
+      newVersionId = await uploadVersion(config, currentVersionId, d, log);
+      log(`canary: uploaded new version id: ${newVersionId}`);
+      saveState({ newVersionId, phase: "uploaded" });
+    } catch (error) {
+      const message = error?.message || String(error);
+      log(`canary: upload failed: ${message}`);
+      await notifySlack("upload_failed", {
+        summary: "`wrangler versions upload` failed before any traffic moved (for example a Durable Object migration Cloudflare refuses to upload).",
+        failures: [{ check: "upload", detail: firstLine(message, 300) }],
+      });
+      return { ok: false, stage: "upload", error: message, currentVersionId, newVersionId: null };
+    }
+    if (cancel.requested) {
+      await cancelRun(cancel.signal);
+      return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+    }
   }
 
   try {
@@ -2016,8 +2052,10 @@ export async function runCanary(config, deps = {}) {
         }
       }
       const why = config.migrationsChanged ? "full deploy override (migrations changed / Deploy: full / full_deploy)" : "bootstrap (no current deployment)";
-      log(`canary: full deploy ${newVersionId}@100% (${why}; no split), forced-probe gate ${config.fullGateSeconds}s`);
-      await runWrangler(config, ["versions", "deploy", `${newVersionId}@100%`, "-y", "--message", `canary full deploy (${why})`], d, "wrangler versions deploy (full)");
+      log(`canary: full deploy (${why}; no split) with wrangler deploy (applies any pending Durable Object migration), forced-probe gate ${config.fullGateSeconds}s`);
+      newVersionId = await deployVersionWithMigration(config, currentVersionId, d, log);
+      log(`canary: deployed new version id: ${newVersionId}`);
+      saveState({ newVersionId, phase: "deployed" });
       await warmDirectory("post-full warm");
       if (cancel.requested) {
         await cancelRun(cancel.signal);
