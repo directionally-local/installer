@@ -20,6 +20,21 @@ export const directoryRetryDelays = [200, 400, 800, 1500, 2500, 3500];
 export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
 
 /**
+ * ENG-1180 step 4: the gate read (method `gate`, every chat and API request's runtime config)
+ * gets a longer retry window than other Directory calls. A deploy switch cold-starts every
+ * isolate and the Directory DO; at the 29 Dec 12:19:51 UTC promote the DO answered "Durable
+ * Object is overloaded. Requests queued for too long." for ~18 s (12:20:40–12:20:58, 29 requests
+ * failed), longer than the default ~9 s retry budget, so requests gave up while the DO was
+ * still waking. These delays (jittered 0.75–1.25x) sum to 30 s, capped at
+ * 30 s (Ash review: 60 s would hang every chat request for a minute in a real Directory outage
+ * and the retries each add load to a DO that is already queueing).
+ */
+export const gateOverloadRetryDelays = [200, 400, 800, 1500, 2500, 3500, 5000, 5000, 5000, 6100];
+
+/** ENG-1180 step 4: hard cap on the total time spent waiting between gate retries (ms). */
+export const GATE_OVERLOAD_RETRY_MAX_WAIT_MS = 30_000;
+
+/**
  * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
  * This error is thrown before the request reaches the DO, so retrying is safe; timeouts/connection losses may have
  * already run (money spend/write safety), so never retry them.
@@ -141,6 +156,46 @@ function recordDirectoryCall(route: string, method: string, at: number): void {
   } catch {
     // Tallying must never break a Directory call.
   }
+}
+
+/** ENG-1180 step 4: the overload retry plan for one gate read. */
+export interface GateRetryPlan {
+  delays: readonly number[];
+  maxWaitMs?: number;
+}
+
+/**
+ * ENG-1180 step 4: the overload retry schedule for the gate read of a request (runtime(c)).
+ * - With no usable cached fallback: the long schedule (delays sum 30 s, hard cap 30 s), so a
+ *   deploy switch's cold start is waited out instead of failing the request: at the 29 Dec
+ *   12:19:51 UTC promote the Directory DO answered overloaded for ~18 s (12:20:40–12:20:58, 29
+ *   requests failed), longer than the default ~9 s budget.
+ * - With a usable cached fallback (the caller-less stale gate, or the caller's cached person
+ *   plus the shared gate): the default ~9 s schedule, so the fallback is served quickly instead
+ *   of the request hanging behind 30 s of retries (Ash review on #1192).
+ * - DO_OVERLOAD_RETRY_MS (tests) overrides both.
+ */
+export function gateRetryPlan(env: Pick<Env, "DO_OVERLOAD_RETRY_MS">, hasFallback: boolean): GateRetryPlan {
+  if (env.DO_OVERLOAD_RETRY_MS !== undefined) return { delays: directoryRetryDelaysFor(env) };
+  return hasFallback
+    ? { delays: directoryRetryDelays, maxWaitMs: DIRECTORY_RETRY_MAX_WAIT_MS }
+    : { delays: gateOverloadRetryDelays, maxWaitMs: GATE_OVERLOAD_RETRY_MAX_WAIT_MS };
+}
+
+/**
+ * ENG-1180 step 4: one `gate` read of the Directory stub for a request's runtime(c), counted in
+ * the per-minute call log under "gate" and retried through the DO overload error with the plan
+ * from `gateRetryPlan`. Only the runtime gate read (every chat, API and web request) uses the
+ * long schedule; other gate callers (admin views, personLimits) keep `directory(c)` unchanged.
+ */
+export function directoryGate<T>(c: Ctx, args: readonly unknown[], hasFallback: boolean): Promise<T> {
+  const now = () => (typeof c.now === "function" ? c.now() : Date.now());
+  const stub = c.env.DIRECTORY.getByName("directory");
+  recordDirectoryCall(directoryCallRoute(c), "gate", now());
+  const plan = gateRetryPlan(c.env, hasFallback);
+  // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
+  const value = Reflect.get(stub, "gate", stub) as (...a: unknown[]) => Promise<T>;
+  return retryDoOverload(() => Reflect.apply(value, stub, args as unknown[]), { delays: plan.delays, ...(plan.maxWaitMs !== undefined ? { maxWaitMs: plan.maxWaitMs } : {}) });
 }
 
 /**

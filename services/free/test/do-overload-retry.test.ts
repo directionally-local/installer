@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import "./harness.js";
 
 const { DIRECTORY_RETRY_MAX_WAIT_MS, directory, directoryRetryDelays, isDoOverloadError, retryDoOverload } = await import("../src/app.js");
+const { GATE_OVERLOAD_RETRY_MAX_WAIT_MS, countedDirectory, directoryGate, gateOverloadRetryDelays, gateRetryPlan } = await import("../src/directory-rpc.js");
 
 const OVERLOAD = "Durable Object is overloaded. Requests queued for too long.";
 const noSleep = async () => {};
@@ -12,6 +13,94 @@ describe("ENG-1180 Directory DO overload retry", () => {
   it("exports the default retry delays and max wait", () => {
     assert.deepEqual(directoryRetryDelays, [200, 400, 800, 1500, 2500, 3500]);
     assert.equal(DIRECTORY_RETRY_MAX_WAIT_MS, 9000);
+  });
+
+  it("gives the gate read a longer overload retry window than other Directory calls (ENG-1180 step 4)", () => {
+    const total = gateOverloadRetryDelays.reduce((sum, ms) => sum + ms, 0);
+    assert.equal(total, 30_000, "the gate retry delays add up to the 30 s cap");
+    assert.ok(gateOverloadRetryDelays.length > directoryRetryDelays.length);
+    assert.equal(GATE_OVERLOAD_RETRY_MAX_WAIT_MS, 30_000);
+    assert.deepEqual(gateOverloadRetryDelays.slice(0, directoryRetryDelays.length), directoryRetryDelays, "starts with the default schedule");
+  });
+
+  it("gateRetryPlan: long schedule only when no usable fallback exists (default env, no test override)", () => {
+    // A real env has no DO_OVERLOAD_RETRY_MS: these are the schedules production uses.
+    const env = {} as { DO_OVERLOAD_RETRY_MS?: string };
+    assert.deepEqual(gateRetryPlan(env, false), { delays: gateOverloadRetryDelays, maxWaitMs: 30_000 }, "no fallback: the 30 s schedule");
+    assert.deepEqual(gateRetryPlan(env, true), { delays: directoryRetryDelays, maxWaitMs: 9000 }, "usable fallback: the default ~9 s schedule");
+    // The test override (DO_OVERLOAD_RETRY_MS) applies to both, as other retried Directory calls do.
+    assert.deepEqual(gateRetryPlan({ DO_OVERLOAD_RETRY_MS: "1,2" }, false), { delays: [1, 2] });
+    assert.deepEqual(gateRetryPlan({ DO_OVERLOAD_RETRY_MS: "1,2" }, true), { delays: [1, 2] });
+  });
+
+  it("the long gate schedule waits at most 30 s in total and jitters each delay within 0.75x–1.25x (default env)", async () => {
+    // The real 30 s schedule, with a fake sleep so the test does not wait: total waited never
+    // exceeds the 30 s cap and the attempt count is bounded (1 try + at most the delay list).
+    const slept: number[] = [];
+    let attempts = 0;
+    await assert.rejects(
+      retryDoOverload(async () => {
+        attempts++;
+        throw new Error(OVERLOAD);
+      }, { delays: gateOverloadRetryDelays, maxWaitMs: GATE_OVERLOAD_RETRY_MAX_WAIT_MS, random: () => 1, sleep: async (ms) => { slept.push(ms); } }),
+      /overloaded/,
+    );
+    const waited = slept.reduce((sum, ms) => sum + ms, 0);
+    assert.ok(waited <= 30_000, `total wait ${waited} ms is capped at 30 s`);
+    assert.ok(waited >= 30_000 * 0.75, `waited out the whole window (${waited} ms) before giving up`);
+    assert.ok(attempts <= gateOverloadRetryDelays.length + 1, "at most 1 try + one per delay");
+    assert.ok(slept.every((ms) => ms <= 30_000), "no single wait exceeds the cap");
+    // Lowest jitter: every delay is 0.75x of its base.
+    const low: number[] = [];
+    let lowAttempts = 0;
+    await assert.rejects(
+      retryDoOverload(async () => {
+        lowAttempts++;
+        throw new Error(OVERLOAD);
+      }, { delays: gateOverloadRetryDelays, maxWaitMs: GATE_OVERLOAD_RETRY_MAX_WAIT_MS, random: () => 0, sleep: async (ms) => { low.push(ms); } }),
+      /overloaded/,
+    );
+    assert.equal(lowAttempts, gateOverloadRetryDelays.length + 1);
+    assert.ok(low[0]! >= Math.round(gateOverloadRetryDelays[0]! * 0.75), "jitter never below 0.75x");
+    assert.ok(low.every((ms, i) => ms >= Math.round(gateOverloadRetryDelays[i]! * 0.75)), "every delay respects the 0.75x floor");
+  });
+
+  it("directoryGate: retries the runtime gate read on the override schedule; directory(c) keeps the default for every method", async () => {
+    const calls: Record<string, number> = { gate: 0, other: 0 };
+    const stub = {
+      async gate() {
+        calls.gate!++;
+        throw new Error(OVERLOAD);
+      },
+      async other() {
+        calls.other!++;
+        throw new Error(OVERLOAD);
+      },
+    };
+    const c = (env: Record<string, unknown>) => ({ env: { DIRECTORY: { getByName: () => stub }, ...env } });
+    // Test override env: the schedule is the DO_OVERLOAD_RETRY_MS list, one try + its length.
+    await assert.rejects(directoryGate(c({ DO_OVERLOAD_RETRY_MS: "1,1,1" }) as never, [], false), /overloaded/);
+    assert.equal(calls.gate, 4, "gate retried with the override schedule: 1 try + 3 retries");
+    // directory(c) itself keeps the default schedule for every other method (admin views, personLimits).
+    const dir = directory(c({ DO_OVERLOAD_RETRY_MS: "1" }) as never) as unknown as { gate(): Promise<unknown>; other(): Promise<unknown> };
+    await assert.rejects(dir.gate(), /overloaded/);
+    const gateCallsFromProxy = calls.gate;
+    assert.equal(gateCallsFromProxy, 4 + 2, "a plain directory(c).gate call retries on the default override (1 try + 1 retry)");
+    await assert.rejects(dir.other(), /overloaded/);
+    assert.equal(calls.other, 2, "other methods keep the default schedule: 1 try + 1 retry");
+  });
+
+  it("countedDirectory retries every method on the default schedule", async () => {
+    let calls = 0;
+    const stub = {
+      async other() {
+        calls++;
+        throw new Error(OVERLOAD);
+      },
+    };
+    const dir = countedDirectory(stub, () => "POST /v1/chat/completions", () => 0, [1, 1, 1]) as unknown as { other(): Promise<unknown> };
+    await assert.rejects(dir.other(), /overloaded/);
+    assert.equal(calls, 4, "1 try + 3 retries");
   });
 
   it("recognises only the overload error case-insensitively", () => {
