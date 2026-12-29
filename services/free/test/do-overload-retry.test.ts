@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import "./harness.js";
 
 const { DIRECTORY_RETRY_MAX_WAIT_MS, directory, directoryRetryDelays, isDoOverloadError, retryDoOverload } = await import("../src/app.js");
+const { GATE_OVERLOAD_RETRY_MAX_WAIT_MS, countedDirectory, gateOverloadRetryDelays } = await import("../src/directory-rpc.js");
 
 const OVERLOAD = "Durable Object is overloaded. Requests queued for too long.";
 const noSleep = async () => {};
@@ -12,6 +13,33 @@ describe("ENG-1180 Directory DO overload retry", () => {
   it("exports the default retry delays and max wait", () => {
     assert.deepEqual(directoryRetryDelays, [200, 400, 800, 1500, 2500, 3500]);
     assert.equal(DIRECTORY_RETRY_MAX_WAIT_MS, 9000);
+  });
+
+  it("gives the gate read a longer overload retry window than other Directory calls (ENG-1180 step 4)", () => {
+    const total = gateOverloadRetryDelays.reduce((sum, ms) => sum + ms, 0);
+    assert.ok(total >= 55_000, `gate retry delays sum to ${total} ms, enough to wait out a promote cold start`);
+    assert.ok(gateOverloadRetryDelays.length > directoryRetryDelays.length);
+    assert.equal(GATE_OVERLOAD_RETRY_MAX_WAIT_MS, 60_000);
+    assert.deepEqual(gateOverloadRetryDelays.slice(0, directoryRetryDelays.length), directoryRetryDelays, "starts with the default schedule");
+  });
+
+  it("countedDirectory gives the long-retry method (gate) its own retry schedule and keeps the default for the rest", async () => {
+    const calls: Record<string, number> = { gate: 0, other: 0 };
+    const stub = {
+      async gate() {
+        calls.gate!++;
+        throw new Error(OVERLOAD);
+      },
+      async other() {
+        calls.other!++;
+        throw new Error(OVERLOAD);
+      },
+    };
+    const dir = countedDirectory(stub, () => "POST /v1/chat/completions", () => 0, [1, 1, 1], { method: "gate", delays: [1, 1, 1, 1] }) as unknown as { gate(): Promise<unknown>; other(): Promise<unknown> };
+    await assert.rejects(dir.gate(), /overloaded/);
+    assert.equal(calls.gate, 5, "gate retried on its own (longer) schedule: 1 try + 4 retries");
+    await assert.rejects(dir.other(), /overloaded/);
+    assert.equal(calls.other, 4, "other methods keep the default schedule: 1 try + 3 retries");
   });
 
   it("recognises only the overload error case-insensitively", () => {

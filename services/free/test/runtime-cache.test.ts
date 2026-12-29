@@ -23,7 +23,8 @@ const directoryStub = (service: Service) =>
 
 async function member(vars: Record<string, string> = {}): Promise<{ service: Service; token: string; cookie: string; cache: Cache }> {
   const cache: Cache = { busted: 0 };
-  const service = await createService(vars, { runtimeCache: cache });
+  // Fast overload retry (ms) so the overloaded-gate tests finish quickly; prod uses the defaults.
+  const service = await createService({ DO_OVERLOAD_RETRY_MS: "1,1", ...vars }, { runtimeCache: cache });
   const cookie = await adminCookie(service);
   const token = (await service.signIn({ id: 100, login: "alice" }, { invite: await createInvite(service) })).access_token;
   // Signing in (and the invite) already exercised caller-less routes; start each test cold.
@@ -54,6 +55,26 @@ describe("ENG-1180 runtime gate cache", () => {
     assert.equal(await callerLess(service), 200);
     const second = cache.gate as Cache["gate"];
     assert.ok(second && second !== first && second.at > (first as { at: number }).at, "after RUNTIME_CACHE_MS the gate is read again");
+  });
+
+  it("retries the gate read on the overload error: gate fails overloaded twice then succeeds -> chat 200 (ENG-1180 step 4)", async () => {
+    const { service, token } = await member();
+    service.setOpenRouter(() => completion(usage(1200, 34, 1000, 0)));
+    // A cold isolate after a deploy switch: no cached gate or person, so the request's own gate
+    // read is what runs. The Directory answers overloaded twice, then answers normally.
+    const object = (service.env.DIRECTORY as unknown as { getByName(name: string): { gate: (...a: unknown[]) => Promise<unknown> } }).getByName("directory");
+    const realGate = object.gate.bind(object);
+    let calls = 0;
+    object.gate = async (...args: unknown[]) => {
+      calls++;
+      if (calls <= 2) throw new Error("Durable Object is overloaded. Requests queued for too long.");
+      return realGate(...args);
+    };
+    const response = await chat(service, token);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(calls, 3, "the gate read was retried twice on the overload error, then succeeded");
+    await service.settle();
+    object.gate = realGate;
   });
 
   it("chat returns 200 while the Directory gate throws overloaded, once a caller-less gate and the caller's person are cached", async () => {

@@ -20,6 +20,19 @@ export const directoryRetryDelays = [200, 400, 800, 1500, 2500, 3500];
 export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
 
 /**
+ * ENG-1180 step 4: the gate read (method `gate`, every chat and API request's runtime config)
+ * gets a longer retry window than other Directory calls. A deploy switch cold-starts every
+ * isolate and the Directory DO; at the 29 Dec 12:19:51 UTC promote the DO answered "Durable
+ * Object is overloaded. Requests queued for too long." for ~18 s (12:20:40–12:20:58, 29 requests
+ * failed), longer than the default ~9 s retry budget, so requests gave up while the DO was
+ * still waking. These delays (jittered 0.75–1.25x) wait out that window: ~59 s total.
+ */
+export const gateOverloadRetryDelays = [200, 400, 800, 1500, 2500, 3500, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000];
+
+/** ENG-1180 step 4: hard cap on the total time spent waiting between gate retries (ms). */
+export const GATE_OVERLOAD_RETRY_MAX_WAIT_MS = 60_000;
+
+/**
  * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
  * This error is thrown before the request reaches the DO, so retrying is safe; timeouts/connection losses may have
  * already run (money spend/write safety), so never retry them.
@@ -143,11 +156,21 @@ function recordDirectoryCall(route: string, method: string, at: number): void {
   }
 }
 
+/** ENG-1180 step 4: the retry schedule used for a method, if it differs from the default. */
+export interface DirectoryMethodRetry {
+  /** Method name (e.g. "gate") that gets its own overload retry schedule. */
+  method: string;
+  delays: readonly number[];
+  maxWaitMs?: number;
+}
+
 /**
  * ENG-1201: a Directory stub whose RPC calls are counted for the per-minute call log (grouped by
  * route label and method) and retried through the DO overload error with `delays` (empty: none).
+ * ENG-1180 step 4: `longRetry` gives one method (the gate read) a longer retry window, so a chat
+ * or API request waits out a deploy-switch cold start instead of failing with the overload error.
  */
-export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[]): T {
+export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[], longRetry?: DirectoryMethodRetry): T {
   return new Proxy(stub, {
     get(target, prop) {
       // Test hook: the raw stub below this proxy (a test fault injected on it reaches every call).
@@ -159,6 +182,9 @@ export function countedDirectory<T extends object>(stub: T, route: () => string,
       return (...args: unknown[]) => {
         // Count once per call, not per retry attempt inside retryDoOverload.
         recordDirectoryCall(route(), method, now());
+        if (longRetry !== undefined && method === longRetry.method && longRetry.delays.length > 0) {
+          return retryDoOverload(() => Reflect.apply(value, target, args), { delays: longRetry.delays, ...(longRetry.maxWaitMs !== undefined ? { maxWaitMs: longRetry.maxWaitMs } : {}) });
+        }
         return retryDoOverload(() => Reflect.apply(value, target, args), { delays });
       };
     },
@@ -171,7 +197,13 @@ export function directory(c: Ctx) {
   const cached = directoryProxies.get(c);
   if (cached) return cached;
   const now = () => (typeof c.now === "function" ? c.now() : Date.now());
-  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, directoryRetryDelaysFor(c.env));
+  // ENG-1180 step 4: the gate read retries longer (up to ~60 s) so a deploy switch's cold start
+  // is waited out. DO_OVERLOAD_RETRY_MS (tests) overrides both schedules.
+  const testDelays = c.env.DO_OVERLOAD_RETRY_MS !== undefined ? directoryRetryDelaysFor(c.env) : undefined;
+  const gateRetry: DirectoryMethodRetry = testDelays !== undefined
+    ? { method: "gate", delays: testDelays }
+    : { method: "gate", delays: gateOverloadRetryDelays, maxWaitMs: GATE_OVERLOAD_RETRY_MAX_WAIT_MS };
+  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, testDelays ?? directoryRetryDelaysFor(c.env), gateRetry);
   directoryProxies.set(c, proxy);
   return proxy;
 }
