@@ -84,6 +84,9 @@ export const ASH_MENTION = "<@U0CM8BFKG85>";
 /** User-Agent on every forced probe, so probe traffic is identifiable in Cloudflare analytics. */
 export const PROBE_USER_AGENT = "dl-canary-probe";
 
+/** User-Agent on the Directory DO drain/warm checks (ENG-1180). */
+export const DO_CHECK_USER_AGENT = "dl-canary-do-check";
+
 /** Both versions must have at least this many requests in the window before rates are compared. */
 export const DEFAULT_MIN_REQUESTS = 200;
 
@@ -154,6 +157,8 @@ export function parseArgs(argv) {
     trafficIntervalSeconds: undefined,
     skewGraceSeconds: undefined,
     warmupIntervalSeconds: undefined,
+    doDrainSeconds: undefined,
+    doWarmSeconds: undefined,
     minRequests: undefined,
     skipSmoke: false,
     noSlack: false,
@@ -182,6 +187,8 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--traffic-interval-seconds=")) args.trafficIntervalSeconds = arg.slice("--traffic-interval-seconds=".length);
     else if (arg.startsWith("--skew-grace-seconds=")) args.skewGraceSeconds = arg.slice("--skew-grace-seconds=".length);
     else if (arg.startsWith("--warmup-interval-seconds=")) args.warmupIntervalSeconds = arg.slice("--warmup-interval-seconds=".length);
+    else if (arg.startsWith("--do-drain-seconds=")) args.doDrainSeconds = arg.slice("--do-drain-seconds=".length);
+    else if (arg.startsWith("--do-warm-seconds=")) args.doWarmSeconds = arg.slice("--do-warm-seconds=".length);
     else if (arg.startsWith("--min-requests=")) args.minRequests = arg.slice("--min-requests=".length);
     else throw new Error(`unknown argument: ${arg}`);
   }
@@ -465,6 +472,10 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     trafficIntervalSeconds: numberOption(args.trafficIntervalSeconds ?? env.CANARY_TRAFFIC_INTERVAL_SECONDS, 120),
     skewGraceSeconds: numberOption(args.skewGraceSeconds ?? env.CANARY_SKEW_GRACE_SECONDS, 90),
     warmupIntervalSeconds: numberOption(args.warmupIntervalSeconds ?? env.CANARY_WARMUP_INTERVAL_SECONDS, 10),
+    doDrainSeconds: numberOption(args.doDrainSeconds ?? env.CANARY_DO_DRAIN_SECONDS, 20),
+    doWarmSeconds: numberOption(args.doWarmSeconds ?? env.CANARY_DO_WARM_SECONDS, 60),
+    doCheckIntervalMs: numberOption(env.CANARY_DO_CHECK_INTERVAL_MS, 1000),
+    doDrainMaxLatencyMs: numberOption(env.CANARY_DO_DRAIN_MAX_LATENCY_MS, 1000),
     minRequests: numberOption(args.minRequests ?? env.CANARY_MIN_REQUESTS, DEFAULT_MIN_REQUESTS),
     probeTimeoutMs: numberOption(env.CANARY_PROBE_TIMEOUT_MS, 30_000),
     skipSmoke: args.skipSmoke || boolOption(env.CANARY_SKIP_SMOKE),
@@ -1170,6 +1181,106 @@ export async function runSkewWarmup({ config, versionId, modelList = [], deps, l
   }
 }
 
+function directoryPlansOk(response) {
+  return response.status === 200 && Array.isArray(response.body?.plans) && Array.isArray(response.body?.fastPlans);
+}
+
+/**
+ * ENG-1180: wait until the live Directory Durable Object answers a light /v1/plans call quickly
+ * (drained) before a traffic switch. Sequential single requests, no version override header, so
+ * they hit the live deployment. Never throws. Returns { ok, attempts, elapsedMs, cancelled?, skipped? }.
+ */
+export async function runDirectoryDrain({ config, deps, log = () => {}, label = "do drain", graceMs, intervalMs, maxLatencyMs, requiredOk = 2 }) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const now = typeof d.now === "function" ? d.now : () => Date.now();
+  const sleep = typeof d.sleep === "function" ? d.sleep : defaultSleep;
+  const fetchImpl = d.fetchImpl ?? fetch;
+  const isCancelled = () => typeof d.isCancelled === "function" && d.isCancelled();
+  const grace = Number(graceMs);
+  if (!(grace > 0)) return { ok: false, skipped: true, attempts: 0 };
+  const interval = Number.isFinite(Number(intervalMs)) && Number(intervalMs) >= 0 ? Number(intervalMs) : 0;
+  const maxLatency = Number.isFinite(Number(maxLatencyMs)) && Number(maxLatencyMs) >= 0 ? Number(maxLatencyMs) : 1000;
+  const required = Number.isFinite(Number(requiredOk)) && Number(requiredOk) >= 1 ? Math.floor(Number(requiredOk)) : 2;
+  const url = `${String(config.apiBase).replace(/\/+$/, "")}/v1/plans`;
+  const headers = { "user-agent": DO_CHECK_USER_AGENT, "cache-control": "no-cache" };
+  const startedAt = now();
+  let attempts = 0;
+  let consecutive = 0;
+  for (;;) {
+    if (isCancelled()) return { ok: false, attempts, elapsedMs: now() - startedAt, cancelled: true };
+    const before = now();
+    const response = await fetchJson(fetchImpl, url, { method: "GET", headers }, config.probeTimeoutMs);
+    const latencyMs = now() - before;
+    attempts += 1;
+    const okFast = directoryPlansOk(response) && latencyMs <= maxLatency;
+    consecutive = okFast ? consecutive + 1 : 0;
+    const elapsed = now() - startedAt;
+    const detail = response.error ? response.error : `status ${response.status}`;
+    log(`[${label} t=${Math.round(elapsed / 1000)}s] GET /v1/plans ${detail} in ${latencyMs}ms (${okFast ? "ok-fast" : "not ok-fast"}, ${consecutive}/${required} consecutive)`);
+    if (consecutive >= required) {
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] drain ok after ${attempts} attempt(s) in ${Math.round(elapsed / 1000)}s`);
+      return { ok: true, attempts, elapsedMs: elapsed };
+    }
+    if (isCancelled()) return { ok: false, attempts, elapsedMs: elapsed, cancelled: true };
+    if (elapsed >= grace) {
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] drain did not complete in ${Math.round(elapsed / 1000)}s (${attempts} attempt(s))`);
+      return { ok: false, attempts, elapsedMs: elapsed };
+    }
+    await sleep(interval);
+    if (isCancelled()) return { ok: false, attempts, elapsedMs: now() - startedAt, cancelled: true };
+  }
+}
+
+/**
+ * ENG-1180: right after a traffic switch, send one light /v1/plans call at a time to the version
+ * just switched to (forced-version header) until it answers, absorbing the Directory DO cold
+ * start. Never throws. Returns { ok, attempts, elapsedMs, cancelled?, skipped? }.
+ */
+export async function runDirectoryWarm({ config, versionId, deps, log = () => {}, label = "do warm", graceMs, intervalMs }) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const now = typeof d.now === "function" ? d.now : () => Date.now();
+  const sleep = typeof d.sleep === "function" ? d.sleep : defaultSleep;
+  const fetchImpl = d.fetchImpl ?? fetch;
+  const isCancelled = () => typeof d.isCancelled === "function" && d.isCancelled();
+  const grace = Number(graceMs);
+  if (!(grace > 0)) return { ok: false, skipped: true, attempts: 0 };
+  const interval = Number.isFinite(Number(intervalMs)) && Number(intervalMs) >= 0 ? Number(intervalMs) : 0;
+  const url = `${String(config.apiBase).replace(/\/+$/, "")}/v1/plans`;
+  const headers = { "user-agent": DO_CHECK_USER_AGENT, "cache-control": "no-cache", ...versionOverrideHeader(config.scriptName, versionId) };
+  const startedAt = now();
+  let attempts = 0;
+  for (;;) {
+    if (isCancelled()) return { ok: false, attempts, elapsedMs: now() - startedAt, cancelled: true };
+    const before = now();
+    const response = await fetchJson(fetchImpl, url, { method: "GET", headers }, config.probeTimeoutMs);
+    const latencyMs = now() - before;
+    attempts += 1;
+    const ok = directoryPlansOk(response);
+    const elapsed = now() - startedAt;
+    const detail = response.error ? response.error : `status ${response.status}`;
+    log(`[${label} t=${Math.round(elapsed / 1000)}s] GET /v1/plans ${detail} in ${latencyMs}ms (${ok ? "ok" : "not ok"})`);
+    if (ok) {
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] warm ok after ${attempts} attempt(s) in ${Math.round(elapsed / 1000)}s (call ${latencyMs}ms)`);
+      return { ok: true, attempts, elapsedMs: elapsed };
+    }
+    if (isCancelled()) return { ok: false, attempts, elapsedMs: elapsed, cancelled: true };
+    if (elapsed >= grace) {
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] warm did not complete in ${Math.round(elapsed / 1000)}s (${attempts} attempt(s))`);
+      return { ok: false, attempts, elapsedMs: elapsed };
+    }
+    await sleep(interval);
+    if (isCancelled()) return { ok: false, attempts, elapsedMs: now() - startedAt, cancelled: true };
+  }
+}
+
+function logDirectoryResult(log, label, result) {
+  const seconds = Math.round((result.elapsedMs ?? 0) / 1000);
+  if (result.skipped) log(`canary: ${label} skipped`);
+  else if (result.cancelled) log(`canary: ${label} cancelled after ${seconds}s (${result.attempts} attempts)`);
+  else if (result.ok) log(`canary: ${label} ok after ${seconds}s (${result.attempts} attempts)`);
+  else log(`canary: ${label} did not complete in ${seconds}s (${result.attempts} attempts)`);
+}
+
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1826,6 +1937,35 @@ export async function runCanary(config, deps = {}) {
   d.isCancelled = () => cancel.requested;
   d.cancelSignal = () => cancel.signal;
 
+  const drainDirectory = async (label) => {
+    if (!(config.doDrainSeconds > 0)) return null;
+    const result = await runDirectoryDrain({
+      config,
+      deps: { ...d, isCancelled: d.isCancelled },
+      log,
+      label,
+      graceMs: config.doDrainSeconds * 1000,
+      intervalMs: config.doCheckIntervalMs,
+      maxLatencyMs: config.doDrainMaxLatencyMs,
+    });
+    logDirectoryResult(log, label, result);
+    return result;
+  };
+  const warmDirectory = async (label) => {
+    if (!(config.doWarmSeconds > 0)) return null;
+    const result = await runDirectoryWarm({
+      config,
+      versionId: newVersionId,
+      deps: { ...d, isCancelled: d.isCancelled },
+      log,
+      label,
+      graceMs: config.doWarmSeconds * 1000,
+      intervalMs: config.doCheckIntervalMs,
+    });
+    logDirectoryResult(log, label, result);
+    return result;
+  };
+
   try {
     newVersionId = await uploadVersion(config, currentVersionId, d, log);
     log(`canary: uploaded new version id: ${newVersionId}`);
@@ -1846,13 +1986,37 @@ export async function runCanary(config, deps = {}) {
 
   try {
     if (mode === "split") {
+      if (currentVersionId) {
+        await drainDirectory("pre-split drain");
+        if (cancel.requested) {
+          await cancelRun(cancel.signal);
+          return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+        }
+      }
       log(`canary: split deploy ${newVersionId}@5% ${currentVersionId}@95% (gate ${config.gateSeconds}s)`);
       await runSplitDeployWithRetry(config, ["versions", "deploy", `${newVersionId}@5%`, `${currentVersionId}@95%`, "-y", "--message", "canary 5% split"], d, "wrangler versions deploy (split)", log);
       log(`canary: split live; rollback command if needed: ${rollbackCommand(config, currentVersionId)}`);
+      await warmDirectory("post-split warm");
+      if (cancel.requested) {
+        await cancelRun(cancel.signal);
+        return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+      }
     } else {
+      if (currentVersionId) {
+        await drainDirectory("pre-full drain");
+        if (cancel.requested) {
+          await cancelRun(cancel.signal);
+          return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+        }
+      }
       const why = config.migrationsChanged ? "full deploy override (migrations changed / Deploy: full / full_deploy)" : "bootstrap (no current deployment)";
       log(`canary: full deploy ${newVersionId}@100% (${why}; no split), forced-probe gate ${config.fullGateSeconds}s`);
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@100%`, "-y", "--message", `canary full deploy (${why})`], d, "wrangler versions deploy (full)");
+      await warmDirectory("post-full warm");
+      if (cancel.requested) {
+        await cancelRun(cancel.signal);
+        return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
+      }
     }
     saveState({ phase: "deployed" });
   } catch (error) {
@@ -1890,6 +2054,11 @@ export async function runCanary(config, deps = {}) {
     return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
   }
   if (mode === "split") {
+    await drainDirectory("pre-promote drain");
+    if (cancel.requested) {
+      await cancelRun(cancel.signal);
+      return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
+    }
     log(`canary: promoting ${newVersionId}@100%`);
     try {
       await runWrangler(config, ["versions", "deploy", `${newVersionId}@100%`, "-y", "--message", "canary promote 100%"], d, "wrangler versions deploy (promote)");
@@ -1899,6 +2068,11 @@ export async function runCanary(config, deps = {}) {
       const rollback = await doRollback("promote failed");
       await notifyRollback({ summary: "The gate passed but the promote to 100% failed.", failures: [{ check: "promote", detail: firstLine(error?.message || String(error), 300) }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
       return { ok: false, stage: "promote", currentVersionId, newVersionId, gate };
+    }
+    await warmDirectory("post-promote warm");
+    if (cancel.requested) {
+      await cancelRun(cancel.signal);
+      return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
     }
   } else {
     saveState({ phase: "promoted" });

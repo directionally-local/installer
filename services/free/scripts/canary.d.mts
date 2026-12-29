@@ -1,5 +1,6 @@
 export const ASH_MENTION: string;
 export const PROBE_USER_AGENT: string;
+export const DO_CHECK_USER_AGENT: string;
 export const DEFAULT_MIN_REQUESTS: number;
 export const GRAPHQL_URL: string;
 export const CLOUDFLARE_API_BASE: string;
@@ -41,6 +42,8 @@ export function parseArgs(argv: string[]): {
   trafficIntervalSeconds?: string;
   skewGraceSeconds?: string;
   warmupIntervalSeconds?: string;
+  doDrainSeconds?: string;
+  doWarmSeconds?: string;
   minRequests?: string;
   skipSmoke: boolean;
   noSlack: boolean;
@@ -68,6 +71,10 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   trafficIntervalSeconds: number;
   skewGraceSeconds: number;
   warmupIntervalSeconds: number;
+  doDrainSeconds: number;
+  doWarmSeconds: number;
+  doCheckIntervalMs: number;
+  doDrainMaxLatencyMs: number;
   minRequests: number;
   probeTimeoutMs: number;
   skipSmoke: boolean;
@@ -154,6 +161,37 @@ export function runSkewWarmup(options: {
   rounds: number;
   modelList: Array<{ model: string; keyKind: "standard" | "fast" }>;
   lastRound?: Array<{ name: string; ok: boolean; detail: string }> | null;
+  elapsedMs?: number;
+  cancelled?: boolean;
+  skipped?: boolean;
+}>;
+export function runDirectoryDrain(options: {
+  config: ReturnType<typeof readConfig>;
+  deps?: Record<string, any>;
+  log?: (line: string) => void;
+  label?: string;
+  graceMs: number;
+  intervalMs?: number;
+  maxLatencyMs?: number;
+  requiredOk?: number;
+}): Promise<{
+  ok: boolean;
+  attempts: number;
+  elapsedMs?: number;
+  cancelled?: boolean;
+  skipped?: boolean;
+}>;
+export function runDirectoryWarm(options: {
+  config: ReturnType<typeof readConfig>;
+  versionId: string;
+  deps?: Record<string, any>;
+  log?: (line: string) => void;
+  label?: string;
+  graceMs: number;
+  intervalMs?: number;
+}): Promise<{
+  ok: boolean;
+  attempts: number;
   elapsedMs?: number;
   cancelled?: boolean;
   skipped?: boolean;
