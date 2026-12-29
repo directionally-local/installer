@@ -481,6 +481,8 @@ export const RUNTIME_SETTINGS = {
   burnAlertMinHourTokens: { kind: "count", env: "BURN_ALERT_MIN_HOUR_TOKENS" },
   /** ENG-1023: post key-safety "new network" alerts to #product-eng; false (default) skips the Slack post. */
   keySafetyAlerts: { kind: "flag", env: "KEY_SAFETY_ALERTS" },
+  /** ENG-1204: the 2-minute dl-test heartbeat watcher posts #product-eng alerts; false (staging) turns the cron off. */
+  heartbeatWatch: { kind: "flag", env: "HEARTBEAT_WATCH" },
   /** A short automated description and safety label per session (use-description.ts); false turns it off. */
   useDescriptions: { kind: "flag", env: "USE_DESCRIPTIONS" },
   /** Description calls a UTC day across everyone; 0 stops them. */

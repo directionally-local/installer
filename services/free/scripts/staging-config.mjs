@@ -24,6 +24,8 @@ export const STAGING_NAME = "directionallylocal-free-staging";
 export const STAGING_SITE_URL = "https://staging.dl.new";
 export const STAGING_STATUS_PROBE_ORIGIN = "https://api-staging.dl.new";
 export const STAGING_SIGNIN_EMAIL_CAPTURE = "true";
+/** ENG-1204: staging's 2-minute dl-test heartbeat watcher stays off (its cron must never post real #product-eng alerts); POST /admin/heartbeat/check runs on demand. */
+export const STAGING_HEARTBEAT_WATCH = "false";
 export const STAGING_TEST_EMAIL_ALLOWLIST = "@staging.dl.new";
 export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
@@ -55,6 +57,7 @@ export function stagingConfig(prod) {
     SITE_BASE_URL: STAGING_SITE_URL,
     STATUS_PROBE_ORIGIN: STAGING_STATUS_PROBE_ORIGIN,
     SIGNIN_EMAIL_CAPTURE: STAGING_SIGNIN_EMAIL_CAPTURE,
+    HEARTBEAT_WATCH: STAGING_HEARTBEAT_WATCH,
     PILOT_SIGNUP: "1",
     PILOT_EMAILS: STAGING_TEST_EMAIL_ALLOWLIST,
     E2E_ALLOWLIST: STAGING_TEST_EMAIL_ALLOWLIST,
@@ -71,6 +74,7 @@ export function stagingConfigErrors(config) {
   if (config.vars?.SITE_BASE_URL !== STAGING_SITE_URL) errors.push(`vars.SITE_BASE_URL is ${JSON.stringify(config.vars?.SITE_BASE_URL)}, expected ${JSON.stringify(STAGING_SITE_URL)}`);
   if (config.vars?.STATUS_PROBE_ORIGIN !== STAGING_STATUS_PROBE_ORIGIN) errors.push(`vars.STATUS_PROBE_ORIGIN is ${JSON.stringify(config.vars?.STATUS_PROBE_ORIGIN)}, expected ${JSON.stringify(STAGING_STATUS_PROBE_ORIGIN)}`);
   if (config.vars?.SIGNIN_EMAIL_CAPTURE !== STAGING_SIGNIN_EMAIL_CAPTURE) errors.push(`vars.SIGNIN_EMAIL_CAPTURE is ${JSON.stringify(config.vars?.SIGNIN_EMAIL_CAPTURE)}, expected ${JSON.stringify(STAGING_SIGNIN_EMAIL_CAPTURE)}`);
+  if (config.vars?.HEARTBEAT_WATCH !== STAGING_HEARTBEAT_WATCH) errors.push(`vars.HEARTBEAT_WATCH is ${JSON.stringify(config.vars?.HEARTBEAT_WATCH)}, expected ${JSON.stringify(STAGING_HEARTBEAT_WATCH)}`);
   if (config.vars?.PILOT_SIGNUP !== "1") errors.push(`vars.PILOT_SIGNUP is ${JSON.stringify(config.vars?.PILOT_SIGNUP)}, expected "1"`);
   if (config.vars?.PILOT_EMAILS !== STAGING_TEST_EMAIL_ALLOWLIST) errors.push(`vars.PILOT_EMAILS is ${JSON.stringify(config.vars?.PILOT_EMAILS)}, expected ${JSON.stringify(STAGING_TEST_EMAIL_ALLOWLIST)}`);
   if (config.vars?.E2E_ALLOWLIST !== STAGING_TEST_EMAIL_ALLOWLIST) errors.push(`vars.E2E_ALLOWLIST is ${JSON.stringify(config.vars?.E2E_ALLOWLIST)}, expected ${JSON.stringify(STAGING_TEST_EMAIL_ALLOWLIST)}`);

@@ -635,6 +635,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   keySafetyAlerts: boolean;
   /**
+   * ENG-1204: the 2-minute dl-test heartbeat watcher posts #product-eng alerts on silence or
+   * failing checks (HEARTBEAT_WATCH, default on). Staging sets it off so its cron never posts
+   * real alerts; POST /admin/heartbeat/check still runs on demand. Also a runtime setting.
+   */
+  heartbeatWatch: boolean;
+  /**
    * The anti-abuse rules (detection-rules.ts): the DETECTION_RULES secret's over the public
    * defaults. Its thresholds are already folded into the settings above.
    */
@@ -793,6 +799,7 @@ export const DEFAULTS = {
   burnAlertBaselineMultiple: 3,
   burnAlertMinHourTokens: 10_000_000,
   keySafetyAlerts: false,
+  heartbeatWatch: true,
   useDescriptions: true,
   useDescriptionDailyCap: 2000,
   rawLogKeepDays: 35,
@@ -1198,6 +1205,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     burnAlertBaselineMultiple: whole(env.BURN_ALERT_BASELINE_MULTIPLE, DEFAULTS.burnAlertBaselineMultiple, "BURN_ALERT_BASELINE_MULTIPLE"),
     burnAlertMinHourTokens: whole(env.BURN_ALERT_MIN_HOUR_TOKENS, DEFAULTS.burnAlertMinHourTokens, "BURN_ALERT_MIN_HOUR_TOKENS"),
     keySafetyAlerts: flag(env.KEY_SAFETY_ALERTS, DEFAULTS.keySafetyAlerts, "KEY_SAFETY_ALERTS"),
+    heartbeatWatch: flag(env.HEARTBEAT_WATCH, DEFAULTS.heartbeatWatch, "HEARTBEAT_WATCH"),
     useDescriptions: flag(env.USE_DESCRIPTIONS, DEFAULTS.useDescriptions, "USE_DESCRIPTIONS"),
     useDescriptionDailyCap: whole(env.USE_DESCRIPTION_DAILY_CAP, DEFAULTS.useDescriptionDailyCap, "USE_DESCRIPTION_DAILY_CAP"),
     rawLogKeepDays: keepDays(env.RAW_LOG_KEEP_DAYS),
