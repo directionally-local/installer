@@ -145,7 +145,7 @@ describe("dl codex", () => {
     const all = [
       { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       KIMI,
-      { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
+      { id: HY4_MODEL, name: "Hy4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
       { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true },
     ];
     const fetch = async (url: string): Promise<Response> =>
@@ -229,6 +229,16 @@ describe("dl codex", () => {
 
   it("falls back to the first listed model when DeepSeek isn't listed", () => {
     assert.equal(overrides(codexArgs([], ORIGIN, [KIMI])).model, `"${KIMI.id}"`);
+  });
+
+  it("canonicalises the legacy Hy4 alias in the catalog and arguments", () => {
+    const legacy = { id: "tencent/hy4-flash", name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true };
+    const deepseek = { id: DEEPSEEK, name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: false };
+    const catalog = JSON.parse(codexCatalog([deepseek, legacy], "You are Codex, a coding agent."));
+    const hy4 = catalog.models.find((model: any) => model.slug === "tencent/hy4.1-flash");
+    assert.ok(hy4);
+    assert.equal(hy4.display_name, "Hy4.1 Flash");
+    assert.equal(overrides(codexArgs([], ORIGIN, [legacy])).model, '"tencent/hy4.1-flash"');
   });
 
   it("names the provider for the plan: dl on Free, dl (Plus) on a paid plan", () => {

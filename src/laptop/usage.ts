@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { palette } from "../ui.js";
 import { readDlKey, type DlKey } from "./dl-key.js";
 import { autopilotConfigFile, formatLocalTime, formatTokens, formatUsd, FREE_TIER_PROVIDER, serviceOrigin } from "./free-tier.js";
+import { HY4_ALIAS_MODEL, HY4_MODEL, isHy4Model } from "./plan-models.js";
 
 /**
  * `dl usage`: this week at dl.new, in the person's own terminal: their plan, each model's tokens
@@ -242,7 +243,7 @@ function planLabel(value: unknown): string | undefined {
 }
 
 /** The models that draw on a Standard plan's one weekly budget (ENG-310 / ENG-394); Kimi is its own allowance. */
-const BUDGET_MODELS = ["deepseek/deepseek-v4.1-flash-1017", "tencent/hy4-flash", "z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1214"] as const;
+const BUDGET_MODELS = ["deepseek/deepseek-v4.1-flash-1017", "tencent/hy4.1-flash", "tencent/hy4-flash", "z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1214"] as const;
 
 /**
  * Whether a model id draws on the shared weekly budget (DeepSeek, Hy4, GLM; never Kimi). When the
@@ -252,7 +253,7 @@ const BUDGET_MODELS = ["deepseek/deepseek-v4.1-flash-1017", "tencent/hy4-flash",
  * Without the list, the known budget models are read from the id.
  */
 function isBudgetModel(modelId: string, rates: Rec | undefined): boolean {
-  if (rates !== undefined) return Object.prototype.hasOwnProperty.call(rates, modelId);
+  if (rates !== undefined) return Object.keys(rates).some((key) => aliasModel(key) === modelId);
   return (BUDGET_MODELS as readonly string[]).includes(modelId);
 }
 
@@ -401,7 +402,7 @@ export function usageView(me: Rec, usage: Rec, plans: Rec = {}): UsageView {
     if (limit === undefined && used === undefined) continue;
     const shared = !freePlan && budget !== undefined && isBudgetModel(id, rawRates);
     const own = !freePlan && id === "moonshotai/kimi-k3.1-pro";
-    const name = str(model.name) ?? str(model.model) ?? "model";
+    const name = isHy4Model(id) ? "Hy4.1 Flash" : (str(model.name) ?? str(model.model) ?? "model");
     // ENG-993: the real-token guard on the DeepSeek row, when the service sends it there.
     const rowGuard = !freePlan && id.startsWith("deepseek/") ? rowCostGuardOf(model.costGuard) : undefined;
     rows.push({
@@ -697,15 +698,19 @@ function catalogueAllowance(plans: Rec, tier: string | undefined, modelId: strin
 /**
  * ENG-785: DeepSeek's old Standard id (…-1017) is a hidden accepted alias of the current one
  * (…-1214); both are the same budget model, so the row matches the service's `budgetRates` key.
+ * ENG-1187: Hy4's old id (tencent/hy4-flash) is likewise a hidden accepted alias of
+ * tencent/hy4.1-flash.
  */
 function aliasModel(modelId: string): string {
-  return modelId === "deepseek/deepseek-v4.1-flash-1017" ? DEEPSEEK_STANDARD_ID : modelId;
+  if (modelId === "deepseek/deepseek-v4.1-flash-1017") return DEEPSEEK_STANDARD_ID;
+  if (modelId === HY4_ALIAS_MODEL) return HY4_MODEL;
+  return modelId;
 }
 
-/** A model id as people know it ("tencent/hy4-flash" -> "Hy4 Flash"); an unknown id as sent. */
+/** A model id as people know it ("tencent/hy4.1-flash" -> "Hy4.1 Flash"); an unknown id as sent. */
 function modelName(modelId: string): string {
   if (modelId === "deepseek/deepseek-v4.1-flash-1017" || modelId.startsWith("deepseek/deepseek-v4.1-flash-")) return "DeepSeek V4.1 Flash";
-  if (modelId === "tencent/hy4-flash") return "Hy4 Flash";
+  if (isHy4Model(modelId)) return "Hy4.1 Flash";
   if (modelId === "z-ai/glm-5.3-flash") return "GLM 5.3 Flash";
   if (modelId === "moonshotai/kimi-k3.1-pro") return "Kimi K3.1";
   return modelId;
@@ -797,10 +802,10 @@ export function boostEndText(endsAtMs: number): string {
  *
  *   Weekly budget: 90% used · 270M of 300M spent · 30M left this week
  *   Budget meter:  17,307,000 of 19,230,000 units (counted)
- *   One weekly budget; each model counts at its rate: DeepSeek V4.1 Flash 1x, Hy4 Flash 0.667x, GLM 5.3 Flash 3.33x
+ *   One weekly budget; each model counts at its rate: DeepSeek V4.1 Flash 1x, Hy4.1 Flash 0.667x, GLM 5.3 Flash 3.33x
  *
  *   DeepSeek    270M of 300M used · shared budget, 30M left
- *   Hy4 Flash   0 of 450M used · shared budget, 30M left
+ *   Hy4.1 Flash   0 of 450M used · shared budget, 30M left
  *   GLM 5.3 Flash 0 of 90M used · shared budget, 30M left
  *   Kimi        (own weekly allowance) 300k of 1.5M used
  *   GPT-6 bonus $7.60 of $10 left this week

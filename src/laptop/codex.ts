@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { agentSpawn } from "./executable.js";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
-import { planModelName, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { canonicalModelId, planModelName, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
 /**
@@ -117,7 +117,7 @@ export function codexArgs(args: readonly string[], origin: string, models: reado
   const overrides = [
     ...providerOverrides(origin, plan),
     ...(picked.provider ? [] : [`model_provider=${toml(PROVIDER_ID)}`]),
-    ...(picked.provider || picked.model ? [] : [`model=${toml(main.id)}`]),
+    ...(picked.provider || picked.model ? [] : [`model=${toml(canonicalModelId(main.id))}`]),
     ...(withCatalog ? [`model_catalog_json=${toml(catalogPath)}`] : []),
     ...(picked.provider || picked.model || withCatalog ? [] : [`model_context_window=${main.contextWindow}`]),
     `web_search=${toml("disabled")}`,
@@ -215,7 +215,7 @@ export function bundledInstructions(catalogJson: string): string | undefined {
  */
 export function codexCatalog(models: readonly FreeTierModel[], instructions: string): string {
   const entries = planOrder(models).map((model, index) => ({
-    slug: model.id,
+    slug: canonicalModelId(model.id),
     display_name: planModelName(model),
     description: `${planModelName(model)} on dl`,
     priority: index + 1,
@@ -244,7 +244,7 @@ export async function writeCatalogFile(json: string): Promise<{ path: string; cl
 export function codexModelsLine(models: readonly FreeTierModel[], catalog: boolean): string {
   const ordered = planOrder(models);
   const main = mainModel(models);
-  const example = ordered.find((model) => model.id !== main.id)?.id ?? ordered[0]?.id ?? main.id;
+  const example = canonicalModelId(ordered.find((model) => canonicalModelId(model.id) !== canonicalModelId(main.id))?.id ?? ordered[0]?.id ?? main.id);
   return planModelsLine(ordered.map(planModelName), catalog ? "switch with /model" : `switch with -m, e.g. dl codex -m ${example}`);
 }
 

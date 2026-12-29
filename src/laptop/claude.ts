@@ -6,7 +6,7 @@ import { deepseekOnly } from "./try-key.js";
 
 /**
  * `dl claude [claude args...]`: the person's own Claude Code on the dl plan: DeepSeek, and the
- * plan's other models on their Claude Code rows (Kimi K3.1 as Opus, Hy4 Flash as Haiku, GLM 5.3
+ * plan's other models on their Claude Code rows (Kimi K3.1 as Opus, Hy4.1 Flash as Haiku, GLM 5.3
  * Flash as Fable, when the key's GET /v1/models lists them).
  * The flow is shared with `dl opencode` (harness-launch.ts); this file is Claude Code's part.
  *
@@ -102,7 +102,7 @@ export async function claudeOnPath(env: Env = process.env, platform: NodeJS.Plat
  * the names it left out too, so dl can say so once.
  *
  * `models` is what the key may use (its /v1/models). On a paid plan each Claude Code row is the
- * model claudePlanRoles maps it to: Opus is Kimi K3.1 when listed, Haiku is Hy4 Flash when listed,
+ * model claudePlanRoles maps it to: Opus is Kimi K3.1 when listed, Haiku is Hy4.1 Flash when listed,
  * Fable is GLM 5.3 Flash when listed, and Sonnet is always DeepSeek; a row whose model isn't
  * listed is DeepSeek. Claude Code's own /model picker switches between them, each row named for
  * its model (the _NAME/_DESCRIPTION variables Claude Code reads when ANTHROPIC_BASE_URL is a
@@ -152,7 +152,7 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
         : `On your dl plan · ${role}: DeepSeek V4.1 Flash 1214, from your weekly budget`;
     }
     if (role === "Opus") return "On your dl plan · Opus: Kimi K3.1, its own weekly allowance";
-    if (role === "Haiku") return "On your dl plan · Haiku: Hy4 Flash, from your weekly budget";
+    if (role === "Haiku") return "On your dl plan · Haiku: Hy4.1 Flash, from your weekly budget";
     return "On your dl plan · Fable: GLM 5.3 Flash, from your weekly budget";
   };
   // Claude Code keeps its four family rows (its duplicate check uses the role alias, not the model

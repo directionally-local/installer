@@ -106,9 +106,9 @@ describe("dl usage", () => {
     assert.match(result.out, /@sina · Plus/);
     assert.match(result.out, /Weekly budget: 90% used · 30M left this week/);
     assert.match(result.out, /Budget meter:  17,307,000 of 19,230,000 units \(counted\)/);
-    assert.match(result.out, /One weekly budget; each model counts at its rate: DeepSeek V4\.1 Flash 1x, Hy4 Flash 0\.667x, GLM 5\.3 Flash 3\.33x/);
+    assert.match(result.out, /One weekly budget; each model counts at its rate: DeepSeek V4\.1 Flash 1x, Hy4\.1 Flash 0\.667x, GLM 5\.3 Flash 3\.33x/);
     assert.match(result.out, /DeepSeek {4}270M of 300M used · shared budget, 30M left/);
-    assert.match(result.out, /Hy4 Flash {3}0 of 450M used · shared budget, 30M left/);
+    assert.match(result.out, /Hy4\.1 Flash +0 of 450M used · shared budget, 30M left/);
     assert.match(result.out, /GLM 5\.3 Flash 0 of 90M used · shared budget, 30M left/);
     assert.match(result.out, /Kimi {8}\(own weekly allowance\) 300k of 1\.5M used\n/);
     assert.doesNotMatch(result.out, /Kimi [^\n]* shared budget/);
@@ -116,6 +116,29 @@ describe("dl usage", () => {
     assert.equal((result.out.match(/30M left/g) ?? []).length, 4);
     // no spent/limit was sent, and no mix.countedFactor: spent and limit are left out, not guessed
     assert.doesNotMatch(result.out, /spent/);
+  });
+
+  it("ENG-1187: both Hy4 ids render as Hy4.1 Flash and stay shared-budget models, including a legacy budgetRates key", () => {
+    const models = [
+      { model: "tencent/hy4-flash", name: "Hy4 Flash", realLimit: 450_000_000, usedAtPlanMix: 0 },
+      { model: "tencent/hy4.1-flash", name: "Hy4.1 Flash", realLimit: 450_000_000, usedAtPlanMix: 0 },
+    ];
+    const legacy = usageView({ login: "sina" }, {
+      plan: "plus",
+      models,
+      budget: { usedUnits: 1_000_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 5 },
+      budgetRates: { "tencent/hy4-flash": "0.667x" },
+    });
+    assert.deepEqual(legacy.models.map((model) => [model.name, model.shared]), [["Hy4.1 Flash", true], ["Hy4.1 Flash", true]]);
+    const text = usageText(legacy);
+    assert.equal((text.match(/Hy4\.1 Flash +0 of 450M used · shared budget, 30M left/g) ?? []).length, 2);
+    // Without budgetRates, both ids are known budget models.
+    const noRates = usageView({ login: "sina" }, {
+      plan: "plus",
+      models,
+      budget: { usedUnits: 1_000_000, limitUnits: 19_230_000, left: 30_000_000, sharePct: 5 },
+    });
+    assert.deepEqual(noRates.models.map((model) => model.shared), [true, true]);
   });
 
   it("ENG-985: a used-up shared budget says used up, and the /web/account field shape reads the same way", async () => {
@@ -939,7 +962,7 @@ describe("dl usage", () => {
     assert.ok(result.out.includes(`  ${GUARD_LINE}\n`), result.out);
     assert.match(result.out, /Weekly budget: 40% used · 120M of 300M spent · 180M left this week/);
     assert.match(result.out, /DeepSeek {4}120M of 300M used · shared budget, 180M left/);
-    assert.match(result.out, /Hy4 Flash {3}0 of 900M used · shared budget, 180M left/);
+    assert.match(result.out, /Hy4\.1 Flash +0 of 900M used · shared budget, 180M left/);
     const asJson = await run(["--json"], { fetch: fake.fetch });
     assert.equal(asJson.code, 0, asJson.err);
     const view = JSON.parse(asJson.out);

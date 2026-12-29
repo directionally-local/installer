@@ -447,7 +447,7 @@ describe("Claude Code's [claude-code:unrecognized_model] line", () => {
 
 describe("claudeEnv", () => {
   const KIMI = { id: CLAUDE_OPUS_KIMI, name: "Kimi K3.1 Pro", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true };
-  const HY4 = { id: HY4_MODEL, name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true };
+  const HY4 = { id: HY4_MODEL, name: "Hy4.1 Flash", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true };
   const GLM = { id: GLM_MODEL, name: "GLM 5.3 Flash", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true };
   const role = (env: Record<string, string | undefined>) => ({
     model: env.ANTHROPIC_MODEL,
@@ -484,16 +484,23 @@ describe("claudeEnv", () => {
       default: CLAUDE_MODEL,
       opus: [CLAUDE_OPUS_KIMI, "dl / Kimi K3.1 (Plus)"],
       sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Plus)"],
-      haiku: [HY4_MODEL, "dl / Hy4 Flash (Plus)"],
+      haiku: [HY4_MODEL, "dl / Hy4.1 Flash (Plus)"],
       fable: [GLM_MODEL, "dl / GLM 5.3 Flash (Plus)"],
       small: CLAUDE_MODEL,
       subagents: CLAUDE_MODEL,
     });
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION, "On your dl plan · Opus: Kimi K3.1, its own weekly allowance");
-    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION, "On your dl plan · Haiku: Hy4 Flash, from your weekly budget");
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION, "On your dl plan · Haiku: Hy4.1 Flash, from your weekly budget");
     assert.equal(env.ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION, "On your dl plan · Fable: GLM 5.3 Flash, from your weekly budget");
     assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION, "On your dl plan · Sonnet: DeepSeek V4.1 Flash 1214, the default, from your weekly budget");
-    assert.equal(claudeModelsLine(models, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus, dl / Hy4 Flash (Plus) as Haiku, dl / GLM 5.3 Flash (Plus) as Fable — switch with /model");
+    assert.equal(claudeModelsLine(models, "plus"), "Models on your plan: dl / DeepSeek V4.1 Flash 1214 (Plus) as Sonnet, dl / Kimi K3.1 (Plus) as Opus, dl / Hy4.1 Flash (Plus) as Haiku, dl / GLM 5.3 Flash (Plus) as Fable — switch with /model");
+  });
+
+  it("writes the new Hy4 id and name even when the models list carries the old alias", () => {
+    const legacy = { id: "tencent/hy4-flash", name: "Hy4 Flash", contextWindow: 1_048_576, maxOutputTokens: 131_072, vision: true };
+    const { env } = claudeEnv({}, { origin: ORIGIN, key: KEY, models: [...FREE_TIER_MODELS, legacy], plan: "plus" });
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "tencent/hy4.1-flash");
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "dl / Hy4.1 Flash (Plus)");
   });
 
   it("on Starter with Hy4 and GLM but no Kimi: Opus and Sonnet DeepSeek, Haiku Hy4, Fable GLM, no Free wording", () => {
@@ -504,7 +511,7 @@ describe("claudeEnv", () => {
       default: CLAUDE_MODEL,
       opus: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
       sonnet: [CLAUDE_MODEL, "dl / DeepSeek V4.1 Flash 1214 (Starter)"],
-      haiku: [HY4_MODEL, "dl / Hy4 Flash (Starter)"],
+      haiku: [HY4_MODEL, "dl / Hy4.1 Flash (Starter)"],
       fable: [GLM_MODEL, "dl / GLM 5.3 Flash (Starter)"],
       small: CLAUDE_MODEL,
       subagents: CLAUDE_MODEL,

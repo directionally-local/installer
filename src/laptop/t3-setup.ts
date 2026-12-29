@@ -7,7 +7,7 @@ import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL, SAME_AS_OPUS_PREFIX } from "./clau
 import { launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { FREE_TIER_MODELS, freeTierModels } from "./opencode.js";
-import { claudePlanRoles, planModelLabel, planModelName, planOrder } from "./plan-models.js";
+import { canonicalModelId, claudePlanRoles, planModelLabel, planModelName, planOrder } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
 /**
@@ -16,7 +16,7 @@ import { deepseekOnly } from "./try-key.js";
  * T3 Code reads its provider instances from ~/.t3/userdata/settings.json ($T3CODE_HOME/userdata
  * when set). dl writes one instance, "dl-claude": T3 Code's own Claude agent driver
  * (`claudeAgent`) pointed at dl's Anthropic-style endpoint with the person's dl key as
- * ANTHROPIC_AUTH_TOKEN, listing dl's models (DeepSeek V4.1 Flash 1214 first, then Kimi K3.1, Hy4
+ * ANTHROPIC_AUTH_TOKEN, listing dl's models (DeepSeek V4.1 Flash 1214 first, then Kimi K3.1, Hy4.1
  * Flash and GLM 5.3 Flash when the plan's GET /v1/models lists them) and hiding T3 Code's bundled
  * Claude models under it. New threads start on it: defaultModelSelection is set to dl claude ·
  * DeepSeek. What that replaced
@@ -64,7 +64,7 @@ const DETECT_TIMEOUT_MS = 20_000;
 export const T3_SETUP_USAGE = `  Usage: dl t3 setup | dl t3 remove
 
   dl t3 setup adds "dl claude" to T3 Code (~/.t3/userdata/settings.json): T3 Code's Claude agent on
-  your dl plan, with DeepSeek V4.1 Flash 1214 (and Kimi K3.1, Hy4 Flash and GLM 5.3 Flash when your plan
+  your dl plan, with DeepSeek V4.1 Flash 1214 (and Kimi K3.1, Hy4.1 Flash and GLM 5.3 Flash when your plan
   lists them), and makes it the model new threads start on. Signs in first if needed; nothing is pasted. If the T3 Code app is open it is
   restarted (macOS); a running t3 server is left alone and the command to restart it is shown.
   Rerunning it changes nothing. The first change keeps a backup (settings.json.bak).
@@ -155,7 +155,7 @@ export function dlClaudeInstance(input: { key: string; origin: string; models: r
     accentColor: DL_CLAUDE_ACCENT,
     enabled: true,
     config: {
-      customModels: planOrder(input.models).map((model) => ({ slug: model.id, name: planModelName(model), capabilities: {} })),
+      customModels: planOrder(input.models).map((model) => ({ slug: canonicalModelId(model.id), name: planModelName(model), capabilities: {} })),
     },
     environment: [
       env("ANTHROPIC_BASE_URL", `${input.origin}/anthropic`),
@@ -178,7 +178,7 @@ export function dlClaudeInstance(input: { key: string; origin: string; models: r
 
 /** dl claude's providerModelPreferences entry: T3 Code's Claude models hidden, dl's in order. */
 export function dlClaudePreferences(models: readonly { id: string }[]): Record<string, unknown> {
-  return { hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: planOrder(models).map((model) => model.id) };
+  return { hiddenModels: [...T3_BUNDLED_CLAUDE_SLUGS], modelOrder: planOrder(models).map((model) => canonicalModelId(model.id)) };
 }
 
 export const DL_CLAUDE_DEFAULT_SELECTION = { instanceId: DL_CLAUDE_INSTANCE, model: CLAUDE_MODEL };

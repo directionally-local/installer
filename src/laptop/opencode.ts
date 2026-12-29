@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { opencodeLimitPlugin } from "./opencode-hook.js";
-import { planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
+import { canonicalModelId, isHy4Model, planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
 
 /**
@@ -119,7 +119,7 @@ type Fetch = (url: string, init: RequestInit) => Promise<Response>;
  * OpenCode 2, where titles, summaries and compaction run as hidden agents (ENG-504).
  */
 export function opencodeConfig(input: { origin: string; models: readonly FreeTierModel[]; plan?: string | null; plugins?: readonly string[] }): Record<string, unknown> {
-  const ids = input.models.map((model) => model.id);
+  const ids = input.models.map((model) => canonicalModelId(model.id));
   const main = ids.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : ids[0]!;
   // Never let a non-DeepSeek plan model (Kimi, GLM) become the small model: OpenCode runs titles,
   // summaries and compaction on it every turn, and one cold call can use up a week's allowance.
@@ -145,7 +145,7 @@ export function opencodeConfig(input: { origin: string; models: readonly FreeTie
         },
         models: Object.fromEntries(
           input.models.map((model) => [
-            model.id,
+            canonicalModelId(model.id),
             {
               name: planModelLabel(model, input.plan),
               tool_call: true,
@@ -216,14 +216,16 @@ export async function freeTierModels(fetchImpl: Fetch, origin: string, key: stri
     const models: FreeTierModel[] = [];
     for (const item of body.data as Array<Record<string, unknown>>) {
       if (typeof item?.id !== "string" || !item.id) continue;
-      const known = FREE_TIER_MODELS.find((model) => model.id === item.id);
+      const id = canonicalModelId(item.id);
+      if (models.some((m) => m.id === id)) continue;
+      const known = FREE_TIER_MODELS.find((model) => model.id === id);
       const positive = (value: unknown, fallback: number | undefined) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback);
       const contextWindow = positive(item.context_window, known?.contextWindow);
       const maxOutputTokens = positive(item.max_output_tokens, known?.maxOutputTokens);
       if (contextWindow === undefined || maxOutputTokens === undefined) continue;
       models.push({
-        id: item.id,
-        name: typeof item.name === "string" && item.name ? item.name : (known?.name ?? item.id),
+        id,
+        name: isHy4Model(id) ? "Hy4.1 Flash" : (typeof item.name === "string" && item.name ? item.name : (known?.name ?? id)),
         contextWindow,
         maxOutputTokens,
         vision: typeof item.vision === "boolean" ? item.vision : (known?.vision ?? false),
