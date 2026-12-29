@@ -390,6 +390,9 @@ describe("out of credit", () => {
     const { service, token, admin } = await member({ ...DEEPINFRA_ON, DEEPINFRA_CREDIT_USD: "0.0015", DEEPINFRA_PERSON_WEEKLY_USD: "none" });
     service.setDeepInfra(() => completion(luminalUsage(30_000, 10)));
     assert.equal((await chat(service, token, HY4)).status, 200);
+    // ENG-1180: /v1/models reads the gate the isolate caches for up to 30 s, so the credit spent
+    // by the chat above shows once that cached gate expires (it was read before the chat).
+    service.clock.now += 31_000;
     assert.ok(!(await listed(service, token)).includes(HY4));
     assert.ok(!(await listed(service, admin)).includes(HY4), "admins too: there's no credit");
     for (const caller of [token, admin]) {
