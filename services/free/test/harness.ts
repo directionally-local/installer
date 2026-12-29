@@ -417,7 +417,7 @@ export function servedRecently(service: Service, upstream: string, model: string
   db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?) ON CONFLICT(upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)").run(upstream, model, at);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/accounts.js"),
     import("../src/auth-object.js"),
@@ -426,6 +426,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     import("../src/rate-limit-object.js"),
     import("../src/status-object.js"),
     import("../src/stop-loss-object.js"),
+    import("../src/heartbeat-object.js"),
   ]);
   const envRef: { env: Record<string, unknown> } = { env: {} };
   const namespaces = {
@@ -435,6 +436,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     RATE_LIMITER: new FakeNamespace(RateLimiterObject as never, envRef),
     STATUS: new FakeNamespace(StatusObject as never, envRef),
     STOPLOSS: new FakeNamespace(StopLossObject as never, envRef),
+    HEARTBEAT: new FakeNamespace(HeartbeatObject as never, envRef),
   };
   envRef.env = {
     OPENROUTER_API_KEY: "sk-or-test",

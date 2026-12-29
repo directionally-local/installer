@@ -60,7 +60,8 @@
       { "name": "ACCOUNT", "class_name": "AccountObject" },
       { "name": "RATE_LIMITER", "class_name": "RateLimiterObject" },
       { "name": "STATUS", "class_name": "StatusObject" },
-      { "name": "STOPLOSS", "class_name": "StopLossObject" }
+      { "name": "STOPLOSS", "class_name": "StopLossObject" },
+      { "name": "HEARTBEAT", "class_name": "HeartbeatObject" }
     ],
     "code_update_strategy": { "mode": "immediate" }
   },
@@ -76,6 +77,10 @@
     {
       "tag": "v3",
       "new_sqlite_classes": ["StopLossObject"]
+    },
+    {
+      "tag": "v4",
+      "new_sqlite_classes": ["HeartbeatObject"]
     }
   ],
   "routes": [

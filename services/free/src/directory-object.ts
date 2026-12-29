@@ -6,7 +6,6 @@ import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes
 import { r1Arm } from "./experiments.js";
 import { customerSupplierCost as readCustomerSupplierCost } from "./customer-supplier-cost.js";
 import { priceDriftRows, type PriceDriftRow } from "./price-drift.js";
-import type { HeartbeatIncidentState, HeartbeatRecord } from "./heartbeat.js";
 import { AGENT_PICK_SCHEMA, addAgentUsage, agentsReport, dlVersionWeek, foldTopCounts, saveAgentPick, type AgentPick, type AgentsReport, type DlVersionShare } from "./agent-picks.js";
 import { AGENT_REQUEST_SCHEMA, listAgentRequests, saveAgentRequest, type AgentRequest, type AgentRequestAccount, type AgentRequestInput } from "./agent-request.js";
 import { SLACK_FEEDBACK_SCHEMA, takeSlackPost as takeSlackPostRow } from "./slack-feedback.js";
@@ -2069,11 +2068,6 @@ const REQUEST_FINANCE_LAST_ERROR_AT = "request_finance:last_error_at";
 export const REQUEST_FINANCE_BACKFILL_ROWS = 5000;
 /** ENG-1148: first request id counted live by recordSupplierCostDaily (set once, when the table is created). */
 const SUPPLIER_COST_LIVE_FROM_ID = "supplier_cost_daily:live_from_id";
-/** ENG-1204: the last accepted dl-test heartbeat beat, and the open heartbeat incident (both JSON). */
-const HEARTBEAT_RECORD_KEY = "heartbeat:record";
-const HEARTBEAT_INCIDENT_KEY = "heartbeat:incident";
-/** ENG-1204: the floor between accepted beats (matches heartbeat.ts HEARTBEAT_MIN_INTERVAL_MS). */
-const HEARTBEAT_MIN_INTERVAL_MS = 30_000;
 /** ENG-1148: last request id copied into supplier_cost_daily by the batched backfill. */
 const SUPPLIER_COST_BACKFILL_CURSOR = "supplier_cost_daily:backfill_cursor";
 /** ENG-1148: set in settings once the pre-deploy raw log has been copied into supplier_cost_daily. */
@@ -8348,49 +8342,6 @@ export class DirectoryObject extends DurableObject {
       this.ctx.storage.sql.exec("INSERT INTO guard_alerts (key, at) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at", key, now);
       return true;
     });
-  }
-
-  /**
-   * ENG-1204: stores one dl-test heartbeat beat ("settings" key "heartbeat:record"). A beat less
-   * than 30 s after the previous accepted one is ignored (accepted false), so a burst can't
-   * overwrite the checks the 2-consecutive-beats rule counts on. The new record keeps the
-   * previous accepted beat's checks as `prevChecks`.
-   */
-  async storeHeartbeat(input: { at: number; record: HeartbeatRecord }): Promise<{ accepted: boolean; previousReceivedAt?: number }> {
-    const sql = this.ctx.storage.sql;
-    const read = (): HeartbeatRecord | undefined => this.#jsonSetting<HeartbeatRecord>(HEARTBEAT_RECORD_KEY);
-    return this.ctx.storage.transactionSync(() => {
-      const previous = read();
-      if (previous && input.at - previous.receivedAt < HEARTBEAT_MIN_INTERVAL_MS) return { accepted: false, previousReceivedAt: previous.receivedAt };
-      const next: HeartbeatRecord = { ...input.record, ...(previous ? { prevChecks: previous.checks } : {}) };
-      sql.exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", HEARTBEAT_RECORD_KEY, JSON.stringify(next));
-      return { accepted: true, ...(previous ? { previousReceivedAt: previous.receivedAt } : {}) };
-    });
-  }
-
-  /** ENG-1204: the last accepted heartbeat beat and the open incident (both undefined when absent). */
-  async heartbeatState(): Promise<{ record?: HeartbeatRecord; incident?: HeartbeatIncidentState }> {
-    const record = this.#jsonSetting<HeartbeatRecord>(HEARTBEAT_RECORD_KEY);
-    const incident = this.#jsonSetting<HeartbeatIncidentState>(HEARTBEAT_INCIDENT_KEY);
-    return { ...(record !== undefined ? { record } : {}), ...(incident !== undefined ? { incident } : {}) };
-  }
-
-  /** ENG-1204: saves the open heartbeat incident, or clears it (null) after a recovery. */
-  async saveHeartbeatIncident(input: { incident: HeartbeatIncidentState | null }): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    if (input.incident === null) sql.exec("DELETE FROM settings WHERE key = ?", HEARTBEAT_INCIDENT_KEY);
-    else sql.exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", HEARTBEAT_INCIDENT_KEY, JSON.stringify(input.incident));
-  }
-
-  /** A settings value stored as JSON; undefined when missing or unparseable. */
-  #jsonSetting<T>(key: string): T | undefined {
-    const row = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", key).toArray()[0];
-    if (row === undefined) return undefined;
-    try {
-      return JSON.parse(row.value) as T;
-    } catch {
-      return undefined;
-    }
   }
 
   /** Every manual lift of an auto-pause, by upstream and model (read before the check's transaction). */
