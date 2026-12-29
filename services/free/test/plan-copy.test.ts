@@ -9,7 +9,7 @@ import { decide } from "../src/plan-limits.js";
 import { tipsPlanLine } from "../src/user-emails.js";
 
 /**
- * ENG-315: the plan copy reads the way dl.new/pricing writes it ("62M DeepSeek, or 100M Hy4, or
+ * ENG-315: the plan copy reads the way dl.new/pricing writes it ("62M DeepSeek, or 100M Hy4.1, or
  * 20M GLM a week"), built from the live settings, with no "DeepSeek-token units" and no rates.
  */
 
@@ -19,9 +19,9 @@ const NOW = Date.parse("2026-11-04T12:00:00Z");
 const OLD_COPY = /DeepSeek-token units|\d(\.\d)?x\b/;
 
 const SENTENCES = {
-  starter: "62M DeepSeek, or 100M Hy4, or 20M GLM a week",
-  plus: "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top",
-  max: "1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top",
+  starter: "62M DeepSeek, or 100M Hy4.1, or 20M GLM a week",
+  plus: "300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top",
+  max: "1B DeepSeek, or 1.5B Hy4.1, or 300M GLM a week, plus 4M Kimi on top",
 } as const;
 
 describe("plan copy: the allowances as dl.new/pricing writes them (ENG-315)", () => {

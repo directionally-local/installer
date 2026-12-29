@@ -4,7 +4,7 @@
  * (STRIPE_PRICE_STARTER, STRIPE_PRICE_PLUS, STRIPE_PRICE_MAX; never created by the service).
  *
  * A standard plan has ONE weekly budget (ENG-281, `plans.ts` `planBudget()`), its own
- * planBudget setting (ENG-334): DeepSeek, Hy4 and GLM spend it at their own rates, and each one's own cap
+ * planBudget setting (ENG-334): DeepSeek, Hy4.1 and GLM spend it at their own rates, and each one's own cap
  * stays only as a safety net. Kimi K3.1 (Plus and Max) is outside it (ENG-310): its own weekly
  * allowance, written as "Kimi K3.1 ~1.5M/week, on top of the budget". The copy here and in the
  * emails never sums the budget models; it says the budget and the rates. The Fast plans are DeepSeek only and keep
@@ -196,7 +196,7 @@ function keyOf(model: string): PlanModelKey | undefined {
 }
 
 /**
- * What one token of a model spends from the week's budget: DeepSeek 1, Hy4 0.667, GLM 3.33.
+ * What one token of a model spends from the week's budget: DeepSeek 1, Hy4.1 0.667, GLM 3.33.
  * Undefined for Kimi K3.1, which is its own weekly allowance outside the budget (ENG-310), and
  * for any model that isn't a plan model.
  */
@@ -205,26 +205,26 @@ export function rateOf(model: string): number | undefined {
   return key !== undefined && isBudgetModelKey(key) ? PLAN_MODEL_RATES[key] : undefined;
 }
 
-/** Whether a model spends the shared budget (has a rate): DeepSeek, Hy4, GLM. */
+/** Whether a model spends the shared budget (has a rate): DeepSeek, Hy4.1, GLM. */
 export function inBudget(model: string): boolean {
   return rateOf(model) !== undefined;
 }
 
-/** The short name a rate line uses, so the rates read in one glance: "DeepSeek", "Hy4", "GLM", "Kimi". */
+/** The short name a rate line uses, so the rates read in one glance: "DeepSeek", "Hy4.1", "GLM", "Kimi". */
 export function rateName(model: string): string {
   const key = keyOf(model);
   if (key === undefined) return model;
-  return key === "deepseek" ? "DeepSeek" : key === "hy4" ? "Hy4" : key === "glm" ? "GLM" : "Kimi";
+  return key === "deepseek" ? "DeepSeek" : key === "hy4" ? "Hy4.1" : key === "glm" ? "GLM" : "Kimi";
 }
 
 /**
- * The plan's allowances as dl.new/pricing writes them, e.g. "300M DeepSeek, or 450M Hy4, or 90M
+ * The plan's allowances as dl.new/pricing writes them, e.g. "300M DeepSeek, or 450M Hy4.1, or 90M
  * GLM a week, plus 1.5M Kimi on top": the budget models in plan order, then the models outside
  * the budget (Kimi K3.1, ENG-310) on top.
  */
 /**
  * ENG-753: the account's summed allowances as a refusal/warning sentence, from capacityLimits:
- * "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top" — identical to
+ * "300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top" — identical to
  * planAllowanceText for a single plan; a Fast-only account keeps its single figure.
  */
 export function capacityAllowanceText(capacity: PlanCapacity, config: PlanLimitsConfig, extra?: PlanExtra, now = Date.now()): string {

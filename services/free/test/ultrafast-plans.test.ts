@@ -142,7 +142,7 @@ describe("ENG-751 A: a Standard↔Fast switch keeps the plan being left", () => 
     assert.equal(planAllowanceText("fast20", cfg), "DeepSeek V4.1 Flash Ultra Fast ~40M/week");
     assert.equal(planAllowanceText("fast60", cfg).includes("deepseek/deepseek-v4.1-flash-ultrafast"), false);
     // The Standard plans' line is unchanged.
-    assert.match(planAllowanceText("plus", cfg), /^300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1\.5M Kimi on top$/);
+    assert.match(planAllowanceText("plus", cfg), /^300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1\.5M Kimi on top$/);
   });
 
   it("transition-week count: a Fast-only account's usage under the old id adds to the Ultra Fast counter; a mixed account's does not", () => {

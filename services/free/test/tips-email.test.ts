@@ -80,9 +80,9 @@ describe("tips_d0: the plan line", () => {
   it("is built from the live limits: Free reads the Free line, each paid plan its own, every number labelled", () => {
     const config = readFreeConfig({ TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" });
     assert.equal(tipsPlanLine("free", config), "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week.");
-    assert.equal(tipsPlanLine("starter", config), "your starter plan has 62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied), and it resets every week.");
-    assert.equal(tipsPlanLine("plus", config), "your plus plan has 300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top (95.5% caching applied), and it resets every week.");
-    assert.equal(tipsPlanLine("max", config), "your max plan has 1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top (95.5% caching applied), and it resets every week.");
+    assert.equal(tipsPlanLine("starter", config), "your starter plan has 62M DeepSeek, or 100M Hy4.1, or 20M GLM a week (95.5% caching applied), and it resets every week.");
+    assert.equal(tipsPlanLine("plus", config), "your plus plan has 300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top (95.5% caching applied), and it resets every week.");
+    assert.equal(tipsPlanLine("max", config), "your max plan has 1B DeepSeek, or 1.5B Hy4.1, or 300M GLM a week, plus 4M Kimi on top (95.5% caching applied), and it resets every week.");
     for (const plan of ["free", "starter", "plus", "max"] as const) assert.match(tipsPlanLine(plan, config), /\(95\.5% caching applied\)/);
   });
 

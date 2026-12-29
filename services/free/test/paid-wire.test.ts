@@ -89,7 +89,7 @@ describe("parts A and B: one plan", () => {
     assert.equal(me.limits[0].countedUsed, 200 + 76 + 10);
     assert.equal(me.limits[0].state, "ok");
     assert.equal(me.gpt6Bonus, null, "the bonus is off by default");
-    assert.match(me.plan.description, /^300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1\.5M Kimi on top/);
+    assert.match(me.plan.description, /^300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1\.5M Kimi on top/);
     assert.match(me.plan.description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
     const week = (await (await service.request("GET", "/web/usage", { token, headers: DL })).json()) as any;
     assert.equal(week.plan, "plus");
@@ -122,7 +122,7 @@ describe("parts A and B: one plan", () => {
     const starter = body.plans.find((plan: any) => plan.id === "starter");
     assert.equal(starter.models[0].tokensPerWeek, 70_000_000);
     assert.equal(starter.models[0].text, "DeepSeek V4.1 Flash 1214: up to 70M a week from the shared budget (95.5% caching applied)");
-    assert.match(starter.description, /^70M DeepSeek, or 100M Hy4, or 20M GLM a week/);
+    assert.match(starter.description, /^70M DeepSeek, or 100M Hy4.1, or 20M GLM a week/);
     assert.match(starter.description, /\(95\.5% caching applied\)\. Weekly budget resets Mon 00:00 UTC\.$/);
     assert.equal(body.plans.find((plan: any) => plan.id === "max").models.length, 4);
     assert.equal(body.caching.realToCounted, 0.0641);
