@@ -6,12 +6,12 @@ import { adminCookie } from "./admin-web.js";
 const DAY = 86_400_000;
 const SINCE = Date.parse("2026-12-12T00:00:00Z");
 const UNTIL = SINCE + 7 * DAY;
-function seed(service: Service, values: { account?: number; admin?: number; paid?: number; upstream?: string; model?: string; at?: number; credit?: number; status?: string; prompt?: number } = {}) {
+function seed(service: Service, values: { account?: number; admin?: number; paid?: number; planTier?: string | null; upstream?: string; model?: string; at?: number; credit?: number; status?: string; prompt?: number } = {}) {
   service.directory().ctx.storage.sql.exec(
-    `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, credit_usd, status, paid, upstream)
-     VALUES (?, ?, ?, ?, ?, 50, 10, 0, 999, ?, ?, ?, ?)`,
+    `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, credit_usd, status, paid, upstream, plan_tier)
+     VALUES (?, ?, ?, ?, ?, 50, 10, 0, 999, ?, ?, ?, ?, ?)`,
     values.account ?? 100, values.admin ?? 0, values.at ?? SINCE, values.model ?? MODEL,
-    values.prompt ?? 100, values.credit ?? 0.25, values.status ?? "ok", values.paid ?? 0, values.upstream ?? "openrelay",
+    values.prompt ?? 100, values.credit ?? 0.25, values.status ?? "ok", values.paid ?? 0, values.upstream ?? "openrelay", values.planTier ?? null,
   );
 }
 async function report(service: Service, query = `since=${SINCE}&until=${UNTIL}`) {
@@ -163,6 +163,30 @@ describe("customer supplier cost read", () => {
     assert.equal(result.coverage.reconstructed, false);
     assert.equal(result.coverage.archives, "not_inspected_by_this_endpoint");
     assert.equal(result.totals.requests, 1);
+  });
+
+  it("ENG-1195: byPaid classifies by plan_tier (whether the account pays), not the old paid flag, and rows without plan_tier keep the paid flag", async () => {
+    const service = await createService();
+    // A Free plan request logged with the meter path's paid=1 is free.
+    seed(service, { account: 100, paid: 1, planTier: "free", credit: 2 });
+    // A paid plan's request is paid even if the old flag were 0.
+    seed(service, { account: 100, paid: 0, planTier: "plus", credit: 3 });
+    // A Fast plan and a legacy Pro account are paying plans too.
+    seed(service, { account: 200, paid: 1, planTier: "fast", credit: 4, at: SINCE + DAY });
+    seed(service, { account: 200, paid: 1, planTier: "pro", credit: 5, at: SINCE + DAY });
+    // A trial (no plan) is not paying.
+    seed(service, { account: 300, paid: 1, planTier: "none", credit: 1 });
+    // Legacy rows (plan_tier NULL) keep the old paid flag: paid=0 free, paid=1 paid.
+    seed(service, { account: 400, paid: 0, planTier: null, credit: 0.5 });
+    seed(service, { account: 400, paid: 1, planTier: null, credit: 0.75 });
+    const result = await body(service);
+    assert.equal(result.totals.creditUsd, 16.25);
+    assert.equal(result.byPaid.free.creditUsd, 2 + 1 + 0.5);
+    assert.equal(result.byPaid.paid.creditUsd, 3 + 4 + 5 + 0.75);
+    assert.equal(result.byPaid.free.requests, 3);
+    assert.equal(result.byPaid.paid.requests, 4);
+    assert.equal(result.byPaid.free.creditUsd + result.byPaid.paid.creditUsd, result.totals.creditUsd);
+    assert.deepEqual(result.rows.map((r) => [r.planTier, r.paid]).sort(), [["fast", true], ["free", true], ["none", true], ["plus", false], ["pro", true], [null, false], [null, true]].sort());
   });
 
   it("requires an admin browser session and validates the bounded window", async () => {

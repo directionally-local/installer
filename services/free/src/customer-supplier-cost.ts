@@ -1,9 +1,10 @@
 import type { Sql } from "./dashboard-data.js";
 import { accountIdOf } from "./accounts.js";
+import { isPaidPlanTierName } from "./plans.js";
 import { DAY_MS } from "./week.js";
 
 interface CostRow {
-  day: number; upstream: string; model: string; paid: number; requests: number; ok: number; errors: number;
+  day: number; upstream: string; model: string; paid: number; plan_tier: string | null; requests: number; ok: number; errors: number;
   prompt_tokens: number; cached_tokens: number; completion_tokens: number; credit_usd: number;
   zero_credit_token_rows: number;
 }
@@ -39,7 +40,7 @@ export function customerSupplierCost(sql: Sql, input: { since: number; until: nu
     AND github_id NOT IN (SELECT account FROM internal_accounts)
     AND github_id NOT IN (SELECT value FROM json_each(?))`;
   const rows = sql.exec<CostRow>(
-    `SELECT CAST(at / ${DAY_MS} AS INTEGER) AS day, upstream, model, paid, COUNT(*) AS requests,
+    `SELECT CAST(at / ${DAY_MS} AS INTEGER) AS day, upstream, model, paid, plan_tier, COUNT(*) AS requests,
       SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok,
       SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors,
       SUM(prompt_tokens) AS prompt_tokens, SUM(cached_tokens) AS cached_tokens,
@@ -48,19 +49,23 @@ export function customerSupplierCost(sql: Sql, input: { since: number; until: nu
      FROM requests WHERE at >= ? AND at < ? AND ${customer}
       AND LOWER(upstream) != 'openai' AND LOWER(model) NOT LIKE 'openai/%'
       AND upstream NOT LIKE 'model:%'
-     GROUP BY day, upstream, model, paid ORDER BY day, upstream, model, paid`,
+     GROUP BY day, upstream, model, paid, plan_tier ORDER BY day, upstream, model, paid, plan_tier`,
     input.since, input.until, excluded,
   ).toArray().map((row) => ({
     day: new Date(row.day * DAY_MS).toISOString().slice(0, 10), upstream: row.upstream, model: row.model,
     paid: row.paid !== 0,
+    planTier: row.plan_tier,
     requests: row.requests, ok: row.ok, errors: row.errors, promptTokens: row.prompt_tokens,
     cachedTokens: row.cached_tokens, completionTokens: row.completion_tokens,
     creditUsd: row.credit_usd, zeroCreditTokenRows: row.zero_credit_token_rows,
   }));
   const totals = rows.reduce(addTotals, EMPTY_TOTALS);
+  // ENG-1195: whether the account pays follows its plan tier at request time, not the old paid
+  // flag (which tracked the reservation path). Rows without a plan_tier keep the paid flag.
+  const paying = (row: { paid: boolean; planTier: string | null }): boolean => (row.planTier !== null ? isPaidPlanTierName(row.planTier) : row.paid);
   const byPaid = {
-    free: rows.filter((row) => !row.paid).reduce(addTotals, EMPTY_TOTALS),
-    paid: rows.filter((row) => row.paid).reduce(addTotals, EMPTY_TOTALS),
+    free: rows.filter((row) => !paying(row)).reduce(addTotals, EMPTY_TOTALS),
+    paid: rows.filter((row) => paying(row)).reduce(addTotals, EMPTY_TOTALS),
   };
   // Per-account rows expose only the public `acct_<base36>` id, never logins, emails or names.
   const accounts = input.by !== "account" ? undefined : sql.exec<AccountRow>(

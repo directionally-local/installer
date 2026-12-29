@@ -1,0 +1,175 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { completion, createService, luminalUsage, MODEL, type Service } from "./harness.js";
+import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
+import { parseAccountId } from "../src/accounts.js";
+import { adminCookie } from "./admin-web.js";
+
+/**
+ * ENG-1195: requests.paid was set by the reservation path (every metered reservation wrote
+ * paid=1), so Free plan requests were logged as paid. Each request now stores the account's plan
+ * tier as plan_tier (none/free/lite/starter/plus/max/fast/pro, team tiers as-is) and the
+ * free/paid splits (customer-supplier-cost byPaid, spend_weeks free/paid buckets) read it.
+ * requests.paid stays as it was for compatibility.
+ */
+
+const NOW = Date.UTC(2026, 10, 26, 9); // Thursday
+const DAY = 86_400_000;
+const KEYS = { OPENAI_API_KEY: "sk-openai-test", OPENRELAY_API_KEY: "sk-openrelay", OPENRELAY_STATUS: "on", DL_ONLY: "false", SPEED_PROBES: "false" };
+// One request of luminalUsage(4000, 10, 3800) counts 286 (see free-plan.test.ts): a 5,000
+// real-token week is 321 counted, so the 3rd request is refused.
+const SMALL = { FREE_PLAN_WEEKLY_REAL_TOKENS: "5000" };
+
+async function world(vars: Record<string, string> = {}) {
+  const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", ...vars }, { userEmail: true, email: true });
+  service.clock.now = NOW;
+  service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+  return service;
+}
+
+async function github(service: Service, user: { id: number; login: string; email?: string }) {
+  const fragment = await githubRoundTrip(service, user, "https://dl.new/signin");
+  assert.match(fragment, /^signin=/);
+  return service.request("POST", "/web/auth/github/session", { body: { code: fragment.slice("signin=".length), state: PAGE_STATE, code_verifier: TEST_PKCE_VERIFIER }, headers: DL });
+}
+
+async function freeAccount(service: Service, user: { id: number; login: string; email: string }) {
+  const response = await github(service, user);
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = (await response.json()) as any;
+  const made = await service.request("POST", "/web/api-keys", { token: body.token, body: { name: "cc" }, headers: DL });
+  assert.equal(made.status, 201, await made.clone().text());
+  const account = parseAccountId(body.account?.accountId);
+  assert.ok(account !== undefined, JSON.stringify(body.account));
+  return { token: body.token as string, key: ((await made.json()) as { key: string }).key, account };
+}
+
+const chat = (service: Service, key: string, model = MODEL) =>
+  service.request("POST", "/v1/chat/completions", { token: key, body: { model, messages: [{ role: "user", content: "hello" }] } });
+
+function requestRows(service: Service): Array<{ paid: number; plan_tier: string | null }> {
+  return service.directory().ctx.storage.sql.exec("SELECT paid, plan_tier FROM requests ORDER BY id").toArray() as Array<{ paid: number; plan_tier: string | null }>;
+}
+
+async function supplierCost(service: Service, since: number, until: number): Promise<any> {
+  const response = await service.request("GET", `/admin/customer-supplier-cost.json?since=${since}&until=${until}`, { headers: { cookie: await adminCookie(service) } });
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.json();
+}
+
+describe("ENG-1195: plan_tier on each request", () => {
+  it("Free plan: stores plan_tier 'free', byPaid free matches freePlanDaily, spend_weeks free bucket counts it", async () => {
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { key } = await freeAccount(service, { id: 9101, login: "freeuser", email: "freeuser@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "free");
+    assert.equal(rows[0]!.paid, 1, "requests.paid keeps the reservation path's value for compatibility");
+
+    const since = Math.floor(service.clock.now / DAY) * DAY;
+    service.clock.now += 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.free.requests, 1);
+    assert.equal(report.byPaid.paid.requests, 0);
+    assert.ok(report.byPaid.free.creditUsd > 0, JSON.stringify(report.byPaid.free));
+    // The Free pool's daily spend (freePlanDaily) is the same day's dollars: within 2%.
+    const metricsResponse = await service.request("GET", `/admin/metrics?from=${new Date(since).toISOString()}&to=${new Date(service.clock.now).toISOString()}`, { headers: { cookie: await adminCookie(service) } });
+    assert.equal(metricsResponse.status, 200);
+    const metrics = (await metricsResponse.json()) as { freePlanDaily: Array<{ date: string; usd: number; requests: number }> };
+    const day = new Date(since).toISOString().slice(0, 10);
+    const daily = metrics.freePlanDaily.find((entry) => entry.date === day);
+    assert.ok(daily, JSON.stringify(metrics.freePlanDaily));
+    assert.equal(daily!.requests, 1);
+    assert.ok(Math.abs(report.byPaid.free.creditUsd - daily!.usd) <= 0.02 * daily!.usd, `${report.byPaid.free.creditUsd} vs ${daily!.usd}`);
+
+    const spend = await service.directory().spend(service.clock.now);
+    assert.equal(spend.requests, 1);
+    assert.equal(spend.paidRequests, 0);
+  });
+
+  it("paid plan: stores its tier, byPaid paid and spend_weeks paid bucket count it", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
+    service.clock.now = NOW;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * DAY, eventAt: 1 });
+    assert.equal(await service.account(100).setPlanTier("plus"), true);
+    assert.equal((await chat(service, token)).status, 200);
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "plus");
+    const since = Math.floor(service.clock.now / DAY) * DAY;
+    service.clock.now += 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.paid.requests, 1);
+    assert.equal(report.byPaid.free.requests, 0);
+    assert.ok(report.byPaid.paid.creditUsd > 0, JSON.stringify(report.byPaid.paid));
+    const spend = await service.directory().spend(service.clock.now);
+    assert.equal(spend.paidRequests, 1);
+    assert.equal(spend.requests, 0);
+  });
+
+  it("Free plan served by an admin grant: plan_tier stays 'free' and the request is in the free bucket", async () => {
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { key, account } = await freeAccount(service, { id: 9102, login: "granted", email: "granted@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await chat(service, key)).status, 402, "Free week used up");
+    const grant = await service.request("POST", `/admin/people/${account}/grant`, { headers: { cookie: await adminCookie(service) }, body: { id: "eng1195", realTokens: 1_000_000, days: 30 } });
+    assert.equal(grant.status, 200, await grant.clone().text());
+    assert.equal((await chat(service, key)).status, 200, "served by the grant");
+    const rows = requestRows(service);
+    assert.equal(rows.length, 3, "two weekly requests and the granted one");
+    assert.deepEqual(rows.map((row) => row.plan_tier), ["free", "free", "free"]);
+    assert.equal(rows[2]!.paid, 1, "the grant reservation path wrote paid=1");
+    const since = Math.floor(service.clock.now / DAY) * DAY;
+    service.clock.now += 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.free.requests, 3);
+    assert.equal(report.byPaid.paid.requests, 0);
+    const spend = await service.directory().spend(service.clock.now);
+    assert.equal(spend.requests, 3);
+    assert.equal(spend.paidRequests, 0);
+  });
+
+  it("Free plan served by a token top-up: plan_tier stays 'free'", async () => {
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { key, account } = await freeAccount(service, { id: 9103, login: "toppedup", email: "toppedup@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await chat(service, key)).status, 200);
+    assert.equal((await chat(service, key)).status, 402);
+    const now = service.clock.now;
+    await service.account(account).grantTopup({ id: "topup:eng1195", tokens: 1_000_000, createdAt: now, expiresAt: now + 30 * DAY, model: MODEL });
+    assert.equal((await chat(service, key)).status, 200, "served by the top-up");
+    const rows = requestRows(service);
+    assert.equal(rows.length, 3);
+    assert.equal(rows[2]!.plan_tier, "free");
+    const since = Math.floor(now / DAY) * DAY;
+    service.clock.now = now + 1_000;
+    const report = await supplierCost(service, since, service.clock.now);
+    assert.equal(report.byPaid.free.requests, 3);
+    const spend = await service.directory().spend(service.clock.now);
+    assert.equal(spend.paidRequests, 0);
+    assert.equal(spend.requests, 3);
+  });
+
+  it("expired-reservation settle: still recorded with the account's plan tier", async () => {
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { account } = await freeAccount(service, { id: 9104, login: "expired", email: "expired@example.com" });
+    const at = service.clock.now;
+    const limits = { weeklyTokens: 50_000_000, weeklyUsd: 2, deepseekWeeklyUsd: 8 };
+    await service.account(account).settle({
+      reservationId: "missing-reservation",
+      charged: 0,
+      costUsd: 0,
+      limits,
+      now: at,
+      record: { githubId: account, isAdmin: false, at, model: MODEL, status: "ok", latencyMs: 5, upstream: "luminal" },
+    } as Parameters<ReturnType<Service["account"]>["settle"]>[0]);
+    const rows = requestRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.plan_tier, "free");
+    assert.equal(rows[0]!.paid, 0, "the expired path writes paid=0 as before");
+  });
+});

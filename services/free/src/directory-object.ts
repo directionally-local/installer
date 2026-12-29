@@ -125,6 +125,7 @@ import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, 
 import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
+import { isPaidPlanTierName } from "./plans.js";
 import {
   endTrialRow,
   hadOtherCardTrial,
@@ -430,6 +431,11 @@ export interface RequestRecord {
   hostFailure?: HostFailure;
   /** Paid usage (Pro or a top-up): logged and shown, but not counted against the free caps. */
   paid?: boolean;
+  /**
+   * ENG-1195: the account's plan tier at request time ("none" | "free" | "lite" | "starter" |
+   * "plus" | "max" | "fast" | "pro", a team tier as-is); NULL on rows before the column shipped.
+   */
+  planTier?: string;
   /**
    * Who served (or failed) the request; "openrouter" when unset. Only OpenRouter's `costUsd`
    * is cash: the global caps count it alone. A Luminal request's `costUsd` is its cost at
@@ -1867,6 +1873,8 @@ const SCHEMA = [
 /** Columns added after their table first shipped: added in place on start. */
 const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> = [
   ["requests", "paid", "INTEGER NOT NULL DEFAULT 0"],
+  // ENG-1195: the account's plan tier at request time; add column only (old rows stay NULL).
+  ["requests", "plan_tier", "TEXT"],
   // ENG-675: when the claim email last failed, so the backfill retries it after a day.
   ["paid_checkouts", "claim_email_failed_at", "INTEGER"],
   // ENG-873: when the claim-expiry sweep cancelled an unclaimed Checkout's subscription (paid-web.ts).
@@ -7790,8 +7798,8 @@ export class DirectoryObject extends DurableObject {
       const requestId = this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
-                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id, plan_tier)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
         record.githubId,
         record.isAdmin ? 1 : 0,
@@ -7830,6 +7838,7 @@ export class DirectoryObject extends DurableObject {
         record.speedTier ?? null,
         record.cacheSignal ?? null,
         record.keyId ?? null,
+        record.planTier ?? null,
       ).one().id;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
@@ -7886,8 +7895,12 @@ export class DirectoryObject extends DurableObject {
         });
       }
       const admin = record.isAdmin ? 1 : 0;
-      // Three buckets: admins; paid usage (Pro, top-ups); and free usage, the only one the caps count.
-      const paid = !admin && record.paid === true;
+      // Three buckets: admins; paid usage (a paying account's plan); and free usage, the only one
+      // the caps count. ENG-1195: the split follows the account's plan tier, not the reservation
+      // path: a Free plan request is free whatever paid it (weekly meter, grant, top-up). Rows
+      // without a planTier (before the column) keep the old paid flag.
+      const paying = record.planTier !== undefined ? isPaidPlanTierName(record.planTier) : record.paid === true;
+      const paid = !admin && paying;
       const free = !admin && !paid;
       // The dollar columns of spend_weeks are cash: OpenRouter's cost only. Luminal credit is
       // kept apart, all of it in credit_usd and the free share in free_credit_usd.
@@ -7897,7 +7910,7 @@ export class DirectoryObject extends DurableObject {
       const openaiCredit = upstream === "openai" ? (record.creditUsd ?? 0) : 0;
       // A registry provider's credit (providers.ts) is kept in its own table, by week and person.
       const registryCredit = isRegistryProvider(upstream) ? (record.creditUsd ?? 0) : 0;
-      if (registryCredit > 0) addProviderCharge(this.ctx.storage.sql, { provider: upstream as ProviderId, at: record.at, usd: registryCredit, githubId: record.githubId, isAdmin: record.isAdmin, paid: record.paid === true, model: record.model });
+      if (registryCredit > 0) addProviderCharge(this.ctx.storage.sql, { provider: upstream as ProviderId, at: record.at, usd: registryCredit, githubId: record.githubId, isAdmin: record.isAdmin, paid: paying, model: record.model });
       this.ctx.storage.sql.exec(
         `INSERT INTO spend_weeks (week_start, usd, tokens, requests, admin_usd, admin_tokens, admin_requests, paid_usd, paid_tokens, paid_requests, credit_usd, free_credit_usd, openai_credit_usd, openai_free_credit_usd)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

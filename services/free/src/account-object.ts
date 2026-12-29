@@ -1783,10 +1783,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
       )
       .toArray()[0];
     const row = this.#current(input.now);
+    const planTier = this.#planTierName(input.now);
     if (!reservation || !row) {
       // A reservation the alarm already settled: nothing more is charged, but the attempt is still
       // logged (the record is what the drift ticket is about, so it is written on every path).
-      const alerts = await this.#writeRecord(input, input.usage, 0, 0, false, undefined);
+      const alerts = await this.#writeRecord(input, input.usage, 0, 0, false, undefined, planTier);
       return { charged: 0, costUsd: 0, paid: false, allowance: this.#allowance(row, input.now, input.limits), ...(alerts !== undefined ? { alerts } : {}) };
     }
     let charged = input.charged;
@@ -1954,6 +1955,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       finalCost,
       reservation.paid === 1,
       estimate,
+      planTier,
     );
     // ENG-883: the API key's new-network internal alert, merged with any the Directory returned;
     // never replaces them. One alert per key per UTC day.
@@ -1983,6 +1985,23 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       return isPaidPlan(tier) ? planName(tier) : "Pro";
     }
     return this.#onFreePlan() ? "Free" : "none";
+  }
+
+  /**
+   * ENG-1195: the plan tier stored as plan_tier on each request: the account's plan at the time.
+   * A team seat's tier, a paying plan's tier ("fast" for any Fast plan, "pro" for a legacy Pro
+   * account), "free" on dl.new's Free plan (including the ENG-872 lapse and an ended plan's
+   * pack), "none" otherwise (e.g. a trial).
+   */
+  #planTierName(now: number): string {
+    const team = this.#teamSeat(now);
+    if (team !== undefined) return team.tier;
+    if (this.#plan(now) === "pro") {
+      const stored = this.#billing().tier ?? readMeta(this.ctx.storage.sql, META.tier);
+      if (isPaidPlan(stored)) return isFastPlan(stored) ? "fast" : stored;
+      return "pro";
+    }
+    return this.#onFreePlan() || this.#lapsedToFree(now) || this.#packOnEndedPlan(now) ? "free" : "none";
   }
 
   /**
@@ -2027,6 +2046,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     costUsdNow: number,
     paid: boolean,
     estimate: NoUsageEstimate | undefined,
+    planTier: string,
   ): Promise<Alert[] | undefined> {
     if (!input.record || !this.env.DIRECTORY) return undefined;
     const upstream = input.record.upstream;
@@ -2056,6 +2076,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         costUsd: costUsdNow,
         creditUsd,
         ...(paid ? { paid: true } : {}),
+        planTier,
       },
       input.policy,
       input.serving,

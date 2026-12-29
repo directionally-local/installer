@@ -392,7 +392,11 @@ describe("top-ups", () => {
     const after = await me(svc, key);
     assert.equal(after.topupTokensLeft, 50_000_000 - 40_000);
     assert.equal(after.pools.deepseek.usedThisWeek, 40_000, "the week's counter is unchanged");
-    assert.equal((await svc.directory().spend(svc.clock.now)).paidRequests, 1, "top-up use is paid usage");
+    // ENG-1195: the free/paid split follows the account's plan tier, not the reservation path: this
+    // account has no paid plan, so its top-up request stays in the free bucket.
+    const spend = await svc.directory().spend(svc.clock.now);
+    assert.equal(spend.paidRequests, 0, "a top-up on a non-paying account is not paid-plan usage");
+    assert.equal(spend.requests, 2, "the weekly request and the top-up one are both free-tier requests");
 
     // A second delivery of the same purchase (a new event id, same session) doesn't add twice.
     await deliver(svc, "checkout.session.completed", topupSession(100));
