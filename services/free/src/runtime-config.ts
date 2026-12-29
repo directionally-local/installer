@@ -428,6 +428,8 @@ export const RUNTIME_SETTINGS = {
   nudgeExperimentStartsAt: { kind: "instant", env: "NUDGE_EXPERIMENT_STARTS_AT" },
   /** Experiment C1: the low-cache warning email (c1_low_cache); off until Sina approves the copy. userEmails off stops it too. */
   lowCacheWarning: { kind: "flag", env: "LOW_CACHE_WARNING" },
+  /** ENG-1180: refuse switch for the heavy admin report reads (app.ts admin()/adminWeb()). While on, GET /admin/metrics, /admin/providers, /admin/funnel, /admin/provider-report.json, /admin/requests, /admin/people, /admin/queries and the /admin dashboard/CSV views answer 503 admin_reports_off before touching the Directory DO. Control (/admin/config, /admin/session, emails, grants, paid, teams) stays up. */
+  adminReportsOff: { kind: "flag", env: "ADMIN_REPORTS_OFF" },
   /** ENG-1003: the three transactional renewal emails (renewal_payment_failed, renewal_downgrade_soon, renewal_paid); off until Sina approves the copy via Valerie. userEmails off stops them too. */
   renewalEmails: { kind: "flag", env: "RENEWAL_EMAILS" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 1500). */

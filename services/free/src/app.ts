@@ -10614,6 +10614,42 @@ async function claim(c: Ctx, token: string, method: string): Promise<Response> {
   );
 }
 
+const HEAVY_ADMIN_REPORT_READS = new Set([
+  "metrics",
+  "providers",
+  "provider-report.json",
+  "customer-supplier-cost.json",
+  "requests",
+  "people",
+  "people/plan-week",
+  "spend",
+  "cache-share",
+  "tool-usage",
+  "prompt-sizes",
+  "uses",
+  "moderation",
+  "agents",
+  "no-github",
+  "dl-versions",
+  "referrals",
+  "allocator",
+  "price-drift",
+  "experiments/outcomes",
+  "found-us",
+  "try-keys",
+  "request-finance",
+  "routing-shadow",
+  "agent-requests",
+  "provider-inquiries",
+  "low-cache/report",
+]);
+const HEAVY_ADMIN_REPORT_PREFIXES = ["funnel", "queries", "campaigns"];
+
+/** ENG-1180: the heavy admin report reads that must not touch the Directory DO while adminReportsOff is on. */
+export function isHeavyAdminReportRead(rest: string): boolean {
+  return HEAVY_ADMIN_REPORT_READS.has(rest) || HEAVY_ADMIN_REPORT_PREFIXES.some((prefix) => rest === prefix || rest.startsWith(`${prefix}/`));
+}
+
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-410: admins only through the admin dashboard's browser session; a CLI or device token
   // (or any bearer) is never an admin credential.
@@ -10639,6 +10675,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (retry !== undefined) return rateLimited(retry);
   const now = c.now();
   const { config, paused } = await runtime(c);
+  if (config.adminReportsOff && method === "GET" && isHeavyAdminReportRead(rest)) return apiError(503, "admin_reports_off", "Admin reports are paused to protect user traffic. Settings (/admin/config) still work; reports come back when adminReportsOff is cleared.");
   const limits = limitsFor(config);
   const actor = { githubId: identity.githubId, login: identity.login, now };
   // Team plans (ENG-189): the team object and the manual set-up path in /admin.
@@ -12677,7 +12714,9 @@ async function adminWeb(c: Ctx, path: string, method: string): Promise<Response>
 
   const now = c.now();
   const { config, paused } = await runtime(c);
+  // ENG-1180: the Tools tab (grants, emails) is control, not a report, so it stays up under the switch.
   if (csv === undefined && c.url.searchParams.get("view") === "tools") return toolsPage(await toolsState(c, config, identity, viaCookie, csrf, { grant: { text: "" }, compose: emptyEmailForm() }));
+  if (config.adminReportsOff) return apiError(503, "admin_reports_off", "Admin reports are paused to protect user traffic. Settings (/admin/config) still work; the dashboard comes back when adminReportsOff is cleared.");
   // Any other view (the old Simple, Full and Health ones included) is the home page.
   if (csv === undefined) return adminHomeResponse(c, config, paused, now, identity.login, viaCookie);
   if (!isCsvTable(csv)) return apiError(404, "not_found", `GET ${c.url.pathname} isn't a route.`);
