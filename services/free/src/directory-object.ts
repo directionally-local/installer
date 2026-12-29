@@ -859,6 +859,63 @@ export interface ProviderAdminView {
   models?: Array<{ id: string; name: string; role: "primary" | "first" | "backup"; on: boolean; weekUsd: number; userWeekUsd: number; weeklyShareUsd: number | null; firstChoicePercent?: number }>;
 }
 
+/**
+ * ENG-1173: the longest `?days=` window and `?hours=` probe window GET /admin/providers reads,
+ * and how long its answer is reused. See DirectoryObject.providersAdmin.
+ */
+export const PROVIDERS_ADMIN_MAX_USAGE_DAYS = 2;
+export const PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS = DAY_MS;
+export const PROVIDERS_ADMIN_CACHE_MS = 60_000;
+
+/**
+ * A short fingerprint of the policy GET /admin/providers' answer depends on (provider status,
+ * credit, model lists, routing rules), so a cached view is only reused while the settings that
+ * shape it are unchanged: a settings change shows on the next call, never up to a minute later.
+ * Nested objects (`providerModels`, `providerCredit`, `providerStatus`…) are serialised too,
+ * with sorted keys, so a change inside one of them is a different fingerprint (Ash review).
+ */
+function providersAdminPolicyFingerprint(policy: Policy): string {
+  const stable = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(stable);
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+        const entry = (value as Record<string, unknown>)[key];
+        if (entry !== undefined && typeof entry !== "function") out[key] = stable(entry);
+      }
+      return out;
+    }
+    return value;
+  };
+  const record = policy as unknown as Record<string, unknown>;
+  const all: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const value = record[key];
+    if (value === undefined || value === null || typeof value === "function") continue;
+    all[key] = stable(value);
+  }
+  return JSON.stringify(all);
+}
+
+/** The tiered-routing inputs providersAdmin reads once a minute (provider-store.ts reads, cached by their readers). */
+export type ProvidersAdminTieredDeps = {
+  recent: Map<string, SpeedMeasure>;
+  day: Map<string, ModelMeasure>;
+  spend: ProviderSpend;
+};
+
+/** GET /admin/providers' answer (DirectoryObject.providersAdmin), with the window actually read. */
+export type ProvidersAdminView = {
+  providers: ProviderAdminView[];
+  probes: ProbeRecord[];
+  usage: UpstreamModelUsage[];
+  routing: PerformanceRoutingAdmin & { tiered: TieredSpeedRoutingAdmin };
+  /** ENG-1173: the request's window clamped to what was read (since = at least now - 24h). */
+  since: number;
+  /** ENG-1173: the request's ?days= clamped to 1..PROVIDERS_ADMIN_MAX_USAGE_DAYS. */
+  usageDays: number;
+};
+
 /** One Monday's admission from the queue. */
 export interface QueueRun {
   weekStart: number;
@@ -2101,6 +2158,13 @@ export class DirectoryObject extends DurableObject {
   #recentMeasuresCache?: { at: number; windowMs: number; measures: Map<string, SpeedMeasure> };
   /** ENG-940: the last public speed floors read (GET /v1/speed), kept ten minutes. */
   #publicSpeedCache?: { at: number; value: PublicSpeed };
+  /**
+   * ENG-1173: the last GET /admin/providers answer, kept PROVIDERS_ADMIN_CACHE_MS so a burst
+   * of identical calls runs the queries once, and the policy-independent halves of it (the
+   * provider spend and routing views), reused for the same minute.
+   */
+  #providersAdminCache?: { at: number; since: number; usageDays: number; policyFingerprint: string; view: ProvidersAdminView };
+  #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -5878,16 +5942,16 @@ export class DirectoryObject extends DurableObject {
   }
 
   /** ENG-904: the admin view of tiered speed routing (#providersAdmin), computed on demand. */
-  #tieredSpeedAdmin(now: number, policy: Policy, usageDays = 7): TieredSpeedRoutingAdmin {
+  #tieredSpeedAdmin(now: number, policy: Policy, usageDays = PROVIDERS_ADMIN_MAX_USAGE_DAYS, deps?: ProvidersAdminTieredDeps): TieredSpeedRoutingAdmin {
     const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
-    const measures = this.#recentMeasures(now, rules.measureWindowMs);
-    const dayMeasures = this.#performanceMeasures(now);
+    const measures = deps?.recent ?? this.#recentMeasures(now, rules.measureWindowMs);
+    const dayMeasures = deps?.day ?? this.#performanceMeasures(now);
     const ultraKey = measureKey(ULTRAFAST_MODEL, "fireworks", "luminal");
     const ultraRecent = measures.get(ultraKey);
     const ultraDay = dayMeasures.get(ultraKey);
     const ultraTps = ultraRecent?.tokensPerSecond ?? ultraDay?.tokensPerSecond ?? null;
     const config = policy as unknown as ProviderConfig;
-    const spend: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
+    const spend: ProviderSpend = deps?.spend ?? { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
     const measuresRecord = Object.fromEntries(measures);
     const stateRows = this.#tierStateRows();
     const orderRows = new Map(this.#tierOrderRows().map((row) => [`${row.model}|${row.tier}`, row]));
@@ -7059,16 +7123,65 @@ export class DirectoryObject extends DurableObject {
     return value;
   }
 
-  /** GET /admin/providers: each provider's credit, used and left, the probes since `since`, and ENG-781's routing view. */
-  async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = 7): Promise<{ providers: ProviderAdminView[]; probes: ProbeRecord[]; usage: UpstreamModelUsage[]; routing: PerformanceRoutingAdmin & { tiered: TieredSpeedRoutingAdmin } }> {
-    const fromDay = Math.floor(now / DAY_MS) - (usageDays - 1);
+  /**
+   * GET /admin/providers: each provider's credit, used and left, the probes since `since`, and
+   * ENG-781's routing view.
+   *
+   * ENG-1173: this RPC cost 12.8–15.6s CPU per call, and nine back-to-back calls (07:07–07:10
+   * and 10:31–10:35 UTC on 28 Dec) held the single Directory DO long enough that every queued
+   * RPC was rejected "Durable Object is overloaded" (500/1101 on api.dl.new). It is a read-only
+   * admin view, so:
+   * - `usageDays` (and the observed speed window, `routing.tiered.observedSpeed.days`) is
+   *   clamped to 1..PROVIDERS_ADMIN_MAX_USAGE_DAYS (2) and `since` to the last
+   *   PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS (24h): the reads are cheap however the caller asks
+   *   (Ash, 28 Dec: a 7-day observed-speed read alone is ~10s). Longer observed windows come
+   *   back with ENG-1180 (reports off the hot DO).
+   * - The whole view is memoised for PROVIDERS_ADMIN_CACHE_MS (60s) by (rounded now, since,
+   *   usageDays, policy fingerprint): a burst of identical calls inside that minute runs the
+   *   queries once and answers from memory, and the cached view never goes stale by more than
+   *   a minute.
+   * - The parts that do not change with `since`/`usageDays` are computed once per minute.
+   * The response reports the window actually read (`since`, `usageDays`).
+   */
+  async providersAdmin(now: number, envPolicy: Policy, since: number, usageDays = PROVIDERS_ADMIN_MAX_USAGE_DAYS): Promise<ProvidersAdminView> {
+    // ENG-1173 memo: key on the minute, not the millisecond: two real admin calls never share
+    // a millisecond, so an exact `now`/`since` match never hits (Ash review, 28 Dec). `now` is
+    // the caller's real time and still bounds the queries (rows written later in the same
+    // minute, like a conversation switch, are in the window); only the cache key is bucketed.
+    const bucket = Math.floor(now / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
+    const days = Number.isFinite(usageDays) ? Math.max(1, Math.min(PROVIDERS_ADMIN_MAX_USAGE_DAYS, Math.trunc(usageDays))) : PROVIDERS_ADMIN_MAX_USAGE_DAYS;
+    // The probe window: at most 24h ending at `now`, and bucketed to the minute for the memo
+    // key (a default hours=24 call clamps to now-24h, which moves every millisecond).
+    const sinceClamped = Math.max(since, now - PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS);
+    const sinceKey = Math.floor(sinceClamped / PROVIDERS_ADMIN_CACHE_MS) * PROVIDERS_ADMIN_CACHE_MS;
     const policy = this.#policy(envPolicy);
-    return {
-      providers: this.#providersAdmin(now, policy),
-      probes: probeHistory(this.ctx.storage.sql, since),
+    const fp = providersAdminPolicyFingerprint(policy);
+    // A call in the same minute with the same clamped window, days and settings answers from
+    // memory (at most a minute old).
+    const memo = this.#providersAdminCache;
+    if (memo && bucket === memo.at && memo.since === sinceKey && memo.usageDays === days && memo.policyFingerprint === fp) {
+      return { ...memo.view };
+    }
+    const fromDay = Math.floor(now / DAY_MS) - (days - 1);
+    // The provider and performance-routing halves depend on the policy and the minute only:
+    // reuse the last minute's work when the policy is unchanged (same rule as publicSpeed).
+    const minute = this.#providersAdminMinute;
+    const reuse = minute && bucket === minute.at && minute.policyFingerprint === fp;
+    const providers = reuse ? minute.providers : this.#providersAdmin(now, policy);
+    const routingBase = reuse ? minute.routing : this.#performanceAdmin(now, policy);
+    const rules = tieredSpeedRules(policy as Partial<RegistrySettingsConfig>);
+    const tieredDeps = reuse ? minute.tieredDeps : { recent: this.#recentMeasures(now, rules.measureWindowMs), day: this.#performanceMeasures(now), spend: { ...providerSpend(this.ctx.storage.sql, now, this.#spendSync(now)), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) } };
+    const view = {
+      providers,
+      probes: probeHistory(this.ctx.storage.sql, sinceClamped),
       usage: upstreamModelUsage(this.ctx.storage.sql, fromDay),
-      routing: { ...this.#performanceAdmin(now, policy), tiered: this.#tieredSpeedAdmin(now, policy, usageDays) },
+      routing: { ...routingBase, tiered: this.#tieredSpeedAdmin(now, policy, days, tieredDeps) },
+      since: sinceClamped,
+      usageDays: days,
     };
+    this.#providersAdminMinute = { at: bucket, policyFingerprint: fp, providers, routing: routingBase, tieredDeps };
+    this.#providersAdminCache = { at: bucket, since: sinceKey, usageDays: days, policyFingerprint: fp, view };
+    return { ...view };
   }
 
   /** ENG-815: GET /admin/routing-shadow: the shadow selector's rules and recent logged decisions. */

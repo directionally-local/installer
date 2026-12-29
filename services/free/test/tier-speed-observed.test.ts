@@ -186,10 +186,10 @@ describe("ENG-914: observed speed per caller tier", () => {
         };
       };
     };
-    const view = (await (await service.request("GET", "/v1/admin/providers", { headers: { cookie: admin } })).json()) as Observed;
+    const view = (await (await service.request("GET", "/v1/admin/providers?days=2", { headers: { cookie: admin } })).json()) as Observed;
     const observed = view.routing.tiered.observedSpeed;
     assert.equal(observed.model, MODEL);
-    assert.equal(observed.days, 7);
+    assert.equal(observed.days, 2);
     assert.deepEqual(observed.tiers.map((tier) => tier.tier), ["internal", "paid", "free"]);
     const internalStat = observed.tiers[0]!;
     assert.deepEqual({ requests: internalStat.requests, samples: internalStat.samples, medianToksPerSec: internalStat.medianToksPerSec, ttftP50Ms: internalStat.ttftP50Ms, upstreams: internalStat.upstreams }, { requests: 0, samples: 0, medianToksPerSec: null, ttftP50Ms: null, upstreams: [] });
@@ -210,14 +210,15 @@ describe("ENG-914: observed speed per caller tier", () => {
       upstreams: [{ upstream: "openrelay", requests: 2, samples: 2, medianToksPerSec: 140, ttftP50Ms: 200 }],
     });
 
-    // ?days=30 widens the window and includes the 8-day-old free row.
+    // ENG-1173: the observed speed window is clamped to 2 UTC days too; ?days=30 reads 2 days
+    // and leaves the 8-day-old free row out (longer windows come back with ENG-1180).
     const wide = (await (await service.request("GET", "/v1/admin/providers?days=30", { headers: { cookie: admin } })).json()) as Observed;
     const wideObserved = wide.routing.tiered.observedSpeed;
-    assert.equal(wideObserved.days, 30);
+    assert.equal(wideObserved.days, 2);
     const wideFree = wideObserved.tiers[2]!;
-    assert.equal(wideFree.requests, 3);
-    assert.equal(wideFree.samples, 3);
+    assert.equal(wideFree.requests, 2);
+    assert.equal(wideFree.samples, 2);
     assert.equal(wideFree.medianToksPerSec, 140);
-    assert.deepEqual(wideFree.upstreams, [{ upstream: "openrelay", requests: 3, samples: 3, medianToksPerSec: 140, ttftP50Ms: 200 }]);
+    assert.deepEqual(wideFree.upstreams, [{ upstream: "openrelay", requests: 2, samples: 2, medianToksPerSec: 140, ttftP50Ms: 200 }]);
   });
 });

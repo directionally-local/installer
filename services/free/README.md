@@ -267,8 +267,12 @@ stays a dl Pro perk), and the public `/v1/providers` keeps listing each under it
 Open Relay's credit is charged its reported cost, else the usage at the prices above (cached
 tokens at the cached price).
 
-`GET /v1/admin/providers?days=7` has `usage`: per upstream and model over the last `days` UTC days
-(1 to 60), the requests, upstream errors, `freshTokens`, `cachedTokens`, `outputTokens`,
+`GET /v1/admin/providers?days=2` (default 2) has `usage`: per upstream and model over the last `days` UTC days
+(1 to 60 accepted, **but read at most 2 days**: since ENG-1173 the view — `usage` and
+`routing.tiered.observedSpeed` — is clamped to 2 UTC days and 24h of probes, and the response's
+`usageDays` and `since` say the window actually read; longer observed-speed windows come back
+with ENG-1180),
+the requests, upstream errors, `freshTokens`, `cachedTokens`, `outputTokens`,
 `cacheHitRate` (cached ÷ all prompt tokens), `creditUsd`, and `atPrices` (the same split into
 fresh, cached and output dollars at that upstream's prices, and `cacheSavedUsd`). Compare the
 `openrelay` and `luminal` rows of DeepSeek, or `openrelay` and `deepinfra` of Kimi.
