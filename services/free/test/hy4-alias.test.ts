@@ -5,9 +5,9 @@ import { ADMIN_ID, createService, luminalUsage, completion, MODEL, type Service 
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { ALLOWED_MODELS, FREE_MODELS, HY4_ALIAS_MODEL, HY4_MODEL, modelById, upstreamsOf } from "../src/models.js";
-import { providerModels, providerSettings } from "../src/providers.js";
+import { offeredModels, providerModels, providerSettings } from "../src/providers.js";
 import { readFreeConfig } from "../src/config.js";
-import { parseSettingsUpdate, readOverrides, validateValue } from "../src/runtime-config.js";
+import { applyOverrides, parseSettingsUpdate, readOverrides, validateValue } from "../src/runtime-config.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
 import { weekStart } from "../src/week.js";
 import { BUDGET_UNITS, budgetRate, isBudgetModel, planLimits } from "../src/plans.js";
@@ -211,6 +211,19 @@ describe("Hy4.1 Flash alias: runtime config and grants", () => {
     assert.deepEqual(overrides["providerModels.fireworks"], [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", NEW]);
     const config = readFreeConfig({ ...BASE_ENV, ...DEEPINFRA, DEEPINFRA_MODELS: `${MODEL},${ALIAS},${KIMI}` });
     assert.deepEqual(providerSettings(config, "deepinfra").models, [MODEL, NEW, KIMI]);
+  });
+
+  it("canonicalises stale old-DO model overrides during a split deploy (ENG-1180)", () => {
+    const config = readFreeConfig({ ...BASE_ENV, ...DEEPINFRA });
+    const cfg = applyOverrides(config, {
+      "providerModels.deepinfra": [MODEL, KIMI, ALIAS, "z-ai/glm-5.3-flash"],
+      "providerModels.fireworks": [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", ALIAS],
+    } as any);
+    assert.ok(providerSettings(cfg, "deepinfra").models.includes(NEW));
+    assert.ok(!providerSettings(cfg, "deepinfra").models.includes(ALIAS));
+    assert.ok(providerSettings(cfg, "fireworks").models.includes(NEW));
+    assert.ok(!providerSettings(cfg, "fireworks").models.includes(ALIAS));
+    assert.equal(offeredModels(cfg).some((m) => m.id === HY4_MODEL), true);
   });
 
   it("normalizes an alias-scoped admin grant to the new model id", async () => {
