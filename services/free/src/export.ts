@@ -1,4 +1,6 @@
 import type { Ctx } from "./app.js";
+import { PRODUCT_ENG_OWNER_MENTION } from "./alerts.js";
+import { postSlackText } from "./slack-feedback.js";
 import { accountObjectName } from "./accounts.js";
 import { sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { sgtDate } from "../../shared/src/backup-codec.js";
@@ -14,13 +16,46 @@ import { json } from "../../shared/src/problem.js";
  * The route is bearer-token only (`DL_EXPORT_TOKEN`, a Worker secret) and fails closed when the
  * secret is unset. `RateLimiterObject` is excluded on purpose: it holds throwaway token buckets
  * and nonces, never user data, and restoring stale buckets would only cause spurious rate limits.
+ *
+ * ENG-1184: the paged export must not hold one request open for minutes (29 Dec: one page ran 702s
+ * while walking the Directory and thousands of Durable Objects, ending in a 500). Each page is
+ * bounded by wall-clock time, rows and bytes; when a bound is hit the page returns its fragments
+ * and the cursor for the next page, which the backup puller re-posts. A page over
+ * EXPORT_SLOW_PAGE_MS logs and posts a #product-eng alarm (throttled).
  */
 
 export const EXPORT_PATH = "/admin/export/durable-objects";
 /** Paged exports need dozens of requests a night: 60 a minute, 1200 an hour, per client IP. */
 export const EXPORT_RATE_LIMIT = { capacity: 60, perHour: 1200 };
+/** ENG-1184: wall-clock budget per page, including the time awaiting Durable Object RPCs. */
+export const EXPORT_PAGE_BUDGET_MS = 10_000;
+/** ENG-1184: rows per page (many tiny rows could otherwise walk thousands of objects in one page). */
+export const EXPORT_PAGE_MAX_ROWS = 20_000;
+/** ENG-1184: a page slower than this is abnormal (budget 10s): log and alarm #product-eng. */
+export const EXPORT_SLOW_PAGE_MS = 30_000;
+/** Throttle for the slow-page alarm, one post per interval per worker isolate. */
+export const EXPORT_SLOW_ALERT_INTERVAL_MS = 15 * 60_000;
+let lastSlowExportAlertAt = -Infinity;
+
+/** ENG-1184: alarm when one export call took longer than EXPORT_SLOW_PAGE_MS (never fails the export). */
+async function alarmSlowExportCall(c: Ctx, startedAt: number, what: string): Promise<void> {
+  const elapsed = c.now() - startedAt;
+  if (elapsed < EXPORT_SLOW_PAGE_MS) return;
+  console.warn(`export: slow ${what}: ${elapsed}ms`);
+  if (c.now() - lastSlowExportAlertAt < EXPORT_SLOW_ALERT_INTERVAL_MS) return;
+  const webhook = c.env.PRODUCT_ENG_WEBHOOK_URL;
+  if (!webhook) return;
+  lastSlowExportAlertAt = c.now();
+  const text = `${PRODUCT_ENG_OWNER_MENTION} dl backup export: one ${what} took ${Math.round(elapsed / 1000)}s (alarm at ${EXPORT_SLOW_PAGE_MS / 1000}s, page budget ${EXPORT_PAGE_BUDGET_MS / 1000}s). The Directory Durable Object is a single hot spot: check its load before the next nightly run.`;
+  try {
+    await postSlackText(webhook, text, c.fetch, 5000, "slow export page");
+  } catch {
+    // the alarm never fails the export
+  }
+}
 
 export async function exportDurableObjects(c: Ctx): Promise<Response> {
+  const startedAt = c.now();
   // ENG-1066 (INS-6): the per-IP limiter runs before the token compare, so wrong-token floods are
   // charged and every refusal is logged (the key carries only the hashed network, never a token).
   const key = "export:ip:h" + (await sha256Hex(c.ipNet)).slice(0, 32);
@@ -48,6 +83,7 @@ export async function exportDurableObjects(c: Ctx): Promise<Response> {
   try {
     ids = await directory.backupAccountIds();
   } catch {
+    await alarmSlowExportCall(c, startedAt, "export enumerate");
     return refusal(500, "enumerate_failed");
   }
 
@@ -73,7 +109,11 @@ export async function exportDurableObjects(c: Ctx): Promise<Response> {
   // An empty body keeps the streaming export (ENG-574/ENG-691). A non-empty JSON body opts into
   // the paged export (ENG-937): each request serialises only a bounded slice of the Directory.
   const body = await c.request.text();
-  if (body.length > 0) return exportPage(c, directory, exportHeader, body);
+  if (body.length > 0) {
+    const response = await exportPage(c, directory, exportHeader, body);
+    await alarmSlowExportCall(c, startedAt, "export page");
+    return response;
+  }
 
   return exportResponse(exportHeader, async function* (): AsyncGenerator<string> {
     // Every object (and the Directory, whose raw telemetry stays out) streams table rows page by
@@ -253,6 +293,10 @@ async function buildExportPage(
   cursor: ExportPageCursor | null,
   maxBytes: number,
 ): Promise<ExportPageResult> {
+  // ENG-1184: the page's wall-clock budget starts with the request's own work (the account list
+  // read below included), and the row count is capped too, so a page never walks thousands of
+  // Durable Objects in one request.
+  const startedAt = c.now();
   // ENG-574: freeze the account id list itself on the first page (carried in the cursor), so a
   // person deleted during the multi-page walk cannot shrink the list and leave the header's
   // counts.objects larger than the object lines the stream emits. A signup mid-walk (ENG-975)
@@ -284,10 +328,13 @@ async function buildExportPage(
 
   const fragments: string[] = [];
   let chars = 0;
+  let rowsInPage = 0;
   const emit = (fragment: string): void => {
     fragments.push(fragment);
     chars += fragment.length;
   };
+  /** ENG-1184: any of the per-page bounds reached: return the fragments with a cursor for the next page. */
+  const pageFull = (): boolean => chars >= maxBytes || rowsInPage >= EXPORT_PAGE_MAX_ROWS || c.now() - startedAt >= EXPORT_PAGE_BUDGET_MS;
 
   let index: number;
   let chunk: ExportChunkCursor | null;
@@ -311,7 +358,7 @@ async function buildExportPage(
         emit(`${JSON.stringify({ type: "absent", kind: "account", name: ref.name })}\n`);
         index++;
         if (index >= refs.length) return { fragments, next: null };
-        if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null, ids, accounts } };
+        if (pageFull()) return { fragments, next: { object: refs[index]!, chunk: null, ids, accounts } };
         continue;
       }
     }
@@ -359,11 +406,12 @@ async function buildExportPage(
         for (const row of entry.rows) {
           emit(`${rowsInTable > 0 ? "," : ""}${JSON.stringify(row)}`);
           rowsInTable++;
+          rowsInPage++;
         }
       }
 
       if (result.next !== null) {
-        if (chars >= maxBytes) {
+        if (pageFull()) {
           return { fragments, next: { object: ref, chunk: result.next, ids, accounts } };
         }
         resumeCursor = result.next;
@@ -374,7 +422,7 @@ async function buildExportPage(
       emit("}}\n");
       index++;
       if (index >= refs.length) return { fragments, next: null };
-      if (chars >= maxBytes) return { fragments, next: { object: refs[index]!, chunk: null, ids, accounts } };
+      if (pageFull()) return { fragments, next: { object: refs[index]!, chunk: null, ids, accounts } };
       break;
     }
   }

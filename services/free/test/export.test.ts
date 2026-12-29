@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
 import { createService, type Service } from "./harness.js";
 import { accountObjectName } from "../src/accounts.js";
-import { EXPORT_PATH, EXPORT_RATE_LIMIT, streamExportObject } from "../src/export.js";
+import { EXPORT_PAGE_BUDGET_MS, EXPORT_PAGE_MAX_ROWS, EXPORT_PATH, EXPORT_RATE_LIMIT, EXPORT_SLOW_PAGE_MS, streamExportObject } from "../src/export.js";
 import { isExcludedFromExport } from "../../shared/src/do-export.js";
 
 /** ENG-574: the free service's export endpoint, its auth and its rate limit. */
@@ -657,5 +657,126 @@ describe("POST /admin/export/durable-objects", () => {
     const legacyPage = (await legacy.json()) as { fragments: string[]; next: { accounts?: number } | null };
     assert.notEqual(legacyPage.next, null);
     assert.equal(legacyPage.next!.accounts, 3);
+  });
+
+  it("bounds one export page by wall-clock time: stops at the budget and resumes on the next page (ENG-1184)", async () => {
+    const signInFour = async (target: Service) => {
+      for (const id of [501, 502, 503, 504]) await target.signIn({ id, login: `person${id}`, createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    };
+    const walk = async (target: Service): Promise<{ pages: number; text: string }> => {
+      const fragments: string[] = [];
+      let cursor: unknown = null;
+      let pages = 0;
+      for (;;) {
+        const response = await export_(target, { body: { cursor } });
+        assert.equal(response.status, 200);
+        const page = (await response.json()) as { fragments: string[]; next: unknown };
+        fragments.push(...page.fragments);
+        pages++;
+        assert.ok(pages < 1000, "paged walk terminates");
+        if (page.next === null) break;
+        cursor = page.next;
+      }
+      return { pages, text: fragments.join("") };
+    };
+
+    // Baseline: no artificial delay, everything in one page.
+    const plain = await createService({ ...EXPORT_VARS, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T/B/X" });
+    await signInFour(plain);
+    const baseline = await walk(plain);
+    assert.equal(baseline.pages, 1, "small dataset fits in one page without the budget");
+
+    // Each Durable Object RPC costs 4s of wall-clock time: after 3 calls the 10s budget is spent, so
+    // the page must come back early instead of walking every account in one request.
+    const slow = await createService({ ...EXPORT_VARS, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T/B/X" });
+    await signInFour(slow);
+    // Reference: the paged export of this same service before any clock delay is added.
+    const referenceFragments: string[] = [];
+    for (let cursor: unknown = null, guard = 0; ; guard++) {
+      const response = await export_(slow, { body: { cursor } });
+      const page = (await response.json()) as { fragments: string[]; next: unknown };
+      referenceFragments.push(...page.fragments);
+      assert.ok(guard < 10, "reference fits in a few pages");
+      if (page.next === null) break;
+      cursor = page.next;
+    }
+    const referenceText = referenceFragments.join("");
+    const delay = (obj: { exportChunk: (...args: any[]) => Promise<unknown> }) => {
+      const original = obj.exportChunk.bind(obj);
+      obj.exportChunk = async (...args: unknown[]) => {
+        slow.clock.now += 4000;
+        return original(...args);
+      };
+    };
+    delay(slow.directory());
+    for (const id of [501, 502, 503, 504]) delay(slow.account(id));
+    const budgeted = await walk(slow);
+    assert.ok(budgeted.pages > baseline.pages, `time budget splits the walk (pages ${budgeted.pages} vs ${baseline.pages})`);
+    assert.equal(budgeted.text, referenceText, "the fragments across budgeted pages are the exact export");
+  });
+
+  it("caps rows per page: a page returns after the row budget and the next page resumes (ENG-1184)", async () => {
+    const target = await createService(EXPORT_VARS);
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+    const original = directory.exportChunk.bind(directory);
+    const TOTAL = EXPORT_PAGE_MAX_ROWS + 2_500;
+    const CHUNK = 1_000;
+    directory.exportChunk = async (cursor: unknown, limits: unknown) => {
+      const chunkCursor = cursor as { table: string; cursor: { rowid: number } | null } | null;
+      if (chunkCursor === null) {
+        const rows = Array.from({ length: CHUNK }, (_, i) => ({ i }));
+        return { tables: ["many", "tail"], entries: [{ table: "many", rows }], next: { table: "many", cursor: { rowid: CHUNK } } };
+      }
+      if (chunkCursor.table === "many") {
+        const start = chunkCursor.cursor!.rowid;
+        const rows = Array.from({ length: Math.min(CHUNK, TOTAL - start) }, (_, i) => ({ i: start + i }));
+        const next = start + rows.length < TOTAL ? { table: "many", cursor: { rowid: start + rows.length } } : null;
+        return { tables: ["many", "tail"], entries: [{ table: "many", rows }], next };
+      }
+      return original(cursor, limits);
+    };
+    const fragments: string[] = [];
+    let cursor: unknown = null;
+    let pages = 0;
+    let rowsInFirstPage = 0;
+    for (;;) {
+      const response = await export_(target, { body: { cursor } });
+      assert.equal(response.status, 200);
+      const page = (await response.json()) as { fragments: string[]; next: unknown; type: string };
+      assert.equal(page.type, "export-page");
+      if (pages === 0) rowsInFirstPage = page.fragments.join("").split('"i":').length - 1;
+      fragments.push(...page.fragments);
+      pages++;
+      assert.ok(pages < 200, "bounded walk terminates");
+      if (page.next === null) break;
+      cursor = page.next;
+    }
+    assert.ok(pages > 1, `row budget splits the walk (pages ${pages})`);
+    assert.equal(rowsInFirstPage, EXPORT_PAGE_MAX_ROWS, "the first page stops at the row budget, not the whole table");
+    const all = fragments.join("");
+    assert.equal(all.split('"i":').length - 1, TOTAL, "every row is emitted exactly once across the pages");
+  });
+
+  it("alarms #product-eng when an export call exceeds 30s (ENG-1184)", async () => {
+    const ENG_HOOK = "https://hooks.slack.com/services/T/B/X";
+    const target = await createService({ ...EXPORT_VARS, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK });
+    await target.signIn({ id: 501, login: "person501", createdAt: "2019-01-01T00:00:00Z", publicRepos: 3 });
+    const directory = target.directory();
+    const original = directory.exportChunk.bind(directory);
+    directory.exportChunk = async (...args: unknown[]) => {
+      target.clock.now += EXPORT_SLOW_PAGE_MS + 1_000;
+      return original(...args);
+    };
+    const response = await export_(target, { body: { cursor: null } });
+    assert.equal(response.status, 200, "the export itself still succeeds");
+    const posts = target.calls.webhooks.filter((hook) => hook.url === ENG_HOOK && String(hook.body.text).includes("dl backup export: one export page took"));
+    assert.equal(posts.length, 1, JSON.stringify(target.calls.webhooks));
+    assert.match(String(posts[0]!.body.text), /^<@U0CM8BFKG85> dl backup export: one export page took \d+s \(alarm at 30s/);
+
+    // A second slow page right after is throttled (no alert storm).
+    const again = await export_(target, { body: { cursor: null } });
+    assert.equal(again.status, 200);
+    assert.equal(target.calls.webhooks.filter((hook) => hook.url === ENG_HOOK && String(hook.body.text).includes("dl backup export: one export page took")).length, 1);
   });
 });
