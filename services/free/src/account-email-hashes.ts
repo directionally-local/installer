@@ -8,6 +8,7 @@ import { normalizeEmail } from "./email-guard.js";
 import { sha256Hex } from "../../shared/src/auth.js";
 import { json } from "./errors.js";
 import type { Ctx } from "./app.js";
+import { directory } from "./directory-rpc.js";
 
 export const EMAIL_HASH_ALGORITHM = "sha256";
 
@@ -35,7 +36,7 @@ export async function accountEmailHashes(addresses: Iterable<string | null | und
 
 /** GET /admin/queries/account-email-hashes: hashes of every email tied to a dl.new account. */
 export async function adminAccountEmailHashes(c: Ctx, now: number): Promise<Response> {
-  const addresses = await c.env.DIRECTORY.getByName("directory").accountEmailAddresses();
+  const addresses = await directory(c).accountEmailAddresses();
   const hashes = await accountEmailHashes(addresses);
   return json({
     query: "account-email-hashes",

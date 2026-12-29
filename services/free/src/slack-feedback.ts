@@ -1,6 +1,7 @@
 import type { ClientInfo } from "./feedback.js";
 import type { Sql } from "./dashboard-data.js";
 import { DAY_MS } from "./week.js";
+import { countedDirectory } from "./directory-rpc.js";
 
 /**
  * New feedback, "unsupported coding agent" requests and provider inquiries, posted to a Slack
@@ -231,7 +232,7 @@ export function queueSlackFeedback(c: SlackContext, item: SlackItem): void {
   if (!webhookUrl) return;
   const task = (async () => {
     try {
-      const allowed = await c.env.DIRECTORY.getByName("directory").takeSlackPost(c.now());
+      const allowed = await countedDirectory(c.env.DIRECTORY.getByName("directory"), () => "background:slack-feedback", c.now, []).takeSlackPost(c.now());
       if (!allowed) return;
       await postSlackMessage(webhookUrl, item, c.fetch);
     } catch (error) {

@@ -1,0 +1,184 @@
+/**
+ * ENG-1180 / ENG-1201: the Worker's proxy around the Directory Durable Object.
+ *
+ * Every Directory call made through it is counted for a per-minute call log, grouped by RPC
+ * method and by the route that sent it (or a fixed label for cron jobs, background work and
+ * AccountObject's own calls), and retried through the DO overload error. The tally lives in the
+ * Worker isolate and only console.logs one line per active minute; it never touches the
+ * Directory (no extra DO RPCs, no DO CPU), so calls that fail with the overload error before
+ * reaching the DO are counted too.
+ *
+ * No `cloudflare:workers` import here (types only from app.ts): modules the tests load without
+ * the Workers harness import this file directly.
+ */
+import type { Ctx, Env } from "./app.js";
+
+/** ENG-1180: base delays (ms) between retries of a Directory DO call that failed with the overload error (~8.9s total). */
+export const directoryRetryDelays = [200, 400, 800, 1500, 2500, 3500];
+
+/** ENG-1180: hard cap on the total time spent waiting between Directory DO retries. */
+export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
+
+/**
+ * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
+ * This error is thrown before the request reaches the DO, so retrying is safe; timeouts/connection losses may have
+ * already run (money spend/write safety), so never retry them.
+ */
+export function isDoOverloadError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message.toLowerCase().includes("durable object is overloaded");
+}
+
+export interface RetryDoOverloadOptions {
+  delays?: readonly number[];
+  maxWaitMs?: number;
+  random?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** ENG-1180: retry fn while it throws the DO overload error, waiting a jittered delay between attempts within maxWaitMs; rethrow anything else at once. */
+export async function retryDoOverload<T>(fn: () => Promise<T> | T, options: RetryDoOverloadOptions = {}): Promise<T> {
+  const delays = options.delays ?? directoryRetryDelays;
+  const maxWaitMs = options.maxWaitMs ?? DIRECTORY_RETRY_MAX_WAIT_MS;
+  const random = options.random ?? Math.random;
+  const sleep = options.sleep ?? defaultSleep;
+  let attempt = 0;
+  let waited = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isDoOverloadError(error) || attempt >= delays.length) throw error;
+      const remaining = maxWaitMs - waited;
+      if (remaining <= 0) throw error;
+      const base = delays[attempt];
+      if (base === undefined) throw error;
+      attempt++;
+      const jittered = Math.round(base * (0.75 + 0.5 * random()));
+      const delay = Math.min(jittered, remaining);
+      waited += delay;
+      await sleep(delay);
+    }
+  }
+}
+
+function directoryRetryDelaysFor(env: Pick<Env, "DO_OVERLOAD_RETRY_MS">): readonly number[] {
+  const raw = env.DO_OVERLOAD_RETRY_MS;
+  if (raw === undefined) return directoryRetryDelays;
+  const parsed = raw.split(",").map((part) => Number(part.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+  return parsed.length > 0 ? parsed : directoryRetryDelays;
+}
+
+// ENG-1201: per-minute tally of Directory DO RPC calls, grouped by route and method.
+// Module-level so one Worker isolate emits one summary line per minute instead of one per call.
+let directoryCallMinute: number | undefined;
+let directoryCallCounts = new Map<string, number>();
+
+/** Clears the Directory call tally (tests only). */
+export function resetDirectoryCallLogForTests(): void {
+  directoryCallMinute = undefined;
+  directoryCallCounts = new Map();
+}
+
+const PATH_SEGMENT_MAX = 16;
+const VERSION_SEGMENT = /^v\d+$/;
+
+/**
+ * ENG-1201: the pathname as a log key, never raw. Any segment with a digit or longer than 16
+ * characters becomes ":id", so tokens and ids in the path (/v1/claim/<token>, /v1/cli-login/<code>,
+ * /admin/people/<n>, /v1/keys/<id>) neither reach the Cloudflare logs nor split the tallies.
+ * The version prefix (v1, v2) is kept as is.
+ */
+function directoryCallPath(pathname: string): string {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  if (path === "/") return path;
+  return path
+    .split("/")
+    .map((segment) => {
+      if (segment === "" || VERSION_SEGMENT.test(segment)) return segment;
+      if (/[0-9]/.test(segment) || segment.length > PATH_SEGMENT_MAX) return ":id";
+      return segment;
+    })
+    .join("/");
+}
+
+function directoryCallRoute(c: Ctx): string {
+  const method = c.request?.method;
+  const pathname = c.url?.pathname;
+  // Bare fake ctx objects in older tests have neither; keep them countable under one key.
+  if (!method || !pathname) return "(unknown)";
+  return `${method} ${directoryCallPath(pathname)}`;
+}
+
+function flushDirectoryCallLog(minute: number, counts: Map<string, number>): void {
+  if (counts.size === 0) return;
+  const entries = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  const shown = entries.slice(0, 40);
+  const omitted = entries.slice(40);
+  const total = entries.reduce((sum, [, n]) => sum + n, 0);
+  const parts = shown.map(([key, n]) => `${key}=${n}`);
+  if (omitted.length > 0) parts.push(`other=${omitted.reduce((sum, [, n]) => sum + n, 0)}`);
+  const stamp = new Date(minute * 60000).toISOString().slice(0, 16) + "Z";
+  console.log(`directory calls ${stamp} total=${total}: ${parts.join(", ")}`);
+}
+
+function recordDirectoryCall(route: string, method: string, at: number): void {
+  try {
+    const minute = Math.floor(at / 60000);
+    if (directoryCallMinute === undefined) {
+      directoryCallMinute = minute;
+    } else if (minute !== directoryCallMinute) {
+      // A call in a new minute closes the previous minute's tally; an empty minute logs nothing.
+      flushDirectoryCallLog(directoryCallMinute, directoryCallCounts);
+      directoryCallMinute = minute;
+      directoryCallCounts = new Map();
+    }
+    // Bare fake ctx objects in older tests have no request/url: one fallback bucket.
+    const key = route === "(unknown)" ? "(unknown) ?" : `${route} ${method}`;
+    directoryCallCounts.set(key, (directoryCallCounts.get(key) ?? 0) + 1);
+  } catch {
+    // Tallying must never break a Directory call.
+  }
+}
+
+/**
+ * ENG-1201: a Directory stub whose RPC calls are counted for the per-minute call log (grouped by
+ * route label and method) and retried through the DO overload error with `delays` (empty: none).
+ */
+export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[]): T {
+  return new Proxy(stub, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      const method = typeof prop === "string" ? prop : String(prop);
+      // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
+      return (...args: unknown[]) => {
+        // Count once per call, not per retry attempt inside retryDoOverload.
+        recordDirectoryCall(route(), method, now());
+        return retryDoOverload(() => Reflect.apply(value, target, args), { delays });
+      };
+    },
+  });
+}
+
+const directoryProxies = new WeakMap<Ctx, ReturnType<Env["DIRECTORY"]["getByName"]>>();
+
+export function directory(c: Ctx) {
+  const cached = directoryProxies.get(c);
+  if (cached) return cached;
+  const now = () => (typeof c.now === "function" ? c.now() : Date.now());
+  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, directoryRetryDelaysFor(c.env));
+  directoryProxies.set(c, proxy);
+  return proxy;
+}
+
+/**
+ * ENG-1201: a counted Directory proxy for callers outside an HTTP route (cron jobs, the fetch
+ * pre-route custom-host check, internal helpers). Same per-minute call log under the fixed route
+ * label; no overload retry, exactly like calling the stub directly.
+ */
+export function directoryFor(env: Pick<Env, "DIRECTORY">, route: string, now: () => number) {
+  return countedDirectory(env.DIRECTORY.getByName("directory"), () => route, now, []);
+}

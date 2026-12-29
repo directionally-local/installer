@@ -1,4 +1,5 @@
 import type { Ctx, Env } from "./app.js";
+import { directoryFor } from "./directory-rpc.js";
 import { accountIdOf, accountObjectName } from "./accounts.js";
 import { PLANS, type PlanId } from "./plan-prices.js";
 import { NICOLE_SLACK_MENTION, postSlackText } from "./slack-feedback.js";
@@ -71,7 +72,7 @@ export async function notifyNewPaidSub(c: Ctx, accountNumber: number, plan: Plan
  */
 export async function scheduledPaidSupport(env: Env, fetcher: Fetch, now: number): Promise<void> {
   if (!env.SUPPORT_WEBHOOK_URL) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:paid-support", () => now);
   const rows = await store.paidCheckouts("claimed");
   for (const row of rows) {
     if (row.claimed_by === null || row.claimed_at === null || row.trial !== 0 || row.amount_cents <= 0) continue;
