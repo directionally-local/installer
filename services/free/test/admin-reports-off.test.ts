@@ -23,6 +23,8 @@ describe("admin reports refuse switch", () => {
     const dashboard = await get("/admin");
     assert.equal(dashboard.status, 503);
     assert.equal(await errorCode(dashboard), "admin_reports_off");
+    // The Tools tab (grants and emails) is control, not a report: it stays up under the switch.
+    assert.equal((await get("/admin?view=tools")).status, 200);
 
     assert.equal((await get("/v1/admin/config")).status, 200);
     assert.equal((await postConfig({ adminReportsOff: null })).status, 200);

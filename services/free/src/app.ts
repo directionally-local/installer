@@ -12714,8 +12714,9 @@ async function adminWeb(c: Ctx, path: string, method: string): Promise<Response>
 
   const now = c.now();
   const { config, paused } = await runtime(c);
-  if (config.adminReportsOff) return apiError(503, "admin_reports_off", "Admin reports are paused to protect user traffic. Settings (/admin/config) still work; the dashboard comes back when adminReportsOff is cleared.");
+  // ENG-1180: the Tools tab (grants, emails) is control, not a report, so it stays up under the switch.
   if (csv === undefined && c.url.searchParams.get("view") === "tools") return toolsPage(await toolsState(c, config, identity, viaCookie, csrf, { grant: { text: "" }, compose: emptyEmailForm() }));
+  if (config.adminReportsOff) return apiError(503, "admin_reports_off", "Admin reports are paused to protect user traffic. Settings (/admin/config) still work; the dashboard comes back when adminReportsOff is cleared.");
   // Any other view (the old Simple, Full and Health ones included) is the home page.
   if (csv === undefined) return adminHomeResponse(c, config, paused, now, identity.login, viaCookie);
   if (!isCsvTable(csv)) return apiError(404, "not_found", `GET ${c.url.pathname} isn't a route.`);
