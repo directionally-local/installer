@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { completion, createService, errorCode, luminalUsage, MODEL, type Service } from "./harness.js";
-import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook } from "./paid-fixtures.js";
+import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, PRICES, webhook, freshCheckoutIp } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { PLAN_DEFAULTS, planBudget, planCostCeiling, planHasSeats, planLimits, parseSeatQuantity, withSeats } from "../src/plans.js";
 import { PLANS } from "../src/plan-prices.js";
@@ -38,7 +38,7 @@ function accountObject(service: Service, account: number): any {
 }
 
 async function checkout(service: Service, body: Record<string, unknown>, token?: string): Promise<Response> {
-  return service.request("POST", "/web/checkout/plan", { body, headers: DL, ...(token ? { token } : {}) });
+  return service.request("POST", "/web/checkout/plan", { body, headers: DL, ...(token ? { token } : {}), ip: freshCheckoutIp() });
 }
 
 /** The human-readable error message of a refused request (the body is consumed). */
@@ -371,7 +371,7 @@ describe("seats: buying the same plan again", () => {
   it("claims a different plan onto an account as its own second subscription (ENG-753)", async () => {
     const { service, stripe } = await world();
     const { account, token } = await paidAccount(service, stripe, "plus", "other@example.com", 1);
-    const checkout = await service.request("POST", "/web/checkout/plan", { token, body: { plan: "max" }, headers: DL });
+    const checkout = await service.request("POST", "/web/checkout/plan", { token, body: { plan: "max" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(checkout.status, 200, await checkout.clone().text());
     const { sessionId } = (await checkout.json()) as { sessionId: string };
     const second = stripe.pay(sessionId, "second@example.com");

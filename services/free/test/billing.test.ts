@@ -173,7 +173,7 @@ describe("Checkout and the portal", () => {
       "automatic_tax[enabled]": "true",
       // USD is what dl.new/pricing quotes: Adaptive Pricing must not switch to the visitor's currency.
       "adaptive_pricing[enabled]": "false",
-      billing_address_collection: "auto",
+      billing_address_collection: "required",
       "subscription_data[metadata][github_id]": "100",
       "subscription_data[metadata][github_login]": "user100",
       "subscription_data[metadata][product]": "pro",

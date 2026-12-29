@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { allowServerKeys, authorize, createService, finishGitHub, submitDetails, type Service, type Tokens } from "./harness.js";
-import { DL, FakeStripe, PAID_VARS, PAGE_STATE, githubRoundTrip, webhook, type SessionResponse, type FakeSession, type FakeSubscription, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
+import { DL, FakeStripe, PAID_VARS, PAGE_STATE, githubRoundTrip, webhook, type SessionResponse, type FakeSession, type FakeSubscription, TEST_PKCE_VERIFIER, freshCheckoutIp } from "./paid-fixtures.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "../src/referral-months.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -72,7 +72,7 @@ async function webSession(service: Service, user: { id: number; login: string; e
 
 /** A plan Checkout started from dl.new, paid in Stripe: the subscription's first invoice not yet delivered. */
 async function startPlan(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max", extraBody: Record<string, unknown> = {}): Promise<FakeSession> {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...extraBody }, headers: DL });
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...extraBody }, headers: DL, ip: freshCheckoutIp() });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };
   return stripe.pay(sessionId);
@@ -216,12 +216,12 @@ describe("referral months: the webhook", () => {
   it("accepts an inviter whose active Standard subscription is alongside a Fast one (ENG-753)", async () => {
     const { service, stripe } = await world();
     await cliSignUp(service, GH.buyer);
-    const fastCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast60" }, headers: DL });
+    const fastCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast60" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(fastCheckout.status, 200, await fastCheckout.clone().text());
     const fastSession = stripe.pay(((await fastCheckout.json()) as { sessionId: string }).sessionId);
     const signedIn = await webSession(service, GH.buyer, { sessionId: fastSession.id });
     assert.equal(signedIn.created, false);
-    const plusCheckout = await service.request("POST", "/web/checkout/plan", { token: signedIn.token, body: { plan: "plus" }, headers: DL });
+    const plusCheckout = await service.request("POST", "/web/checkout/plan", { token: signedIn.token, body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(plusCheckout.status, 200, await plusCheckout.clone().text());
     const plusSession = stripe.pay(((await plusCheckout.json()) as { sessionId: string }).sessionId);
     const claimed = await service.request("POST", "/web/checkout/claim", { token: signedIn.token, body: { sessionId: plusSession.id }, headers: DL });
@@ -239,13 +239,13 @@ describe("referral months: the webhook", () => {
     const { service, stripe } = await world({ PROMO_COUPON_ID: "none" });
     await cliSignUp(service, GH.buyer);
     // Fast primary on the account's first Stripe customer.
-    const fastCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast60" }, headers: DL });
+    const fastCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "fast60" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(fastCheckout.status, 200, await fastCheckout.clone().text());
     const fastSession = stripe.pay(((await fastCheckout.json()) as { sessionId: string }).sessionId);
     const signedIn = await webSession(service, GH.buyer, { sessionId: fastSession.id });
     assert.equal(signedIn.created, false);
     // A signed-out Standard Checkout makes its own Stripe customer; claiming it adds the second subscription.
-    const plusCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL });
+    const plusCheckout = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(plusCheckout.status, 200, await plusCheckout.clone().text());
     const plusSession = stripe.pay(((await plusCheckout.json()) as { sessionId: string }).sessionId);
     assert.notEqual(plusSession.customer, fastSession.customer);
@@ -264,7 +264,7 @@ describe("referral months: the webhook", () => {
     const { service, stripe } = await world();
     await payingInviter(service, stripe);
     const fragment = await githubRoundTrip(service, GH.friend, "https://dl.new/account", { ref: GH.buyer.login, ip: ipOf(GH.friend.id) });
-    const started = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", ...REFERRAL_BODY }, headers: DL });
+    const started = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", ...REFERRAL_BODY }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(started.status, 200, await started.clone().text());
     const { sessionId } = (await started.json()) as { sessionId: string };
     const session = stripe.startTrial(sessionId);
@@ -367,7 +367,7 @@ describe("referral months: the webhook", () => {
     const { service, stripe } = await world();
     const inviterCustomer = await payingInviter(service, stripe);
     const fragment = await githubRoundTrip(service, GH.friend, "https://dl.new/account", { ref: GH.buyer.login, ip: ipOf(GH.friend.id) });
-    const started = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", ...REFERRAL_BODY }, headers: DL });
+    const started = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", ...REFERRAL_BODY }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(started.status, 200, await started.clone().text());
     const { sessionId, trial } = (await started.json()) as { sessionId: string; trial: boolean };
     assert.equal(trial, true);
@@ -405,7 +405,7 @@ describe("referral months: no coupon stacking", () => {
   const touch = (source: string, medium: string): Record<string, unknown> => ({ source, medium, campaign: "referrer", content: "", ref: "", path: "/", at: NOW - 86_400_000 });
 
   async function checkoutForm(service: Service, stripe: FakeStripe, body: Record<string, unknown>): Promise<URLSearchParams> {
-    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", ...body }, headers: DL });
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", ...body }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(response.status, 200, await response.clone().text());
     return stripe.sessions.get(((await response.json()) as { sessionId: string }).sessionId)!.form;
   }
@@ -532,7 +532,7 @@ describe("referral months: no coupon stacking", () => {
   it("refuses an unknown referralOffer with 400 invalid_request", async () => {
     const { service } = await world({ CARD_TRIAL: "false" });
     service.clock.now = NOW;
-    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", referralOffer: "free" }, headers: DL });
+    const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus", referralOffer: "free" }, headers: DL, ip: freshCheckoutIp() });
     assert.equal(response.status, 400);
     const body = (await response.json()) as { error?: { code?: string; message?: string } };
     assert.equal(body.error?.code, "invalid_request");

@@ -551,9 +551,16 @@ export async function webhook(service: Service, type: string, object: Record<str
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
+let buyIp = 0;
+/** A fresh visitor network for a test Checkout: the ENG-1135 per-network Checkout-session cap
+ * (2 an hour) is not what these flows exercise; one test opening several Checkouts is not one viewer. */
+export function freshCheckoutIp(): string {
+  buyIp += 1;
+  return `198.18.${Math.floor(buyIp / 250) % 250}.${buyIp % 250}`;
+}
 /** Starts Checkout for a plan from dl.new and pays it. */
 export async function buy(service: Service, stripe: FakeStripe, plan: "lite" | "starter" | "plus" | "max" = "starter", email = "payer@example.com", quantity?: number, extra: Record<string, unknown> = {}): Promise<FakeSession> {
-  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}), ...extra }, headers: DL });
+  const response = await service.request("POST", "/web/checkout/plan", { body: { plan, ...(quantity !== undefined ? { quantity } : {}), ...extra }, headers: DL, ip: freshCheckoutIp() });
   assert.equal(response.status, 200, await response.clone().text());
   const { sessionId } = (await response.json()) as { sessionId: string };
   return stripe.pay(sessionId, email);

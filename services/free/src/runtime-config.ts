@@ -1,6 +1,7 @@
 import { ALLOCATOR_MODES } from "./allocator.js";
 import { ACCESS_REQUEST_ALERT_MODES, COST_GUARD_MODES, COUPON_ID, GPT6_CLIENTS, GUARD_MODES, isAllowlistEntry, isCustomApiHost, MAX_FIRST_BYTE_TIMEOUT_SECONDS, isKeepDays, legacyKeepDays, MAX_HOST_COOLDOWN_MINUTES, MODERATION_MODES, RAW_LOG_MAX_KEEP_DAYS, RAW_LOG_MIN_KEEP_DAYS, PRO_MULTIPLIER_MAX, PRO_MULTIPLIER_MIN, UPSTREAMS, parseInstant, type FreeConfig } from "./config.js";
 import { isEmailBlocklistEntry } from "./email-guard.js";
+import { cleanDomainList, isCheckoutBlockedDomain } from "./checkout-guards.js";
 import { BROADCAST_EMAIL_PROVIDERS } from "./email-budget.js";
 import { MAX_TRIAL_DAYS } from "./trials.js";
 import { FREE_PLAN_MODES } from "./free-plan.js";
@@ -123,6 +124,8 @@ export const RUNTIME_SETTINGS = {
   networkSignupsPerDay: { kind: "count", env: "NETWORK_SIGNUPS_PER_DAY" },
   /** Inboxes and domains that can't sign up for the free tier. */
   blockedEmails: { kind: "emails", env: "BLOCKED_EMAILS" },
+  /** ENG-1135: throwaway email domains refused at Checkout (bare hostnames, e.g. ["kryzenteam.com"]). */
+  checkoutBlockedDomains: { kind: "domains", env: "CHECKOUT_BLOCKED_DOMAINS" },
   /** ENG-1171: customers' own API hostnames (e.g. api.example.com); each serves only /v1/* and /anthropic/*. */
   customApiHosts: { kind: "hosts", env: "CUSTOM_API_HOSTS" },
   /** New accounts a day from one company or custom email domain. */
@@ -738,6 +741,8 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return Array.isArray(value) && value.every(isTopupPack) && new Set(value.map((pack) => (pack as { id: string }).id)).size === value.length ? (value as unknown as Array<Record<string, number | string>>) : "invalid";
     case "emails":
       return Array.isArray(value) && value.length <= 500 && value.every(isEmailBlocklistEntry) ? value.map((v) => v.trim().toLowerCase()) : "invalid";
+    case "domains":
+      return Array.isArray(value) && value.length <= 500 && value.every(isCheckoutBlockedDomain) ? cleanDomainList(value) : "invalid";
     case "hosts":
       return Array.isArray(value) && value.length <= 500 && value.every((entry) => typeof entry === "string" && entry === entry.trim().toLowerCase() && isCustomApiHost(entry)) ? [...new Set(value)] : "invalid";
     case "slugs":
@@ -870,6 +875,7 @@ const RULES: Record<Kind, string> = {
   packs: "a JSON array of {id, usd, realDeepseekTokens, days} with unique ids, or [] for none",
   weight: "a number from 0 to 1",
   emails: 'a list of up to 500 inboxes or domains, e.g. ["name@gmail.com", "@example.com"], or [] for none',
+  domains: 'a list of up to 500 bare hostnames, e.g. ["kryzenteam.com"], or [] for none',
   hosts: 'a list of up to 500 lowercased hostnames (letters, digits, "." and "-"), e.g. ["api.example.com"], or [] for none',
   slugs: 'a list of up to 10 OpenRouter provider slugs, e.g. ["deepinfra", "novita"], or [] for none',
   quantizations: 'a list of OpenRouter quantization levels, e.g. ["fp8", "bf16"], or [] for no filter',
