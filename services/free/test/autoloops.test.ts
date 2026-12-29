@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { createService, MODEL, NOW, type Service } from "./harness.js";
+import { createService, MODEL, NOW, servedRecently, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
 import { firstChoiceFor, firstChoiceUpstreams, providerAllowlist, providerModels, providerSettings } from "../src/providers.js";
@@ -120,6 +120,32 @@ describe("Autoloops: routing", () => {
     assert.equal(service.calls.autoloops.length, 1);
     assert.equal(service.calls.inferact.length, 1);
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["autoloops", "upstream_busy"], ["inferact", "ok"]]);
+  });
+
+  it("ranks the allowlisted pilot ahead of a 100% firstChoicePercent share on Open Relay (ENG-1198)", async () => {
+    const openrelayFirst = {
+      ...ALLOWED,
+      OPENRELAY_API_KEY: "or_test_secret",
+      OPENRELAY_STATUS: "on",
+      OPENRELAY_MODELS: MODEL,
+      OPENRELAY_CREDIT_USD: "1000",
+      OPENRELAY_WEEKLY_CREDIT_USD: "1000",
+      OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
+    };
+    const listed = await member(openrelayFirst);
+    servedRecently(listed.service, "openrelay");
+    assert.equal((await chat(listed.service, listed.token, MODEL)).status, 200);
+    assert.equal(listed.service.calls.autoloops.length, 1);
+    assert.equal(listed.service.calls.openrelay.length, 0);
+    assert.deepEqual(rows(listed.service).map((row) => [row.upstream, row.status]), [["autoloops", "ok"]]);
+
+    // Everyone off the allowlist keeps the Open Relay split first, with Autoloops still out of reach.
+    const unlisted = await member({ ...openrelayFirst, AUTOLOOPS_ALLOWLIST: "200" });
+    servedRecently(unlisted.service, "openrelay");
+    assert.equal((await chat(unlisted.service, unlisted.token, MODEL)).status, 200);
+    assert.equal(unlisted.service.calls.autoloops.length, 0);
+    assert.equal(unlisted.service.calls.openrelay.length, 1);
+    assert.deepEqual(rows(unlisted.service).map((row) => [row.upstream, row.status]), [["openrelay", "ok"]]);
   });
 
   it("never sends a non-allowlisted account to Autoloops, even when it is on, listed and first for everyone", async () => {
