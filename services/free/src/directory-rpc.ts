@@ -25,12 +25,14 @@ export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
  * isolate and the Directory DO; at the 29 Dec 12:19:51 UTC promote the DO answered "Durable
  * Object is overloaded. Requests queued for too long." for ~18 s (12:20:40–12:20:58, 29 requests
  * failed), longer than the default ~9 s retry budget, so requests gave up while the DO was
- * still waking. These delays (jittered 0.75–1.25x) wait out that window: ~59 s total.
+ * still waking. These delays (jittered 0.75–1.25x) sum to 30 s, capped at
+ * 30 s (Ash review: 60 s would hang every chat request for a minute in a real Directory outage
+ * and the retries each add load to a DO that is already queueing).
  */
-export const gateOverloadRetryDelays = [200, 400, 800, 1500, 2500, 3500, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000];
+export const gateOverloadRetryDelays = [200, 400, 800, 1500, 2500, 3500, 5000, 5000, 5000, 6100];
 
 /** ENG-1180 step 4: hard cap on the total time spent waiting between gate retries (ms). */
-export const GATE_OVERLOAD_RETRY_MAX_WAIT_MS = 60_000;
+export const GATE_OVERLOAD_RETRY_MAX_WAIT_MS = 30_000;
 
 /**
  * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
@@ -197,7 +199,7 @@ export function directory(c: Ctx) {
   const cached = directoryProxies.get(c);
   if (cached) return cached;
   const now = () => (typeof c.now === "function" ? c.now() : Date.now());
-  // ENG-1180 step 4: the gate read retries longer (up to ~60 s) so a deploy switch's cold start
+  // ENG-1180 step 4: the gate read retries longer (up to 30 s) so a deploy switch's cold start
   // is waited out. DO_OVERLOAD_RETRY_MS (tests) overrides both schedules.
   const testDelays = c.env.DO_OVERLOAD_RETRY_MS !== undefined ? directoryRetryDelaysFor(c.env) : undefined;
   const gateRetry: DirectoryMethodRetry = testDelays !== undefined

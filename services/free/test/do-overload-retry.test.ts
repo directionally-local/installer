@@ -17,9 +17,9 @@ describe("ENG-1180 Directory DO overload retry", () => {
 
   it("gives the gate read a longer overload retry window than other Directory calls (ENG-1180 step 4)", () => {
     const total = gateOverloadRetryDelays.reduce((sum, ms) => sum + ms, 0);
-    assert.ok(total >= 55_000, `gate retry delays sum to ${total} ms, enough to wait out a promote cold start`);
+    assert.equal(total, 30_000, "the gate retry delays add up to the 30 s cap");
     assert.ok(gateOverloadRetryDelays.length > directoryRetryDelays.length);
-    assert.equal(GATE_OVERLOAD_RETRY_MAX_WAIT_MS, 60_000);
+    assert.equal(GATE_OVERLOAD_RETRY_MAX_WAIT_MS, 30_000);
     assert.deepEqual(gateOverloadRetryDelays.slice(0, directoryRetryDelays.length), directoryRetryDelays, "starts with the default schedule");
   });
 
