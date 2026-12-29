@@ -47,6 +47,8 @@ export const TEST_PKCE_QUERY = `&code_challenge=${TEST_PKCE_CHALLENGE}&code_chal
 export const TEST_PKCE_BODY = { code_verifier: TEST_PKCE_VERIFIER };
 
 export interface FakeSession {
+  /** ENG-1135: the first invoice's PaymentIntent (set by pay()). */
+  payment_intent?: string;
   id: string;
   mode: string;
   status: string;
@@ -99,6 +101,8 @@ export interface FakeInvoice {
   created: number;
   subtotal: number;
   total_discount_amounts: Array<{ amount: number }>;
+  /** ENG-1135: the invoice's charge (the payment review reads the card from it). */
+  charge?: string;
 }
 
 export class FakeStripe {
@@ -107,6 +111,10 @@ export class FakeStripe {
   invoices = new Map<string, FakeInvoice>();
   /** Invoice id -> subscription id, for charges whose invoice isn't in `invoices`. */
   invoiceSubs = new Map<string, string>();
+  /** ENG-1135: PaymentIntents by id (`pay()` sets each paid Checkout's first one). */
+  paymentIntents = new Map<string, { id: string; object: string; customer: string | null; charge: string; invoice: string }>();
+  /** ENG-1135: charge id -> invoice id, so the invoice lookup finds the charge (`pay()` fills it). */
+  chargeInvoices = new Map<string, string>();
   charges = new Map<string, Record<string, any>>();
   customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
@@ -365,9 +373,19 @@ export class FakeStripe {
     match = /^\/v1\/invoices\/(.+)$/.exec(path);
     if (method === "GET" && match) {
       const invoice = this.invoices.get(match[1]!);
-      if (invoice) return Response.json({ ...invoice, payment_intent: `pi_for_${match[1]}` });
+      if (invoice) {
+        const intent = [...this.paymentIntents.values()].find((pi) => pi.invoice === invoice.id);
+        return Response.json({ ...invoice, payment_intent: intent?.id ?? `pi_for_${match[1]}`, ...(intent ? { charge: intent.charge } : {}) });
+      }
       const subscription = this.invoiceSubs.get(match[1]!);
       return Response.json({ id: match[1], ...(subscription ? { subscription } : {}), payment_intent: `pi_for_${match[1]}` });
+    }
+    match = /^\/v1\/payment_intents\/(.+)$/.exec(path);
+    if (method === "GET" && match) {
+      const intent = this.paymentIntents.get(match[1]!);
+      if (!intent) return Response.json({ error: { message: "No such payment_intent", code: "resource_missing" } }, { status: 404 });
+      const charge = this.charges.get(intent.charge);
+      return Response.json({ id: intent.id, object: "payment_intent", customer: intent.customer, latest_charge: charge ?? intent.charge });
     }
     match = /^\/v1\/charges\/(.+)$/.exec(path);
     if (method === "GET" && match) {
@@ -393,6 +411,18 @@ export class FakeStripe {
     throw new Error(`fake Stripe: unexpected ${method} ${path}`);
   }
 
+  /** ENG-1135: a charge that passes the payment review: US card, matching billing country, CVC pass. */
+  defaultCharge(id: string, customer: string | null): string {
+    this.charges.set(id, {
+      id,
+      object: "charge",
+      customer,
+      billing_details: { address: { country: "US" } },
+      payment_method_details: { type: "card", card: { brand: "visa", country: "US", checks: { cvc_check: "pass" } } },
+    });
+    return id;
+  }
+
   /** Checkout completed and paid: a customer and an active subscription on the session's price. */
   pay(sessionId: string, email = "payer@example.com"): FakeSession {
     const session = this.sessions.get(sessionId)!;
@@ -404,6 +434,10 @@ export class FakeStripe {
     session.email = email;
     session.amount_total = Math.round(this.subtotal(session) * (1 - (session.coupon ? this.coupons.get(session.coupon)! : 0) / 100));
     const invoiceId = `in_first_${n}`;
+    // ENG-1135: the first invoice's PaymentIntent and charge (the payment review reads the card).
+    const firstIntent = { id: `pi_for_${invoiceId}`, object: "payment_intent", customer: session.customer, charge: this.defaultCharge(`ch_first_${n}`, session.customer), invoice: invoiceId };
+    session.payment_intent = firstIntent.id;
+    this.paymentIntents.set(session.payment_intent, firstIntent);
     this.subscriptions.set(session.subscription, {
       id: session.subscription,
       customer: session.customer,
@@ -428,6 +462,8 @@ export class FakeStripe {
       created: this.now,
       subtotal: this.subtotal(session),
       total_discount_amounts: session.coupon ? [{ amount: this.subtotal(session) - session.amount_total }] : [],
+      // ENG-1135: the invoice's charge (the payment review reads the card from it).
+      charge: firstIntent.charge,
     });
     return session;
   }
@@ -504,6 +540,7 @@ export class FakeStripe {
       metadata: session.metadata,
       customer: session.customer,
       subscription: expand && subscription ? this.subscriptionObject(subscription) : session.subscription,
+      payment_intent: session.payment_intent ?? null,
       customer_details: session.email ? { email: session.email } : null,
       amount_total: session.amount_total,
       created: session.created,
@@ -531,7 +568,7 @@ export class FakeStripe {
       canceled_at: subscription.canceled_at ?? null,
       ended_at: subscription.ended_at ?? null,
       cancel_at: subscription.cancel_at ?? null,
-      latest_invoice: subscription.latest_invoice,
+      latest_invoice: this.invoices.get(subscription.latest_invoice) ?? subscription.latest_invoice,
       metadata: subscription.metadata,
       created: subscription.created,
       current_period_end: subscription.current_period_end,

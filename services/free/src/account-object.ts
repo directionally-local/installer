@@ -552,6 +552,8 @@ export interface SubscriptionState {
   customerId: string | null;
   createdAt: number;
   stateAt: number;
+  /** ENG-1135: held for payment review at the first paid invoice (the plan grant is off). */
+  reviewHeld: boolean;
 }
 
 /** The account's own settings on dl.new (docs/web-api-paid.md). */
@@ -628,6 +630,13 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta (
      key   TEXT PRIMARY KEY,
      value TEXT NOT NULL
+   )`,
+  // ENG-1135: subscriptions held for payment review at their first paid invoice. A held
+  // subscription grants no plan (the account stays on Free) until Sina releases it.
+  `CREATE TABLE IF NOT EXISTS payment_review_hold (
+     subscription_id TEXT PRIMARY KEY,
+     held            INTEGER NOT NULL DEFAULT 1,
+     at              INTEGER NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS reservations (
      id         TEXT PRIMARY KEY,
@@ -1266,6 +1275,8 @@ export class AccountObject extends DurableObject<AccountEnv> {
 
   /** Whether one subscription row is paying now (same rules as the old single-row #plan). */
   #rowOn(row: SubscriptionRow, now: number, firstPaidAt: number | null, trialKind: string | undefined): boolean {
+    // ENG-1135: a subscription held for payment review grants no plan (the account stays on Free).
+    if (this.#reviewHeld(row.subscription_id)) return false;
     if (row.state === "active") {
       const grace = row.cancel_at_period_end === 1 ? 0 : PRO_GRACE_MS;
       return row.period_end === null || now < row.period_end + grace;
@@ -1441,8 +1452,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
   #recomputeBillingMirror(): void {
     const sql = this.ctx.storage.sql;
     const rows = this.#subscriptionRows();
-    const active = rows.filter((row) => row.state === "active" || row.state === "past_due");
-    const primary = active[0] ?? [...rows].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
+    // ENG-1135: a subscription held for payment review is not a paying plan: it stays out of the
+    // billing mirror (single-row readers see no plan / a canceled one) until it is released.
+    const unheld = rows.filter((row) => !this.#reviewHeld(row.subscription_id));
+    const active = unheld.filter((row) => row.state === "active" || row.state === "past_due");
+    const primary = active[0] ?? [...unheld].sort((a, b) => b.state_at - a.state_at || b.rid - a.rid)[0];
     if (primary === undefined) {
       sql.exec(
         `INSERT INTO billing (k, subscription_id, pro_state, period_end, cancel_at_period_end, tier, seats, kept_tier, kept_until, trialing, trial_end, payment_failed, state_at)
@@ -2469,6 +2483,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         customerId: row.customer_id ?? null,
         createdAt: row.created_at,
         stateAt: row.state_at,
+        reviewHeld: this.#reviewHeld(row.subscription_id),
       };
     });
   }
@@ -2525,6 +2540,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     trial?: { trialing: boolean; trialEnd: number | null };
     /** ENG-745: the subscription's seat quantity; undefined keeps it on the same subscription, 1 on a new one. */
     seats?: number;
+    /** ENG-1135: the payment-review hold on this subscription (true holds the plan grant); undefined keeps it. */
+    reviewHeld?: boolean;
   }): Promise<boolean> {
     const sql = this.ctx.storage.sql;
     const rows = this.#subscriptionRows();
@@ -2621,11 +2638,37 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       createdAt,
       nextStateAt,
     );
+    // ENG-1135: the caller (the webhook) checked this payment for the plan grant.
+    if (input.reviewHeld !== undefined) this.#reviewHeldSet(input.subscriptionId, input.reviewHeld);
     if (input.customerId !== undefined) {
       sql.exec("INSERT INTO billing (k, customer_id) VALUES (1, ?) ON CONFLICT(k) DO UPDATE SET customer_id = COALESCE(billing.customer_id, excluded.customer_id)", input.customerId);
     }
     this.#recomputeBillingMirror();
     return true;
+  }
+
+  /**
+   * ENG-1135: whether a subscription is held for payment review (its plan grant is off until
+   * Sina releases it). Stored in this object's own payment_review_hold table, so the hold
+   * survives eviction and redeploys; the synchronous plan readers read it from there.
+   */
+  #reviewHeld(subscriptionId: string): boolean {
+    return this.ctx.storage.sql.exec<{ held: number }>("SELECT held FROM payment_review_hold WHERE subscription_id = ?", subscriptionId).toArray()[0]?.held === 1;
+  }
+
+  /** Records (held) or clears the payment-review hold; the billing mirror follows. Idempotent. */
+  #reviewHeldSet(subscriptionId: string, held: boolean, at = Date.now()): void {
+    if (held) {
+      this.ctx.storage.sql.exec("INSERT INTO payment_review_hold (subscription_id, held, at) VALUES (?, 1, ?) ON CONFLICT(subscription_id) DO UPDATE SET held = 1, at = excluded.at", subscriptionId, at);
+    } else {
+      this.ctx.storage.sql.exec("DELETE FROM payment_review_hold WHERE subscription_id = ?", subscriptionId);
+    }
+  }
+
+  /** ENG-1135: the RPC the claim, the webhook and the admin release call to record or clear a hold. */
+  async applyReviewHold(subscriptionId: string, held: boolean, at?: number): Promise<void> {
+    this.#reviewHeldSet(subscriptionId, held, at);
+    this.#recomputeBillingMirror();
   }
 
   /**
