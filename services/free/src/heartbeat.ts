@@ -6,7 +6,8 @@
  *  - `POST /admin/heartbeat` (admin bearer, 1/min from dl-test's dl-heartbeat.timer) stores a
  *    small JSON beat: the checks the on-box script ran (test -c /dev/null, ssh-keyscan, failed
  *    dl-* units, disk/inode %) and whether each passed.
- *  - The 2-minute cron (HEARTBEAT_CRON, `1-59/2 * * * *`) calls runHeartbeatWatch: when there is
+ *  - The ~2-minute cron (HEARTBEAT_CRON, 26 runs an hour staggered off the other crons) calls
+ *    runHeartbeatWatch: when there is
  *    no beat for HEARTBEAT_STALE_MS (4 min) or a check has failed on HEARTBEAT_FAIL_STREAK (2)
  *    consecutive beats, it posts one alert to #product-eng naming Ash and Mateo, with the
  *    runbook line (ssh from the agents box will not work if sshd is broken: AWS console →
@@ -18,7 +19,8 @@
  * State lives in the Directory DO's `settings` table ("heartbeat:record", "heartbeat:incident"),
  * no new binding and no schema migration. Alert text is #product-eng only (Slack webhook, like
  * the price-drift and burn alerts); it never goes to the owner email/webhook.
- * The on-box script on dl-test is tools/dl-heartbeat.py; the watcher is alert-only, no self-heal.
+ * The on-box script on dl-test is /root/work/tools/dl-heartbeat/dl-heartbeat.py (dl-infra
+ * ops/heartbeat); the watcher is alert-only, no self-heal.
  */
 
 import type { Fetch } from "../../shared/src/github.js";
