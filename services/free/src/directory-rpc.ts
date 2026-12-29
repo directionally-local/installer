@@ -150,6 +150,8 @@ function recordDirectoryCall(route: string, method: string, at: number): void {
 export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[]): T {
   return new Proxy(stub, {
     get(target, prop) {
+      // Test hook: the raw stub below this proxy (a test fault injected on it reaches every call).
+      if (prop === "__dlStub") return stub;
       const value = Reflect.get(target, prop, target);
       if (typeof value !== "function") return value;
       const method = typeof prop === "string" ? prop : String(prop);

@@ -417,7 +417,7 @@ export function servedRecently(service: Service, upstream: string, model: string
   db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?) ON CONFLICT(upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)").run(upstream, model, at);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/accounts.js"),
     import("../src/auth-object.js"),
@@ -637,8 +637,8 @@ export async function createService(vars: Record<string, string> = {}, options: 
   // As on Workers (`executionContext`): no background option, so background work is handed to the
   // request's execution context (its waitUntil), which collects it the same way.
   const handler = options.executionContext
-    ? createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0 })
-    : createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, background: (task) => void background.push(task) });
+    ? createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, ...(options.runtimeCache ? { runtimeCache: options.runtimeCache as never } : {}) })
+    : createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, background: (task) => void background.push(task), ...(options.runtimeCache ? { runtimeCache: options.runtimeCache as never } : {}) });
   const execution = options.executionContext ? { waitUntil: (task: Promise<unknown>) => void background.push(task) } : undefined;
 
   const request: Service["request"] = async (method, path, options = {}) => {

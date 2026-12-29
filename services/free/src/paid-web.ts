@@ -20,6 +20,7 @@ import {
   trialAccountCheck,
   auth,
   blockedError,
+  bustRuntimeCache,
   CALLBACK_PATH,
   countRefusal,
   createKey,
@@ -539,6 +540,7 @@ async function webCheckoutPlan(c: Ctx): Promise<Response> {
         // Consent collection turns off (the setting, logged) until the owner sets the URL and turns it back on.
         console.warn("paid: Stripe refused the terms consent at Checkout; checkoutTermsConsent turned off", error instanceof Error ? error.message : "");
         await directory(c).updateOverrides([{ key: "checkoutTermsConsent", value: false }], { githubId: 0, login: "auto: Stripe refused terms consent (set a terms URL in Stripe's public details)", now: c.now() });
+        bustRuntimeCache(c);
         await alert(c, [{ subject: "dl.new: Checkout terms consent turned off", text: `Stripe refused the terms-of-service consent on the plan Checkout: ${error instanceof Error ? error.message : "error"}\nUntil it's back on, plan Checkouts carry no EU/UK withdrawal waiver: those buyers may withdraw for ${WITHDRAWAL_DAYS} days, and refund eligibility allows it whatever the refund window and weekly limits say.\nSet a terms URL in the Stripe Dashboard (Settings > Public details), then POST /admin/config {"checkoutTermsConsent": true}.` }]);
         session = await start(undefined);
       }
@@ -626,6 +628,7 @@ async function promoRefused(c: Ctx, coupon: string, error: unknown): Promise<voi
   const message = error instanceof Error ? error.message : "error";
   console.warn("paid: Stripe refused the launch offer's coupon; promoCouponId turned off", message);
   await directory(c).updateOverrides([{ key: "promoCouponId", value: null }], { githubId: 0, login: `auto: Stripe refused coupon ${coupon}`, now: c.now() });
+  bustRuntimeCache(c);
   await alert(c, [
     {
       subject: "dl.new: launch offer turned off (Stripe refused the coupon)",
