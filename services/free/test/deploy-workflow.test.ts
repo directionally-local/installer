@@ -276,11 +276,20 @@ describe("deploy-free workflow", () => {
 
   it("can be proven green by a manual dispatch before FREE_CI_DEPLOY is set, without touching prod (ENG-802)", () => {
     // The changes job allows a manual dispatch even while the rollout switch is off.
-    assert.match(workflow, /\(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name == 'workflow_dispatch'\)/);
+    assert.match(workflow, /\(github\.event_name == 'workflow_dispatch' \|\|\s+\(vars\.FREE_CI_DEPLOY == 'true' && vars\.FREE_CI_DEPLOY_FREEZE != 'true'\)\)/);
     // While the switch is off, a manual dispatch skips the prod job; workflow_run only runs with the switch on.
     // staging_only skips prod too (ENG-803), so the two conditions both sit on the prod `if:`.
     const prodJob = workflow.slice(prodAt);
     assert.match(prodJob, /if: needs\.changes\.outputs\.run == 'true' && inputs\.staging_only != true && \(vars\.FREE_CI_DEPLOY == 'true' \|\| github\.event_name != 'workflow_dispatch'\)/);
+  });
+
+  it("skips automatic workflow_run deploys while FREE_CI_DEPLOY_FREEZE is 'true', without blocking a manual dispatch (ENG-1180)", () => {
+    const changesJob = workflow.slice(workflow.indexOf("  changes:"), stagingAt);
+    assert.match(changesJob, /vars\.FREE_CI_DEPLOY_FREEZE != 'true'/);
+    const stagingJob = workflow.slice(stagingAt, prodAt);
+    const prodJob = workflow.slice(prodAt);
+    assert.equal(stagingJob.includes("FREE_CI_DEPLOY_FREEZE"), false, "the freeze does not block the staging job");
+    assert.equal(prodJob.includes("FREE_CI_DEPLOY_FREEZE"), false, "the freeze does not block the prod job");
   });
 
   it("mints a staging admin token from the staging key, checks the dl-test seed freshness, then smokes staging (ENG-802)", () => {

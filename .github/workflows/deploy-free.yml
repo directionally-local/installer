@@ -28,6 +28,9 @@
 # the pipeline can be proven green before the switch is turned on; while the switch is off a
 # manual dispatch skips the prod job. `production` carries no required reviewers (ENG-801 CTO
 # call: merge is the approval; the canary is the gate).
+# Deploy freeze (ENG-1180): while the repo variable FREE_CI_DEPLOY_FREEZE is 'true', automatic
+# deploys (workflow_run on main) are skipped — a merge to main no longer starts a services/free
+# deploy. A manual workflow_dispatch still runs staging and (with FREE_CI_DEPLOY 'true') prod.
 # The staging and production environments each carry their own SMOKE_* values (staging test keys
 # vs prod read-only keys); the same secret names are used in both jobs. Prod preflight warns when
 # SMOKE_FAST_API_KEY is absent (no prod Fast test grant, ENG-802); staging still requires it. Staging requires
@@ -91,7 +94,8 @@ env:
 jobs:
   changes:
     if: >-
-      (vars.FREE_CI_DEPLOY == 'true' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.FREE_CI_DEPLOY == 'true' && vars.FREE_CI_DEPLOY_FREEZE != 'true')) &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-latest
