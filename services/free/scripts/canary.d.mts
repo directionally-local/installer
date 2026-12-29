@@ -77,6 +77,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   doDrainMaxLatencyMs: number;
   minRequests: number;
   probeTimeoutMs: number;
+  smokeWaitProbesSeconds: number;
   skipSmoke: boolean;
   noSlack: boolean;
   cleanup: boolean;

@@ -392,6 +392,8 @@ describe("parsing helpers", () => {
     assert.equal(config.skewGraceSeconds, 90);
     assert.equal(config.warmupIntervalSeconds, 10);
     assert.equal(config.migrationsChanged, false);
+    assert.equal(config.smokeWaitProbesSeconds, 420, "ENG-1182: prod smoke waits for fresh status probes");
+    assert.equal(readConfig({ ...BASE_ENV, CANARY_SMOKE_WAIT_PROBES_SECONDS: "0" }, parseArgs([`--config=${PROD_CONFIG}`])).smokeWaitProbesSeconds, 0);
     assert.equal(config.bootstrap, false);
     assert.equal(parseArgs(["--bootstrap"]).bootstrap, true);
     assert.equal(readConfig(BASE_ENV, parseArgs(["--bootstrap"])).bootstrap, true);

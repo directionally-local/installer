@@ -478,6 +478,11 @@ export function readConfig(env = process.env, args = parseArgs([])) {
     doDrainMaxLatencyMs: numberOption(env.CANARY_DO_DRAIN_MAX_LATENCY_MS, 1000),
     minRequests: numberOption(args.minRequests ?? env.CANARY_MIN_REQUESTS, DEFAULT_MIN_REQUESTS),
     probeTimeoutMs: numberOption(env.CANARY_PROBE_TIMEOUT_MS, 30_000),
+    // ENG-1182: wait for the status probes to be fresh before the post-promote smoke. A promoted
+    // version can add a status target (or restart its probe) that the 5-minute status cron has
+    // not written yet; without the wait the prod smoke fails on "no probes recorded" and the
+    // deploy rolls back. Matches the staging smoke job's --wait-probes=420.
+    smokeWaitProbesSeconds: numberOption(args.smokeWaitProbesSeconds ?? env.CANARY_SMOKE_WAIT_PROBES_SECONDS, 420),
     skipSmoke: args.skipSmoke || boolOption(env.CANARY_SKIP_SMOKE),
     noSlack: args.noSlack || boolOption(env.CANARY_NO_SLACK),
     cleanup: Boolean(args.cleanup),
@@ -1414,6 +1419,7 @@ function runSmokeStep(config, deps, log) {
   else {
     if (config.apiBase !== "https://api.dl.new") args.push(`--api-base=${config.apiBase}`);
     if (config.siteUrl !== "https://dl.new") args.push(`--site-url=${config.siteUrl}`);
+    if ((config.smokeWaitProbesSeconds ?? 0) > 0) args.push(`--wait-probes=${config.smokeWaitProbesSeconds}`);
   }
   const result = spawnSync(process.execPath, args, { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 });
   const output = `${result.stdout || ""}${result.stderr || ""}`;

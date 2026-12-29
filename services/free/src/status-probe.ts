@@ -5,7 +5,7 @@ import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
 import { DEEPSEEK_MODEL, HY4_MODEL, modelById, onUpstream, ULTRAFAST_MODEL, type FreeModel } from "./models.js";
-import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, ultrafastBlock, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
+import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, providerSpec, PROVIDERS, ultrafastBlock, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
 import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
 
 /**
@@ -171,9 +171,20 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
       share: firstChoicePercentCapped(config, model, upstream.provider as ProviderId, recentlyOkProviders),
     }))
     .filter((entry) => entry.provider !== "fireworks" && entry.share > 0 && ready(entry.provider));
+  // ENG-1182: with tieredSpeedRouting on, Standard DeepSeek's first choice is picked live from
+  // measured speed among every ready first-choice upstream (tierFirstChoiceProviders), not the
+  // firstChoicePercent split. Those upstreams serve traffic even when their share is 0, so the
+  // status row must probe them (with all shares 0 the row vanished: deepseek had no provider).
+  // The allowlisted pilot (Fireworks) and non-registry own providers are not tiered first choices.
+  const tiered = config.tieredSpeedRouting === true
+    ? (model.firstChoice ?? [])
+        .map((upstream) => upstream.provider as string)
+        .filter((provider) => isRegistryProvider(provider) && providerSpec(provider).allowlistedOnly !== true
+          && provider !== "fireworks" && ready(provider))
+    : [];
   // What everyone gets first: a firstChoice upstream at 100%, else the usual provider. Then every
   // other serving upstream (the mix the split sends people to), and the backups app.ts retries on.
-  const first = [...serving.filter((entry) => entry.share >= 100).map((entry) => entry.provider), ...(usual !== undefined && ready(usual) ? [usual] : []), ...serving.map((entry) => entry.provider)];
+  const first = [...serving.filter((entry) => entry.share >= 100).map((entry) => entry.provider), ...tiered, ...(usual !== undefined && ready(usual) ? [usual] : []), ...serving.map((entry) => entry.provider)];
   // A backup is a route everyone gets (Hy4's Fireworks, ENG-604), unlike the first-choice pilot
   // above: no allowlist gates it, so it is probed.
   const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => ready(provider));
