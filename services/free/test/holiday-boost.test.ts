@@ -212,8 +212,8 @@ describe("free and topups untouched", () => {
 
 describe("text and views", () => {
   it("renders boosted allowance text", () => {
-    assert.equal(planAllowanceText("plus", cfgBoost, undefined, START), "600M DeepSeek, or 900M Hy4, or 180M GLM a week, plus 3M Kimi on top");
-    assert.equal(planAllowanceText("plus", cfgBoost, undefined, END), "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top");
+    assert.equal(planAllowanceText("plus", cfgBoost, undefined, START), "600M DeepSeek, or 900M Hy4.1, or 180M GLM a week, plus 3M Kimi on top");
+    assert.equal(planAllowanceText("plus", cfgBoost, undefined, END), "300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top");
     assert.match(capacityAllowanceText({ tier: "starter" }, cfgBoost, undefined, START), /124M DeepSeek/);
   });
 

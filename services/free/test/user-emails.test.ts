@@ -82,11 +82,11 @@ describe("emails to users: the copy", () => {
         resets: "monday 10 nov",
         unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
         weeklyReset: { tokens: 10_000_000, fullTokens: 50_000_000, login: "alice" },
-        planWarning: { plan: "starter", share: "80", allowances: "62M DeepSeek, or 100M Hy4, or 20M GLM a week" },
+        planWarning: { plan: "starter", share: "80", allowances: "62M DeepSeek, or 100M Hy4.1, or 20M GLM a week" },
         planCap: { used: "you've used all ~300M DeepSeek V4.1 Flash 1214 tokens on your Plus plan", pack: "1B DeepSeek tokens for $20", checkoutUrl: "https://dl.new/usage?buy=ds-1b", upgrade: "\n2. or move up a plan: https://dl.new/billing" },
-        planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
+        planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4.1, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: " Your first month was 50% off. It renews at $7/mo." },
         planReset: { tokens: "~62M", plan: "dl.new Starter", models: "- DeepSeek V4.1 Flash 1214", cachedpct: "2%", sessions: "3", failovers: "0" },
-        trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)", realUsed: "8.02M", cachePct: ", 95% cached", tip: "most of it is cached, so it should last the rest of the week.", message: "your free plan tokens are used for this week." },
+        trial: { plan: "dl.new Starter", price: "$7/mo", promo: " (first month 50% off)", tokens: "20M", ends: "26 dec", limits: "62M DeepSeek, or 100M Hy4.1, or 20M GLM a week (95.5% caching applied)", share: "81", used: "~16.2M", left: "~3.8M", reason: "you used your 20M free trial tokens.", bonus: "", upgrade: "Starter $7/mo, ~269M tokens/month (~62M/week) (95.5% caching applied)", realUsed: "8.02M", cachePct: ", 95% cached", tip: "most of it is cached, so it should last the rest of the week.", message: "your free plan tokens are used for this week." },
         tips: { planline: "your free plan has 10M tokens of deepseek v4.1 flash a week (95.5% caching applied), and it resets every week." },
         cancelWhy: { planline: "your starter plan ($7/month)" },
         lowCache: { cache: "90", x: "1.8" },
@@ -121,9 +121,9 @@ describe("emails to users: the copy", () => {
   it("writes each plan's allowances the way dl.new/pricing does, never a per-model weekly limit (ENG-281, ENG-315)", () => {
     const config = { ...PLAN_DEFAULTS, cachedTokenWeight: 0.02 };
     const target = {
-      starter: "62M DeepSeek, or 100M Hy4, or 20M GLM a week",
-      plus: "300M DeepSeek, or 450M Hy4, or 90M GLM a week, plus 1.5M Kimi on top",
-      max: "1B DeepSeek, or 1.5B Hy4, or 300M GLM a week, plus 4M Kimi on top",
+      starter: "62M DeepSeek, or 100M Hy4.1, or 20M GLM a week",
+      plus: "300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top",
+      max: "1B DeepSeek, or 1.5B Hy4.1, or 300M GLM a week, plus 4M Kimi on top",
     } as const;
     const warning = (plan: "starter" | "plus" | "max") =>
       renderUserEmail("plan_80", {
@@ -417,7 +417,7 @@ describe("emails to users: link tracking", () => {
   const values = {
     resets: "monday 10 nov",
     unsubscribeUrl: "https://free.directionallylocal.com/email/stop?u=1&t=x",
-    planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: "" },
+    planWelcome: { plan: "dl.new Starter", limits: "62M DeepSeek, or 100M Hy4.1, or 20M GLM a week (95.5% caching applied)", bonus: "", promo: "" },
   };
 
   it("tags every dl.new link with utm_source=email and utm_campaign=<kind>, and quotes one inside a curl command", () => {

@@ -169,7 +169,7 @@ describe("seats: claim, allowance and webhook sync", () => {
     assert.equal(limitOf(view, DEEPSEEK).tokensPerWeek, 600_000_000);
     assert.equal(limitOf(view, DEEPSEEK).countedTokensPerWeek, Math.round(600_000_000 * 0.0641));
     assert.equal(limitOf(view, KIMI).tokensPerWeek, 3_000_000);
-    assert.match(view.plan.description, /600M DeepSeek, or 900M Hy4, or 180M GLM a week, plus 3M Kimi on top/);
+    assert.match(view.plan.description, /600M DeepSeek, or 900M Hy4.1, or 180M GLM a week, plus 3M Kimi on top/);
     assert.equal((await accountObject(service, account).billing()).seats, 2);
     assert.equal((await accountObject(service, account).planState(service.clock.now, [])).seats, 2);
     // The usage view draws the same scaled bars.
@@ -196,7 +196,7 @@ describe("seats: claim, allowance and webhook sync", () => {
     assert.ok(mail, "claim email sent");
     assert.match(String(mail.text), /2 × dl\.new Plus/);
     assert.match(String(mail.text), /then \$40\/month/);
-    assert.match(String(mail.text), /600M DeepSeek, or 900M Hy4, or 180M GLM a week, plus 3M Kimi on top/);
+    assert.match(String(mail.text), /600M DeepSeek, or 900M Hy4.1, or 180M GLM a week, plus 3M Kimi on top/);
   });
 
   it("keeps seats in sync from customer.subscription.updated", async () => {

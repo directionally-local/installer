@@ -111,7 +111,7 @@ describe("Lite plan: model admission refuses without a silent fallback (ENG-454)
     assert.match(decision.message, /25M DeepSeek a week/);
     assert.doesNotMatch(decision.message, /Hy4|GLM|Kimi|shared|share it/, "a DeepSeek-only plan never names other models");
     // The Starter/Plus/Max budget refusal keeps its shared-budget explanation.
-    assert.match(budgetMessage(66_666_667, 66_666_667, NOW, "starter", config), /DeepSeek, Hy4 and GLM share it/);
+    assert.match(budgetMessage(66_666_667, 66_666_667, NOW, "starter", config), /DeepSeek, Hy4\.1 and GLM share it/);
     assert.doesNotMatch(budgetMessage(25_000_000, 25_000_000, NOW, "lite", config), /Hy4|GLM|Kimi|share it/);
   });
 });
