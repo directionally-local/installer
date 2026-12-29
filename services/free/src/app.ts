@@ -2377,12 +2377,19 @@ function routeServingCore(
       return { model: onUpstream(requested, "luminal"), provider: "luminal", fallback: false, backups: ready };
     }
     const chosen = ready.filter((provider) => firstChoiceServing(config, requested, provider, personId, fast, recentlyOk));
+    // ENG-1198: a ready allowlisted pilot provider (Autoloops) ranks ahead of the firstChoicePercent
+    // split, so a 100% share on another upstream (Open Relay, the status-probe target) never pulls
+    // a pilot-listed account off its pilot; everyone else keeps the split order.
+    const ordered = [
+      ...chosen.filter((provider) => providerSpec(provider).allowlistedOnly === true),
+      ...chosen.filter((provider) => providerSpec(provider).allowlistedOnly !== true),
+    ];
     const rest = ready.filter((provider) => !chosen.includes(provider));
     // The usual provider is a backup only when it serves the same model (not the model's fallback),
     // and it goes last: after the other ready first-choice upstreams (ENG-353), so DeepSeek's own
     // provider (Luminal) is the last backup behind Open Relay and DeepInfra.
     const same = usual && !usual.fallback ? usual : undefined;
-    const [first, ...others] = chosen;
+    const [first, ...others] = ordered;
     if (first) {
       const backups: Upstream[] = [...others, ...rest, ...(same ? [same.provider] : [])];
       return { model: onUpstream(requested, first), provider: first, fallback: false, backups };
