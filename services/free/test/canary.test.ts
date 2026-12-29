@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   ASH_MENTION,
   CLOUDFLARE_API_BASE,
+  DO_CHECK_USER_AGENT,
   PROBE_USER_AGENT,
   buildCanaryUploadMessage,
   buildSlackText,
@@ -35,6 +36,8 @@ import {
   rollbackCommand,
   runCanary,
   runCleanup,
+  runDirectoryDrain,
+  runDirectoryWarm,
   runProbeRound,
   summarizeTraffic,
   syncWorkerRoutes,
@@ -1198,7 +1201,7 @@ function makeClock() {
   return { now: () => t, sleep: async (ms: number) => { t += ms; } };
 }
 
-const fastArgs = [`--config=${PROD_CONFIG}`, "--gate-seconds=2", "--probe-interval-seconds=1", "--traffic-interval-seconds=1", "--min-requests=1"];
+const fastArgs = [`--config=${PROD_CONFIG}`, "--gate-seconds=2", "--probe-interval-seconds=1", "--traffic-interval-seconds=1", "--min-requests=1", "--do-drain-seconds=0", "--do-warm-seconds=0"];
 
 describe("Workers route sync (ENG-977)", () => {
   const prodConfig = JSON.parse(readFileSync(PROD_CONFIG, "utf8"));
@@ -1608,7 +1611,7 @@ describe("runCanary (fake wrangler, fetch and clock)", () => {
   });
 
   it("probe failures inside the skew grace window are forgiven and the deploy promotes", async () => {
-    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--skew-grace-seconds=5", "--warmup-interval-seconds=1", "--probe-interval-seconds=1", "--gate-seconds=2", "--traffic-interval-seconds=1", "--min-requests=1"]));
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--skew-grace-seconds=5", "--warmup-interval-seconds=1", "--probe-interval-seconds=1", "--gate-seconds=2", "--traffic-interval-seconds=1", "--min-requests=1", "--do-drain-seconds=0", "--do-warm-seconds=0"]));
     const { exec, calls } = makeExec();
     const clock = makeClock();
     const slack: string[] = [];
@@ -2991,5 +2994,299 @@ describe("runCleanup (workflow step if: cancelled() || failure())", () => {
     assert.equal(result.ok, true);
     assert.equal(result.rolledBack, false);
     assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
+  });
+});
+
+describe("Directory DO drain and warm (ENG-1180)", () => {
+  function fakeClock(start = 1_700_000_000_000) {
+    let t = start;
+    return { now: () => t, sleep: async (ms: number) => { t += ms; }, advance: (ms: number) => { t += ms; } };
+  }
+
+  it("drain waits for two consecutive fast 200s, sequentially, without a version override", async () => {
+    const config = probeConfig();
+    const clock = fakeClock();
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+    let active = 0;
+    let maxActive = 0;
+    let call = 0;
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      requests.push({ url: String(url), headers: { ...(init.headers || {}) } });
+      call += 1;
+      const n = call;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      active -= 1;
+      if (n === 1) {
+        clock.advance(1500);
+        return new Response(JSON.stringify(plansBody()), { status: 200 });
+      }
+      clock.advance(10);
+      return new Response(JSON.stringify(plansBody()), { status: 200 });
+    };
+    const result = await runDirectoryDrain({
+      config,
+      deps: { now: clock.now, sleep: clock.sleep, fetchImpl: fetchImpl as unknown as typeof fetch },
+      graceMs: 5000,
+      intervalMs: 100,
+      maxLatencyMs: 1000,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.attempts, 3);
+    assert.equal(maxActive, 1, "requests are strictly sequential");
+    assert.equal(requests.length, 3);
+    for (const request of requests) {
+      assert.equal(request.url, "https://api.dl.new/v1/plans");
+      assert.equal(request.headers["user-agent"], DO_CHECK_USER_AGENT);
+      assert.equal(request.headers["cache-control"], "no-cache");
+      assert.equal(request.headers["Cloudflare-Workers-Version-Overrides"], undefined, "drain hits the live deployment");
+    }
+  });
+
+  it("drain resets the consecutive counter on a slow response", async () => {
+    const config = probeConfig();
+    const clock = fakeClock();
+    let call = 0;
+    const fetchImpl = async () => {
+      call += 1;
+      const n = call;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (n === 2) {
+        clock.advance(1500);
+        return new Response(JSON.stringify(plansBody()), { status: 200 });
+      }
+      clock.advance(10);
+      return new Response(JSON.stringify(plansBody()), { status: 200 });
+    };
+    const result = await runDirectoryDrain({
+      config,
+      deps: { now: clock.now, sleep: clock.sleep, fetchImpl: fetchImpl as unknown as typeof fetch },
+      graceMs: 5000,
+      intervalMs: 100,
+      maxLatencyMs: 1000,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.attempts, 4, "fast, slow (resets), fast, fast");
+  });
+
+  it("drain gives up after graceMs on 500s, slow responses or network errors without throwing", async () => {
+    const config = probeConfig();
+    for (const mode of ["500", "slow", "throw"] as const) {
+      const clock = fakeClock();
+      let calls = 0;
+      const fetchImpl = async () => {
+        calls += 1;
+        if (mode === "throw") throw new Error("network down");
+        if (mode === "slow") clock.advance(2000);
+        return new Response(mode === "500" ? "exploded" : JSON.stringify(plansBody()), { status: mode === "500" ? 500 : 200 });
+      };
+      const result = await runDirectoryDrain({
+        config,
+        deps: { now: clock.now, sleep: clock.sleep, fetchImpl: fetchImpl as unknown as typeof fetch },
+        graceMs: 3000,
+        intervalMs: 1000,
+        maxLatencyMs: 1000,
+        log: () => {},
+      });
+      assert.equal(result.ok, false, mode);
+      assert.ok(result.attempts >= 1, mode);
+      assert.ok(calls >= 1, mode);
+      assert.ok((result.elapsedMs ?? 0) >= 3000, `${mode} elapsed ${result.elapsedMs}`);
+    }
+  });
+
+  it("warm succeeds on the first 200 with plans and fastPlans, forcing the new version", async () => {
+    const config = probeConfig();
+    const clock = fakeClock();
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+    let call = 0;
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      requests.push({ url: String(url), headers: { ...(init.headers || {}) } });
+      call += 1;
+      if (call === 1) return new Response("exploded", { status: 500 });
+      return new Response(JSON.stringify(plansBody()), { status: 200 });
+    };
+    const result = await runDirectoryWarm({
+      config,
+      versionId: NEW,
+      deps: { now: clock.now, sleep: clock.sleep, fetchImpl: fetchImpl as unknown as typeof fetch },
+      graceMs: 5000,
+      intervalMs: 100,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.attempts, 2);
+    assert.equal(requests.length, 2);
+    const override = versionOverrideHeader(config.scriptName, NEW);
+    for (const request of requests) {
+      assert.ok(request.url.endsWith("/v1/plans"));
+      assert.equal(request.headers["user-agent"], DO_CHECK_USER_AGENT);
+      assert.equal(request.headers["Cloudflare-Workers-Version-Overrides"], override["Cloudflare-Workers-Version-Overrides"]);
+    }
+  });
+
+  it("warm gives up after graceMs on persistent failures and rejects a body without fastPlans", async () => {
+    const config = probeConfig();
+    const clock = fakeClock();
+    const failing = await runDirectoryWarm({
+      config,
+      versionId: NEW,
+      deps: { now: clock.now, sleep: clock.sleep, fetchImpl: (async () => new Response("exploded", { status: 500 })) as unknown as typeof fetch },
+      graceMs: 3000,
+      intervalMs: 1000,
+      log: () => {},
+    });
+    assert.equal(failing.ok, false);
+    assert.ok(failing.attempts >= 1);
+    assert.ok((failing.elapsedMs ?? 0) >= 3000);
+
+    const clock2 = fakeClock();
+    const noFastPlans = await runDirectoryWarm({
+      config,
+      versionId: NEW,
+      deps: {
+        now: clock2.now,
+        sleep: clock2.sleep,
+        fetchImpl: (async () => new Response(JSON.stringify({ plans: [] }), { status: 200 })) as unknown as typeof fetch,
+      },
+      graceMs: 1000,
+      intervalMs: 1000,
+      log: () => {},
+    });
+    assert.equal(noFastPlans.ok, false, "a 200 without fastPlans is not ok");
+  });
+
+  it("0 seconds disables drain and warm without calling fetch", async () => {
+    const config = probeConfig();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      throw new Error("fetch must not be called when disabled");
+    };
+    const drain = await runDirectoryDrain({
+      config,
+      deps: { fetchImpl: fetchImpl as unknown as typeof fetch },
+      graceMs: 0,
+      intervalMs: 1000,
+      maxLatencyMs: 1000,
+      log: () => {},
+    });
+    assert.deepEqual(drain, { ok: false, skipped: true, attempts: 0 });
+    const warm = await runDirectoryWarm({
+      config,
+      versionId: NEW,
+      deps: { fetchImpl: fetchImpl as unknown as typeof fetch },
+      graceMs: 0,
+      intervalMs: 1000,
+      log: () => {},
+    });
+    assert.deepEqual(warm, { ok: false, skipped: true, attempts: 0 });
+    assert.equal(calls, 0);
+  });
+
+  it("cancellation stops drain and warm immediately", async () => {
+    const config = probeConfig();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return new Response(JSON.stringify(plansBody()), { status: 200 });
+    };
+    const drain = await runDirectoryDrain({
+      config,
+      deps: { fetchImpl: fetchImpl as unknown as typeof fetch, isCancelled: () => true },
+      graceMs: 5000,
+      intervalMs: 1000,
+      maxLatencyMs: 1000,
+      log: () => {},
+    });
+    assert.equal(drain.cancelled, true);
+    assert.equal(drain.ok, false);
+    assert.equal(drain.attempts, 0);
+    const warm = await runDirectoryWarm({
+      config,
+      versionId: NEW,
+      deps: { fetchImpl: fetchImpl as unknown as typeof fetch, isCancelled: () => true },
+      graceMs: 5000,
+      intervalMs: 1000,
+      log: () => {},
+    });
+    assert.equal(warm.cancelled, true);
+    assert.equal(warm.ok, false);
+    assert.equal(warm.attempts, 0);
+    assert.equal(calls, 0);
+  });
+
+  it("readConfig reads the Directory drain/warm defaults, env overrides and CLI flags", () => {
+    const config = probeConfig();
+    assert.equal(config.doDrainSeconds, 20);
+    assert.equal(config.doWarmSeconds, 60);
+    assert.equal(config.doCheckIntervalMs, 1000);
+    assert.equal(config.doDrainMaxLatencyMs, 1000);
+
+    const envOverrides = probeConfig({
+      CANARY_DO_DRAIN_SECONDS: "5",
+      CANARY_DO_WARM_SECONDS: "7",
+      CANARY_DO_CHECK_INTERVAL_MS: "250",
+      CANARY_DO_DRAIN_MAX_LATENCY_MS: "300",
+    });
+    assert.equal(envOverrides.doDrainSeconds, 5);
+    assert.equal(envOverrides.doWarmSeconds, 7);
+    assert.equal(envOverrides.doCheckIntervalMs, 250);
+    assert.equal(envOverrides.doDrainMaxLatencyMs, 300);
+
+    const flagged = parseArgs([`--config=${PROD_CONFIG}`, "--do-drain-seconds=3", "--do-warm-seconds=4"]);
+    assert.equal(flagged.doDrainSeconds, "3");
+    assert.equal(flagged.doWarmSeconds, "4");
+    const cli = readConfig({ ...BASE_ENV, CANARY_DO_DRAIN_SECONDS: "5", CANARY_DO_WARM_SECONDS: "7" }, flagged);
+    assert.equal(cli.doDrainSeconds, 3, "CLI flag overrides env");
+    assert.equal(cli.doWarmSeconds, 4, "CLI flag overrides env");
+  });
+
+  it("runCanary drains before and warms after the split and promote switches", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([...fastArgs, "--do-drain-seconds=1", "--do-warm-seconds=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const logs: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, /canary: pre-split drain ok after \d+s \(\d+ attempts\)/);
+    assert.match(joined, /canary: post-split warm ok after \d+s \(\d+ attempts\)/);
+    assert.match(joined, /canary: pre-promote drain ok after \d+s \(\d+ attempts\)/);
+    assert.match(joined, /canary: post-promote warm ok after \d+s \(\d+ attempts\)/);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.length, 2);
+  });
+
+  it("runCanary full deploy drains before and warms after the switch", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=1", "--probe-interval-seconds=1", "--traffic-interval-seconds=1", "--do-drain-seconds=1", "--do-warm-seconds=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const logs: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed" }),
+      log: (line: string) => logs.push(line),
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const joined = logs.join("\n");
+    assert.match(joined, /canary: pre-full drain ok after \d+s \(\d+ attempts\)/);
+    assert.match(joined, /canary: post-full warm ok after \d+s \(\d+ attempts\)/);
+    const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
+    assert.equal(deploys.length, 1);
   });
 });
