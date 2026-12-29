@@ -82,12 +82,34 @@ export function resetDirectoryCallLogForTests(): void {
   directoryCallCounts = new Map();
 }
 
+const PATH_SEGMENT_MAX = 16;
+const VERSION_SEGMENT = /^v\d+$/;
+
+/**
+ * ENG-1201: the pathname as a log key, never raw. Any segment with a digit or longer than 16
+ * characters becomes ":id", so tokens and ids in the path (/v1/claim/<token>, /v1/cli-login/<code>,
+ * /admin/people/<n>, /v1/keys/<id>) neither reach the Cloudflare logs nor split the tallies.
+ * The version prefix (v1, v2) is kept as is.
+ */
+function directoryCallPath(pathname: string): string {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  if (path === "/") return path;
+  return path
+    .split("/")
+    .map((segment) => {
+      if (segment === "" || VERSION_SEGMENT.test(segment)) return segment;
+      if (/[0-9]/.test(segment) || segment.length > PATH_SEGMENT_MAX) return ":id";
+      return segment;
+    })
+    .join("/");
+}
+
 function directoryCallRoute(c: Ctx): string {
   const method = c.request?.method;
   const pathname = c.url?.pathname;
   // Bare fake ctx objects in older tests have neither; keep them countable under one key.
   if (!method || !pathname) return "(unknown)";
-  return `${method} ${pathname}`;
+  return `${method} ${directoryCallPath(pathname)}`;
 }
 
 function flushDirectoryCallLog(minute: number, counts: Map<string, number>): void {

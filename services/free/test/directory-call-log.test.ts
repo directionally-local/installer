@@ -66,7 +66,9 @@ describe("ENG-1180 Directory call log", () => {
     const capture = captureLogs();
     try {
       for (let i = 0; i < 45; i++) {
-        const ctx = fakeCtx(MINUTE_A + 1000, "GET", `/v1/route-${i}`, stub);
+        // Letter-only segments: digits would normalise to :id and merge into one key.
+        const suffix = String.fromCharCode(97 + Math.floor(i / 26)) + String.fromCharCode(97 + (i % 26));
+        const ctx = fakeCtx(MINUTE_A + 1000, "GET", `/v1/route-${suffix}`, stub);
         await (directory(ctx as never) as unknown as { gate(): Promise<string> }).gate();
       }
       await (directory(fakeCtx(MINUTE_B + 1000, "GET", "/v1/plans", stub) as never) as unknown as { gate(): Promise<string> }).gate();
@@ -165,6 +167,41 @@ describe("ENG-1180 Directory call log", () => {
       await (directory(fakeCtx(MINUTE_B + 1000, "GET", "/v1/plans", ok) as never) as unknown as { gate(): Promise<string> }).gate();
       assert.equal(capture.lines.length, 1);
       assert.match(capture.lines[0] ?? "", / total=1: cron:probes gate=1$/);
+    } finally {
+      capture.restore();
+    }
+  });
+  it("normalises ids and tokens in the path so the log never carries them", async () => {
+    const stub = { async gate() { return "ok"; } };
+    const capture = captureLogs();
+    try {
+      const cases: Array<[string, string]> = [
+        ["POST", "/v1/claim/abc123token", "POST /v1/claim/:id"],
+        ["POST", "/v1/cli-login/ab12cd34", "POST /v1/cli-login/:id"],
+        ["GET", "/admin/people/100", "GET /admin/people/:id"],
+        ["GET", "/v1/keys/dlk_100_abc", "GET /v1/keys/:id"],
+        ["GET", "/v1/responses/resp_abc123", "GET /v1/responses/:id"],
+        ["GET", "/v1/referrals/abc123", "GET /v1/referrals/:id"],
+        ["GET", "/admin/synthetic-accounts/cleanup", "GET /admin/:id/cleanup"],
+        ["GET", "/v1/plans", "GET /v1/plans"],
+        ["POST", "/anthropic/v1/messages", "POST /anthropic/v1/messages"],
+        ["POST", "/v1/chat/completions/", "POST /v1/chat/completions"],
+      ];
+      for (const [method, path] of cases) {
+        await (directory(fakeCtx(MINUTE_A + 1000, method, path, stub) as never) as unknown as { gate(): Promise<string> }).gate();
+      }
+      await (directory(fakeCtx(MINUTE_B + 1000, "GET", "/v1/plans", stub) as never) as unknown as { gate(): Promise<string> }).gate();
+      assert.equal(capture.lines.length, 1);
+      const line = capture.lines[0] ?? "";
+      assert.match(line, / total=10: /);
+      assert.ok(line.includes("POST /v1/claim/:id gate=1"), line);
+      assert.ok(line.includes("GET /v1/plans gate=1"), line);
+      assert.ok(line.includes("POST /anthropic/v1/messages gate=1"), line);
+      assert.ok(!line.includes("abc123token"), line);
+      assert.ok(!line.includes("ab12cd34"), line);
+      assert.ok(!line.includes("/admin/people/100"), line);
+      assert.ok(!line.includes("dlk_100_abc"), line);
+      assert.ok(!line.includes("synthetic-accounts"), line);
     } finally {
       capture.restore();
     }
