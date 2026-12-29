@@ -1636,7 +1636,8 @@ export function directory(c: Ctx) {
     get(target, prop) {
       const value = Reflect.get(target, prop, target);
       if (typeof value !== "function") return value;
-      return (...args: unknown[]) => retryDoOverload(() => value.apply(target, args), { delays });
+      // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
+      return (...args: unknown[]) => retryDoOverload(() => Reflect.apply(value, target, args), { delays });
     },
   });
   directoryProxies.set(c, proxy);

@@ -124,6 +124,34 @@ describe("ENG-1180 Directory DO overload retry", () => {
     assert.equal(directory(c as never), stub);
   });
 
+  it("calls Cloudflare RPC method proxies without reading .apply on them", async () => {
+    // Cloudflare DO stubs return a callable Proxy per RPC method: reading `.apply` on it is an RPC
+    // lookup for a method named "apply", which fails ("The RPC receiver does not implement the method \"apply\"").
+    const rpcMethod = (impl: (...args: unknown[]) => Promise<unknown> | unknown) =>
+      new Proxy(impl, {
+        get(target, prop, receiver) {
+          if (prop === "apply") {
+            return () => {
+              throw new Error('The RPC receiver does not implement the method "apply".');
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    let calls = 0;
+    const fakeStub = {
+      method: rpcMethod(async (arg: unknown) => {
+        calls++;
+        if (calls === 1) throw new Error(OVERLOAD);
+        return `got:${String(arg)}`;
+      }),
+    };
+    const c = { env: { DIRECTORY: { getByName: () => fakeStub }, DO_OVERLOAD_RETRY_MS: "1,1" } };
+    const stub = directory(c as never) as unknown as { method(arg: unknown): Promise<string> };
+    assert.equal(await stub.method("x"), "got:x");
+    assert.equal(calls, 2);
+  });
+
   it("does not double-charge a spend write when the overload error is retried", async () => {
     let attempts = 0;
     let charges = 0;
