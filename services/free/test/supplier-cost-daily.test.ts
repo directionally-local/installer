@@ -5,7 +5,7 @@ import { DatabaseSync as SqliteDatabase } from "node:sqlite";
 import { ADMIN_ID, completion, createService, MODEL, NOW, type Service } from "./harness.js";
 import { PROBE_CRON } from "../src/probes.js";
 import { adminCookie } from "./admin-web.js";
-import { pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA } from "../src/supplier-cost-daily.js";
+import { addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, supplierCostDailyUpstreamRows, summarizeSupplierCostDailyRows, SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA } from "../src/supplier-cost-daily.js";
 
 /**
  * ENG-1148: per-account supplier cost per UTC day kept SUPPLIER_COST_KEEP_DAYS (60) days, past
@@ -240,6 +240,128 @@ describe("supplier_cost_daily (ENG-1148)", () => {
         ["other-model", false, 1, 0.2],
       ].sort(),
     );
+  });
+
+  it("ENG-1197: sums the kept rollup per UTC day and upstream and folds days/totals (admins left out)", () => {
+    const database = new SqliteDatabase(":memory:");
+    for (const statement of SUPPLIER_COST_SCHEMA) database.exec(statement);
+    const sql = fakeSql(database);
+    const at = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const day = Math.floor(at / DAY);
+    // Day 1: two accounts on openrelay (one admin, left out) and one on openrouter.
+    recordSupplierCostDaily(sql as never, { at, githubId: 10, isAdmin: false, upstream: "openrelay", model: MODEL, costUsd: 0.5, creditUsd: 0.25 });
+    recordSupplierCostDaily(sql as never, { at: at + 3600_000, githubId: 11, isAdmin: false, upstream: "openrelay", model: MODEL, costUsd: 0.5, creditUsd: 0.5 });
+    recordSupplierCostDaily(sql as never, { at, githubId: 12, isAdmin: false, upstream: "openrouter", model: MODEL, costUsd: 0.4, creditUsd: undefined });
+    recordSupplierCostDaily(sql as never, { at, githubId: ADMIN_ID, isAdmin: true, upstream: "openrelay", model: MODEL, costUsd: 9, creditUsd: 9 });
+    // Day 2: inferact.
+    recordSupplierCostDaily(sql as never, { at: at + DAY, githubId: 10, isAdmin: false, upstream: "inferact", model: MODEL, costUsd: 0.3, creditUsd: 0.3 });
+    addSupplierCostDailyAttempt(sql as never, { at, githubId: 10, isAdmin: false, upstream: "openrelay", model: MODEL, actualUsd: 0.26 });
+    const rows = supplierCostDailyUpstreamRows(sql as never, { fromDay: day, untilDay: day + 2, excludeAdmins: [ADMIN_ID] });
+    assert.deepEqual(rows, [
+      { date: "2026-12-22", upstream: "openrelay", requests: 2, usd: 0.75, attempts: 1, attemptsUsd: 0.26 },
+      { date: "2026-12-22", upstream: "openrouter", requests: 1, usd: 0.4, attempts: 0, attemptsUsd: 0 },
+      { date: "2026-12-23", upstream: "inferact", requests: 1, usd: 0.3, attempts: 0, attemptsUsd: 0 },
+    ]);
+    const summary = summarizeSupplierCostDailyRows(rows);
+    assert.deepEqual(summary.days, [
+      { date: "2026-12-22", requests: 3, usd: 1.15, attempts: 1, attemptsUsd: 0.26, byUpstream: { openrelay: { requests: 2, usd: 0.75, attempts: 1, attemptsUsd: 0.26 }, openrouter: { requests: 1, usd: 0.4, attempts: 0, attemptsUsd: 0 } } },
+      { date: "2026-12-23", requests: 1, usd: 0.3, attempts: 0, attemptsUsd: 0, byUpstream: { inferact: { requests: 1, usd: 0.3, attempts: 0, attemptsUsd: 0 } } },
+    ]);
+    assert.deepEqual(summary.totals, {
+      requests: 4,
+      usd: 1.45,
+      attempts: 1,
+      attemptsUsd: 0.26,
+      byUpstream: {
+        inferact: { requests: 1, usd: 0.3, attempts: 0, attemptsUsd: 0 },
+        openrelay: { requests: 2, usd: 0.75, attempts: 1, attemptsUsd: 0.26 },
+        openrouter: { requests: 1, usd: 0.4, attempts: 0, attemptsUsd: 0 },
+      },
+    });
+    assert.deepEqual(summarizeSupplierCostDailyRows([]), { days: [], totals: { requests: 0, usd: 0, attempts: 0, attemptsUsd: 0, byUpstream: {} } });
+  });
+
+  it("ENG-1197: GET /admin/supplier-cost-daily.json returns per-day/per-upstream totals from the rollup only, admins left out", async () => {
+    const service = await createService({ SPEED_PROBES: "false" });
+    service.clock.now = NOW;
+    const directory = service.directory();
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const cookie = await adminCookie(service);
+    for (const id of [10, 11]) await directory.admit({ githubId: id, login: `p${id}`, isAdmin: false, inviteCode: undefined, clientDeviceId: null, accountTooNew: false, openAdmission: true, inviteOnly: false, maxActive: 50, now: NOW - 10 * DAY });
+    const day = Math.floor(NOW / DAY);
+    const yesterday = (day - 1) * DAY;
+    const yesterdayDate = new Date(yesterday).toISOString().slice(0, 10);
+    const todayDate = new Date(NOW).toISOString().slice(0, 10);
+    const record = (githubId: number, isAdmin: boolean, at: number, upstream: string, charge: number) =>
+      directory.recordRequest({ githubId, isAdmin, at, model: MODEL, promptTokens: 1000, completionTokens: 10, cachedTokens: 100, chargedTokens: 1010, costUsd: charge, ...(upstream === "openrouter" ? {} : { creditUsd: charge }), upstream, status: "ok", latencyMs: 100 });
+    // Yesterday: two non-admin accounts on openrelay, one on openrouter; an admin row that must be left out.
+    await record(10, false, yesterday + 60_000, "openrelay", 0.5);
+    await record(11, false, yesterday + 120_000, "openrelay", 0.25);
+    await record(11, false, yesterday + 180_000, "openrouter", 0.4);
+    await record(ADMIN_ID, true, yesterday + 240_000, "openrelay", 9);
+    await record(10, false, NOW - 60_000, "inferact", 0.3);
+    const since = yesterday;
+    const until = NOW;
+    const response = await service.request("GET", `/v1/admin/supplier-cost-daily.json?since=${since}&until=${until}`, { headers: { cookie } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as {
+      since: number;
+      until: number;
+      source: string;
+      basis: string;
+      adminsExcluded: boolean;
+      rows: Array<Record<string, unknown>>;
+      days: Array<{ date: string; requests: number; usd: number; attempts: number; attemptsUsd: number; byUpstream: Record<string, { requests: number; usd: number; attempts: number; attemptsUsd: number }> }>;
+      totals: { requests: number; usd: number; attempts: number; attemptsUsd: number; byUpstream: Record<string, { requests: number; usd: number; attempts: number; attemptsUsd: number }> };
+      coverage: { keepDays: number; oldestDay: string | null; oldestDate: string | null };
+    };
+    assert.equal(body.since, since);
+    assert.equal(body.until, until);
+    assert.equal(body.source, "supplier_cost_daily");
+    assert.equal(body.basis, "recorded_supplier_ledger_not_vendor_invoice");
+    assert.equal(body.adminsExcluded, true);
+    assert.deepEqual(body.rows, [
+      { date: yesterdayDate, upstream: "openrelay", requests: 2, usd: 0.75, attempts: 0, attemptsUsd: 0 },
+      { date: yesterdayDate, upstream: "openrouter", requests: 1, usd: 0.4, attempts: 0, attemptsUsd: 0 },
+      { date: todayDate, upstream: "inferact", requests: 1, usd: 0.3, attempts: 0, attemptsUsd: 0 },
+    ]);
+    assert.deepEqual(body.days[0], {
+      date: yesterdayDate,
+      requests: 3,
+      usd: 1.15,
+      attempts: 0,
+      attemptsUsd: 0,
+      byUpstream: { openrelay: { requests: 2, usd: 0.75, attempts: 0, attemptsUsd: 0 }, openrouter: { requests: 1, usd: 0.4, attempts: 0, attemptsUsd: 0 } },
+    });
+    assert.deepEqual(body.totals, {
+      requests: 4,
+      usd: 1.45,
+      attempts: 0,
+      attemptsUsd: 0,
+      byUpstream: {
+        inferact: { requests: 1, usd: 0.3, attempts: 0, attemptsUsd: 0 },
+        openrelay: { requests: 2, usd: 0.75, attempts: 0, attemptsUsd: 0 },
+        openrouter: { requests: 1, usd: 0.4, attempts: 0, attemptsUsd: 0 },
+      },
+    });
+    assert.equal(body.rows.some((row) => "githubId" in row), false, "no per-account rows");
+    assert.equal(body.coverage.keepDays, SUPPLIER_COST_KEEP_DAYS);
+    assert.equal(body.coverage.oldestDay, new Date(yesterday).toISOString());
+    assert.equal(body.coverage.oldestDate, yesterdayDate);
+    // Same supplier figure as the kept rows of customer-supplier-cost.json for the same range.
+    const csc = (await (await service.request("GET", `/v1/admin/customer-supplier-cost.json?since=${since}&until=${until}`, { headers: { cookie } })).json()) as { coverage: { kept: { rows: Array<{ day: string; upstream: string; requests: number; usd: number }> } } };
+    const folded = new Map<string, { requests: number; usd: number }>();
+    for (const row of csc.coverage.kept.rows) {
+      const key = `${row.day}|${row.upstream}`;
+      const cur = folded.get(key) ?? { requests: 0, usd: 0 };
+      folded.set(key, { requests: cur.requests + row.requests, usd: Math.round((cur.usd + row.usd) * 1e6) / 1e6 });
+    }
+    for (const row of body.rows) assert.deepEqual(folded.get(`${row.date as string}|${row.upstream as string}`), { requests: row.requests, usd: row.usd });
+    // Bad params are 400.
+    for (const query of ["", `since=${since}`, `until=${until}`, `since=${until}&until=${since}`, `since=abc&until=${until}`, `since=0.5&until=${until}`, `since=-1&until=${until}`, `since=${until - 61 * DAY}&until=${until}`, `since=${since}&until=${NOW + DAY}`]) {
+      const bad = await service.request("GET", `/v1/admin/supplier-cost-daily.json?${query}`, { headers: { cookie } });
+      assert.equal(bad.status, 400, query);
+    }
   });
 
   it("keeps the kept rollup out of the user-data export (admin-only financial detail)", async () => {

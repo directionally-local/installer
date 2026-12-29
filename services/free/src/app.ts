@@ -43,6 +43,7 @@ import { PAID_REVIEW_WINDOW_DAYS, paidReviewSlackText, postSlackText, queueSlack
 import { scheduledPaidSupport } from "./slack-support.js";
 import { KEY_SAFETY_SUBJECT } from "./key-safety.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
+import { summarizeSupplierCostDailyRows } from "./supplier-cost-daily.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
@@ -11048,6 +11049,33 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
     if (githubIdRaw !== null && (!Number.isSafeInteger(githubId) || !(githubId! > 0))) return apiError(400, "invalid_request", "Use ?githubId=<positive integer>.");
     return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}), ...(githubId !== undefined ? { githubId } : {}) }));
+  }
+  // ENG-1197: light supplier-cost rollup read (supplier_cost_daily only, admins left out): per UTC
+  // day and per upstream totals plus coverage (oldest kept day). Deliberately not in
+  // HEAVY_ADMIN_REPORT_READS so the daily reconciliation can read it while adminReportsOff is on.
+  if (method === "GET" && rest === "supplier-cost-daily.json") {
+    const sinceRaw = c.url.searchParams.get("since");
+    const untilRaw = c.url.searchParams.get("until");
+    const since = Number(sinceRaw);
+    const until = Number(untilRaw);
+    if (!sinceRaw?.trim() || !untilRaw?.trim() || !Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since >= until || until - since > 60 * DAY_MS || until > now) {
+      return apiError(400, "invalid_request", "Use integer epoch ms, 0 <= since < until <= now, window <= 60 days.");
+    }
+    const { rows, coverage } = await directory(c).supplierCostDailyByUpstream({ since, until, adminIds: [...c.config.adminGithubIds] });
+    const { days, totals } = summarizeSupplierCostDailyRows(rows);
+    return json({
+      since,
+      until,
+      sinceIso: new Date(since).toISOString(),
+      untilIso: new Date(until).toISOString(),
+      source: "supplier_cost_daily",
+      basis: "recorded_supplier_ledger_not_vendor_invoice",
+      adminsExcluded: true,
+      days,
+      totals,
+      rows,
+      coverage: { keepDays: coverage.keepDays, oldestDay: coverage.oldestDay, oldestDate: coverage.oldestDay === null ? null : coverage.oldestDay.slice(0, 10) },
+    });
   }
   if (method === "GET" && rest === "price-drift") {
     // ENG-912: per upstream+model billed vs models.ts creditPrices over the last ?minutes= (1 to 1440, default 60).

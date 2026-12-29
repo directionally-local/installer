@@ -17,7 +17,9 @@
  *
  * Written in DirectoryObject.recordRequest (same transaction as the request row) and shown by
  * GET /v1/admin/customer-supplier-cost.json (coverage.kept) and GET /v1/admin/metrics
- * (supplierCostDaily). Pure functions and the Directory's SQL, like free-plan.ts.
+ * (supplierCostDaily). ENG-1197 adds the light GET /v1/admin/supplier-cost-daily.json, which
+ * reads only this table (per UTC day and per upstream) and is not a heavy admin report read.
+ * Pure functions and the Directory's SQL, like free-plan.ts.
  *
  * The rows are content-free (account id, day, supplier, model, counts, dollars) and stay in the
  * user-data backup export like request_finance.
@@ -117,7 +119,7 @@ export interface SupplierCostDayRow {
 }
 
 /** The filters of the kept-rollup reads: a UTC day range, optionally one account, and the admin ids left out (service accounts included, as in customerSupplierCost). */
-interface SupplierCostFilter {
+export interface SupplierCostFilter {
   fromDay: number;
   untilDay: number;
   githubId?: number;
@@ -177,4 +179,102 @@ export function supplierCostDailyTotals(sql: SupplierCostSql, input: SupplierCos
       attempts: row.attempts ?? 0,
       attemptsUsd: round(row.attempts_usd ?? 0),
     }));
+}
+
+/** ENG-1197: one UTC day and upstream of the kept rollup, summed over accounts (admins left out): the light read's row. */
+export interface SupplierCostDailyUpstreamRow {
+  /** YYYY-MM-DD (UTC day of `day`). */
+  date: string;
+  upstream: string;
+  requests: number;
+  usd: number;
+  attempts: number;
+  attemptsUsd: number;
+}
+
+/** ENG-1197: rows of supplier_cost_daily summed per UTC day and upstream in [fromDay, untilDay) (UTC day numbers), oldest first. */
+export function supplierCostDailyUpstreamRows(sql: SupplierCostSql, input: SupplierCostFilter): SupplierCostDailyUpstreamRow[] {
+  const { where, binds } = supplierCostWhere(input);
+  const round = (value: number) => Math.round(value * 1e6) / 1e6;
+  return sql
+    .exec<{ day: number; upstream: string; requests: number | null; usd: number | null; attempts: number | null; attempts_usd: number | null }>(
+      `SELECT day, upstream, SUM(requests) AS requests, SUM(usd) AS usd, SUM(attempts) AS attempts, SUM(attempts_usd) AS attempts_usd FROM supplier_cost_daily WHERE ${where} GROUP BY day, upstream ORDER BY day, upstream`,
+      ...binds,
+    )
+    .toArray()
+    .map((row) => ({
+      date: new Date(row.day * DAY_MS).toISOString().slice(0, 10),
+      upstream: row.upstream,
+      requests: row.requests ?? 0,
+      usd: round(row.usd ?? 0),
+      attempts: row.attempts ?? 0,
+      attemptsUsd: round(row.attempts_usd ?? 0),
+    }));
+}
+
+/** One upstream's totals inside a day or the whole response. */
+export interface SupplierCostUpstreamTotal {
+  requests: number;
+  usd: number;
+  attempts: number;
+  attemptsUsd: number;
+}
+
+/** One UTC day of the light read: the day's total plus the per-upstream split. */
+export interface SupplierCostDailyDay {
+  date: string;
+  requests: number;
+  usd: number;
+  attempts: number;
+  attemptsUsd: number;
+  byUpstream: Record<string, SupplierCostUpstreamTotal>;
+}
+
+/** ENG-1197: fold the per-day-per-upstream rows into per-day totals with their upstream split and the window totals. Pure. */
+export function summarizeSupplierCostDailyRows(rows: readonly SupplierCostDailyUpstreamRow[]): { days: SupplierCostDailyDay[]; totals: SupplierCostUpstreamTotal & { byUpstream: Record<string, SupplierCostUpstreamTotal> } } {
+  const round = (value: number) => Math.round(value * 1e6) / 1e6;
+  const zero = (): SupplierCostUpstreamTotal => ({ requests: 0, usd: 0, attempts: 0, attemptsUsd: 0 });
+  const add = (target: SupplierCostUpstreamTotal, row: SupplierCostDailyUpstreamRow) => {
+    target.requests += row.requests;
+    target.usd += row.usd;
+    target.attempts += row.attempts;
+    target.attemptsUsd += row.attemptsUsd;
+  };
+  const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date) || a.upstream.localeCompare(b.upstream));
+  const dayMap = new Map<string, SupplierCostDailyDay>();
+  const totals = { ...zero(), byUpstream: {} as Record<string, SupplierCostUpstreamTotal> };
+  for (const row of sorted) {
+    let day = dayMap.get(row.date);
+    if (!day) {
+      day = { date: row.date, requests: 0, usd: 0, attempts: 0, attemptsUsd: 0, byUpstream: {} };
+      dayMap.set(row.date, day);
+    }
+    add(day, row);
+    const dayUpstream = (day.byUpstream[row.upstream] ??= zero());
+    add(dayUpstream, row);
+    const totalUpstream = (totals.byUpstream[row.upstream] ??= zero());
+    add(totalUpstream, row);
+    add(totals, row);
+  }
+  const roundTotals = (value: SupplierCostUpstreamTotal): SupplierCostUpstreamTotal => ({
+    requests: value.requests,
+    usd: round(value.usd),
+    attempts: value.attempts,
+    attemptsUsd: round(value.attemptsUsd),
+  });
+  const days = [...dayMap.values()].map((day) => ({
+    date: day.date,
+    requests: day.requests,
+    usd: round(day.usd),
+    attempts: day.attempts,
+    attemptsUsd: round(day.attemptsUsd),
+    byUpstream: Object.fromEntries(Object.keys(day.byUpstream).sort().map((upstream) => [upstream, roundTotals(day.byUpstream[upstream]!)])),
+  }));
+  return {
+    days,
+    totals: {
+      ...roundTotals(totals),
+      byUpstream: Object.fromEntries(Object.keys(totals.byUpstream).sort().map((upstream) => [upstream, roundTotals(totals.byUpstream[upstream]!)])),
+    },
+  };
 }

@@ -25,6 +25,13 @@ describe("admin reports refuse switch", () => {
     assert.equal(await errorCode(dashboard), "admin_reports_off");
     // The Tools tab (grants and emails) is control, not a report: it stays up under the switch.
     assert.equal((await get("/admin?view=tools")).status, 200);
+    // ENG-1197: the light supplier-cost rollup read is not a heavy report: it stays up under the switch.
+    const daily = await get("/v1/admin/supplier-cost-daily.json?since=1&until=2");
+    assert.equal(daily.status, 200);
+    const body = (await daily.json()) as { source: string; rows: unknown[]; coverage: { keepDays: number } };
+    assert.equal(body.source, "supplier_cost_daily");
+    assert.deepEqual(body.rows, []);
+    assert.equal(body.coverage.keepDays, 60);
 
     assert.equal((await get("/v1/admin/config")).status, 200);
     assert.equal((await postConfig({ adminReportsOff: null })).status, 200);

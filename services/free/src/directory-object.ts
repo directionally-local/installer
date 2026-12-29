@@ -38,7 +38,7 @@ import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedR
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
-import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals } from "./supplier-cost-daily.js";
+import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, supplierCostDailyUpstreamRows, type SupplierCostDailyUpstreamRow } from "./supplier-cost-daily.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -6937,6 +6937,21 @@ export class DirectoryObject extends DurableObject {
     return {
       rows: supplierCostDailyRows(this.ctx.storage.sql, { ...input, excludeAdmins: input.adminIds }),
       totals: supplierCostDailyTotals(this.ctx.storage.sql, { ...input, excludeAdmins: input.adminIds }),
+    };
+  }
+
+  /**
+   * ENG-1197: the light supplier-cost read for GET /v1/admin/supplier-cost-daily.json. Reads only
+   * supplier_cost_daily, summed per UTC day and upstream, admins left out; [since, until) covers
+   * every UTC day it overlaps (exactly the aligned days when both bounds are midnight UTC).
+   */
+  async supplierCostDailyByUpstream(input: { since: number; until: number; adminIds: number[] }): Promise<{ rows: SupplierCostDailyUpstreamRow[]; coverage: { keepDays: number; oldestDay: string | null } }> {
+    const fromDay = Math.floor(input.since / DAY_MS);
+    const untilDay = Math.ceil(input.until / DAY_MS);
+    const oldest = supplierCostDailyOldestDay(this.ctx.storage.sql);
+    return {
+      rows: supplierCostDailyUpstreamRows(this.ctx.storage.sql, { fromDay, untilDay, excludeAdmins: input.adminIds }),
+      coverage: { keepDays: SUPPLIER_COST_KEEP_DAYS, oldestDay: oldest === null ? null : new Date(oldest).toISOString() },
     };
   }
 
