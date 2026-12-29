@@ -3100,6 +3100,19 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   const daysLeft = Math.floor((weekEnd(now) - now) / DAY_MS);
   if (daysLeft < C1_MIN_DAYS_LEFT) return counts;
   const week = weekStart(now);
+  // ENG-1179: on the 10-minute tick (activeSince set), only run the heavy candidate query when
+  // an account newly crossed the 30-request threshold since the last tick; otherwise the answer
+  // cannot have changed and the tick returns the zero counts without touching the request log.
+  if (options.activeSince !== undefined) {
+    const lastTick = await store.lowCacheTickAt();
+    // No tick yet, or the last one was last week: run the query on this week's first tick.
+    const firstThisWeek = lastTick === null || lastTick < week;
+    const due = await store.lowCacheTickDueSince({ weekFrom: week, weekTo: now + 1, since: firstThisWeek ? week : lastTick, force: firstThisWeek });
+    if (!due) {
+      await store.setLowCacheTickAt(now);
+      return counts;
+    }
+  }
   const candidates = await store.lowCacheCandidates({
     weekFrom: week,
     weekTo: now + 1,
@@ -3108,8 +3121,10 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     models: LOW_CACHE_MODELS,
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
+    minRequests: C1_MIN_REQUESTS,
     ...(options.activeSince === undefined ? {} : { activeSince: options.activeSince }),
   });
+  if (options.activeSince !== undefined) await store.setLowCacheTickAt(now);
   counts.candidates = candidates.length;
   if (candidates.length === 0) return counts;
   const key = await unsubscribeKey(config);

@@ -123,7 +123,7 @@ import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCh
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool } from "./free-plan.js";
-import { C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
+import { C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
 import {
   endTrialRow,
@@ -3921,20 +3921,27 @@ export class DirectoryObject extends DurableObject {
    * with `retry` so the claim can try it once more. Admins are left out here, not only at the
    * claim, so they never enter the experiment's denominator.
    */
-  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean; activeSince?: number }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; requests: number; windows: LowCacheWindow[]; models: LowCacheModelUsage[]; retry: boolean }>> {
+  async lowCacheCandidates(input: { weekFrom: number; weekTo: number; cooldownDay: number; period: string; models: readonly string[]; adminIds: number[]; includeAdmins: boolean; activeSince?: number; minRequests?: number }): Promise<Array<{ githubId: number; login: string; admittedVia: string; promptTokens: number; cachedTokens: number; completionTokens: number; days: number; requests: number; windows: LowCacheWindow[]; models: LowCacheModelUsage[]; retry: boolean }>> {
     // Free has a weekly cap per model, so the per-model prompt and cached tokens come back too
     // (c1.ts lowCacheFreeDue); the totals cover Starter's one shared budget.
     const perModel = input.models
       .map((_, i) => `,\n                SUM(CASE WHEN r.model = ? THEN r.prompt_tokens ELSE 0 END) AS prompt_${i},\n                SUM(CASE WHEN r.model = ? THEN r.cached_tokens ELSE 0 END) AS cached_${i}`)
       .join("");
     const window = C1_MIN_WINDOW_REQUESTS;
+    // ENG-1179: when activeSince is set (the 10-minute tick), the active accounts are found
+    // first in a materialized CTE and the ranked scan is driven by them, so the window function
+    // only runs over those accounts' rows instead of every request of the week for everyone.
+    const activeCte = input.activeSince === undefined ? "WITH " : "WITH active AS MATERIALIZED (SELECT DISTINCT github_id FROM requests WHERE at >= ?),\n         ";
+    const rankedFrom = input.activeSince === undefined
+      ? "FROM requests r\n            WHERE r.at >= ? AND r.at < ?"
+      : "FROM requests r\n            WHERE r.at >= ? AND r.at < ? AND EXISTS (SELECT 1 FROM active a WHERE a.github_id = r.github_id)";
+    const having = input.minRequests === undefined ? "HAVING SUM(r.prompt_tokens) > 0" : "HAVING SUM(r.prompt_tokens) > 0 AND COUNT(*) >= ?";
     return this.ctx.storage.sql
       .exec<{ github_id: number; login: string; admitted_via: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; days: number; requests: number; windows_json: string; retry: number; [key: string]: number | string }>(
-        `WITH ranked AS (
+        `${activeCte}ranked AS (
            SELECT r.github_id, r.at, r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens,
                   row_number() OVER (PARTITION BY r.github_id ORDER BY r.at, r.id) AS rn
-             FROM requests r
-            WHERE r.at >= ? AND r.at < ?
+             ${rankedFrom}
          ),
          blocks AS (
            SELECT github_id, (rn - 1) / ${window} AS block, COUNT(*) AS cnt,
@@ -3957,16 +3964,16 @@ export class DirectoryObject extends DurableObject {
             AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
             AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.day >= ? AND e.status IN ('pending', 'sent'))
             AND NOT EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'c1_assigned' AND f.account = p.github_id)
-            ${input.activeSince === undefined ? "" : "AND EXISTS (SELECT 1 FROM requests a WHERE a.github_id = p.github_id AND a.at >= ?)"}
           GROUP BY p.github_id
-         HAVING SUM(r.prompt_tokens) > 0
+         ${having}
           ORDER BY p.github_id`,
+        ...(input.activeSince === undefined ? [] : [input.activeSince]),
         input.weekFrom,
         input.weekTo,
         ...input.models.flatMap((model) => [model, model]),
         input.period,
         input.cooldownDay,
-        ...(input.activeSince === undefined ? [] : [input.activeSince]),
+        ...(input.minRequests === undefined ? [] : [input.minRequests]),
       )
       .toArray()
       .filter((row) => input.includeAdmins || (row.admitted_via !== "admin" && !input.adminIds.includes(row.github_id)))
@@ -3983,6 +3990,66 @@ export class DirectoryObject extends DurableObject {
         models: input.models.map((model, i) => ({ model, promptTokens: Number(row[`prompt_${i}`]), cachedTokens: Number(row[`cached_${i}`]) })),
         retry: row.retry === 1,
       }));
+  }
+
+  /**
+   * ENG-1179: whether the 10-minute tick's low-cache answer can have changed since the last tick:
+   * at least one account that could become a candidate (active, has an email, not unsubscribed,
+   * not internal, no c1_low_cache pending/sent in the last 4 weeks, never c1_assigned) has
+   * >= 30 requests in [weekFrom, weekTo) and did NOT have >= 30 in [weekFrom, since) — i.e. it
+   * crossed the 30-request threshold since the last tick. The 30-request crossing rule is judged
+   * on the tick after it crosses, but the low-cache verdict also depends on cache share, which
+   * keeps moving within the week: an account that passed 30 requests with a good cache share and
+   * later drops in the same week is no longer re-checked by the 10-minute tick and is only caught
+   * by the daily run (01:00 UTC). Up to a day late is the accepted trade (it is a nudge email, not
+   * an enforcement); the point of the gate is that the Directory DO is not stalled every 10
+   * minutes. Still, to be safe when a tick's run failed or the account was not active at the
+   * crossing, also true when `force` is set (the caller passes it when the last tick is not from
+   * this week, or the last tick run does not exist). The daily run (no activeSince) stays ungated.
+   * One SQL query, no await.
+   */
+  lowCacheTickDueSince(input: { weekFrom: number; weekTo: number; since: number; force?: boolean }): boolean {
+    if (input.force === true) return true;
+    const row = this.ctx.storage.sql
+      .exec<{ due: number }>(
+        `WITH recent AS MATERIALIZED (SELECT DISTINCT github_id FROM requests WHERE at >= ?)
+         SELECT EXISTS (
+           SELECT 1
+             FROM people p
+             JOIN (SELECT r.github_id, COUNT(*) AS n FROM requests r WHERE r.at >= ? AND r.at < ? AND r.github_id IN (SELECT github_id FROM recent) GROUP BY r.github_id) w ON w.github_id = p.github_id
+            WHERE p.status = 'active' AND p.email IS NOT NULL AND p.email_stop = 0
+              AND NOT EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = p.github_id)
+              AND NOT EXISTS (SELECT 1 FROM user_emails e WHERE e.github_id = p.github_id AND e.kind = 'c1_low_cache' AND e.day >= ? AND e.status IN ('pending', 'sent'))
+              AND NOT EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'c1_assigned' AND f.account = p.github_id)
+              AND w.n >= ?
+              AND (SELECT COUNT(*) FROM requests r WHERE r.github_id = p.github_id AND r.at >= ? AND r.at < ?) < ?
+         ) AS due`,
+        input.since,
+        input.weekFrom,
+        input.weekTo,
+        Math.floor(input.weekTo / DAY_MS) - 28,
+        C1_MIN_REQUESTS,
+        input.weekFrom,
+        input.since,
+        C1_MIN_REQUESTS,
+      )
+      .toArray()[0];
+    return row?.due === 1;
+  }
+
+  /** ENG-1179: the last time the 10-minute tick ran the low-cache query (ms), or null when never. */
+  lowCacheTickAt(): number | null {
+    const row = this.ctx.storage.sql
+      .exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", "low_cache_tick_at")
+      .toArray()[0];
+    if (row === undefined) return null;
+    const parsed = Number(row.value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  /** ENG-1179: records the last time the 10-minute tick ran the low-cache query (ms). */
+  setLowCacheTickAt(at: number): void {
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", "low_cache_tick_at", String(at));
   }
 
   /**
