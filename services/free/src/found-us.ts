@@ -20,6 +20,7 @@ import { campaignOf, readoutExclusion, readoutWindow, touchCampaign, UNKNOWN_CAM
 import { json } from "./errors.js";
 import { isoDay } from "./week.js";
 import type { Ctx } from "./app.js";
+import { directory } from "./directory-rpc.js";
 
 /** The answers of the sign-up question (paid-web.ts HEARD_FROM), without "skipped". */
 const ANSWERS = new Set(["x", "reddit", "hackernews", "producthunt", "youtube", "friend", "community", "search", "ai", "github", "other"]);
@@ -180,6 +181,6 @@ export function foundUsReport(sql: ReadoutSql, input: ReadoutInput): FoundUsRepo
 export async function adminFoundUs(c: Ctx): Promise<Response> {
   const window = readoutWindow(c, 7);
   if (window instanceof Response) return window;
-  const report = await c.env.DIRECTORY.getByName("directory").foundUs({ ...window, adminIds: [...c.config.adminGithubIds] });
+  const report = await directory(c).foundUs({ ...window, adminIds: [...c.config.adminGithubIds] });
   return json({ from: isoDay(window.from), to: isoDay(window.to), ...report, generatedAt: new Date(c.now()).toISOString() });
 }

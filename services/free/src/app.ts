@@ -763,7 +763,7 @@ export function createHandler(options: HandlerOptions = {}): {
           console.error("request finance backfill: run failed", error instanceof Error ? error.name : "error");
           // ENG-924: best-effort safe failure signal (a count and time, never the message).
           try {
-            const directoryStub = env.DIRECTORY.getByName("directory");
+            const directoryStub = directoryFor(env, "cron:tick:request-finance-note", now);
             if (typeof directoryStub.noteRequestFinanceTick === "function") await directoryStub.noteRequestFinanceTick({ at: now(), failed: true });
           } catch (noteError) {
             console.error("request finance backfill: tick note failed", noteError instanceof Error ? noteError.name : "error");
@@ -877,7 +877,7 @@ export function createHandler(options: HandlerOptions = {}): {
       const config = readFreeConfig(env as unknown as Record<string, unknown>);
       // The time it was due, so a late or retried run still reports the day before 01:00 UTC.
       const at = Number.isFinite(controller.scheduledTime) ? controller.scheduledTime : now();
-      const digest = await env.DIRECTORY.getByName("directory").dailyDigest(at, policyOf(config), config.paused);
+      const digest = await directoryFor(env, "cron:digest", () => at).dailyDigest(at, policyOf(config), config.paused);
       if (digest) await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [digest]);
       try {
         await scheduledUserEmails(env, config, fetcher, now(), emailGapMs);
@@ -938,7 +938,7 @@ export function createHandler(options: HandlerOptions = {}): {
         customApiHost = true;
       } else if (!isFirstPartyApiHost(url.hostname, config)) {
         try {
-          const overrides = await env.DIRECTORY.getByName("directory").overrides();
+          const overrides = await directoryFor(env, "(pre-route) custom-api-host", () => receivedAt).overrides();
           const override = overrides.customApiHosts;
           const effective = Array.isArray(override) && override.every((host) => typeof host === "string") ? override : config.customApiHosts;
           customApiHost = isCustomApiHostName(effective, url.hostname);
@@ -1567,143 +1567,20 @@ export function account(c: Ctx, githubId: number) {
   return c.env.ACCOUNT.getByName(accountObjectName(githubId));
 }
 
-/** ENG-1180: base delays (ms) between retries of a Directory DO call that failed with the overload error (~8.9s total). */
-export const directoryRetryDelays = [200, 400, 800, 1500, 2500, 3500];
-
-/** ENG-1180: hard cap on the total time spent waiting between Directory DO retries. */
-export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
-
-/**
- * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
- * This error is thrown before the request reaches the DO, so retrying is safe; timeouts/connection losses may have
- * already run (money spend/write safety), so never retry them.
- */
-export function isDoOverloadError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return message.toLowerCase().includes("durable object is overloaded");
-}
-
-export interface RetryDoOverloadOptions {
-  delays?: readonly number[];
-  maxWaitMs?: number;
-  random?: () => number;
-  sleep?: (ms: number) => Promise<void>;
-}
-
-const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/** ENG-1180: retry fn while it throws the DO overload error, waiting a jittered delay between attempts within maxWaitMs; rethrow anything else at once. */
-export async function retryDoOverload<T>(fn: () => Promise<T> | T, options: RetryDoOverloadOptions = {}): Promise<T> {
-  const delays = options.delays ?? directoryRetryDelays;
-  const maxWaitMs = options.maxWaitMs ?? DIRECTORY_RETRY_MAX_WAIT_MS;
-  const random = options.random ?? Math.random;
-  const sleep = options.sleep ?? defaultSleep;
-  let attempt = 0;
-  let waited = 0;
-  for (;;) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (!isDoOverloadError(error) || attempt >= delays.length) throw error;
-      const remaining = maxWaitMs - waited;
-      if (remaining <= 0) throw error;
-      const base = delays[attempt];
-      if (base === undefined) throw error;
-      attempt++;
-      const jittered = Math.round(base * (0.75 + 0.5 * random()));
-      const delay = Math.min(jittered, remaining);
-      waited += delay;
-      await sleep(delay);
-    }
-  }
-}
-
-function directoryRetryDelaysFor(env: Env): readonly number[] {
-  const raw = env.DO_OVERLOAD_RETRY_MS;
-  if (raw === undefined) return directoryRetryDelays;
-  const parsed = raw.split(",").map((part) => Number(part.trim())).filter((n) => Number.isFinite(n) && n >= 0);
-  return parsed.length > 0 ? parsed : directoryRetryDelays;
-}
-
-const directoryProxies = new WeakMap<Ctx, ReturnType<Env["DIRECTORY"]["getByName"]>>();
-
-// ENG-1180 follow-up: per-minute tally of Directory DO RPC calls, grouped by route and method.
-// Module-level so one Worker isolate emits one summary line per minute instead of one per call.
-let directoryCallMinute: number | undefined;
-let directoryCallCounts = new Map<string, number>();
-
-/** Clears the Directory call tally (tests only). */
-export function resetDirectoryCallLogForTests(): void {
-  directoryCallMinute = undefined;
-  directoryCallCounts = new Map();
-}
-
-function directoryCallRoute(c: Ctx): string {
-  const method = c.request?.method;
-  const pathname = c.url?.pathname;
-  // Bare fake ctx objects in older tests have neither; keep them countable under one key.
-  if (!method || !pathname) return "(unknown)";
-  return `${method} ${pathname}`;
-}
-
-function directoryCallMinuteFor(c: Ctx): number {
-  const now = typeof c.now === "function" ? c.now() : Date.now();
-  return Math.floor(now / 60000);
-}
-
-function flushDirectoryCallLog(minute: number, counts: Map<string, number>): void {
-  if (counts.size === 0) return;
-  const entries = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  const shown = entries.slice(0, 40);
-  const omitted = entries.slice(40);
-  const total = entries.reduce((sum, [, n]) => sum + n, 0);
-  const parts = shown.map(([key, n]) => `${key}=${n}`);
-  if (omitted.length > 0) parts.push(`other=${omitted.reduce((sum, [, n]) => sum + n, 0)}`);
-  const stamp = new Date(minute * 60000).toISOString().slice(0, 16) + "Z";
-  console.log(`directory calls ${stamp} total=${total}: ${parts.join(", ")}`);
-}
-
-function recordDirectoryCall(c: Ctx, method: string): void {
-  try {
-    const minute = directoryCallMinuteFor(c);
-    if (directoryCallMinute === undefined) {
-      directoryCallMinute = minute;
-    } else if (minute !== directoryCallMinute) {
-      // A call in a new minute closes the previous minute's tally; an empty minute logs nothing.
-      flushDirectoryCallLog(directoryCallMinute, directoryCallCounts);
-      directoryCallMinute = minute;
-      directoryCallCounts = new Map();
-    }
-    const route = directoryCallRoute(c);
-    // Bare fake ctx objects in older tests have no request/url: one fallback bucket.
-    const key = route === "(unknown)" ? "(unknown) ?" : `${route} ${method}`;
-    directoryCallCounts.set(key, (directoryCallCounts.get(key) ?? 0) + 1);
-  } catch {
-    // Tallying must never break a Directory call.
-  }
-}
-
-export function directory(c: Ctx) {
-  const cached = directoryProxies.get(c);
-  if (cached) return cached;
-  const stub = c.env.DIRECTORY.getByName("directory");
-  const delays = directoryRetryDelaysFor(c.env);
-  const proxy = new Proxy(stub, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop, target);
-      if (typeof value !== "function") return value;
-      const method = typeof prop === "string" ? prop : String(prop);
-      // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
-      return (...args: unknown[]) => {
-        // Count once per call, not per retry attempt inside retryDoOverload.
-        recordDirectoryCall(c, method);
-        return retryDoOverload(() => Reflect.apply(value, target, args), { delays });
-      };
-    },
-  });
-  directoryProxies.set(c, proxy);
-  return proxy;
-}
+// ENG-1180 / ENG-1201: the Directory proxy (overload retry + per-minute call log) lives in
+// ./directory-rpc.js so modules outside app.ts import it without loading `cloudflare:workers`.
+import { directory, directoryFor } from "./directory-rpc.js";
+export {
+  DIRECTORY_RETRY_MAX_WAIT_MS,
+  countedDirectory,
+  directory,
+  directoryFor,
+  directoryRetryDelays,
+  isDoOverloadError,
+  resetDirectoryCallLogForTests,
+  retryDoOverload,
+} from "./directory-rpc.js";
+export type { RetryDoOverloadOptions } from "./directory-rpc.js";
 
 /**
  * ENG-1173: GET /admin/providers' view from the Directory DO. Two admin calls arriving while
@@ -2839,7 +2716,7 @@ export async function userEmail(
 async function scheduledUserEmails(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:user-emails", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport)) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
@@ -2905,7 +2782,7 @@ async function scheduledWeeklyReset(env: Env, envConfig: FreeConfig, fetcher: Fe
   if (!weeklyResetWindow(now, via)) return;
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:weekly-reset", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.weeklyResetEmail) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
@@ -2974,7 +2851,7 @@ async function scheduledPlanReset(env: Env, envConfig: FreeConfig, fetcher: Fetc
   if (!weeklyResetWindow(now, via)) return;
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:plan-reset", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.weeklyResetEmail || !freeEnded(config.freeEndsAt, now)) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
@@ -3039,7 +2916,7 @@ async function tipsPlan(env: Env, githubId: number, now: number): Promise<TipsPl
 async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:tips", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.onboardingTips) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
@@ -3088,7 +2965,7 @@ async function scheduledTips(env: Env, envConfig: FreeConfig, fetcher: Fetch, no
 async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:nudge", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.onboardingNudge) return;
   // ENG-951: when the activation nudge is on, it replaces the earlier A1 nudge (one tip, not two).
@@ -3153,7 +3030,7 @@ async function scheduledNudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, n
 async function scheduledD1Nudge(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number): Promise<void> {
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:d1-nudge", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.onboardingNudgeD1) return;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);
@@ -3263,7 +3140,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   const counts: LowCacheRunCounts = { candidates: 0, sent: 0, failed: 0, skipped: 0, notDue: 0, notCovered: 0 };
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return counts;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:low-cache", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.lowCacheWarning) return counts;
   const daysLeft = Math.floor((weekEnd(now) - now) / DAY_MS);
@@ -4887,7 +4764,7 @@ function publicUpstreamStatus(model: FreeModel, provider: ProviderId, gate: Runt
 /** The runway check (runway.ts), on the 10-minute cron: at most one email, of the conditions new today. */
 async function runRunway(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
   const config = readFreeConfig(env as unknown as Record<string, unknown>);
-  const found = await env.DIRECTORY.getByName("directory").runwayAlerts(now(), policyOf(config));
+  const found = await directoryFor(env, "cron:runway", now).runwayAlerts(now(), policyOf(config));
   if (found) await deliver({ config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now }, [found]);
 }
 
@@ -4964,7 +4841,7 @@ async function fetchFireworksBalance(fetcher: Fetch, apiKey: string): Promise<nu
  */
 export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<LowBalanceCheck[]> {
   if (!env.DIRECTORY) return [];
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:provider-low-balance", now);
   const at = now();
   const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await directoryStub.overrides());
   const thresholdUsd = config["providerLowBalance.fireworks"] ?? 0;
@@ -4998,7 +4875,7 @@ export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () =>
 export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number): Promise<PriceDriftCheck[]> {
   if (!env.DIRECTORY) return [];
   const at = now();
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:price-drift", now);
   const checks = priceDriftChecks(await directoryStub.priceDrift(at - PRICE_DRIFT_WINDOW_MS, at));
   const slack = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
   if (slack) {
@@ -5028,7 +4905,7 @@ export async function runPriceDrift(env: Env, fetcher: Fetch, now: () => number)
 export async function runBurnAlert(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<BurnFlag[]> {
   const at = now();
   if (!env.DIRECTORY) return [];
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:burn-alert", now);
   const base = readFreeConfig(env as unknown as Record<string, unknown>);
   const config = applyOverrides(base, await directoryStub.overrides());
   if (!force && config.burnAlert !== true) return [];
@@ -5071,7 +4948,7 @@ export const SUBSCRIPTION_DRIFT_ALERT_WINDOW_MS = 24 * 60 * 60_000;
  */
 export async function runSubscriptionReconcile(env: Env, fetcher: Fetch, now: () => number, force = false): Promise<SubscriptionDrift | undefined> {
   if (!env.DIRECTORY) return undefined;
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:subscription-reconcile", now);
   const at = now();
   const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await directoryStub.overrides());
   const key = config.stripe?.secretKey;
@@ -5167,7 +5044,7 @@ export async function runUpstreamSafety(env: Env, fetcher: Fetch, now: () => num
   if (!env.DIRECTORY) return;
   const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
   const at = now();
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:upstream-safety", now);
   const result = await directoryStub.checkUpstreamSafety(at);
   const config = applyOverrides(envConfig, await directoryStub.overrides());
   const target = { config, env, fetch: fetcher, base: config.publicUrl ?? DEFAULT_PUBLIC_URL, now };
@@ -5293,7 +5170,7 @@ export function modelAvailability(config: FreeConfig, gate: ProviderGate): Model
 
 export async function runInternalAlerts(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
   const at = now();
-  const stub = env.DIRECTORY.getByName("directory");
+  const stub = directoryFor(env, "cron:internal-alerts", now);
   const gate = await stub.gate(at);
   const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), gate.overrides);
   const alerts = await stub.internalRoutingAlerts(at, modelAvailability(config, gate), weeklyBudgets(config, gate.providerSpend));
@@ -5309,7 +5186,7 @@ export async function runInternalAlerts(env: Env, fetcher: Fetch, now: () => num
 export async function runPaidOffListAlert(env: Env, fetcher: Fetch, now: () => number): Promise<void> {
   if (!env.DIRECTORY) return;
   const at = now();
-  const stub = env.DIRECTORY.getByName("directory");
+  const stub = directoryFor(env, "cron:paid-off-list-alert", now);
   const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await stub.overrides());
   if (config.tieredSpeedRouting !== true) return;
   const paidList = tieredSpeedRules(config).priority.paid;
@@ -5337,7 +5214,7 @@ export const PRUNE_STEPS_PER_RUN = 10;
  */
 async function pruneRawLogs(env: Env, now: () => number): Promise<void> {
   const config = readFreeConfig(env as unknown as Record<string, unknown>);
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:prune-raw-logs", now);
   for (let step = 0; step < PRUNE_STEPS_PER_RUN; step++) {
     const result = await directoryStub.pruneRawLogs(now(), config.rawLogKeepDays);
     if (!result.more) return;
@@ -5346,14 +5223,14 @@ async function pruneRawLogs(env: Env, now: () => number): Promise<void> {
 
 /** ENG-902: one bounded batch of the retained raw request log into request_finance per tick. */
 async function backfillRequestFinance(env: Env, at: number): Promise<void> {
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:backfill-request-finance", () => at);
   const result = await directoryStub.backfillRequestFinance(REQUEST_FINANCE_BACKFILL_ROWS);
   await directoryStub.noteRequestFinanceTick({ at, copied: result.copied });
 }
 
 /** ENG-1148: one bounded batch of the pre-deploy retained raw request log into supplier_cost_daily per tick. */
 async function backfillSupplierCostDaily(env: Env, at: number): Promise<void> {
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:backfill-supplier-cost", () => at);
   await directoryStub.backfillSupplierCostDaily(at, PRUNE_BATCH_ROWS);
 }
 
@@ -5389,7 +5266,7 @@ async function buildDashboardCsvBodies(
 
 /** ENG-926: the 10-minute tick rebuilds only missing or older-than-60-minute CSV entries. */
 export async function refreshDashboardCsvCache(env: Env, now: () => number): Promise<void> {
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:dashboard-csv-cache", now);
   const at = now();
   const cached = await Promise.all([
     directoryStub.dashboardCsv("referrals"),
@@ -5413,7 +5290,7 @@ export async function refreshDashboardCsvCache(env: Env, now: () => number): Pro
 
 async function runProbes(env: Env, fetcher: Fetch, now: () => number, at: number): Promise<void> {
   const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
-  const directoryStub = env.DIRECTORY.getByName("directory");
+  const directoryStub = directoryFor(env, "cron:probes", now);
   const gate = await directoryStub.gate(now());
   const config = applyOverrides(envConfig, gate.overrides);
   if (!config.speedProbes || config.paused || gate.paused) return;

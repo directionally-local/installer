@@ -1,4 +1,5 @@
 import type { Ctx } from "./app.js";
+import { directory } from "./directory-rpc.js";
 import type { FreeConfig } from "./config.js";
 import { json } from "./errors.js";
 import { plausibleEmail } from "./email-guard.js";
@@ -217,14 +218,14 @@ async function emailLogPost(c: Ctx): Promise<Response> {
     if (!parsed.ok) return json({ error: parsed.message }, 400);
     entries.push(parsed.value);
   }
-  const { inserted } = await c.env.DIRECTORY.getByName("directory").logEmailEntries(entries);
+  const { inserted } = await directory(c).logEmailEntries(entries);
   return json({ inserted });
 }
 
 async function emailLogList(c: Ctx): Promise<Response> {
   const parsed = parseEmailLogListQuery(c.url.searchParams);
   if (!parsed.ok) return json({ error: parsed.message }, 400);
-  const entries = await c.env.DIRECTORY.getByName("directory").listEmailLog(parsed.value);
+  const entries = await directory(c).listEmailLog(parsed.value);
   return json({ entries });
 }
 
@@ -232,7 +233,7 @@ async function emailLogCheck(c: Ctx): Promise<Response> {
   const parsed = parseEmailLogCheckQuery(c.url.searchParams, c.now());
   if (!parsed.ok) return json({ error: parsed.message }, 400);
   const { address, purpose, days, since } = parsed.value;
-  const result = await c.env.DIRECTORY.getByName("directory").checkEmailLog({ address, purpose, since });
+  const result = await directory(c).checkEmailLog({ address, purpose, since });
   return json({ address, purpose, days, ...result });
 }
 
@@ -259,8 +260,8 @@ export async function emailLogRoute(c: Ctx, method: string, path: string): Promi
 export async function adminEmailLog(c: Ctx, _config: FreeConfig): Promise<Response> {
   const parsed = parseEmailLogListQuery(c.url.searchParams);
   if (!parsed.ok) return json({ error: parsed.message }, 400);
-  const directory = c.env.DIRECTORY.getByName("directory");
-  const [entries, capSkips] = await Promise.all([directory.listEmailLog(parsed.value), directory.emailCapSkips(c.now())]);
+  const store = directory(c);
+  const [entries, capSkips] = await Promise.all([store.listEmailLog(parsed.value), store.emailCapSkips(c.now())]);
   return json({ entries, capSkips });
 }
 
@@ -275,6 +276,6 @@ export async function adminEmailStats(c: Ctx): Promise<Response> {
   const now = c.now();
   const since = now - days * DAY_MS;
   const weekStartMs = weekStart(now);
-  const stats = await c.env.DIRECTORY.getByName("directory").emailStats({ since, weekStart: weekStartMs });
+  const stats = await directory(c).emailStats({ since, weekStart: weekStartMs });
   return json({ now, days, since, weekStart: weekStartMs, unsubscribed: stats.unsubscribed, volume: stats.volume });
 }

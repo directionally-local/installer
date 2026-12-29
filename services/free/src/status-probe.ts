@@ -7,6 +7,7 @@ import { applyOverrides, type Overrides } from "./runtime-config.js";
 import { DEEPSEEK_MODEL, HY4_MODEL, modelById, onUpstream, ULTRAFAST_MODEL, type FreeModel } from "./models.js";
 import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, providerSpec, PROVIDERS, ultrafastBlock, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
 import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
+import { countedDirectory } from "./directory-rpc.js";
 
 /**
  * The status page's uptime probes: every minute (STATUS_CRON, a cron trigger), one tiny
@@ -232,7 +233,7 @@ export function classifyContent(status: number, text: string | undefined): { ok:
  * the probe key dead is the one seen so far (two days of a refused probe showed as "no data").
  */
 async function dailyProbeAlarm(env: Record<string, unknown>, config: FreeConfig, reason: "key_refused", atMs: number, outcomes: ReadonlyArray<{ error: string | null }>): Promise<void> {
-  const directory = (env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory");
+  const directory = countedDirectory((env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory"), () => "cron:status-probes", () => atMs, []);
   const at = atMs;
   const day = Math.floor(at / (24 * 60 * 60 * 1000));
   if (!(await directory.claimProbeAlarm(`${reason}:${day}`))) return;
@@ -313,7 +314,7 @@ export async function runStatusProbes(env: Record<string, unknown>, fetcher: Fet
   }
   // The live routing, as runProbes (app.ts) reads it: the Directory's overrides and provider spend,
   // not the env defaults (where every registry provider starts paused).
-  const directory = (env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory");
+  const directory = countedDirectory((env.DIRECTORY as DurableObjectNamespace<DirectoryGate>).getByName("directory"), () => "cron:status-probes", () => now(), []);
   const gate = await directory.gate(now());
   const config = applyOverrides(envConfig, gate.overrides);
   if (config.paused || gate.paused) return;

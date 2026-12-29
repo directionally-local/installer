@@ -1,4 +1,5 @@
 import type { Ctx } from "./app.js";
+import { directory as requestDirectory } from "./directory-rpc.js";
 import { PRODUCT_ENG_OWNER_MENTION } from "./alerts.js";
 import { postSlackText } from "./slack-feedback.js";
 import { accountObjectName } from "./accounts.js";
@@ -78,7 +79,7 @@ export async function exportDurableObjects(c: Ctx): Promise<Response> {
   }
   if (c.request.method !== "POST") return refusal(405, "method_not_allowed", { allow: "POST" });
 
-  const directory = c.env.DIRECTORY.getByName("directory");
+  const directory = requestDirectory(c);
   let ids: number[];
   try {
     ids = await directory.backupAccountIds();

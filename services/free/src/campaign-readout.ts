@@ -19,6 +19,7 @@ import { apiError, json } from "./errors.js";
 import { PLANS } from "./plan-prices.js";
 import { DAY_MS, isoDay } from "./week.js";
 import type { Ctx } from "./app.js";
+import { directory } from "./directory-rpc.js";
 
 /** The row a sign-up or a paid subscription with no campaign counts under. */
 export const UNKNOWN_CAMPAIGN = "unknown";
@@ -293,7 +294,7 @@ export async function adminCampaigns(c: Ctx, slug: string | undefined): Promise<
   if (window instanceof Response) return window;
   const { from, to } = window;
 
-  const readout = await c.env.DIRECTORY.getByName("directory").campaignReadout({ from, to, adminIds: [...c.config.adminGithubIds] });
+  const readout = await directory(c).campaignReadout({ from, to, adminIds: [...c.config.adminGithubIds] });
   if (!single) {
     return json({
       from: isoDay(from),

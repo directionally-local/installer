@@ -9,6 +9,7 @@
  */
 
 import { account, runtime, userEmail, userEmailVia, type Ctx, type Env } from "./app.js";
+import { directoryFor } from "./directory-rpc.js";
 import { accountObjectName } from "./accounts.js";
 import type { FreeConfig } from "./config.js";
 import type { PlanId } from "./plan-prices.js";
@@ -83,7 +84,7 @@ export async function scheduledRenewalDowngradeEmails(env: Env, envConfig: FreeC
   const counts = { sent: 0, failed: 0, skipped: 0 };
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return counts;
-  const store = env.DIRECTORY.getByName("directory");
+  const store = directoryFor(env, "cron:renewal-emails", () => now);
   const config = applyOverrides(envConfig, await store.overrides());
   if (!userEmailsOn(config, transport) || !config.renewalEmails) return counts;
   const routes = userEmailRoutes(env.USER_EMAIL, config, fetcher);

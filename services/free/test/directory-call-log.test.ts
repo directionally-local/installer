@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 // app.js imports cloudflare:workers, which the harness maps once it has loaded.
 import "./harness.js";
 
-const { directory, resetDirectoryCallLogForTests } = await import("../src/app.js");
+const { directory, directoryFor, resetDirectoryCallLogForTests } = await import("../src/app.js");
 
 const MINUTE_A = Date.parse("2026-12-29T10:00:00.000Z");
 const MINUTE_B = Date.parse("2026-12-29T10:01:00.000Z");
@@ -135,6 +135,36 @@ describe("ENG-1180 Directory call log", () => {
       assert.deepEqual(capture.lines, [
         "directory calls 2026-12-29T10:00Z total=1: POST /v1/chat/completions flaky=1",
       ]);
+    } finally {
+      capture.restore();
+    }
+  });
+  it("directoryFor counts under its fixed route label and time source", async () => {
+    const stub = { async gate() { return "ok"; } };
+    const capture = captureLogs();
+    try {
+      await (directoryFor({ DIRECTORY: { getByName: () => stub } } as never, "cron:digest", () => MINUTE_A + 1000) as unknown as { gate(): Promise<string> }).gate();
+      await (directory(fakeCtx(MINUTE_B + 1000, "GET", "/v1/plans", stub) as never) as unknown as { gate(): Promise<string> }).gate();
+      assert.equal(capture.lines.length, 1);
+      assert.match(capture.lines[0] ?? "", / total=1: cron:digest gate=1$/);
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("directoryFor does not retry an overload error and counts the call once", async () => {
+    const OVERLOAD = "Durable Object is overloaded. Requests queued for too long.";
+    let attempts = 0;
+    const failing = { async gate() { attempts++; throw new Error(OVERLOAD); } };
+    const ok = { async gate() { return "ok"; } };
+    const capture = captureLogs();
+    try {
+      const store = directoryFor({ DIRECTORY: { getByName: () => failing } } as never, "cron:probes", () => MINUTE_A + 1000) as unknown as { gate(): Promise<unknown> };
+      await assert.rejects(store.gate(), /overloaded/);
+      assert.equal(attempts, 1);
+      await (directory(fakeCtx(MINUTE_B + 1000, "GET", "/v1/plans", ok) as never) as unknown as { gate(): Promise<string> }).gate();
+      assert.equal(capture.lines.length, 1);
+      assert.match(capture.lines[0] ?? "", / total=1: cron:probes gate=1$/);
     } finally {
       capture.restore();
     }

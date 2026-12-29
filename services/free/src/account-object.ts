@@ -30,6 +30,7 @@ import { DAY_MS, weekEnd, weekStart } from "./week.js";
 import { formatApiKey, formatAutopilotKey, formatManagementKey } from "./accounts.js";
 import { isPlanId, type PlanId } from "./plan-prices.js";
 import { ACCOUNT_MODEL_COLUMNS, hasStoredModelId, MODEL_ID_MIGRATIONS, migrateAccountModelId } from "./model-id-migration.js";
+import { countedDirectory } from "./directory-rpc.js";
 import { InternalAccountError, SYNTHETIC_ACCOUNT_NAME } from "./internal-accounts.js";
 import { META, METER_SCHEMA, addPlanCost, backfillBudgetUsage, bonusUsdThisWeek, budgetUsageUnits, cacheHealthThisWeek, cacheSignal, claimFreeNotice, claimGrantNotice, claimNotice, costGuardCounts, countedThisWeek, creditMeter, expectedCounted, grantNoticeDue, inFlightOn, keyUsageThisWeek, lapseCountedThisWeek, lapseMeterSnapshot, markGrantNoticePending, meterSnapshot, migrateMeters, planCostThisWeek, priorConversationCache, pruneMeters, readMeta, recordCacheHealth, recordConversationCache, recordCostGuard, recordKeyUsage, recordLapseMeter, recordMeter, recordTopupMeter, refreshGrantNoticeFlag, tierOf, weekCacheShare, writeMeta, type CacheSignal, type MeterSnapshot } from "./plan-meter.js";
 import { DEEPSEEK_TEST_SCHEMA, addDeepseekTestSpend, addDeepseekTestUsage, clearDeepseekTestLatch, deepseekTestLatchGuard, deepseekTestLatched, deepseekTestSpendThisWeek, deepseekTestUsageThisWeek, latchDeepseekTest } from "./deepseek-test.js";
@@ -2029,6 +2030,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     estimate: NoUsageEstimate | undefined,
   ): Promise<Alert[] | undefined> {
     if (!input.record || !this.env.DIRECTORY) return undefined;
+    const recordedAt = input.record.at;
     const upstream = input.record.upstream;
     const creditUsd =
       input.credit === undefined
@@ -2046,7 +2048,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
                   : !input.credit.upstreamError && estimate
                     ? costAtPrices(estimate.prompt, input.credit.prices)
                     : 0;
-    return this.env.DIRECTORY.getByName("directory").recordRequest(
+    return countedDirectory(this.env.DIRECTORY.getByName("directory"), () => "account-object", () => recordedAt, []).recordRequest(
       {
         ...input.record,
         promptTokens: counted?.promptTokens ?? 0,
@@ -3109,7 +3111,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     // The funnel row (funnel-events.ts). app.ts createKey writes the same id after this call; INSERT OR IGNORE keeps it one row.
     // A lost count never costs the person a key they can't see again.
     try {
-      if (this.env.DIRECTORY) await this.env.DIRECTORY.getByName("directory").funnelEvent({ id: `key:${row.github_id}:${id}`, at: input.now, event: "key_created", account: row.github_id, props: { via: kind } });
+      if (this.env.DIRECTORY) await countedDirectory(this.env.DIRECTORY.getByName("directory"), () => "account-object", () => input.now, []).funnelEvent({ id: `key:${row.github_id}:${id}`, at: input.now, event: "key_created", account: row.github_id, props: { via: kind } });
     } catch (error) {
       console.error("funnel: key_created write failed", error instanceof Error ? error.name : "error");
     }
@@ -3494,7 +3496,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           internal: readMeta(this.ctx.storage.sql, INTERNAL_META) !== undefined ? 1 : 0,
           weekStart: weekStart(reservation.created_at),
         };
-        await this.env.DIRECTORY.getByName("directory").recordRequest({
+        await countedDirectory(this.env.DIRECTORY.getByName("directory"), () => "account-object", () => reservation.created_at, []).recordRequest({
           githubId: row.github_id,
           isAdmin: row.is_admin === 1,
           at: reservation.created_at,
