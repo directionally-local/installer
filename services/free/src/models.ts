@@ -14,9 +14,9 @@
  * 2026-12-29):
  *   - OpenAI: https://developers.openai.com/api/docs/models/<id> (input / cached input / output)
  *   - Luminal: https://luminal.com/pricing
- * `prices` is what the person's weekly dollar allowance is charged; `creditPrices` is what the
- * provider's credit pool is charged (they differ for DeepSeek, whose Luminal list price is
- * higher than what OpenRouter billed us for the same model).
+ * `prices` is what the person's weekly dollar allowance is charged; `creditPrices` is the
+ * provider's list credit rate, and the optional `billedPrices` is the invoiced rate when the
+ * provider bills a discount off that list (used for recorded supplier cost and credit spend).
  */
 
 import type { Prices } from "./config.js";
@@ -70,6 +70,8 @@ export interface FreeModel {
   prices: Prices;
   /** USD per million tokens charged to the provider's credit pool; `prices` when unset. */
   creditPrices?: Prices;
+  /** USD per million tokens the provider actually bills (an invoiced discount off creditPrices), when it differs; `prices`/`creditPrices` otherwise. */
+  billedPrices?: Prices;
   contextWindow: number;
   maxOutputTokens: number;
   vision: boolean;
@@ -125,6 +127,8 @@ export interface ModelUpstream {
   upstreamModel: string;
   /** What this upstream's credit is charged when it doesn't report a cost; the model's `prices` when unset. */
   creditPrices?: Prices;
+  /** What this upstream actually bills per million tokens when it discounts its list creditPrices. */
+  billedPrices?: Prices;
 }
 
 export const FREE_MODELS: readonly FreeModel[] = [
@@ -197,10 +201,10 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // first-choice upstream, not a fallback: for everyone off its list it never appears in
       // routing. Orders first so an allowlisted person always starts here. Fireworks prices for
       // the 1214 Ultra-fast router, USD per million tokens (input / cache read / output),
-      // 2026-12-16 (ENG-686), from the account's live billing summary: the "DeepSeek V4.1 Flash
-      // 1214 (Ultrafast)" bucket is billed at 1.2e-6 / 2.4e-8 / 4.8e-6 per token ($1.20 / $0.024
-      // / $4.80 per Mtok), the same as 1017 Ultra-fast, not models.dev's 0.375 / 0.0075 / 1.50.
-      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } },
+      // 2026-12-29: the Fireworks invoice (usage summary, 21-28 Dec) bills the "DeepSeek V4.1
+      // Flash 1214 (Ultrafast)" bucket at $0.375 / $0.0075 / $1.50 per Mtok (0.375e-6 / 7.5e-9 /
+      // 1.5e-6 per token), 3.2x below the old 1.20 / 0.024 / 4.80; those old values were wrong.
+      { provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 0.375, cached: 0.0075, output: 1.5 } },
       // Open Relay, before Luminal while `providerModels.openrelay` lists it, for the people in
       // `firstChoicePercent.openrelay.deepseek-v4.1-flash-1214` (providers.ts firstChoiceFor). Its prices
       // re-checked 2026-12-18 against https://openrelay.inc/models/deepseek-v4.1-flash (Sync tier) and
@@ -210,12 +214,16 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // to the next upstream (a 400 context_length_exceeded).
       { provider: "openrelay", upstreamModel: "openrelay/deepseek-v4.1-flash", creditPrices: { input: 0.18, cached: 0.004, output: 0.80 } },
       // DeepInfra, second (after Open Relay, before Luminal). OpenAI-compatible; ids from
-      // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). Its list prices,
-      // USD per million tokens: a 51% promo may apply, but the list price is the safe upper bound.
-      { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 } },
-      // ENG-819: Relace after Open Relay and DeepInfra, before Luminal; OpenAI-compatible; prices
-      // verified 19 Dec from provider /v1/models.
-      { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.075, cached: 0.0015, output: 0.30 } },
+      // https://api.deepinfra.com/v1/openai/models on 2026-12-16 (ENG-686, 1214). 2026-12-29: the
+      // DeepInfra invoice bills DeepSeek V4.1 Flash 1214 at 49% of list, $0.098 / $0.00294 /
+      // $0.294 per Mtok (input / cached / output), so keep the list price 0.20 / 0.006 / 0.60 in
+      // creditPrices and record the billed rate in billedPrices (a separate DeepStart credit line
+      // sits on top and is not modelled here).
+      { provider: "deepinfra", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.2, cached: 0.006, output: 0.6 }, billedPrices: { input: 0.098, cached: 0.00294, output: 0.294 } },
+      // ENG-819: Relace after Open Relay and DeepInfra, before Luminal; OpenAI-compatible. 2026-12-29:
+      // Relace's invoice bills $0.10 / $0.002 / $0.40 per Mtok (input / cached / output) since
+      // 23 Dec 2026 (1.33x the earlier 0.075 / 0.0015 / 0.30; tokens match the invoice on 28 Dec).
+      { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.10, cached: 0.002, output: 0.40 } },
       // ENG-1089: Autoloops is an internal-only per-person pilot of Standard DeepSeek (providers.ts
       // allowlistedOnly, only the account numbers in `providerAllowlist.autoloops` reach it, never a
       // default, first choice or backup for anyone else, and never in a public provider list). Its one
@@ -234,7 +242,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
   // alongside the Standard entry. Its own provider stays non-registry Luminal so no public list
   // names Fireworks (a hidden provider); `ultraFastOnly` keeps routing on the one firstChoice
   // upstream and never on Luminal. Prices are the Fireworks Ultra-fast list prices (the same
-  // 1214 Ultra-fast router the Standard entry's pilot uses), USD per million tokens.
+  // 1214 Ultra-fast router the Standard entry's pilot uses), USD per million tokens. 2026-12-29:
+  // the Fireworks invoice bills 0.375 / 0.0075 / 1.50 per Mtok as the billed credit rate (prices
+  // stays the Fast plan allowance price).
   {
     id: "deepseek/deepseek-v4.1-flash-ultrafast",
     name: "DeepSeek V4.1 Flash Ultra Fast",
@@ -243,14 +253,14 @@ export const FREE_MODELS: readonly FreeModel[] = [
     pool: "deepseek",
     family: "deepseek",
     prices: { input: 1.2, cached: 0.024, output: 4.8 },
-    creditPrices: { input: 1.2, cached: 0.024, output: 4.8 },
+    creditPrices: { input: 0.375, cached: 0.0075, output: 1.5 },
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     vision: true,
     reasoning: true,
     line: "deepseek",
     ultraFastOnly: true,
-    firstChoice: [{ provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 1.2, cached: 0.024, output: 4.8 } }],
+    firstChoice: [{ provider: "fireworks", upstreamModel: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", creditPrices: { input: 0.375, cached: 0.0075, output: 1.5 } }],
   },
   // Kimi K3.1 Pro: Open Relay first (its prices, https://openrelay.inc/models/kimi-k3.1-pro,
   // matched against `cost_nano_usd` on live requests 2026-11-26; its context is 256K, so a longer
@@ -349,7 +359,7 @@ export const FREE_MODELS: readonly FreeModel[] = [
 
 /** A model's upstreams in the order they're tried: its `firstChoice`, its own provider, then its `backups`. */
 export function upstreamsOf(model: FreeModel): ModelUpstream[] {
-  const own: ModelUpstream = { provider: model.provider, upstreamModel: model.upstreamModel, ...(model.creditPrices ? { creditPrices: model.creditPrices } : {}) };
+  const own: ModelUpstream = { provider: model.provider, upstreamModel: model.upstreamModel, ...(model.creditPrices ? { creditPrices: model.creditPrices } : {}), ...(model.billedPrices ? { billedPrices: model.billedPrices } : {}) };
   return [...(model.firstChoice ?? []), own, ...(model.backups ?? [])];
 }
 
@@ -366,8 +376,8 @@ export function onUpstream(model: FreeModel, provider: Provider): FreeModel {
   if (provider === model.provider) return model;
   const upstream = otherUpstreams(model).find((entry) => entry.provider === provider);
   if (!upstream) return model;
-  const { creditPrices: _credit, ...rest } = model;
-  return { ...rest, provider: upstream.provider, upstreamModel: upstream.upstreamModel, ...(upstream.creditPrices ? { creditPrices: upstream.creditPrices } : {}) };
+  const { creditPrices: _credit, billedPrices: _billed, ...rest } = model;
+  return { ...rest, provider: upstream.provider, upstreamModel: upstream.upstreamModel, ...(upstream.creditPrices ? { creditPrices: upstream.creditPrices } : {}), ...(upstream.billedPrices ? { billedPrices: upstream.billedPrices } : {}) };
 }
 
 /** Whether `provider` is a `firstChoice` upstream of the model: tried before its own provider. */
@@ -448,16 +458,16 @@ export function allowancePrices(model: FreeModel): Prices {
   return model.prices;
 }
 
-/** What a model's usage costs its provider's credit pool. */
+/** What a model's usage costs its provider's credit pool: the billed rate when set (`billedPrices`), else its `creditPrices`, else `prices`. */
 export function creditPrices(model: FreeModel): Prices {
-  return model.creditPrices ?? model.prices;
+  return model.billedPrices ?? model.creditPrices ?? model.prices;
 }
 
 /**
  * The version of the price table. Bump it in the same change whenever any model's `prices` or
  * `creditPrices` change, so a ledger row says which rates it was costed at.
  */
-export const RATE_VERSION = "2026-12-29a";
+export const RATE_VERSION = "2026-12-29b";
 
 /**
  * What one provider attempt costs at list rate: OpenRouter is billed at the model's own list

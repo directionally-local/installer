@@ -149,8 +149,8 @@ describe("Relace: routing", () => {
     const attempts = rows(service);
     assert.deepEqual(attempts.map((row) => [row.upstream, row.status]), [["openrelay", "upstream_busy"], ["deepinfra", "upstream_busy"], ["relace", "ok"]]);
     const row = attempts[2]!;
-    // 100 fresh, 10 out at Relace's list credit prices (0.075 in / 0.30 out per Mtok).
-    assert.ok(Math.abs(row.credit_usd - (100 * 0.075 + 10 * 0.30) / 1e6) < 1e-12);
+    // 100 fresh, 10 out at Relace's list credit prices (0.10 in / 0.40 out per Mtok).
+    assert.ok(Math.abs(row.credit_usd - (100 * 0.10 + 10 * 0.40) / 1e6) < 1e-12);
   });
 
   it("stores Relace's x-relace-request-id", async () => {

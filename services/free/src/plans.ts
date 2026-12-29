@@ -910,7 +910,7 @@ export function worstLiveRoute(key: BudgetModelKey | "kimi", config: PlanSetting
   let worst: { provider: Provider; usdPerMillionReal: number } | undefined;
   for (const upstream of upstreamsOf(model)) {
     if (!routes.includes(upstream.provider)) continue;
-    const usd = usdPerMillionReal(upstream.creditPrices ?? model.prices);
+    const usd = usdPerMillionReal(upstream.billedPrices ?? upstream.creditPrices ?? model.prices);
     if (!worst || usd > worst.usdPerMillionReal) worst = { provider: upstream.provider, usdPerMillionReal: usd };
   }
   return worst ?? { provider: model.provider, usdPerMillionReal: usdPerMillionReal(creditPrices(model)) };

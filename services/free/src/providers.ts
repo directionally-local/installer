@@ -993,7 +993,7 @@ export const RATION_MIX = { cached: 0.6, input: 0.32, output: 0.08 } as const;
  * ~330K), otherwise its prices (GLM 5.3 Flash has no model-level creditPrices so unchanged).
  */
 export function approxTokens(model: FreeModel, usd: number): number {
-  const prices = model.creditPrices ?? model.prices;
+  const prices = model.billedPrices ?? model.creditPrices ?? model.prices;
   const perMillion = RATION_MIX.cached * prices.cached + RATION_MIX.input * prices.input + RATION_MIX.output * prices.output;
   if (!(usd > 0) || !(perMillion > 0)) return 0;
   const tokens = (usd / perMillion) * 1_000_000;
