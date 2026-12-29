@@ -130,8 +130,8 @@ describe("DeepInfra: routing", () => {
     const attempts = rows(service);
     assert.deepEqual(attempts.map((row) => [row.upstream, row.status]), [["openrelay", "upstream_busy"], ["deepinfra", "ok"]]);
     const row = attempts[1]!;
-    // 100 fresh, 10 out at DeepInfra's list credit prices (0.20 in / 0.60 out per Mtok).
-    assert.ok(Math.abs(row!.credit_usd - (100 * 0.2 + 10 * 0.6) / 1e6) < 1e-12);
+    // 100 fresh, 10 out at DeepInfra's billed rate: the invoice bills 49% of list (0.098 in / 0.294 out per Mtok).
+    assert.ok(Math.abs(row!.credit_usd - (100 * 0.098 + 10 * 0.294) / 1e6) < 1e-12);
   });
 
   it("is second for DeepSeek with no share set: Open Relay -> DeepInfra -> Luminal", async () => {
