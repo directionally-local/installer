@@ -84,7 +84,11 @@
     { "pattern": "api.dl.new/v1/*", "zone_name": "dl.new" },
     { "pattern": "api.dl.new/web/*", "zone_name": "dl.new" },
     { "pattern": "api.dl.new/anthropic/*", "zone_name": "dl.new" },
-    { "pattern": "api.dl.new/mcp", "zone_name": "dl.new" }
+    { "pattern": "api.dl.new/mcp", "zone_name": "dl.new" },
+    { "pattern": "fallback.dl.new/*", "zone_name": "dl.new" },
+    { "pattern": "dl-api.senna.works/v1/*", "zone_name": "dl.new" },
+    { "pattern": "dl-api.senna.works/anthropic/*", "zone_name": "dl.new" },
+    { "pattern": "dl-api.senna.works/*", "zone_name": "dl.new" }
   ],
   "workers_dev": false,
   "observability": { "enabled": true }

@@ -609,16 +609,21 @@ export function baseForRequest(origin: string, publicUrl: string | undefined, we
   return origin;
 }
 
+/** ENG-1171: the Cloudflare for SaaS CNAME target on dl.new (proxied originless AAAA 100::). */
+export const SAAS_FALLBACK_HOST = "fallback.dl.new";
+
 /**
  * ENG-1171: hosts this service owns: admin console, the configured API origin (`webApiUrl`),
  * PUBLIC_URL's host when set, the dl.new / directionallylocal.com sites and their subdomains
  * (api.dl.new, api-staging.dl.new, free.directionallylocal.com, ...), Cloudflare Workers
  * previews (`*.workers.dev`), local hosts and the test harness origin
  * (`free.test`). A first-party host is never a customer's custom API host, never consults the
- * admin override, and makes no extra Directory call before routing.
+ * admin override, and makes no extra Directory call before routing. The SaaS CNAME target
+ * `fallback.dl.new` is NOT first-party here: it is always API-only (see SAAS_FALLBACK_HOST).
  */
 export function isFirstPartyApiHost(hostname: string, config: Pick<FreeConfig, "webApiUrl" | "publicUrl" | "webSignupUrl">): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === SAAS_FALLBACK_HOST) return false;
   if (host === "localhost" || host === "127.0.0.1" || host === "free.test") return true;
   const own = new Set<string>([ADMIN_HOST, "free.directionallylocal.com", "dl.new", "www.dl.new", "directionallylocal.com"]);
   try {
@@ -923,7 +928,13 @@ export function createHandler(options: HandlerOptions = {}): {
       // config + the admin override only; runtime() is never called here (it must first see the
       // signed-in caller, or every later runtime(c) would get a caller-less cached gate).
       let customApiHost = false;
-      if (!isFirstPartyApiHost(url.hostname, config)) {
+      // ENG-1171: the Cloudflare for SaaS CNAME target (fallback.dl.new, behind the customer hosts
+      // with a proxied CNAME) is ALWAYS API-only: direct requests to it serve /v1/* and
+      // /anthropic/* only and 404 everything else (it is in front of the site Worker too), whatever
+      // customApiHosts says. No overrides read and no error path: it does not depend on the list.
+      if (url.hostname.toLowerCase().replace(/\.$/, "") === SAAS_FALLBACK_HOST) {
+        customApiHost = true;
+      } else if (!isFirstPartyApiHost(url.hostname, config)) {
         try {
           const overrides = await env.DIRECTORY.getByName("directory").overrides();
           const override = overrides.customApiHosts;
