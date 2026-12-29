@@ -70,6 +70,7 @@ export function readConfig(env?: Record<string, string | undefined>, args?: Retu
   warmupIntervalSeconds: number;
   minRequests: number;
   probeTimeoutMs: number;
+  smokeWaitProbesSeconds: number;
   skipSmoke: boolean;
   noSlack: boolean;
   cleanup: boolean;
