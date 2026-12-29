@@ -499,6 +499,8 @@ export interface Env {
   USER_EMAIL?: UserEmailBinding;
   AUTH: DurableObjectNamespace<AuthObject>;
   DIRECTORY: DurableObjectNamespace<DirectoryObject>;
+  /** ENG-1180: test override for the Directory DO overload retry delays (comma-separated ms); defaults to directoryRetryDelays. */
+  DO_OVERLOAD_RETRY_MS?: string;
   ACCOUNT: DurableObjectNamespace<AccountObject>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterObject>;
   STATUS: DurableObjectNamespace<StatusObject>;
@@ -1565,8 +1567,80 @@ export function account(c: Ctx, githubId: number) {
   return c.env.ACCOUNT.getByName(accountObjectName(githubId));
 }
 
+/** ENG-1180: base delays (ms) between retries of a Directory DO call that failed with the overload error (~8.9s total). */
+export const directoryRetryDelays = [200, 400, 800, 1500, 2500, 3500];
+
+/** ENG-1180: hard cap on the total time spent waiting between Directory DO retries. */
+export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
+
+/**
+ * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
+ * This error is thrown before the request reaches the DO, so retrying is safe; timeouts/connection losses may have
+ * already run (money spend/write safety), so never retry them.
+ */
+export function isDoOverloadError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message.toLowerCase().includes("durable object is overloaded");
+}
+
+export interface RetryDoOverloadOptions {
+  delays?: readonly number[];
+  maxWaitMs?: number;
+  random?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** ENG-1180: retry fn while it throws the DO overload error, waiting a jittered delay between attempts within maxWaitMs; rethrow anything else at once. */
+export async function retryDoOverload<T>(fn: () => Promise<T> | T, options: RetryDoOverloadOptions = {}): Promise<T> {
+  const delays = options.delays ?? directoryRetryDelays;
+  const maxWaitMs = options.maxWaitMs ?? DIRECTORY_RETRY_MAX_WAIT_MS;
+  const random = options.random ?? Math.random;
+  const sleep = options.sleep ?? defaultSleep;
+  let attempt = 0;
+  let waited = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isDoOverloadError(error) || attempt >= delays.length) throw error;
+      const remaining = maxWaitMs - waited;
+      if (remaining <= 0) throw error;
+      const base = delays[attempt];
+      if (base === undefined) throw error;
+      attempt++;
+      const jittered = Math.round(base * (0.75 + 0.5 * random()));
+      const delay = Math.min(jittered, remaining);
+      waited += delay;
+      await sleep(delay);
+    }
+  }
+}
+
+function directoryRetryDelaysFor(env: Env): readonly number[] {
+  const raw = env.DO_OVERLOAD_RETRY_MS;
+  if (raw === undefined) return directoryRetryDelays;
+  const parsed = raw.split(",").map((part) => Number(part.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+  return parsed.length > 0 ? parsed : directoryRetryDelays;
+}
+
+const directoryProxies = new WeakMap<Ctx, ReturnType<Env["DIRECTORY"]["getByName"]>>();
+
 export function directory(c: Ctx) {
-  return c.env.DIRECTORY.getByName("directory");
+  const cached = directoryProxies.get(c);
+  if (cached) return cached;
+  const stub = c.env.DIRECTORY.getByName("directory");
+  const delays = directoryRetryDelaysFor(c.env);
+  const proxy = new Proxy(stub, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => retryDoOverload(() => value.apply(target, args), { delays });
+    },
+  });
+  directoryProxies.set(c, proxy);
+  return proxy;
 }
 
 /**
@@ -3258,7 +3332,7 @@ async function adminLowCacheReport(c: Ctx, now: number): Promise<Response> {
   if (!Number.isFinite(parsed)) return apiError(400, "invalid_request", "Use ?week=<ISO date>, e.g. 2026-12-14.");
   const week = weekStart(parsed);
   const end = weekEnd(week);
-  const store = c.env.DIRECTORY.getByName("directory");
+  const store = directory(c);
   // The early alarm sends as free_tip from 15 Dec (Ash: c1_low_cache stops sending); earlier weeks
   // sent as c1_low_cache, so both kinds count.
   const sends = await store.lowCacheSends(String(week));
@@ -3321,7 +3395,7 @@ async function adminLowCachePreview(c: Ctx, config: FreeConfig): Promise<Respons
   const now = c.now();
   const week = weekStart(now);
   const daysLeft = Math.floor((weekEnd(now) - now) / DAY_MS);
-  const rows = daysLeft < C1_MIN_DAYS_LEFT ? [] : await c.env.DIRECTORY.getByName("directory").lowCacheCandidates({
+  const rows = daysLeft < C1_MIN_DAYS_LEFT ? [] : await directory(c).lowCacheCandidates({
     weekFrom: week,
     weekTo: now + 1,
     cooldownDay: Math.floor(now / DAY_MS) - C1_COOLDOWN_DAYS,
