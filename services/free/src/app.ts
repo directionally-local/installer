@@ -1627,6 +1627,62 @@ function directoryRetryDelaysFor(env: Env): readonly number[] {
 
 const directoryProxies = new WeakMap<Ctx, ReturnType<Env["DIRECTORY"]["getByName"]>>();
 
+// ENG-1180 follow-up: per-minute tally of Directory DO RPC calls, grouped by route and method.
+// Module-level so one Worker isolate emits one summary line per minute instead of one per call.
+let directoryCallMinute: number | undefined;
+let directoryCallCounts = new Map<string, number>();
+
+/** Clears the Directory call tally (tests only). */
+export function resetDirectoryCallLogForTests(): void {
+  directoryCallMinute = undefined;
+  directoryCallCounts = new Map();
+}
+
+function directoryCallRoute(c: Ctx): string {
+  const method = c.request?.method;
+  const pathname = c.url?.pathname;
+  // Bare fake ctx objects in older tests have neither; keep them countable under one key.
+  if (!method || !pathname) return "(unknown)";
+  return `${method} ${pathname}`;
+}
+
+function directoryCallMinuteFor(c: Ctx): number {
+  const now = typeof c.now === "function" ? c.now() : Date.now();
+  return Math.floor(now / 60000);
+}
+
+function flushDirectoryCallLog(minute: number, counts: Map<string, number>): void {
+  if (counts.size === 0) return;
+  const entries = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  const shown = entries.slice(0, 40);
+  const omitted = entries.slice(40);
+  const total = entries.reduce((sum, [, n]) => sum + n, 0);
+  const parts = shown.map(([key, n]) => `${key}=${n}`);
+  if (omitted.length > 0) parts.push(`other=${omitted.reduce((sum, [, n]) => sum + n, 0)}`);
+  const stamp = new Date(minute * 60000).toISOString().slice(0, 16) + "Z";
+  console.log(`directory calls ${stamp} total=${total}: ${parts.join(", ")}`);
+}
+
+function recordDirectoryCall(c: Ctx, method: string): void {
+  try {
+    const minute = directoryCallMinuteFor(c);
+    if (directoryCallMinute === undefined) {
+      directoryCallMinute = minute;
+    } else if (minute !== directoryCallMinute) {
+      // A call in a new minute closes the previous minute's tally; an empty minute logs nothing.
+      flushDirectoryCallLog(directoryCallMinute, directoryCallCounts);
+      directoryCallMinute = minute;
+      directoryCallCounts = new Map();
+    }
+    const route = directoryCallRoute(c);
+    // Bare fake ctx objects in older tests have no request/url: one fallback bucket.
+    const key = route === "(unknown)" ? "(unknown) ?" : `${route} ${method}`;
+    directoryCallCounts.set(key, (directoryCallCounts.get(key) ?? 0) + 1);
+  } catch {
+    // Tallying must never break a Directory call.
+  }
+}
+
 export function directory(c: Ctx) {
   const cached = directoryProxies.get(c);
   if (cached) return cached;
@@ -1636,8 +1692,13 @@ export function directory(c: Ctx) {
     get(target, prop) {
       const value = Reflect.get(target, prop, target);
       if (typeof value !== "function") return value;
+      const method = typeof prop === "string" ? prop : String(prop);
       // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
-      return (...args: unknown[]) => retryDoOverload(() => Reflect.apply(value, target, args), { delays });
+      return (...args: unknown[]) => {
+        // Count once per call, not per retry attempt inside retryDoOverload.
+        recordDirectoryCall(c, method);
+        return retryDoOverload(() => Reflect.apply(value, target, args), { delays });
+      };
     },
   });
   directoryProxies.set(c, proxy);
