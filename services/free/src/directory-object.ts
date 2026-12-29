@@ -125,7 +125,6 @@ import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, 
 import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
 import { TEAM_SCHEMA, isTeamTier, type TeamInviteRow, type TeamMemberRow, type TeamRow, type TeamTier } from "./team-plans.js";
-import { isPaidPlanTierName } from "./plans.js";
 import {
   endTrialRow,
   hadOtherCardTrial,
@@ -7896,11 +7895,10 @@ export class DirectoryObject extends DurableObject {
       }
       const admin = record.isAdmin ? 1 : 0;
       // Three buckets: admins; paid usage (a paying account's plan); and free usage, the only one
-      // the caps count. ENG-1195: the split follows the account's plan tier, not the reservation
-      // path: a Free plan request is free whatever paid it (weekly meter, grant, top-up). Rows
-      // without a planTier (before the column) keep the old paid flag.
-      const paying = record.planTier !== undefined ? isPaidPlanTierName(record.planTier) : record.paid === true;
-      const paid = !admin && paying;
+      // the caps count. These buckets feed the global caps (capWeekUsd/capTotalUsd, the gate's
+      // weekUsd/totalUsd, shouldQueue, cap alerts), so they stay on record.paid exactly as before.
+      // ENG-1195: plan_tier is reporting only (customer-supplier-cost byPaid).
+      const paid = !admin && record.paid === true;
       const free = !admin && !paid;
       // The dollar columns of spend_weeks are cash: OpenRouter's cost only. Luminal credit is
       // kept apart, all of it in credit_usd and the free share in free_credit_usd.
@@ -7910,7 +7908,7 @@ export class DirectoryObject extends DurableObject {
       const openaiCredit = upstream === "openai" ? (record.creditUsd ?? 0) : 0;
       // A registry provider's credit (providers.ts) is kept in its own table, by week and person.
       const registryCredit = isRegistryProvider(upstream) ? (record.creditUsd ?? 0) : 0;
-      if (registryCredit > 0) addProviderCharge(this.ctx.storage.sql, { provider: upstream as ProviderId, at: record.at, usd: registryCredit, githubId: record.githubId, isAdmin: record.isAdmin, paid: paying, model: record.model });
+      if (registryCredit > 0) addProviderCharge(this.ctx.storage.sql, { provider: upstream as ProviderId, at: record.at, usd: registryCredit, githubId: record.githubId, isAdmin: record.isAdmin, paid: record.paid === true, model: record.model });
       this.ctx.storage.sql.exec(
         `INSERT INTO spend_weeks (week_start, usd, tokens, requests, admin_usd, admin_tokens, admin_requests, paid_usd, paid_tokens, paid_requests, credit_usd, free_credit_usd, openai_credit_usd, openai_free_credit_usd)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

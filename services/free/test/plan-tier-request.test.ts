@@ -8,9 +8,9 @@ import { adminCookie } from "./admin-web.js";
 /**
  * ENG-1195: requests.paid was set by the reservation path (every metered reservation wrote
  * paid=1), so Free plan requests were logged as paid. Each request now stores the account's plan
- * tier as plan_tier (none/free/lite/starter/plus/max/fast/pro, team tiers as-is) and the
- * free/paid splits (customer-supplier-cost byPaid, spend_weeks free/paid buckets) read it.
- * requests.paid stays as it was for compatibility.
+ * tier as plan_tier (none/free/lite/starter/plus/max/fast/pro, team tiers as-is) and
+ * customer-supplier-cost byPaid reads it. The cap buckets (spend_weeks, provider free share,
+ * daily_activity) stay on requests.paid exactly as before: plan_tier is reporting only.
  */
 
 const NOW = Date.UTC(2026, 10, 26, 9); // Thursday
@@ -58,7 +58,7 @@ async function supplierCost(service: Service, since: number, until: number): Pro
 }
 
 describe("ENG-1195: plan_tier on each request", () => {
-  it("Free plan: stores plan_tier 'free', byPaid free matches freePlanDaily, spend_weeks free bucket counts it", async () => {
+  it("Free plan: stores plan_tier 'free', byPaid free matches freePlanDaily, caps stay on record.paid", async () => {
     const service = await world({ FREE_PLAN: "on", ...SMALL });
     const { key } = await freeAccount(service, { id: 9101, login: "freeuser", email: "freeuser@example.com" });
     assert.equal((await chat(service, key)).status, 200);
@@ -84,11 +84,11 @@ describe("ENG-1195: plan_tier on each request", () => {
     assert.ok(Math.abs(report.byPaid.free.creditUsd - daily!.usd) <= 0.02 * daily!.usd, `${report.byPaid.free.creditUsd} vs ${daily!.usd}`);
 
     const spend = await service.directory().spend(service.clock.now);
-    assert.equal(spend.requests, 1);
-    assert.equal(spend.paidRequests, 0);
+    assert.equal(spend.requests, 0, "the cap bucket stays on record.paid (paid=1), not plan_tier");
+    assert.equal(spend.paidRequests, 1, "the cap bucket stays on record.paid (paid=1), not plan_tier");
   });
 
-  it("paid plan: stores its tier, byPaid paid and spend_weeks paid bucket count it", async () => {
+  it("paid plan: stores its tier, byPaid paid counts it, caps stay on record.paid", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
     service.clock.now = NOW;
     service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
@@ -110,7 +110,7 @@ describe("ENG-1195: plan_tier on each request", () => {
     assert.equal(spend.requests, 0);
   });
 
-  it("Free plan served by an admin grant: plan_tier stays 'free' and the request is in the free bucket", async () => {
+  it("Free plan served by an admin grant: plan_tier stays 'free', byPaid free counts it, caps stay on record.paid", async () => {
     const service = await world({ FREE_PLAN: "on", ...SMALL });
     const { key, account } = await freeAccount(service, { id: 9102, login: "granted", email: "granted@example.com" });
     assert.equal((await chat(service, key)).status, 200);
@@ -129,11 +129,11 @@ describe("ENG-1195: plan_tier on each request", () => {
     assert.equal(report.byPaid.free.requests, 3);
     assert.equal(report.byPaid.paid.requests, 0);
     const spend = await service.directory().spend(service.clock.now);
-    assert.equal(spend.requests, 3);
-    assert.equal(spend.paidRequests, 0);
+    assert.equal(spend.requests, 0, "the cap bucket stays on record.paid (paid=1), not plan_tier");
+    assert.equal(spend.paidRequests, 3, "the cap bucket stays on record.paid (paid=1), not plan_tier");
   });
 
-  it("Free plan served by a token top-up: plan_tier stays 'free'", async () => {
+  it("Free plan served by a token top-up: plan_tier stays 'free', byPaid free counts it, caps stay on record.paid", async () => {
     const service = await world({ FREE_PLAN: "on", ...SMALL });
     const { key, account } = await freeAccount(service, { id: 9103, login: "toppedup", email: "toppedup@example.com" });
     assert.equal((await chat(service, key)).status, 200);
@@ -150,8 +150,8 @@ describe("ENG-1195: plan_tier on each request", () => {
     const report = await supplierCost(service, since, service.clock.now);
     assert.equal(report.byPaid.free.requests, 3);
     const spend = await service.directory().spend(service.clock.now);
-    assert.equal(spend.paidRequests, 0);
-    assert.equal(spend.requests, 3);
+    assert.equal(spend.paidRequests, 3, "the cap bucket stays on record.paid (paid=1), not plan_tier");
+    assert.equal(spend.requests, 0, "the cap bucket stays on record.paid (paid=1), not plan_tier");
   });
 
   it("expired-reservation settle: still recorded with the account's plan tier", async () => {
