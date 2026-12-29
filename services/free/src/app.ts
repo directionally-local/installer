@@ -545,6 +545,11 @@ export interface HandlerOptions {
    * is cancelled as soon as the response has been sent.
    */
   background?: (task: Promise<unknown>) => void;
+  /**
+   * ENG-1180: receives this handler's runtime cache (the isolate's cached Directory gate), for
+   * tests that assert the cache is reused, busted or cold. Left out in production.
+   */
+  runtimeCache?: RuntimeCache;
 }
 
 /**
@@ -586,6 +591,8 @@ export interface Ctx {
   statusCache: { value?: FreeStatus; at: number };
   /** This isolate's last /v1/providers answer (see `providersPublic`). */
   providersCache: { value?: PublicProviders; at: number };
+  /** ENG-1180: this isolate's cached gate() answer (see `runtime`). */
+  runtimeCache?: RuntimeCache;
   /** The pause between emails to users (HandlerOptions.emailGapMs). */
   emailGapMs: number;
   /** HandlerOptions.background. */
@@ -681,6 +688,78 @@ export interface ScheduledController {
 const EMAIL_GAP_MS = 600;
 /** ENG-676: how recent a request must be for the 10-minute tick to scan that account (tick + 5 min margin). */
 const LOW_CACHE_TICK_ACTIVE_MS = 15 * 60_000;
+/**
+ * ENG-1180: how long a handler keeps the last successful Directory `gate()` answer (ms). During
+ * that time a request makes no Directory call for the gate, so a Directory reset (or a
+ * Cloudflare-side restart of the object) does not turn every request into a queued RPC.
+ * An admin config write drops it at once (see `bustRuntimeCache`).
+ */
+export const RUNTIME_CACHE_MS = 30_000;
+/**
+ * ENG-1180: how old a cached gate may be and still be served when the Directory call fails
+ * (ms). Beyond it the cached overrides and paused state are too old to trust, and the request
+ * fails (500) instead.
+ */
+export const RUNTIME_STALE_MAX_MS = 10 * 60_000;
+/**
+ * ENG-1180: how long a caller's last successful gate(person) answer (its person record and
+ * personProviderWeekUsd) may be used when that caller's own read fails (ms). While the Directory
+ * is overloaded, a request is never served a shared gate without its own person.
+ */
+export const CALLER_PERSON_CACHE_MS = 5 * 60_000;
+/** ENG-1180: most callers kept in the per-isolate person cache; the least recently read is dropped. */
+export const CALLER_PERSON_CACHE_MAX = 5_000;
+
+/** ENG-1180: what a caller's own gate(person) read is cached as, for the fallback when that caller's read fails. */
+export interface CachedCallerPerson {
+  person?: PersonState;
+  personProviderWeekUsd?: Partial<Record<string, number>>;
+  at: number;
+}
+
+/**
+ * ENG-1180: the runtime gate cached per handler (one Worker isolate), shared by the requests
+ * served by that module instance. Only a request without a caller reuses it: `gate(person)`
+ * returns the caller's own person record, which two accounts must never share. A request that
+ * does name a caller caches its own person record (per caller, CALLER_PERSON_CACHE_MS) and,
+ * when the Directory call fails, is served the shared gate plus that caller's cached person and
+ * provider spend. A caller with nothing cached fails closed (the Directory error is thrown).
+ * A fresh isolate starts with an empty cache.
+ */
+export interface RuntimeCache {
+  /** The last successful caller-less gate and the time (now()) it was read. */
+  gate?: { gate: Gate; at: number };
+  /** A caller-less gate read in flight, so concurrent requests share one Directory call. */
+  pending?: Promise<Gate>;
+  /** The last successful caller-less gate even if older than RUNTIME_CACHE_MS: served when the Directory call fails, up to RUNTIME_STALE_MAX_MS old. */
+  stale?: { gate: Gate; at: number };
+  /** Per-caller person records from successful gate(person) reads, for the fallback when the caller's own read fails. */
+  callers?: Map<number, CachedCallerPerson>;
+  /** Bumped on an admin config write; a read in flight started before it is not cached. */
+  busted: number;
+}
+function newRuntimeCache(): RuntimeCache {
+  return { busted: 0, callers: new Map() };
+}
+
+/** ENG-1180: drop one caller's cached person after a write that changes it (block, level, grant, plan). */
+export function bustCallerCache(c: Ctx, githubId: number): void {
+  c.runtimeCache?.callers?.delete(githubId);
+}
+
+/**
+ * ENG-1180: drop the cached gate after an admin config write (POST /admin/config, the dashboard
+ * upstream switch, pause/unpause, an override change) so the next request reads the new overrides
+ * straight away, not 30 s later. Cached per-caller person records are kept; a block or level
+ * change goes through `bustCallerCache` (setBlocked, suspend).
+ */
+export function bustRuntimeCache(c: Ctx): void {
+  const cache = c.runtimeCache;
+  if (!cache) return;
+  cache.busted++;
+  cache.gate = undefined;
+  cache.stale = undefined;
+}
 
 export function createHandler(options: HandlerOptions = {}): {
   fetch(request: Request, env: Env, execution?: BackgroundContext): Promise<Response>;
@@ -690,6 +769,7 @@ export function createHandler(options: HandlerOptions = {}): {
   const fetcher: Fetch = options.fetch ?? ((input, init) => fetch(input, init));
   const statusCache: Ctx["statusCache"] = { at: 0 };
   const providersCache: Ctx["providersCache"] = { at: 0 };
+  const runtimeCache: RuntimeCache = options.runtimeCache ?? newRuntimeCache();
   const emailGapMs = options.emailGapMs ?? EMAIL_GAP_MS;
   return {
     /**
@@ -950,7 +1030,7 @@ export function createHandler(options: HandlerOptions = {}): {
         }
       }
       const base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
-      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, runtimeCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
       const response = await route(ctx);
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
@@ -1583,6 +1663,7 @@ export {
 } from "./directory-rpc.js";
 export type { RetryDoOverloadOptions } from "./directory-rpc.js";
 
+
 /**
  * ENG-1173: GET /admin/providers' view from the Directory DO. Two admin calls arriving while
  * one is running share that call instead of queueing a second 13–15s RPC on the single DO. The
@@ -1701,41 +1782,135 @@ export interface Runtime {
   tiered?: TieredRoutingView;
 }
 
+/** ENG-1180: true when a cache entry read at `at` may still be served at `now` (age strictly under `maxMs`, not from the future). */
+function cacheFresh(at: number, now: number, maxMs: number): boolean {
+  return now >= at && now - at < maxMs;
+}
+
+/** ENG-1180: keep a caller's person record in the per-isolate map (least recently read dropped past CALLER_PERSON_CACHE_MAX). */
+function rememberCaller(cache: RuntimeCache, callerId: number, gate: Gate, now: number): void {
+  const callers = (cache.callers ??= new Map<number, CachedCallerPerson>());
+  callers.delete(callerId);
+  // structuredClone: a caller may edit nested fields (allocator state, level) after runtime(c).
+  callers.set(callerId, {
+    ...(gate.person ? { person: structuredClone(gate.person) } : {}),
+    ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: { ...gate.personProviderWeekUsd } } : {}),
+    at: now,
+  });
+  while (callers.size > CALLER_PERSON_CACHE_MAX) {
+    const oldest = callers.keys().next().value;
+    if (oldest === undefined) break;
+    callers.delete(oldest);
+  }
+}
+
+/**
+ * ENG-1180: the gate to read for this request. Without a caller the answer is shared through the
+ * handler's runtime cache for RUNTIME_CACHE_MS (one Directory call per isolate per 30 s instead of
+ * one per request), so a Directory reset or restart does not queue every request behind one cold
+ * object. A request that names a caller still asks the Directory for its own person record (and
+ * caches it per caller); if that call fails, the request is served the last caller-less gate plus
+ * that caller's own cached person and provider spend, and only while both are at most
+ * RUNTIME_STALE_MAX_MS / CALLER_PERSON_CACHE_MS old. A caller with nothing cached fails closed
+ * (the Directory error is thrown). A shared gate is never served to a caller without its person:
+ * blocked, level, queue and per-provider caps all read the person record. An override changed
+ * mid-request applies from the next request: admin writes bust the cache.
+ */
+async function gateFor(c: Ctx): Promise<Gate> {
+  const now = c.now();
+  const cache = c.runtimeCache;
+  const policy = policyOf(c.config);
+  // An async read: a synchronous throw from the stub (e.g. a broken binding) must not leave a
+  // dangling `pending` or skip the fallback below; await rejects for both sync and async throws.
+  const read = async () => await directory(c).gate(now, policy, c.callerId);
+  if (!cache) return read();
+  if (c.callerId === undefined) {
+    const hit = cache.gate;
+    if (hit && cacheFresh(hit.at, now, RUNTIME_CACHE_MS)) return hit.gate;
+    const busted = cache.busted;
+    let pending = cache.pending;
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const gate = await read();
+          if (cache.busted === busted) {
+            cache.gate = { gate, at: now };
+            cache.stale = { gate, at: now };
+          }
+          return gate;
+        } finally {
+          if (cache.pending === pending) cache.pending = undefined;
+        }
+      })();
+      cache.pending = pending;
+    }
+    try {
+      return await pending;
+    } catch (error) {
+      if (cache.stale && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS)) return cache.stale.gate;
+      throw error;
+    }
+  }
+  try {
+    const gate = await read();
+    rememberCaller(cache, c.callerId, gate, now);
+    return gate;
+  } catch (error) {
+    const caller = cache.callers?.get(c.callerId);
+    const shared = cache.gate && cacheFresh(cache.gate.at, now, RUNTIME_STALE_MAX_MS)
+      ? cache.gate
+      : cache.stale && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS)
+        ? cache.stale
+        : undefined;
+    if (caller?.person && shared && cacheFresh(caller.at, now, CALLER_PERSON_CACHE_MS)) {
+      // Serve the shared gate plus this caller's own cached person record (never a shared gate
+      // without a person: blocked, level, queue and per-provider caps all read it).
+      return {
+        ...shared.gate,
+        person: structuredClone(caller.person),
+        ...(caller.personProviderWeekUsd ? { personProviderWeekUsd: { ...caller.personProviderWeekUsd } } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
 /**
  * Read once per request: an override changed mid-request applies from the next one. The
  * Directory also runs Monday's queue admission here, on the first request of the week.
+ * ENG-1180: served from the isolate's runtime cache when fresh (see `gateFor`). The cached
+ * gate is shared, so the returned person record is this request's own copy (callers edit it:
+ * level recheck, allocator step); the other gate fields are read-only for callers.
  */
-export function runtime(c: Ctx): Promise<Runtime> {
+export async function runtime(c: Ctx): Promise<Runtime> {
   if (!c.runtimeState) {
     const now = c.now();
-    c.runtimeState = directory(c)
-      .gate(now, policyOf(c.config), c.callerId)
-      .then((gate: Gate) => {
-        const config = applyOverrides(c.config, gate.overrides);
-        // ENG-331: a listed account gets per-model weekly caps instead of the shared budget until
-        // its moment. The same effective config reaches the meter, fallbacks and warnings.
-        const until = c.callerId === undefined ? undefined : config.planStackedUntil[String(c.callerId)];
-        const effective = until !== undefined && now < until ? { ...config, planBudgetOn: false } : config;
-        return {
-          config: effective,
-          paused: c.config.paused || gate.paused,
-          weekUsd: gate.weekUsd,
-          totalUsd: gate.totalUsd,
-          creditUsedUsd: gate.creditUsedUsd,
-          weekCreditUsd: gate.weekCreditUsd,
-          openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
-          openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
-          waiting: gate.waiting,
-          ...(gate.person ? { person: gate.person } : {}),
-          providerSpend: gate.providerSpend,
-          ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
-          ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
-          ...(gate.cooledUntil ? { cooledUntil: gate.cooledUntil } : {}),
-          ...(gate.recentlyOk ? { recentlyOk: gate.recentlyOk } : {}),
-          ...(gate.performance ? { performance: gate.performance } : {}),
-          ...(gate.tiered ? { tiered: gate.tiered } : {}),
-        };
-      });
+    c.runtimeState = gateFor(c).then((gate: Gate) => {
+      const config = applyOverrides(c.config, gate.overrides);
+      // ENG-331: a listed account gets per-model weekly caps instead of the shared budget until
+      // its moment. The same effective config reaches the meter, fallbacks and warnings.
+      const until = c.callerId === undefined ? undefined : config.planStackedUntil[String(c.callerId)];
+      const effective = until !== undefined && now < until ? { ...config, planBudgetOn: false } : config;
+      return {
+        config: effective,
+        paused: c.config.paused || gate.paused,
+        weekUsd: gate.weekUsd,
+        totalUsd: gate.totalUsd,
+        creditUsedUsd: gate.creditUsedUsd,
+        weekCreditUsd: gate.weekCreditUsd,
+        openaiCreditUsedUsd: gate.openaiCreditUsedUsd,
+        openaiWeekCreditUsd: gate.openaiWeekCreditUsd,
+        waiting: gate.waiting,
+        ...(gate.person ? { person: structuredClone(gate.person) } : {}),
+        providerSpend: gate.providerSpend,
+        ...(gate.personProviderWeekUsd ? { personProviderWeekUsd: gate.personProviderWeekUsd } : {}),
+        ...(gate.cooledDown ? { cooledDown: gate.cooledDown } : {}),
+        ...(gate.cooledUntil ? { cooledUntil: gate.cooledUntil } : {}),
+        ...(gate.recentlyOk ? { recentlyOk: gate.recentlyOk } : {}),
+        ...(gate.performance ? { performance: gate.performance } : {}),
+        ...(gate.tiered ? { tiered: gate.tiered } : {}),
+      };
+    });
   }
   return c.runtimeState;
 }
@@ -11161,6 +11336,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   }
   if (method === "POST" && (rest === "pause" || rest === "unpause")) {
     if (await directory(c).setPaused(rest === "pause", actor)) await alert(c, [pauseAlert(rest === "pause", identity.login)]);
+    bustRuntimeCache(c);
     return json({ paused: c.config.paused || rest === "pause", pausedByEnv: c.config.paused });
   }
   if (method === "GET" && rest === "email-capture") return adminEmailCapture(c, config, now);
@@ -11199,6 +11375,8 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         ];
       }
       await directory(c).updateOverrides(changes, forced ? { ...actor, login: "auto: first-choice share forced" } : actor);
+      // ENG-1180: the new overrides apply from the next request, not after the runtime cache expires.
+      bustRuntimeCache(c);
       // ENG-385: a manual "on" with autoLift clears the auto-pause for every model the provider serves.
       const lifted: string[] = [];
       if (autoLiftRaw === true) {
@@ -11579,6 +11757,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
       const status = action === "suspend" ? "suspended" : "active";
       if (!(await directory(c).setPersonStatus(githubId, status))) return apiError(404, "not_found", "No such person.");
       await account(c, githubId).setStatus(status);
+      bustCallerCache(c, githubId);
       return json({ githubId, status });
     }
     if ((action === "block" || action === "unblock") && method === "POST") {
@@ -12151,6 +12330,7 @@ async function setBlocked(c: Ctx, githubId: number, blocked: boolean, actor: { g
   const status: PersonStatus = blocked ? "blocked" : "active";
   if (!(await directory(c).setPersonStatus(githubId, status, actor))) return undefined;
   await account(c, githubId).setStatus(status);
+  bustCallerCache(c, githubId);
   return status;
 }
 
@@ -12732,6 +12912,7 @@ async function adminWebUpstream(c: Ctx): Promise<Response> {
     return deniedPage("Not changed", `The service has no ${secret}, so ${name} can't serve. Set the secret first.`, 409);
   }
   await directory(c).updateOverrides([{ key: "primaryUpstream", value: choice }], { githubId: session.githubId, login: session.login, now: c.now() });
+  bustRuntimeCache(c);
   return new Response(null, { status: 303, headers: { location: "/admin?view=tools#upstream", "cache-control": "no-store" } });
 }
 

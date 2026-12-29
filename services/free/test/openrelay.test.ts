@@ -281,6 +281,9 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal(served.status, 200);
     assert.equal(served.headers.get("x-dl-fallback"), MODEL);
     assert.match(served.headers.get("x-dl-notice") ?? "", /^GLM 5\.3 Flash is unavailable right now; DeepSeek V4\.1 Flash 1214 serves until it resets on Monday 9 Nov, 00:00 UTC\.$/);
+    // ENG-1180: /v1/providers reads the caller-less gate the isolate caches for up to 30 s, so the
+    // budget spent by the chats above shows once that cached gate expires (it was read before them).
+    service.clock.now += 31_000;
     const pub = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<Record<string, any>> };
     assert.equal(pub.providers.find((provider) => provider.id === "openrelay")!.models[0].status, "paused");
   });
