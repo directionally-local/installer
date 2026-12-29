@@ -5,7 +5,7 @@ import { ADMIN_ID, createService, luminalUsage, completion, MODEL, type Service 
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { adminCookie } from "./admin-web.js";
 import { ALLOWED_MODELS, FREE_MODELS, HY4_ALIAS_MODEL, HY4_MODEL, modelById, upstreamsOf } from "../src/models.js";
-import { providerModels, providerSettings } from "../src/providers.js";
+import { configuredUpstreams, offeredModels, providerModels, providerSettings } from "../src/providers.js";
 import { readFreeConfig } from "../src/config.js";
 import { parseSettingsUpdate, readOverrides, validateValue } from "../src/runtime-config.js";
 import { accountObjectName, parseAccountId } from "../src/accounts.js";
@@ -211,6 +211,20 @@ describe("Hy4.1 Flash alias: runtime config and grants", () => {
     assert.deepEqual(overrides["providerModels.fireworks"], [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", NEW]);
     const config = readFreeConfig({ ...BASE_ENV, ...DEEPINFRA, DEEPINFRA_MODELS: `${MODEL},${ALIAS},${KIMI}` });
     assert.deepEqual(providerSettings(config, "deepinfra").models, [MODEL, NEW, KIMI]);
+  });
+
+  it("matches the new id when the config still lists the old alias (old-version DO config during a split deploy)", () => {
+    const base = readFreeConfig({ ...BASE_ENV, ...DEEPINFRA, ...FIREWORKS_ON });
+    const stale = {
+      ...base,
+      "providerModels.deepinfra": [MODEL, KIMI, ALIAS, "z-ai/glm-5.3-flash"],
+      "providerModels.fireworks": [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", ALIAS],
+    } as typeof base;
+    assert.deepEqual(providerSettings(stale, "deepinfra").models, [MODEL, KIMI, NEW, "z-ai/glm-5.3-flash"]);
+    assert.deepEqual(providerSettings(stale, "fireworks").models, [MODEL, "deepseek/deepseek-v4.1-flash-ultrafast", NEW]);
+    assert.ok(offeredModels(stale).some((model) => model.id === NEW), "a config still listing the old alias still offers Hy4.1 Flash");
+    assert.deepEqual(configuredUpstreams(stale, modelById(NEW)!), ["deepinfra"]);
+    assert.ok(configuredUpstreams(stale, modelById(NEW)!).includes("deepinfra"), "DeepInfra still serves the renamed model from a stale alias config");
   });
 
   it("normalizes an alias-scoped admin grant to the new model id", async () => {

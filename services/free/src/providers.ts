@@ -31,7 +31,7 @@
 
 import { openRelayRules, shapeOpenRelayRequest, type ShapedRequest } from "./openrelay-shape.js";
 import type { FreeConfig, Prices } from "./config.js";
-import { DEEPSEEK_MODEL, FREE_MODELS, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
+import { DEEPSEEK_MODEL, FREE_MODELS, canonicalModelId, isFirstChoice, servedBy, upstreamsOf, type FreeModel } from "./models.js";
 export function mKEY(m: FreeModel): string { return m.id.slice(m.id.lastIndexOf("/") + 1); }
 
 export type ProviderId = "openai" | "luminal" | "openrelay" | "deepinfra" | "relace" | "inferact" | "fireworks" | "autoloops" | "openrouter";
@@ -588,7 +588,10 @@ export function providerSettings(config: ProviderConfig, id: ProviderId): Provid
     optIn: config[`providerOptIn.${id}`],
     personWeeklyUsd: config[`providerPersonWeeklyUsd.${id}`],
     plans: config[`providerPlans.${id}`],
-    models: config[`providerModels.${id}`],
+    // ENG-1185 / DO version skew: a config from a Directory DO still on the previous worker
+    // version can list the old hidden alias (tencent/hy4-flash); canonicalise here so
+    // offeredModels(), routing and upstream checks match the new model id during a split deploy.
+    models: (config[`providerModels.${id}`] ?? []).map((entry) => canonicalModelId(entry)),
   };
 }
 
