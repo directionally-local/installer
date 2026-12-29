@@ -1567,26 +1567,53 @@ export function account(c: Ctx, githubId: number) {
   return c.env.ACCOUNT.getByName(accountObjectName(githubId));
 }
 
-/** ENG-1180: delays (ms) between retries of a Directory DO call that failed with the overload error (~8.9s total). */
+/** ENG-1180: base delays (ms) between retries of a Directory DO call that failed with the overload error (~8.9s total). */
 export const directoryRetryDelays = [200, 400, 800, 1500, 2500, 3500];
 
-/** ENG-1180: true for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long."). */
+/** ENG-1180: hard cap on the total time spent waiting between Directory DO retries. */
+export const DIRECTORY_RETRY_MAX_WAIT_MS = 9000;
+
+/**
+ * ENG-1180: true only for the Directory DO's cutover error ("Durable Object is overloaded. Requests queued for too long.").
+ * This error is thrown before the request reaches the DO, so retrying is safe; timeouts/connection losses may have
+ * already run (money spend/write safety), so never retry them.
+ */
 export function isDoOverloadError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  const lower = message.toLowerCase();
-  return lower.includes("overloaded") && lower.includes("durable object");
+  return message.toLowerCase().includes("durable object is overloaded");
 }
 
-/** ENG-1180: retry fn while it throws the DO overload error, waiting delays[i] between attempts; rethrow anything else at once. */
-export async function retryDoOverload<T>(fn: () => Promise<T> | T, delays: readonly number[] = directoryRetryDelays): Promise<T> {
+export interface RetryDoOverloadOptions {
+  delays?: readonly number[];
+  maxWaitMs?: number;
+  random?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** ENG-1180: retry fn while it throws the DO overload error, waiting a jittered delay between attempts within maxWaitMs; rethrow anything else at once. */
+export async function retryDoOverload<T>(fn: () => Promise<T> | T, options: RetryDoOverloadOptions = {}): Promise<T> {
+  const delays = options.delays ?? directoryRetryDelays;
+  const maxWaitMs = options.maxWaitMs ?? DIRECTORY_RETRY_MAX_WAIT_MS;
+  const random = options.random ?? Math.random;
+  const sleep = options.sleep ?? defaultSleep;
   let attempt = 0;
+  let waited = 0;
   for (;;) {
     try {
       return await fn();
     } catch (error) {
       if (!isDoOverloadError(error) || attempt >= delays.length) throw error;
-      const delay = delays[attempt++];
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      const remaining = maxWaitMs - waited;
+      if (remaining <= 0) throw error;
+      const base = delays[attempt];
+      if (base === undefined) throw error;
+      attempt++;
+      const jittered = Math.round(base * (0.75 + 0.5 * random()));
+      const delay = Math.min(jittered, remaining);
+      waited += delay;
+      await sleep(delay);
     }
   }
 }
@@ -1609,7 +1636,7 @@ export function directory(c: Ctx) {
     get(target, prop) {
       const value = Reflect.get(target, prop, target);
       if (typeof value !== "function") return value;
-      return (...args: unknown[]) => retryDoOverload(() => value.apply(target, args), delays);
+      return (...args: unknown[]) => retryDoOverload(() => value.apply(target, args), { delays });
     },
   });
   directoryProxies.set(c, proxy);
