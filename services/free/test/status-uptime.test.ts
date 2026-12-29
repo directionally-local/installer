@@ -663,7 +663,40 @@ describe("the probe cadence is one 5-minute slot", () => {
     await scheduled(service, NOW + STATUS_SLOT_MS);
     assert.deepEqual(rows(service, "SELECT probes FROM status_hour"), [{ probes: 2 }]);
     assert.deepEqual(rows<{ at_minute: number }>(service, "SELECT at_minute FROM status_minute ORDER BY at_minute"), [{ at_minute: slotOf(NOW) }, { at_minute: slotOf(NOW + STATUS_SLOT_MS) }]);
-    assert.equal(STATUS_CRON, "*/5 * * * *");
+    assert.equal(STATUS_CRON, "2-59/5 * * * *");
+  });
+
+  it("is staggered off the 10-minute tick: no minute fires both the status probes and the speed probes (ENG-1180 step 2)", async () => {
+    const { PROBE_CRON } = await import("../src/probes.js");
+    const { DIGEST_CRON } = await import("../src/app.js");
+    // Expand a cron minute field (a single value or a comma list of `*`, `*/n`, `a-b`, `a-b/n`).
+    const minutes = (expr: string): number[] => {
+      const field = expr.trim().split(/\s+/)[0]!;
+      const out = new Set<number>();
+      for (const part of field.split(",")) {
+        const [range, stepRaw] = part.split("/");
+        const step = stepRaw === undefined ? 1 : Number(stepRaw);
+        let lo = 0;
+        let hi = 59;
+        if (range !== "*") {
+          const [a, b] = range!.split("-");
+          lo = Number(a);
+          hi = b === undefined ? lo : Number(b);
+        }
+        for (let m = lo; m <= hi; m += step) out.add(m);
+      }
+      return [...out].sort((a, b) => a - b);
+    };
+    const status = minutes(STATUS_CRON);
+    const probe = minutes(PROBE_CRON);
+    const overlap = status.filter((m) => probe.includes(m));
+    assert.deepEqual(overlap, [], "STATUS_CRON and PROBE_CRON never fire on the same minute");
+    assert.equal(status.length, 12, "the status probes still run once in every 5-minute slot");
+    assert.equal(probe.length, 6, "the speed probes still run every 10 minutes");
+    const digest = minutes(DIGEST_CRON);
+    assert.notEqual(digest[0], undefined);
+    assert.ok(!probe.includes(digest[0]!), "the 01:00 digest never shares a minute with the 10-minute tick");
+    assert.ok(!status.includes(digest[0]!), "the 01:00 digest never shares a minute with the status probes");
   });
 });
 

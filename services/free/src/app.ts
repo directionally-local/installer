@@ -5019,10 +5019,12 @@ export async function runProviderLowBalance(env: Env, fetcher: Fetch, now: () =>
   if (!env.DIRECTORY) return [];
   const directoryStub = directoryFor(env, "cron:provider-low-balance", now);
   const at = now();
-  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), await directoryStub.overrides());
+  // One Directory read (gate carries the overrides too) instead of overrides() + gate().
+  const gate = await directoryStub.gate(at);
+  const config = applyOverrides(readFreeConfig(env as unknown as Record<string, unknown>), gate.overrides);
   const thresholdUsd = config["providerLowBalance.fireworks"] ?? 0;
   const creditSetting = providerSettings(config, "fireworks").creditUsd;
-  const usedUsd = (await directoryStub.gate(at)).providerSpend.usedUsd.fireworks ?? 0;
+  const usedUsd = gate.providerSpend.usedUsd.fireworks ?? 0;
   const apiKey = config.fireworksApiKey;
   const realBalanceUsd = typeof apiKey === "string" && apiKey.length > 0 ? await fetchFireworksBalance(fetcher, apiKey) : undefined;
   const balanceUsd = realBalanceUsd ?? Math.round(Math.max(0, creditSetting - usedUsd) * 1e6) / 1e6;
@@ -5454,6 +5456,9 @@ export async function refreshDashboardCsvCache(env: Env, now: () => number): Pro
   const envConfig = readFreeConfig(env as unknown as Record<string, unknown>);
   const gate = await directoryStub.gate(at);
   const config = applyOverrides(envConfig, gate.overrides);
+  // ENG-1180 step 2: while adminReportsOff is on (the heavy admin reports are off the Directory),
+  // the tick skips the heavy dashboard/spend build too; the dashboard CSV routes are 503 then.
+  if (config.adminReportsOff) return;
   const paused = envConfig.paused || gate.paused;
   const bodies = await buildDashboardCsvBodies(directoryStub, envConfig, config, paused, at);
   const builtAt = now();

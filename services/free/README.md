@@ -309,7 +309,7 @@ POST /admin/config {"providerStatus.openrelay": "on", "providerModels.openrelay"
 
 ### Speed probes
 
-A cron trigger every 10 minutes (`*/10 * * * *`, in `triggers.crons` beside the digest's) sends
+A cron trigger every 10 minutes (`5-59/10 * * * *`, in `triggers.crons` beside the digest's) sends
 one tiny streaming request per model that can serve, on the service's key: "Count from 1 to 40."
 with at most 120 output tokens. Each records whether it worked, the time to the first token
 (reasoning counts) and tokens a second after it, in `provider_probes` (15 days kept). A provider
@@ -1388,7 +1388,7 @@ both wrangler configs), runs the Worker's `scheduled()` handler, which sends a d
 previous UTC day. It goes out on a quiet day too, with zeros: no digest by 09:30 Singapore means
 the Worker or its alerts are broken. Each date's digest is marked in `alerts_sent`
 (`digest:<date>`), so a retried or doubled cron run never sends it twice. `scheduled()` handles
-only this cron and the speed probes' (`*/10 * * * *`, see "Speed probes"); the weekly queue needs none (it runs on the first request of the week). The
+only this cron and the speed probes' (`5-59/10 * * * *`, see "Speed probes"); the weekly queue needs none (it runs on the first request of the week). The
 numbers come from the dashboard's queries as of the end of that day (sign-ups, active people,
 installs, the queue), the install counts by OS, chip and mode, the request log and the payments.
 Admins are left out; "active" is a request that day (that week, for the week). The launch
