@@ -20,10 +20,12 @@
  * "heartbeat", heartbeat-object.ts), not the Directory DO: the Directory is the hot-path object
  * the ENG-1180 work pulled load off, and the watcher must keep working when it is overloaded.
  * Alert text is #product-eng only (Slack webhook, like the price-drift and burn alerts); it
- * never goes to the owner email/webhook. A beat POST refused for a bad credential is stored as
- * a beat with check `auth: false` (heartbeat-object.ts recordRefusal), so two refusals alert
- * "auth" instead of looking like a dead box; the beat has its own credential (HEARTBEAT_KEY) so
- * it still posts when the admin login on dl-test is down.
+ * never goes to the owner email/webhook. A beat POST refused for a bad credential is counted
+ * apart from the beat (heartbeat-object.ts recordRefusedBeat): refusals never count as the box
+ * being alive, and when the box is silent with 2 or more refused beats the silent alert names
+ * them ("N refused beats since HH:MM UTC (last: reason) — likely HEARTBEAT_KEY, not the box").
+ * The beat has its own credential (HEARTBEAT_KEY) so it still posts when the admin login on
+ * dl-test is down.
  * The on-box script on dl-test is /root/work/tools/dl-heartbeat/dl-heartbeat.py (dl-infra
  * ops/heartbeat); the watcher is alert-only, no self-heal.
  */
@@ -50,8 +52,6 @@ export const HEARTBEAT_FAIL_STREAK = 2;
 export const HEARTBEAT_ESCALATE_MS = 20 * 60_000;
 /** The server-side floor between stored beats: a burst can't overwrite the history the streak counts on. */
 export const HEARTBEAT_MIN_INTERVAL_MS = 30_000;
-/** The check name a refused beat (401) reports false as, so an auth problem alerts as "auth", not silence. */
-export const HEARTBEAT_AUTH_CHECK = "auth";
 /** The #product-eng alert mentions Ash then Mateo (the two who fix dl-test). */
 export const HEARTBEAT_MENTIONS = `${PRODUCT_ENG_OWNER_MENTION} ${MATEO_MENTION}`;
 /** The one runbook line every alert carries. */
@@ -86,6 +86,17 @@ export interface HeartbeatIncidentState {
   escalatedAt?: number;
   failing?: string[];
   firstAlertAt?: number;
+}
+
+/**
+ * Refused beat POSTs since the last accepted beat (a 401 for a wrong or missing credential). Kept
+ * apart from the beat: refusals never count as the box being alive (Ash, ENG-1204 review).
+ */
+export interface HeartbeatRefusals {
+  count: number;
+  firstAt: number;
+  lastAt: number;
+  reason: string;
 }
 
 const MAX_SOURCE_CHARS = 64;
@@ -143,6 +154,8 @@ export interface HeartbeatEvaluation {
   /** The incident that was open is over: the beat is back / the checks pass. */
   recovered: boolean;
   reason: "ok" | "stale" | "failing";
+  /** Refused beat POSTs since the last accepted beat, when there were 2 or more (named in the silent alert). */
+  refusals?: HeartbeatRefusals;
 }
 
 /**
@@ -150,10 +163,11 @@ export interface HeartbeatEvaluation {
  * consecutive beats) opens an incident with one alert; while it stays open there is no repeat,
  * only the single 20-minute escalation; everything back to ok closes it with one recovery.
  */
-export function evaluateHeartbeat(input: { now: number; record?: HeartbeatRecord; incident?: HeartbeatIncidentState }): HeartbeatEvaluation {
-  const { now, record, incident } = input;
+export function evaluateHeartbeat(input: { now: number; record?: HeartbeatRecord; incident?: HeartbeatIncidentState; refusals?: HeartbeatRefusals }): HeartbeatEvaluation {
+  const { now, record, incident, refusals } = input;
   const lastAt = record?.receivedAt;
   const silenceMs = lastAt === undefined ? undefined : Math.max(0, now - lastAt);
+  // Silent is decided by accepted beats only: a refused POST never refreshes this clock.
   const silent = lastAt === undefined || silenceMs! >= HEARTBEAT_STALE_MS;
   const failing = silent
     ? []
@@ -162,7 +176,9 @@ export function evaluateHeartbeat(input: { now: number; record?: HeartbeatRecord
         .map(([name]) => name);
   const reason: HeartbeatEvaluation["reason"] = silent ? "stale" : failing.length > 0 ? "failing" : "ok";
   const open = incident?.active === true;
-  const base = { silent, ...(lastAt !== undefined ? { lastAt } : {}), ...(silenceMs !== undefined ? { silenceMs } : {}), failing, shouldAlert: false, shouldEscalate: false, recovered: false, reason };
+  // Refusals since the last accepted beat: named in the silent alert when there are 2 or more.
+  const named = silent && refusals !== undefined && refusals.count >= 2 ? refusals : undefined;
+  const base = { silent, ...(lastAt !== undefined ? { lastAt } : {}), ...(silenceMs !== undefined ? { silenceMs } : {}), failing, shouldAlert: false, shouldEscalate: false, recovered: false, reason, ...(named ? { refusals: named } : {}) };
   if (reason === "ok") return { ...base, recovered: open };
   const kind: "stale" | "failing" = reason === "stale" ? "stale" : "failing";
   // A different kind of incident opens right away (the beat came back but checks fail, or vice versa).
@@ -177,12 +193,15 @@ function utcClock(at: number): string {
 }
 
 /** The alert for a silent box (no beat for 4 min, or never any beat). */
-export function heartbeatSilentMessage(input: { now: number; lastReceivedAt?: number; bootId?: string; source?: string }): string {
+export function heartbeatSilentMessage(input: { now: number; lastReceivedAt?: number; bootId?: string; source?: string; refusals?: HeartbeatRefusals }): string {
   const last = input.lastReceivedAt === undefined ? "no heartbeat ever received" : `last beat ${utcClock(input.lastReceivedAt)}${input.bootId ? `, boot ${input.bootId}` : ""}`;
   const minutes = input.lastReceivedAt === undefined ? undefined : Math.floor((input.now - input.lastReceivedAt) / 60_000);
   const silence = minutes === undefined ? "" : ` (no beat for ${minutes} min)`;
   const who = input.source ? `${input.source}` : "dl-test";
-  return `${HEARTBEAT_MENTIONS} ${who} heartbeat silent${silence}: ${last}. Off-box watcher: the box may be down, or its timers/sshd broken. Runbook: ${HEARTBEAT_RUNBOOK_LINE}.`;
+  const refused = input.refusals && input.refusals.count >= 2
+    ? ` ${input.refusals.count} refused beats since ${utcClock(input.lastReceivedAt ?? input.refusals.firstAt)} (last: ${input.refusals.reason}) — likely HEARTBEAT_KEY, not the box.`
+    : "";
+  return `${HEARTBEAT_MENTIONS} ${who} heartbeat silent${silence}: ${last}.${refused} Off-box watcher: the box may be down, or its timers/sshd broken. Runbook: ${HEARTBEAT_RUNBOOK_LINE}.`;
 }
 
 /** The alert for checks that failed on 2 consecutive beats, naming them (with their detail when given). */
@@ -220,7 +239,7 @@ export interface HeartbeatWatchResult {
 
 /** The HeartbeatObject's RPCs (heartbeat-object.ts): this module never touches the Directory. */
 export interface HeartbeatStore {
-  state(): Promise<{ record?: HeartbeatRecord; incident?: HeartbeatIncidentState }>;
+  state(): Promise<{ record?: HeartbeatRecord; incident?: HeartbeatIncidentState; refusals?: HeartbeatRefusals }>;
   saveIncident(input: { incident: HeartbeatIncidentState | null }): Promise<void>;
 }
 
@@ -249,8 +268,8 @@ export async function runHeartbeatWatch(env: HeartbeatWatchEnv, fetcher: Fetch, 
     console.error("dl-test heartbeat: no HEARTBEAT binding; watcher skipped");
     return { evaluated: evaluateHeartbeat({ now: at }), posted: "none" };
   }
-  const { record, incident } = await stub.state();
-  const evaluated = evaluateHeartbeat({ now: at, record, incident });
+  const { record, incident, refusals } = await stub.state();
+  const evaluated = evaluateHeartbeat({ now: at, record, incident, refusals });
   const none: HeartbeatWatchResult = { evaluated, posted: "none" };
   if (!evaluated.shouldAlert && !evaluated.shouldEscalate && !evaluated.recovered) return none;
   const webhook = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
@@ -269,7 +288,7 @@ export async function runHeartbeatWatch(env: HeartbeatWatchEnv, fetcher: Fetch, 
     const kind = evaluated.reason === "failing" ? "failing" : "stale";
     posted = "alert";
     text = kind === "stale"
-      ? heartbeatSilentMessage({ now: at, ...(record?.receivedAt !== undefined ? { lastReceivedAt: record.receivedAt } : {}), ...(record?.bootId ? { bootId: record.bootId } : {}), ...(record?.source ? { source: record.source } : {}) })
+      ? heartbeatSilentMessage({ now: at, ...(record?.receivedAt !== undefined ? { lastReceivedAt: record.receivedAt } : {}), ...(record?.bootId ? { bootId: record.bootId } : {}), ...(record?.source ? { source: record.source } : {}), ...(evaluated.refusals ? { refusals: evaluated.refusals } : {}) })
       : heartbeatFailingMessage({ now: at, failing: evaluated.failing, detail: record?.detail });
     next = { active: true, kind, openedAt: at, ...(kind === "failing" ? { failing: evaluated.failing } : {}), firstAlertAt: at };
   } else {

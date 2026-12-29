@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { createService, NOW, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 const {
-  HEARTBEAT_AUTH_CHECK,
   HEARTBEAT_CRON,
   HEARTBEAT_ESCALATE_MS,
   HEARTBEAT_MENTIONS,
@@ -12,6 +11,7 @@ const {
   HEARTBEAT_RUNBOOK_LINE,
   HEARTBEAT_STALE_MS,
   evaluateHeartbeat,
+  heartbeatSilentMessage,
   parseHeartbeat,
   runHeartbeatWatch,
 } = await import("../src/heartbeat.js");
@@ -133,6 +133,17 @@ describe("ENG-1204: evaluateHeartbeat rules", () => {
     assert.equal(recov.shouldAlert, false);
   });
 
+  it("names refusals only when silent and there are 2 or more since the last accepted beat", () => {
+    const refusals = { count: 3, firstAt: NOW - 10 * MINUTE, lastAt: NOW - MINUTE, reason: "beat refused: wrong credential (401)" };
+    const silent = evaluateHeartbeat({ now: NOW, record: rec(NOW - 10 * MINUTE, { a: true }), refusals });
+    assert.deepEqual(silent.refusals, refusals);
+    assert.equal(evaluateHeartbeat({ now: NOW, record: rec(NOW - 10 * MINUTE, { a: true }), refusals: { ...refusals, count: 1 } }).refusals, undefined);
+    // Not silent: refusals are not named (the beat is arriving).
+    assert.equal(evaluateHeartbeat({ now: NOW, record: rec(NOW, { a: true }, { a: true }), refusals }).refusals, undefined);
+    const msg = heartbeatSilentMessage({ now: NOW, lastReceivedAt: NOW - 10 * MINUTE, bootId: "b1", refusals });
+    assert.match(msg, / 3 refused beats since \d\d:\d\d UTC \(last: beat refused: wrong credential \(401\)\) — likely HEARTBEAT_KEY, not the box\./);
+  });
+
   it("a kind switch opens a new incident alert (beat returns but checks fail, or checks pass but beats stop)", () => {
     const staleRecord = rec(NOW - 10 * MINUTE, { a: true });
     const becameFailing = evaluateHeartbeat({ now: NOW, record: rec(NOW, { devnull: false }, { devnull: false }), incident: { active: true, kind: "stale", openedAt: NOW - 12 * MINUTE } });
@@ -149,17 +160,22 @@ describe("ENG-1204: admin endpoint and 2-minute cron end to end", () => {
   it("requires the heartbeat key or admin auth, validates the body, and stores beats with a 30-second floor", async () => {
     const service = await serviceWithHook();
     const cookie = await adminCookie(service);
-    // A POST with no credential is refused (401) AND stored as a refusal beat (auth: false).
+    // A POST with no credential is refused (401) and counted apart: the beat (record) is untouched,
+    // so a refusal never refreshes the beat clock and never fills the 30 s floor.
     const unauth = await service.request("POST", "/admin/heartbeat", { body: okBeat(service.clock.now) });
     assert.equal(unauth.status, 401);
-    const afterRefusal = (await (await service.request("GET", "/admin/heartbeat", { headers: { cookie } })).json()) as { record?: { checks: Record<string, boolean>; detail?: Record<string, string> } };
-    assert.deepEqual(afterRefusal.record?.checks, { [HEARTBEAT_AUTH_CHECK]: false });
-    assert.match(afterRefusal.record?.detail?.[HEARTBEAT_AUTH_CHECK] ?? "", /HEARTBEAT_KEY is not set on the Worker/);
+    const afterRefusal = (await (await service.request("GET", "/admin/heartbeat", { headers: { cookie } })).json()) as { record?: unknown; refusals?: { count: number; reason: string } };
+    assert.equal(afterRefusal.record, undefined, "a refused POST is never stored as the beat");
+    assert.equal(afterRefusal.refusals?.count, 1);
+    assert.match(afterRefusal.refusals?.reason ?? "", /HEARTBEAT_KEY is not set on the Worker/);
     const bad = await beat(service, cookie, { source: "dl-test", ts: service.clock.now, checks: {} }, NOW + MINUTE);
     assert.equal(bad.status, 400);
     const first = await beat(service, cookie, okBeat(service.clock.now), NOW + 2 * MINUTE);
     assert.equal(first.status, 200);
     assert.equal(first.body.ok, true);
+    // The accepted beat resets the refusal counter.
+    const afterBeat = (await (await service.request("GET", "/admin/heartbeat", { headers: { cookie } })).json()) as { refusals?: unknown };
+    assert.equal(afterBeat.refusals, undefined);
     // 10 s later: ignored (429), previousReceivedAt says when the stored one came from.
     const early = await beat(service, cookie, okBeat(service.clock.now), NOW + 2 * MINUTE + 10_000);
     assert.equal(early.status, 429);
@@ -180,31 +196,68 @@ describe("ENG-1204: admin endpoint and 2-minute cron end to end", () => {
     assert.equal(service.namespaces.HEARTBEAT!.instances.size, 1);
   });
 
-  it("the beat accepts the dedicated HEARTBEAT_KEY without an admin login; a wrong key is a named auth failure, not silence", async () => {
+  it("the beat accepts the dedicated HEARTBEAT_KEY without an admin login", async () => {
     const service = await createService({ ...KEY, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, HEARTBEAT_KEY: "h".repeat(40) });
     service.clock.now = NOW;
     const withKey = (body: Record<string, unknown>, key: string) => service.request("POST", "/admin/heartbeat", { headers: { authorization: `Bearer ${key}` }, body });
-    // The right key works with no admin session at all.
-    const ok = await withKey(okBeat(NOW), "h".repeat(40));
-    assert.equal(ok.status, 200);
-    // Two wrong-key beats in a row: the box is alive, its credential is not.
+    assert.equal((await withKey(okBeat(NOW), "h".repeat(40))).status, 200);
+    assert.equal((await withKey(okBeat(NOW + 2 * MINUTE), "wrong-key")).status, 401);
     service.clock.now = NOW + 2 * MINUTE;
     assert.equal((await withKey(okBeat(service.clock.now), "wrong-key")).status, 401);
-    await tick(service, NOW + 3 * MINUTE);
-    assert.deepEqual(posts(service), [], "one refused beat does not alert yet");
-    service.clock.now = NOW + 4 * MINUTE;
-    assert.equal((await withKey(okBeat(service.clock.now), "wrong-key")).status, 401);
-    await tick(service, NOW + 5 * MINUTE);
+    // x-heartbeat-key header is accepted too.
+    const viaHeader = await service.request("POST", "/admin/heartbeat", { headers: { "x-heartbeat-key": "h".repeat(40) }, body: okBeat(NOW + 4 * MINUTE) });
+    assert.equal(viaHeader.status, 200);
+  });
+
+  // Ash, ENG-1204 review: the dead-man must not be suppressible or spoofable by an anonymous caller.
+  it("refusals every 30 s for 10 min with no real beat: the silent alert still fires and names the refusals", async () => {
+    const service = await createService({ ...KEY, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, HEARTBEAT_KEY: "h".repeat(40) });
+    service.clock.now = NOW;
+    assert.equal((await service.request("POST", "/admin/heartbeat", { headers: { authorization: "Bearer " + "h".repeat(40) }, body: okBeat(NOW) })).status, 200);
+    // The box goes dark at NOW. An anonymous caller sends a refused POST every 30 s for 10 minutes.
+    for (let t = NOW + 30_000; t <= NOW + 10 * MINUTE; t += 30_000) {
+      service.clock.now = t;
+      assert.equal((await service.request("POST", "/admin/heartbeat", { body: okBeat(t) })).status, 401);
+      assert.equal((await service.request("POST", "/admin/heartbeat", { headers: { authorization: "Bearer wrong-key" }, body: okBeat(t) })).status, 401);
+    }
+    await tick(service, NOW + 4 * MINUTE);
     const texts = posts(service);
     assert.equal(texts.length, 1, JSON.stringify(texts));
-    assert.match(texts[0]!, /dl-test heartbeat check failing on 2 consecutive beats: auth \(beat refused: wrong credential \(401\)\)\./);
-    assert.equal(texts[0]!.includes("heartbeat silent"), false, "a refused beat is an auth failure, not silence");
-    // The right key again: one recovered line, then nothing.
-    service.clock.now = NOW + 6 * MINUTE;
-    assert.equal((await withKey(okBeat(service.clock.now), "h".repeat(40))).status, 200);
-    await tick(service, NOW + 7 * MINUTE);
-    assert.equal(posts(service).length, 2);
-    assert.match(posts(service)[1]!, /^dl-test heartbeat recovered: checks pass again \(auth\)\.$/);
+    assert.match(texts[0]!, /dl-test heartbeat silent \(no beat for 4 min\): last beat \d\d:\d\d UTC, boot boot-1\./);
+    assert.match(texts[0]!, /\d+ refused beats since \d\d:\d\d UTC \(last: beat refused: wrong credential \(401\)\) — likely HEARTBEAT_KEY, not the box/);
+    // The stored beat is still the real one from NOW: the refusals never touched it.
+    const cookie = await adminCookie(service);
+    const state = (await (await service.request("GET", "/admin/heartbeat", { headers: { cookie } })).json()) as { record?: { receivedAt: number; bootId?: string } };
+    assert.equal(state.record?.receivedAt, NOW);
+    assert.equal(state.record?.bootId, "boot-1");
+  });
+
+  it("a refusal 5 s before a real beat does not block the real beat (accepted 200)", async () => {
+    const service = await createService({ ...KEY, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, HEARTBEAT_KEY: "h".repeat(40) });
+    service.clock.now = NOW;
+    assert.equal((await service.request("POST", "/admin/heartbeat", { headers: { authorization: "Bearer " + "h".repeat(40) }, body: okBeat(NOW) })).status, 200);
+    // An anonymous POST refused 5 s before the box's next beat (NOW + 55 s, then the real beat at +60 s).
+    service.clock.now = NOW + 55_000;
+    assert.equal((await service.request("POST", "/admin/heartbeat", { body: okBeat(NOW + 55_000) })).status, 401);
+    service.clock.now = NOW + MINUTE;
+    const real = await service.request("POST", "/admin/heartbeat", { headers: { authorization: "Bearer " + "h".repeat(40) }, body: okBeat(NOW + MINUTE) });
+    assert.equal(real.status, 200);
+    const body = (await real.json()) as { ok: boolean };
+    assert.equal(body.ok, true);
+  });
+
+  it("one refused POST right after an accepted beat does not extend the 30 s floor for real beats", async () => {
+    const service = await createService({ ...KEY, PRODUCT_ENG_WEBHOOK_URL: ENG_HOOK, HEARTBEAT_KEY: "h".repeat(40) });
+    service.clock.now = NOW;
+    const withKey = (t: number) => service.request("POST", "/admin/heartbeat", { headers: { authorization: "Bearer " + "h".repeat(40) }, body: okBeat(t) });
+    assert.equal((await withKey(NOW)).status, 200);
+    // Refusal 5 s after the accepted beat...
+    service.clock.now = NOW + 5_000;
+    assert.equal((await service.request("POST", "/admin/heartbeat", { body: okBeat(NOW + 5_000) })).status, 401);
+    // ...then a real beat that is 35 s after the accepted beat: accepted (a refusal-based floor
+    // would have turned it 429).
+    service.clock.now = NOW + 35_000;
+    assert.equal((await withKey(NOW + 35_000)).status, 200);
   });
 
   it("the watcher reads only the HEARTBEAT DO (works with no DIRECTORY binding at all)", async () => {

@@ -10911,8 +10911,9 @@ function heartbeatObject(c: Ctx): HeartbeatObject | undefined {
  * bootId?, detail?}. Accepted with the dedicated HEARTBEAT_KEY secret (Authorization: Bearer, so
  * the beat still posts when the admin login on dl-test is down) or an admin session. 200 stored,
  * 429 a beat inside the 30 s floor (ignored, still a live box), 400 an invalid body. Any other
- * credential is refused with 401 AND stored as a beat with check `auth: false` (recordRefusal),
- * so two refused beats alert "auth", not "box down". Own per-network rate bucket.
+ * credential is refused with 401 AND counted as a refused beat (recordRefusedBeat) apart from the
+ * beat: it never refreshes the silent clock or blocks real beats; the silent alert names the
+ * refusals. Own per-network rate bucket.
  */
 async function heartbeatBeat(c: Ctx): Promise<Response> {
   const now = c.now();
@@ -10929,7 +10930,7 @@ async function heartbeatBeat(c: Ctx): Promise<Response> {
   }
   if (!authorized) {
     const reason = key.length === 0 ? "beat refused: HEARTBEAT_KEY is not set on the Worker" : presented.length === 0 ? "beat refused: no credential sent (401)" : "beat refused: wrong credential (401)";
-    await beat.recordRefusal({ at: now, reason });
+    await beat.recordRefusedBeat({ at: now, reason });
     return apiError(401, "invalid_token", "Send Authorization: Bearer <heartbeat key> or sign in at /admin.");
   }
   const payload = parseHeartbeat(await readJson(c));
@@ -10950,8 +10951,9 @@ async function heartbeatBeat(c: Ctx): Promise<Response> {
 
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-1204: the dl-test heartbeat beat has its own credential (HEARTBEAT_KEY secret, so it still
-  // posts when the admin login on the box is down) or an admin session. A refused beat is stored
-  // as a beat with check auth=false, so it alerts as an auth failure, never as silence.
+  // posts when the admin login on the box is down) or an admin session. A refused POST is only
+  // counted (refused beats), never stored as the beat, so the silent alert cannot be suppressed
+  // by an anonymous caller and names the refusals when there are 2 or more.
   if (rest === "heartbeat" && method === "POST") return heartbeatBeat(c);
   // ENG-410: admins only through the admin dashboard's browser session; a CLI or device token
   // (or any bearer) is never an admin credential.
