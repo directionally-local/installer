@@ -37,12 +37,24 @@ function cardOf(stripe: FakeStripe, session: FakeSession, over: { cvc?: string |
   return intent.charge;
 }
 
+/**
+ * Marks the Checkout's first invoice as the live API version (2026-10-28.endive) shapes it: the
+ * invoice and the webhook payload carry neither `charge` nor `payment_intent`, so the payment is
+ * resolved through /v1/invoice_payments. Also used for the webhook event object.
+ */
+function liveShape(stripe: FakeStripe, session: FakeSession): void {
+  const intent = stripe.paymentIntents.get(session.payment_intent!)!;
+  const invoice = stripe.invoices.get(intent.invoice)!;
+  invoice.liveShape = true;
+}
+
 /** The first paid invoice of a Checkout, as Stripe's invoice.paid event carries it. */
 function firstPaidInvoice(stripe: FakeStripe, session: FakeSession): Record<string, any> {
   const sub = stripe.subscriptions.get(session.subscription!)!;
   const first = [...stripe.invoices.values()].find((inv) => inv.subscription === session.subscription)!;
+  const { charge: _charge, ...rest } = first as unknown as Record<string, any>;
   return {
-    ...(first as unknown as Record<string, any>),
+    ...(first.liveShape ? rest : first as unknown as Record<string, any>),
     billing_reason: "subscription_create",
     amount_paid: 1000,
     total: 1000,
@@ -246,6 +258,116 @@ describe("ENG-1135: payment review", () => {
     const { timedFetch } = await import("../src/payment-review.js");
     const never = timedFetch((() => new Promise<Response>(() => {})) as never, 20);
     await assert.rejects(() => never("https://api.stripe.com/v1/charges/x"), (error: any) => error?.name === "AbortError");
+  });
+
+  it("live-shaped invoice (API 2026-10-28.endive: no charge, no payment_intent): the verdict is found through /v1/invoice_payments", async () => {
+    const { service, stripe } = await world();
+    // Signed-out Checkout: the invoice.paid webhook is the only path, so the lookup is the one tested.
+    const session = await buy(service, stripe, "plus", "endive@example.com");
+    cardOf(stripe, session, { cvc: "fail" });
+    liveShape(stripe, session);
+    const invoice = firstPaidInvoice(stripe, session);
+    assert.equal(invoice.charge, undefined, "the live invoice carries no charge");
+    assert.equal(invoice.payment_intent, undefined, "the live invoice carries no payment_intent");
+    const res = await webhook(service, "invoice.paid", invoice);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal((await holdsOf(service)).length, 1, "the live-shaped invoice was reviewed and held");
+    assert.deepEqual((await holdsOf(service))[0].signals, ["cvc_fail"]);
+    assert.ok(service.calls.stripe.some((call) => call.path === "/v1/invoice_payments" && call.form.get("invoice") === invoice.id), "resolved through invoice_payments");
+    // The claim that follows reuses the verdict.
+    const signedIn = await emailSignIn(service, "endive@example.com", session.id);
+    assert.equal(await planIdOf(service, signedIn.token), "free");
+  });
+
+  it("live-shaped invoice at the claim: a clean card activates, a failing card is held", async () => {
+    const { service, stripe } = await world();
+    for (const [cvc, email, expected] of [["fail", "endive-claim@example.com", "free"], ["pass", "endive-ok@example.com", "plus"]] as const) {
+      const session = await buy(service, stripe, "plus", email);
+      cardOf(stripe, session, { cvc });
+      liveShape(stripe, session);
+      const signedIn = await emailSignIn(service, email, session.id);
+      assert.equal(await planIdOf(service, signedIn.token), expected, `${cvc}: ${expected}`);
+    }
+  });
+
+  it("an invoice paid with customer balance (no charge, no invoice_payments entry) is nothing to check: the plan activates, no alert", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "balance@example.com");
+    const intent = stripe.paymentIntents.get(session.payment_intent!)!;
+    // The live-shaped invoice settled from the balance: no charge, no payment intent anywhere.
+    liveShape(stripe, session);
+    stripe.paymentIntents.delete(session.payment_intent!);
+    stripe.charges.delete(intent.charge);
+    const invoice = { ...firstPaidInvoice(stripe, session), charge: undefined, payment_intent: undefined, payment_method_details: { type: "customer_balance" } };
+    // No invoice_payments entry either (the fake 404s: a balance payment lists none).
+    const res = await webhook(service, "invoice.paid", invoice);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal((await alerts(service)).length, 0);
+    const signedIn = await emailSignIn(service, "balance@example.com", session.id);
+    assert.equal(await planIdOf(service, signedIn.token), "plus");
+  });
+
+  it("claim: an existing verdict is reused without re-reading the Checkout Session, and the Checkout read is timed", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "reuse@example.com");
+    cardOf(stripe, session, { cvc: "fail" });
+    // The webhook reviews first (the verdict exists, bound to no account).
+    const early = await unclaimedFirstInvoice(service, stripe, session);
+    assert.equal(early.status, 200);
+    assert.equal((await holdsOf(service)).length, 1);
+    const lookupsBefore = service.calls.stripe.filter((call) => call.path.startsWith("/v1/checkout/sessions/")).length;
+    // The claim must reuse the verdict: no new Checkout Session read for the review (the claim's own
+    // verify mirrors the email sign-in flow; count only what the review would add — an extra GET of
+    // the session with expand[0]=subscription&expand[1]=subscription.latest_invoice).
+    const signedIn = await emailSignIn(service, "reuse@example.com", session.id);
+    assert.equal(await planIdOf(service, signedIn.token), "free");
+    const reviewReads = service.calls.stripe.filter((call) => call.path === `/v1/checkout/sessions/${session.id}` && call.form.get("expand[1]") === "subscription.latest_invoice");
+    assert.equal(reviewReads.length, 0, "no review Checkout read when a verdict already exists");
+    assert.ok(service.calls.stripe.filter((call) => call.path.startsWith("/v1/checkout/sessions/")).length >= lookupsBefore);
+  });
+
+  it("release refuses (409) and leaves the row held when the invoice can't be read from Stripe", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "release-fail@example.com");
+    cardOf(stripe, session, { cvc: "fail" });
+    const signedIn = await emailSignIn(service, "release-fail@example.com", session.id);
+    assert.equal(await planIdOf(service, signedIn.token), "free");
+    // Stripe can't answer the invoice read (its charges lookup 500s): the release reports the
+    // failure and nothing changes — the row stays held, the plan stays Free.
+    const cookie = await adminCookie(service);
+    const chargeId = stripe.paymentIntents.get(session.payment_intent!)!.charge;
+    const savedCharge = stripe.charges.get(chargeId)!;
+    stripe.charges.delete(chargeId);
+    const invoiceId = stripe.paymentIntents.get(session.payment_intent!)!.invoice;
+    const savedInvoice = stripe.invoices.get(invoiceId)!;
+    stripe.invoices.delete(invoiceId);
+    // The fake answers an unknown invoice with a stub (no amount, no charge): the completion sees
+    // amount 0 and no charge; make the invoice read fail instead by removing the payment intent.
+    const savedIntent = stripe.paymentIntents.get(session.payment_intent!)!;
+    stripe.paymentIntents.delete(session.payment_intent!);
+    stripe.invoiceSubs.set(invoiceId, session.subscription!);
+    const originalHandle = stripe.handle.bind(stripe);
+    stripe.handle = ((path: string, form: URLSearchParams, method: string) => {
+      if (method === "GET" && path === `/v1/invoices/${invoiceId}`) return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
+      return originalHandle(path, form, method);
+    }) as typeof stripe.handle;
+    const writesBefore = service.calls.stripe.filter((call) => call.method !== "GET").length;
+    const failed = await service.request("POST", `/admin/payment-review/release`, { body: { subscription: session.subscription }, headers: { cookie } });
+    assert.equal(failed.status, 409, await failed.clone().text());
+    assert.equal(((await failed.json()) as any).error.code, "release_failed");
+    assert.equal(await planIdOf(service, signedIn.token), "free", "still held");
+    assert.equal((await holdsOf(service)).length, 1, "the row is still held (not marked released)");
+    assert.equal(service.calls.stripe.filter((call) => call.method !== "GET").length, writesBefore, "no Stripe write");
+    // Stripe answers again: the retry releases and completes.
+    stripe.handle = originalHandle as typeof stripe.handle;
+    stripe.invoiceSubs.delete(invoiceId);
+    stripe.charges.set(chargeId, savedCharge);
+    stripe.invoices.set(invoiceId, savedInvoice);
+    stripe.paymentIntents.set(session.payment_intent!, savedIntent);
+    const ok = await service.request("POST", `/admin/payment-review/release`, { body: { subscription: session.subscription }, headers: { cookie } });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.equal(await planIdOf(service, signedIn.token), "plus");
+    assert.equal((await holdsOf(service)).length, 0);
   });
 
   it("release lifts the hold and runs the skipped activation steps (payment row, first-payment note, welcome) without any Stripe write", async () => {

@@ -103,6 +103,8 @@ export interface FakeInvoice {
   total_discount_amounts: Array<{ amount: number }>;
   /** ENG-1135: the invoice's charge (the payment review reads the card from it). */
   charge?: string;
+  /** ENG-1135: live-shape invoice (API version 2026-10-28.endive): no charge or payment_intent on the object. */
+  liveShape?: boolean;
 }
 
 export class FakeStripe {
@@ -375,10 +377,28 @@ export class FakeStripe {
       const invoice = this.invoices.get(match[1]!);
       if (invoice) {
         const intent = [...this.paymentIntents.values()].find((pi) => pi.invoice === invoice.id);
+        if (invoice.liveShape) {
+          // endive: the invoice carries neither charge nor payment_intent; the payment is listed separately.
+          const { charge: _charge, ...rest } = invoice as unknown as Record<string, unknown>;
+          return Response.json({ ...rest, object: "invoice", status: "paid" });
+        }
         return Response.json({ ...invoice, payment_intent: intent?.id ?? `pi_for_${match[1]}`, ...(intent ? { charge: intent.charge } : {}) });
       }
-      const subscription = this.invoiceSubs.get(match[1]!);
-      return Response.json({ id: match[1], ...(subscription ? { subscription } : {}), payment_intent: `pi_for_${match[1]}` });
+      // An invoice with no stored object (an id made up by a test's webhook, or a payment with no
+      // charge) answers with its id and a payment intent, as before; a deleted real invoice is
+      // simulated by the test via stripe.invoices/charges.
+      return Response.json({ id: match[1], payment_intent: `pi_for_${match[1]}` });
+    }
+    if (method === "GET" && path === "/v1/invoice_payments") {
+      // endive: an invoice's payments, each with its payment intent / charge. An invoice with no
+      // payment intent at all (customer balance, no intent) lists no payment: the request 404s as
+      // Stripe does for an unknown invoice.
+      const invoiceId = form.get("invoice");
+      const intent = [...this.paymentIntents.values()].find((pi) => pi.invoice === invoiceId);
+      if (intent) return Response.json({ object: "list", data: [{ id: `inpay_${invoiceId}`, object: "invoice_payment", invoice: invoiceId, status: "paid", payment: { type: "payment_intent", payment_intent: intent.id, charge: intent.charge } }], has_more: false });
+      // No payment intent (a customer balance payment): Stripe lists the balance payment, no charge.
+      if (invoiceId && this.invoices.has(invoiceId)) return Response.json({ object: "list", data: [{ id: `inpay_${invoiceId}`, object: "invoice_payment", invoice: invoiceId, status: "paid", payment: { type: "customer_balance", payment_intent: null, charge: null } }], has_more: false });
+      return Response.json({ object: "list", data: [], has_more: false });
     }
     match = /^\/v1\/payment_intents\/(.+)$/.exec(path);
     if (method === "GET" && match) {
@@ -409,6 +429,15 @@ export class FakeStripe {
       return Response.json({ id: "bps_1", url: "https://billing.stripe.com/p/session/test_1" });
     }
     throw new Error(`fake Stripe: unexpected ${method} ${path}`);
+  }
+
+  /** The invoice as expanded inside the subscription: a live-shape invoice carries no charge or payment_intent. */
+  invoiceForExpand(invoiceId: string): unknown {
+    const invoice = this.invoices.get(invoiceId);
+    if (!invoice) return invoiceId;
+    if (!invoice.liveShape) return invoice;
+    const { charge: _charge, ...rest } = invoice as unknown as Record<string, unknown>;
+    return { ...rest, object: "invoice", status: "paid" };
   }
 
   /** ENG-1135: a charge that passes the payment review: US card, matching billing country, CVC pass. */
@@ -568,7 +597,7 @@ export class FakeStripe {
       canceled_at: subscription.canceled_at ?? null,
       ended_at: subscription.ended_at ?? null,
       cancel_at: subscription.cancel_at ?? null,
-      latest_invoice: this.invoices.get(subscription.latest_invoice) ?? subscription.latest_invoice,
+      latest_invoice: this.invoiceForExpand(subscription.latest_invoice),
       metadata: subscription.metadata,
       created: subscription.created,
       current_period_end: subscription.current_period_end,

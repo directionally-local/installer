@@ -88,7 +88,7 @@ import { METER_KEEP_DAYS } from "./plan-meter.js";
 import { planBudgetView, planExtraView } from "./plan-usage.js";
 import { deepseekCapStateView, deepseekTestEffective } from "./deepseek-test.js";
 import { stopLossState } from "./stop-loss-state.js";
-import { checkoutReviewable, isFirstPlanPayment, isReviewHeld, paymentReviewAdmin, releaseReviewHold, reviewCheckout, reviewFirstPlanPayment, type ReviewResult } from "./payment-review.js";
+import { checkoutReviewable, isFirstPlanPayment, isReviewHeld, paymentReviewAdmin, releaseReviewHold, reviewCheckout, reviewFirstPlanPayment, timedFetch, type ReviewResult } from "./payment-review.js";
 import { policyOf } from "./queue.js";
 
 /** A dl.new web session lives this long (the old GitHub one: an hour). */
@@ -983,9 +983,14 @@ export class PaymentReviewUnavailable extends Error {
  */
 async function reviewCheckoutForSession(c: Ctx, checkout: VerifiedCheckout, accountNumber: number): Promise<ReviewResult> {
   const key = c.config.stripe.secretKey!;
+  // An existing verdict (the webhook reviewed this payment before the claim) is reused without
+  // reading the Checkout again; reviewCheckout binds it to this account and applies the hold.
+  if (checkout.subscriptionId !== null && (await directory(c).paymentReviewRow(checkout.subscriptionId)) !== undefined) {
+    return reviewCheckout(c, { subscription: checkout.subscriptionId }, accountNumber);
+  }
   let session: Record<string, any>;
   try {
-    session = await stripeRequest(c.fetch, key, "GET", `/v1/checkout/sessions/${encodeURIComponent(checkout.sessionId)}`, { expand: ["subscription", "subscription.latest_invoice"] });
+    session = await stripeRequest(timedFetch(c.fetch), key, "GET", `/v1/checkout/sessions/${encodeURIComponent(checkout.sessionId)}`, { expand: ["subscription", "subscription.latest_invoice"] });
   } catch (error) {
     console.error("payment review: checkout lookup failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
     return { status: "unavailable" };
@@ -3187,8 +3192,11 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     const subscription = (c.url.searchParams.get("subscription") ?? fromBody).trim();
     if (!/^sub_[A-Za-z0-9]{1,64}$/.test(subscription)) return apiError(400, "invalid_request", "Use ?subscription=sub_… to name the subscription.");
     const result = await releaseReviewHold(c, subscription);
-    if (!result.released) return apiError(404, "not_found", "No held subscription with that id.");
-    return json(result);
+    if (!result.released) {
+      if (result.error) return apiError(409, "release_failed", result.error);
+      return apiError(404, "not_found", "No held subscription with that id.");
+    }
+    return json({ released: true, subscriptionId: result.subscriptionId });
   }
   if (method === "GET" && rest === "subscriptions") return paidSubscriptions(c);
   if (method === "GET" && rest === "refund-requests") {

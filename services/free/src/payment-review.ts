@@ -71,35 +71,7 @@ export interface CardCheck {
 /** The outcome of a review attempt: a verdict, or `unavailable` when Stripe couldn't be read. */
 export type ReviewResult = { status: "decided"; held: boolean; signals: string[]; chargeId: string | null } | { status: "unavailable" };
 
-/** The payment behind an invoice: `{ chargeId }` or `{ paymentIntentId }`, across Stripe API versions. */
-async function invoiceCharge(c: Ctx, key: string, invoice: Record<string, any>): Promise<{ chargeId?: string; paymentIntentId?: string }> {
-  if (typeof invoice.charge === "string") return { chargeId: invoice.charge };
-  if (invoice.charge && typeof invoice.charge.id === "string") return { chargeId: invoice.charge.id };
-  const intent = idOf(invoice.payment_intent);
-  if (intent) return { paymentIntentId: intent };
-  const invoiceId = idOf(invoice.id);
-  if (!invoiceId) return {};
-  const payments = await stripeRequest(c.fetch, key, "GET", "/v1/invoice_payments", { invoice: invoiceId });
-  const paid = ((payments.data ?? []) as Array<Record<string, any>>).find((entry) => entry.status === "paid") ?? payments.data?.[0];
-  const viaIntent = idOf(paid?.payment?.payment_intent);
-  if (viaIntent) return { paymentIntentId: viaIntent };
-  const viaCharge = idOf(paid?.payment?.charge);
-  return viaCharge ? { chargeId: viaCharge } : {};
-}
 
-/** The charge behind an invoice, or undefined when Stripe couldn't be read (the caller treats that as unavailable). */
-async function getCharge(c: Ctx, key: string, invoice: Record<string, any>): Promise<Record<string, any> | undefined> {
-  let { chargeId, paymentIntentId } = await invoiceCharge(c, key, invoice);
-  if (!chargeId && paymentIntentId) {
-    const intent = await stripeRequest(c.fetch, key, "GET", `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}`, { expand: ["latest_charge"] });
-    const latest = intent.latest_charge;
-    if (latest && typeof latest === "object") return latest as Record<string, any>;
-    chargeId = idOf(latest);
-  }
-  if (!chargeId) return undefined;
-  if (invoice.charge && typeof invoice.charge === "object" && invoice.charge.id === chargeId) return invoice.charge as Record<string, any>;
-  return await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`);
-}
 
 /** The invoice's billing country (the customer address), else the charge's own billing country. */
 function billingCountryOf(invoice: Record<string, any>, charge?: Record<string, any>): string | null {
@@ -122,31 +94,96 @@ function cardOf(charge: Record<string, any>, invoice: Record<string, any>): Card
 }
 
 /**
- * The invoice's first charge through Stripe's API. Returns `{ card, chargeId }`; `null` when the
- * invoice references no charge or payment intent at all (nothing to check); throws when Stripe
- * couldn't be read (the caller treats that as unavailable).
+ * The invoice's first charge through Stripe's API. Invoices on the live API version
+ * (2026-10-28.endive) carry neither `charge` nor `payment_intent`: the payment is resolved
+ * through /v1/invoice_payments, the way stripe.ts `invoicePayment` does.
+ * Returns `{ card, chargeId }`; `null` when the invoice has no charge at all (a customer balance
+ * payment: nothing to check); throws when Stripe couldn't be read or a paid invoice's charge
+ * can't be found (the callers treat that as unavailable: the claim refuses, the webhook retries).
  */
 async function firstChargeOfInvoice(c: Ctx, key: string, invoice: Record<string, any>): Promise<{ card: CardCheck; chargeId: string | null } | null> {
-  if (typeof invoice.charge !== "string" && !(invoice.charge && typeof invoice.charge.id === "string") && !idOf(invoice.payment_intent)) return null;
-  const charge = await getCharge(c, key, invoice);
-  if (!charge) return null;
+  const paid = await invoicePaymentKind(c, key, invoice);
+  if (paid.kind === "none") return null;
+  let charge: Record<string, any> | undefined;
+  if (paid.kind === "charge") {
+    charge = await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(paid.chargeId)}`);
+  } else {
+    const intent = await stripeRequest(c.fetch, key, "GET", `/v1/payment_intents/${encodeURIComponent(paid.paymentIntentId)}`, { expand: ["latest_charge"] });
+    const latest = intent.latest_charge;
+    if (latest && typeof latest === "object") charge = latest as Record<string, any>;
+    else if (idOf(latest)) charge = await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(idOf(latest)!)}`);
+  }
+  if (!charge) throw new StripeError("No charge found for the invoice", 404);
   return { card: cardOf(charge, invoice), chargeId: idOf(charge.id) ?? null };
 }
 
 /**
- * The charge of a Checkout's first subscription invoice. The Checkout Session (expanded with its
- * subscription's latest invoice, then that invoice's payment intent) gives the first charge:
- * the session's own payment_intent is the first invoice's in subscription mode. Returns
- * `unavailable` when Stripe couldn't be read.
+ * What paid an invoice: its `charge` or `payment_intent` when the invoice object carries them,
+ * else (live API versions) the paid entry of GET /v1/invoice_payments. `none` means the invoice
+ * was settled with no Stripe charge (a customer balance payment, or a $0 invoice): nothing to
+ * check. A read failure throws (the caller treats it as unavailable).
  */
-async function firstChargeOfCheckout(c: Ctx, key: string, session: Record<string, any>): Promise<{ invoice: Record<string, any>; charge: Record<string, any> } | { unavailable: true }> {
-  const intentId = idOf(session.payment_intent);
-  let invoice: Record<string, any> = {};
-  // The subscription's latest invoice is the first one for a new subscription.
+async function invoicePaymentKind(c: Ctx, key: string, invoice: Record<string, any>): Promise<{ kind: "charge"; chargeId: string } | { kind: "intent"; paymentIntentId: string } | { kind: "none" }> {
+  const charge = idOf(invoice.charge);
+  if (charge) return { kind: "charge", chargeId: charge };
+  const intent = idOf(invoice.payment_intent);
+  if (intent) return { kind: "intent", paymentIntentId: intent };
+  // A customer-balance payment: there is no charge to read (the balance had to cover the invoice).
+  if (invoicePaidByBalance(invoice)) return { kind: "none" };
+  const invoiceId = idOf(invoice.id);
+  if (!invoiceId) return { kind: "none" };
+  const payments = await stripeRequest(c.fetch, key, "GET", "/v1/invoice_payments", { invoice: invoiceId });
+  const list = (payments.data ?? []) as Array<Record<string, any>>;
+  const paid = list.find((entry) => entry.status === "paid") ?? list[0];
+  const viaIntent = idOf(paid?.payment?.payment_intent);
+  if (viaIntent) return { kind: "intent", paymentIntentId: viaIntent };
+  const viaCharge = idOf(paid?.payment?.charge);
+  if (viaCharge) return { kind: "charge", chargeId: viaCharge };
+  // No payment on the invoice at all: a $0 or written-off invoice, nothing to check.
+  if (list.length === 0) return { kind: "none" };
+  // A paid entry with a non-card method that leaves no charge (customer_balance): nothing to check.
+  return { kind: "none" };
+}
+
+/**
+ * Whether Stripe settled the invoice from the customer's balance (a customer balance payment has
+ * no charge): the invoice's amounts say so, and/or its payment settings only offer that method.
+ */
+function invoicePaidByBalance(invoice: Record<string, any>): boolean {
+  const amountPaid = typeof invoice.amount_paid === "number" ? invoice.amount_paid : 0;
+  const amountRemaining = typeof invoice.amount_remaining === "number" ? invoice.amount_remaining : 0;
+  const method = typeof invoice.payment_method_details?.type === "string" ? invoice.payment_method_details.type : null;
+  if (method === "customer_balance" || method === "billing_credit") return true;
+  // A paid invoice with nothing left to pay and no card payment intent: settled from the balance.
+  if (amountPaid > 0 && amountRemaining === 0 && !idOf(invoice.payment_intent) && !idOf(invoice.charge)) {
+    const paidById = invoice.paid ?? false;
+    const balanceApplied = invoice.starting_balance !== undefined && invoice.ending_balance !== undefined;
+    if (paidById && balanceApplied && invoicePaymentMethodTypes(invoice).includes("customer_balance")) return true;
+  }
+  return false;
+}
+
+/** The invoice's payment method types (payment_settings), if present. */
+function invoicePaymentMethodTypes(invoice: Record<string, any>): string[] {
+  const types = invoice.payment_settings?.payment_method_types;
+  return Array.isArray(types) ? types.filter((type: unknown): type is string => typeof type === "string") : [];
+}
+
+/**
+ * The first charge of a Checkout's first subscription invoice. The Checkout Session (expanded
+ * with its subscription and that subscription's latest invoice) carries the first invoice; the
+ * charge is resolved from it the same way as a webhook invoice (charge / payment_intent, else
+ * /v1/invoice_payments, for API versions whose invoices carry neither). `none` when the invoice
+ * has no charge (a customer balance payment: nothing to check); `unavailable` when Stripe
+ * couldn't be read.
+ */
+async function firstChargeOfCheckout(c: Ctx, key: string, session: Record<string, any>): Promise<{ invoice: Record<string, any>; charge: Record<string, any> } | { none: true } | { unavailable: true }> {
   const subscription = session.subscription && typeof session.subscription === "object" ? (session.subscription as Record<string, any>) : undefined;
+  let invoice: Record<string, any> = {};
   const latestInvoice = subscription?.latest_invoice;
   if (latestInvoice && typeof latestInvoice === "object") invoice = latestInvoice as Record<string, any>;
   else if (typeof latestInvoice === "string") {
+    // The paid invoice as Stripe has it (charge / payment_intent or none: the lookup below resolves).
     try {
       invoice = await stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(latestInvoice)}`);
     } catch (error) {
@@ -154,28 +191,27 @@ async function firstChargeOfCheckout(c: Ctx, key: string, session: Record<string
       return { unavailable: true };
     }
   }
-  if (intentId) {
-    try {
-      const intent = await stripeRequest(c.fetch, key, "GET", `/v1/payment_intents/${encodeURIComponent(intentId)}`, { expand: ["latest_charge"] });
-      const latest = intent.latest_charge;
-      if (latest && typeof latest === "object") return { invoice, charge: latest as Record<string, any> };
-      const chargeId = idOf(latest);
-      if (chargeId) return { invoice, charge: await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`) };
-    } catch (error) {
-      console.error("payment review: payment intent lookup failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
-      return { unavailable: true };
-    }
+  // The session's own payment_intent is the first invoice's when the invoice object has none
+  // (older API versions); live-shaped invoices carry none, and the balance case has none to find.
+  if (idOf(invoice.id) === undefined && idOf(session.payment_intent)) invoice = { ...invoice, payment_intent: session.payment_intent };
+  if (idOf(invoice.id) === undefined && idOf(invoice.charge) === undefined && idOf(invoice.payment_intent) === undefined) return { unavailable: true };
+  // A live-shaped invoice whose payment is a customer balance payment: the session is the only
+  // place that says so (the invoice lists no payment: a 404 from invoice_payments).
+  if (session.payment_method_details?.type === "customer_balance") return { none: true };
+  try {
+    const paid = await invoicePaymentKind(c, key, invoice);
+    if (paid.kind === "none") return { none: true };
+    if (paid.kind === "charge") return { invoice, charge: await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(paid.chargeId)}`) };
+    const intent = await stripeRequest(c.fetch, key, "GET", `/v1/payment_intents/${encodeURIComponent(paid.paymentIntentId)}`, { expand: ["latest_charge"] });
+    const latest = intent.latest_charge;
+    if (latest && typeof latest === "object") return { invoice, charge: latest as Record<string, any> };
+    const chargeId = idOf(latest);
+    if (chargeId) return { invoice, charge: await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`) };
+    return { none: true };
+  } catch (error) {
+    console.error("payment review: charge lookup failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
+    return { unavailable: true };
   }
-  if (idOf(invoice.id)) {
-    try {
-      const charge = await getCharge(c, key, invoice);
-      if (charge) return { invoice, charge };
-    } catch (error) {
-      console.error("payment review: charge lookup failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
-      return { unavailable: true };
-    }
-  }
-  return { unavailable: true };
 }
 
 /** Slack post to the alerts webhook mentioning Sina and Ash: Stripe ids and signals only, no email. */
@@ -323,6 +359,8 @@ export async function reviewCheckout(c: Ctx, session: Record<string, any>, accou
     await postReviewAlert(c, { subscriptionId, invoiceId: idOf(session.invoice ?? session.latest_invoice) ?? null, customerId: idOf(session.customer) ?? null, accountId: accountIdOf(accountNumber), chargeId: null, signals: [], held: true, lookupFailed: true });
     return { status: "unavailable" };
   }
+  // A payment with no Stripe charge at all (customer balance): nothing to check, nothing held.
+  if ("none" in found) return { status: "decided", held: false, signals: [], chargeId: null };
   const card = cardOf(found.charge, found.invoice);
   return decide(c, { subscriptionId, invoiceId: idOf(found.invoice.id) ?? null, customerId: idOf(session.customer) ?? null, githubId: accountNumber, chargeId: idOf(found.charge.id) ?? null, card });
 }
@@ -386,28 +424,32 @@ async function completeRelease(c: Ctx, input: { owner: number; subscriptionId: s
 export async function releaseReviewHold(
   c: Ctx,
   subscriptionId: string,
-): Promise<{ released: boolean; subscriptionId: string }> {
+): Promise<{ released: boolean; subscriptionId: string; error?: string }> {
   const dir = directory(c);
   const row = await dir.paymentReviewRow(subscriptionId);
-  if (!row || !row.held) return { released: false, subscriptionId };
-  // The plan grant turns back on first: the hold row is cleared on the Account Object before the
-  // steps below run (they mirror the subscription and send the welcome email).
-  if (row.github_id !== null) await account(c, row.github_id).applyReviewHold(subscriptionId, false, c.now());
-  const released = await dir.releasePaymentReview(subscriptionId, c.now());
-  if (!released) return { released: false, subscriptionId };
-  if (row.github_id !== null && row.invoice_id !== null) {
-    // The invoice as Stripe has it (for the plan, the tier and the discount); the evidence row's
-    // ids stand in when Stripe can't be read.
-    let invoice: Record<string, any> = { id: row.invoice_id };
+  if (!row?.held) return { released: false, subscriptionId };
+  if (row.github_id === null) return { released: false, subscriptionId, error: "The verdict isn't bound to an account yet: claim the Checkout first, then release." };
+  // The invoice first: the activation steps need its amount, tier and discount, and reading it
+  // must not leave a released row behind (no status changes before the steps succeed).
+  let invoice: Record<string, any> | undefined;
+  let lookupError = "";
+  if (row.invoice_id !== null) {
     const key = c.config.stripe.secretKey;
-    if (key) {
+    if (!key) lookupError = "Stripe isn't configured";
+    else {
       try {
-        invoice = await stripeRequest(c.fetch, key, "GET", `/v1/invoices/${encodeURIComponent(row.invoice_id)}`);
+        invoice = await stripeRequest(timedFetch(c.fetch), key, "GET", `/v1/invoices/${encodeURIComponent(row.invoice_id)}`);
       } catch (error) {
+        lookupError = error instanceof StripeError ? `Stripe answered ${error.status}` : "Stripe didn't answer";
         console.error("payment review: release invoice lookup failed", error instanceof StripeError ? `stripe ${error.status}` : "error");
       }
     }
-    await completeRelease(c, { owner: row.github_id, subscriptionId, invoice, paidAt: row.at });
+    if (!invoice) return { released: false, subscriptionId, error: `The invoice ${row.invoice_id} couldn't be read (${lookupError}); nothing was released. Try again.` };
   }
-  return { released: true, subscriptionId };
+  // The plan grant turns back on, then the steps the hold skipped run, then the row is marked
+  // released last: a step that fails leaves the evidence row held so the release can be retried.
+  await account(c, row.github_id).applyReviewHold(subscriptionId, false, c.now());
+  if (invoice !== undefined) await completeRelease(c, { owner: row.github_id, subscriptionId, invoice, paidAt: row.at });
+  const released = await dir.releasePaymentReview(subscriptionId, c.now());
+  return { released, subscriptionId };
 }
