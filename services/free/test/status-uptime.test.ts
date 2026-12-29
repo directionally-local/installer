@@ -179,6 +179,22 @@ describe("status targets", () => {
     assert.equal(broke.some((entry) => entry.id === "hy4"), false);
   });
 
+  it("counts the tiered first-choice upstreams for Standard DeepSeek even with 0% shares (ENG-1182)", () => {
+    // With tieredSpeedRouting on, Standard DeepSeek routes to the ready first-choice upstreams
+    // picked live from speed; firstChoicePercent is 0 for them (prod after inferact paused).
+    // The deepseek status row must still exist and probe them, or the prod smoke's fresh-probe
+    // check fails (deepseek: latest probe is Nh old) and rolls back the deploy.
+    const base = { OPENRELAY_API_KEY: "or-test", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: "deepseek/deepseek-v4.1-flash-1214", DEEPINFRA_API_KEY: "di-test", DEEPINFRA_STATUS: "on" };
+    assert.equal(statusTargets(config(base)).some((entry) => entry.id === "deepseek"), false, "no luminal/percent: no deepseek row without tiered routing");
+    const tiered = statusTargets(config({ ...base, TIERED_SPEED_ROUTING: "true" }));
+    const deepseek = tiered.find((entry) => entry.id === "deepseek");
+    assert.ok(deepseek, "the deepseek row is back under tiered routing");
+    assert.ok(deepseek.providers.includes("deepinfra") && deepseek.providers.includes("openrelay"), "the ready tiered first-choice upstreams are probed");
+    // A paused tiered upstream is not a route: never probed.
+    const paused = statusTargets(config({ ...base, TIERED_SPEED_ROUTING: "true", DEEPINFRA_STATUS: "paused" }));
+    assert.deepEqual(paused.find((entry) => entry.id === "deepseek")?.providers, ["openrelay"]);
+  });
+
   it("never names a hidden upstream on the public view: counts only, no provider", () => {
     // The public view carries each target's id, name and counts, never a provider (PublicUptimeView):
     // with DeepInfra paused and Fireworks serving Hy4, the page still says "Hy4 Flash", not "fireworks".
