@@ -35,6 +35,10 @@ function prodOverrides(): Record<string, unknown> {
     "providerPersonWeeklyUsd.autoloops": null,
     promoEndsAt: 1797839999000,
     topupPacks: [{ id: "ds-1b", usd: 20, realDeepseekTokens: 1_000_000_000, days: 90 }],
+    // ENG-1182: prod's pause state is not copied (providerStatus.deepinfra = "on" is kept)
+    "providerStatus.inferact": "paused",
+    "providerStatus.openrelay": "paused",
+    "providerStatus.deepinfra": "on",
     // per-user / account-keyed: never copied
     blockedEmails: ["someone@example.com", "@bad.example"],
     moderationAllowlist: ["ra-co88", "1310875066593800"],
@@ -114,9 +118,16 @@ describe("seedPlan: split prod's overrides", () => {
       "planStackedUntil",
       "promoCouponId",
       "providerAllowlist.fireworks",
+      "providerStatus.inferact",
+      "providerStatus.openrelay",
       "tryKeyBlockedIps",
       "tryKeyInternalDevices",
     ]);
+    // ENG-1182: prod's pause state never reaches staging; an "on" provider stays copied.
+    assert.equal(kept["providerStatus.deepinfra"], "on");
+    assert.equal(kept["providerStatus.inferact"], undefined);
+    assert.equal(kept["providerStatus.openrelay"], undefined);
+    assert.equal(stripped.find((s) => s.key === "providerStatus.inferact")?.reason, "prod provider pause state (ENG-1182)");
     for (const s of stripped) assert.equal(typeof s.reason, "string");
   });
 
@@ -129,8 +140,10 @@ describe("seedPlan: split prod's overrides", () => {
 describe("staleOverrideKeys: staging mirrors prod exactly", () => {
   it("clears staging overrides prod does not have", () => {
     const { kept } = seedPlan(prodOverrides());
-    const staging = { weeklyTokens: 1, "providerStatus.deepinfra": "on", blockedEmails: ["x@example.com"] };
-    assert.deepEqual(staleOverrideKeys(staging, Object.keys(kept)).sort(), ["blockedEmails", "providerStatus.deepinfra"]);
+    const staging = { weeklyTokens: 1, "providerStatus.deepinfra": "on", "providerStatus.inferact": "paused", blockedEmails: ["x@example.com"] };
+    // ENG-1182: prod's paused inferact is not copied, so a staging pause of it is stale and cleared;
+    // deepinfra is kept (on in prod), blockedEmails is stripped; weeklyTokens is kept.
+    assert.deepEqual(staleOverrideKeys(staging, Object.keys(kept)).sort(), ["blockedEmails", "providerStatus.inferact"]);
   });
 
   it("treats old setting aliases as their canonical setting on both sides", () => {
@@ -210,7 +223,7 @@ function fakeAdmin(prodConfig: AdminConfig, stagingConfig: AdminConfig, options:
 describe("seedStaging: end to end against fake prod and staging", () => {
   it("copies prod's safe settings, strips per-user ones, clears stale staging overrides and never sends a secret", async () => {
     const prod: AdminConfig = { overrides: prodOverrides() };
-    const staging: AdminConfig = { overrides: { weeklyTokens: 1, "providerStatus.deepinfra": "on", blockedEmails: ["old@example.com"] } };
+    const staging: AdminConfig = { overrides: { weeklyTokens: 1, "providerStatus.deepinfra": "on", "providerStatus.inferact": "paused", blockedEmails: ["old@example.com"] } };
     const { calls, fetchImpl } = fakeAdmin(prod, staging);
     const summary = await seedStaging({
       prodUrl: "https://prod.test",
@@ -220,21 +233,22 @@ describe("seedStaging: end to end against fake prod and staging", () => {
       fetchImpl,
     });
 
-    assert.equal(summary.prodOverrides, 20);
-    // kept: weeklyTokens, freePlan, openAdmission, providerModels.deepinfra, firstChoicePercent (old alias), providerPersonWeeklyUsd.autoloops, promoEndsAt, topupPacks
-    assert.equal(summary.copied, 8);
-    assert.equal(summary.stripped.length, 12);
-    assert.deepEqual(summary.clearedKeys.sort(), ["blockedEmails", "providerStatus.deepinfra"]);
+    assert.equal(summary.prodOverrides, 23);
+    // kept: weeklyTokens, freePlan, openAdmission, providerModels.deepinfra, firstChoicePercent (old alias), providerPersonWeeklyUsd.autoloops, promoEndsAt, topupPacks, providerStatus.deepinfra; the paused inferact/openrelay are stripped (ENG-1182)
+    assert.equal(summary.copied, 9);
+    assert.equal(summary.stripped.length, 14);
+    assert.deepEqual(summary.clearedKeys.sort(), ["blockedEmails", "providerStatus.inferact"]);
 
     const posts = calls.filter((c) => c.url === "https://staging.test/admin/config" && c.method === "POST");
     assert.equal(posts.length, 3, "one POST for the kept settings, one to clear the stale overrides, one to stamp stagingSeededAt");
     const copied = posts[0]!.body;
-    for (const key of ["blockedEmails", "moderationAllowlist", "freePlanAllowlist", "freeForever", "providerAllowlist.fireworks", "planStackedUntil", "tryKeyBlockedIps", "tryKeyInternalDevices", "pilotEmails", "e2eAllowlist", "pilotSignup", "promoCouponId"]) {
+    for (const key of ["blockedEmails", "moderationAllowlist", "freePlanAllowlist", "freeForever", "providerAllowlist.fireworks", "planStackedUntil", "tryKeyBlockedIps", "tryKeyInternalDevices", "pilotEmails", "e2eAllowlist", "pilotSignup", "promoCouponId", "providerStatus.inferact", "providerStatus.openrelay"]) {
       assert.equal(key in copied, false, `${key} must never be POSTed to staging`);
     }
     assert.equal(copied["providerPersonWeeklyUsd.autoloops"], "none");
     assert.equal(copied["providerModels.deepinfra"][0], "deepseek/deepseek-v4.1-flash-1017");
-    assert.deepEqual(posts[1]!.body, { blockedEmails: null, "providerStatus.deepinfra": null });
+    assert.equal(copied["providerStatus.deepinfra"], "on", "an on provider stays copied; only prod's paused state is dropped (ENG-1182)");
+    assert.deepEqual(posts[1]!.body, { blockedEmails: null, "providerStatus.inferact": null });
     assert.deepEqual(Object.keys(posts[2]!.body), [STAGING_SEEDED_KEY]);
     assert.equal(summary.stampedAt, posts[2]!.body[STAGING_SEEDED_KEY]);
     assert.equal(Number.isFinite(Date.parse(summary.stampedAt ?? "")), true, "stamps an ISO timestamp");
@@ -304,7 +318,7 @@ describe("seedStaging: end to end against fake prod and staging", () => {
   });
 
   it("dry run reports what it would do without writing to staging", async () => {
-    const staging: AdminConfig = { overrides: { weeklyTokens: 1, "providerStatus.deepinfra": "on" } };
+    const staging: AdminConfig = { overrides: { weeklyTokens: 1, "providerStatus.deepinfra": "on", "providerStatus.relace": "paused" } };
     const { calls, fetchImpl } = fakeAdmin({ overrides: prodOverrides() }, staging);
     const summary = await seedStaging({
       prodUrl: "https://prod.test",
@@ -314,8 +328,8 @@ describe("seedStaging: end to end against fake prod and staging", () => {
       fetchImpl,
       dryRun: true,
     });
-    assert.equal(summary.copied, 8);
-    assert.deepEqual(summary.clearedKeys, ["providerStatus.deepinfra"]);
+    assert.equal(summary.copied, 9);
+    assert.deepEqual(summary.clearedKeys, ["providerStatus.relace"]);
     assert.equal(calls.some((c) => c.method === "POST"), false);
     assert.equal(staging.overrides["providerStatus.deepinfra"], "on");
   });
@@ -361,8 +375,9 @@ describe("stagingSeededAt: the freshness marker (ENG-802)", () => {
       now: Date.UTC(2026, 11, 19, 8, 0, 0),
     });
     assert.equal(calls.some((c) => c.url.startsWith("https://prod.test")), false, "no prod request when prodConfig is given");
-    assert.equal(summary.copied, 8);
-    assert.deepEqual(summary.clearedKeys, ["providerStatus.deepinfra"]);
+    assert.equal(summary.copied, 9);
+    assert.deepEqual(summary.clearedKeys, []);
+    assert.equal(staging.overrides["providerStatus.deepinfra"], "on");
     assert.equal(summary.stampedAt, "2026-12-19T08:00:00.000Z");
   });
 

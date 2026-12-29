@@ -8,6 +8,7 @@
 //   - per-user / account-keyed settings: allowlists of GitHub logins or ids, account-id maps,
 //     email lists, IP rules, internal device labels
 //   - live Stripe object ids (the promo coupon lives in the live Stripe account)
+//   - prod's provider pause state (`providerStatus.* = paused`): staging keeps its own providers on (ENG-1182)
 //   - any setting whose name looks like a secret (defense in depth; none of today's do)
 //
 // Staging overrides that prod does not have (or that were stripped) are cleared, so staging
@@ -75,6 +76,18 @@ export const STRIP_KEYS = {
 /** Prefix rules for settings keyed per user/provider (e.g. providerAllowlist.fireworks). */
 export const STRIP_PREFIXES = [["providerAllowlist.", "account ids"]];
 
+/**
+ * ENG-1182: staging must always have a serving provider for standard DeepSeek, and prod's
+ * provider pause state is prod's own (an auto-pause on an error rate, or an owner toggling a
+ * provider off, is not a setting staging should inherit): a paused prod provider left staging
+ * with no DeepSeek provider and made the status-targets smoke fail. Every `providerStatus.*`
+ * set to "paused" in prod is NOT copied to staging and is cleared there (staging's own env
+ * default applies, i.e. the provider is on unless staging was deliberately set otherwise).
+ */
+export function providerStatusPauseReason(key, value) {
+  return key.startsWith("providerStatus.") && value === "paused" ? "prod provider pause state (ENG-1182)" : undefined;
+}
+
 /** Defense in depth: a setting whose name looks like a secret is never copied (case-insensitive). */
 export const STRIP_PATTERNS = [
   ["secret", "secret-like name"],
@@ -135,7 +148,7 @@ export function seedPlan(prodOverrides) {
   const stripped = [];
   const entries = prodOverrides && typeof prodOverrides === "object" && !Array.isArray(prodOverrides) ? Object.entries(prodOverrides) : [];
   for (const [key, value] of entries) {
-    const reason = stripReason(key);
+    const reason = stripReason(key) ?? providerStatusPauseReason(key, value);
     if (reason) {
       stripped.push({ key, reason });
       continue;
