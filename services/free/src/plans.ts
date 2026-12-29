@@ -80,6 +80,16 @@ export function isPaidPlan(value: unknown): value is PaidPlan {
   return typeof value === "string" && (PAID_PLANS as readonly string[]).includes(value);
 }
 
+/**
+ * ENG-1195: whether a requests.plan_tier value is a paying plan: a paid plan tier, the grouped
+ * "fast" label (any Fast plan), a legacy Pro account ("pro"), or a team tier. "trial" (a card
+ * trial) and "comp" (a complimentary plan from the admin tools), like "free" and "none", are
+ * not paying: finance sees each as its own cost bucket.
+ */
+export function isPaidPlanTierName(tier: string): boolean {
+  return isPaidPlan(tier) || tier === "fast" || tier === "pro" || isTeamTier(tier);
+}
+
 /** Whether a value names a plan with a weekly allowance: a paid plan or a team tier (ENG-189). */
 export function isPlan(value: unknown): value is Plan {
   return isPaidPlan(value) || isTeamTier(value);

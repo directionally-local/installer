@@ -432,6 +432,11 @@ export interface RequestRecord {
   /** Paid usage (Pro or a top-up): logged and shown, but not counted against the free caps. */
   paid?: boolean;
   /**
+   * ENG-1195: the account's plan tier at request time ("none" | "free" | "lite" | "starter" |
+   * "plus" | "max" | "fast" | "pro", a team tier as-is); NULL on rows before the column shipped.
+   */
+  planTier?: string;
+  /**
    * Who served (or failed) the request; "openrouter" when unset. Only OpenRouter's `costUsd`
    * is cash: the global caps count it alone. A Luminal request's `costUsd` is its cost at
    * OpenRouter prices (what the person's dollar allowance was charged), and `creditUsd` is
@@ -1868,6 +1873,8 @@ const SCHEMA = [
 /** Columns added after their table first shipped: added in place on start. */
 const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> = [
   ["requests", "paid", "INTEGER NOT NULL DEFAULT 0"],
+  // ENG-1195: the account's plan tier at request time; add column only (old rows stay NULL).
+  ["requests", "plan_tier", "TEXT"],
   // ENG-675: when the claim email last failed, so the backfill retries it after a day.
   ["paid_checkouts", "claim_email_failed_at", "INTEGER"],
   // ENG-873: when the claim-expiry sweep cancelled an unclaimed Checkout's subscription (paid-web.ts).
@@ -7835,8 +7842,8 @@ export class DirectoryObject extends DurableObject {
       const requestId = this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
-                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id, plan_tier)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
         record.githubId,
         record.isAdmin ? 1 : 0,
@@ -7875,6 +7882,7 @@ export class DirectoryObject extends DurableObject {
         record.speedTier ?? null,
         record.cacheSignal ?? null,
         record.keyId ?? null,
+        record.planTier ?? null,
       ).one().id;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
@@ -7931,7 +7939,10 @@ export class DirectoryObject extends DurableObject {
         });
       }
       const admin = record.isAdmin ? 1 : 0;
-      // Three buckets: admins; paid usage (Pro, top-ups); and free usage, the only one the caps count.
+      // Three buckets: admins; paid usage (a paying account's plan); and free usage, the only one
+      // the caps count. These buckets feed the global caps (capWeekUsd/capTotalUsd, the gate's
+      // weekUsd/totalUsd, shouldQueue, cap alerts), so they stay on record.paid exactly as before.
+      // ENG-1195: plan_tier is reporting only (customer-supplier-cost byPaid).
       const paid = !admin && record.paid === true;
       const free = !admin && !paid;
       // The dollar columns of spend_weeks are cash: OpenRouter's cost only. Luminal credit is

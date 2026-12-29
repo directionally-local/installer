@@ -1798,10 +1798,11 @@ export class AccountObject extends DurableObject<AccountEnv> {
       )
       .toArray()[0];
     const row = this.#current(input.now);
+    const planTier = this.#planTierName(input.now);
     if (!reservation || !row) {
       // A reservation the alarm already settled: nothing more is charged, but the attempt is still
       // logged (the record is what the drift ticket is about, so it is written on every path).
-      const alerts = await this.#writeRecord(input, input.usage, 0, 0, false, undefined);
+      const alerts = await this.#writeRecord(input, input.usage, 0, 0, false, undefined, planTier);
       return { charged: 0, costUsd: 0, paid: false, allowance: this.#allowance(row, input.now, input.limits), ...(alerts !== undefined ? { alerts } : {}) };
     }
     let charged = input.charged;
@@ -1969,6 +1970,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       finalCost,
       reservation.paid === 1,
       estimate,
+      planTier,
     );
     // ENG-883: the API key's new-network internal alert, merged with any the Directory returned;
     // never replaces them. One alert per key per UTC day.
@@ -1998,6 +2000,61 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       return isPaidPlan(tier) ? planName(tier) : "Pro";
     }
     return this.#onFreePlan() ? "Free" : "none";
+  }
+
+  /**
+   * ENG-1195: the plan tier stored as plan_tier on each request: the account's plan at the time.
+   * A team seat's tier; a paying plan's tier, the highest plan on when several subscriptions are
+   * ("fast" for any Fast plan, "pro" for a legacy Pro account); "trial" for a card trial;
+   * "comp" for a complimentary plan from the admin tools; "free" on dl.new's Free plan (including
+   * the ENG-872 lapse and an ended plan's pack); "none" otherwise. Trial and comp are not paying
+   * (isPaidPlanTierName) so finance sees each as its own cost bucket.
+   */
+  #planTierName(now: number): string {
+    const team = this.#teamSeat(now);
+    if (team !== undefined) return team.tier;
+    if (this.#plan(now) === "pro") {
+      const rows = this.#subscriptionRows();
+      if (rows.length > 0) {
+        const firstPaidAt = this.#billing().firstPaidAt;
+        const trialKind = readAccountTrial(this.ctx.storage.sql, now)?.kind;
+        const stored = readMeta(this.ctx.storage.sql, META.tier);
+        const fallback: PaidPlan = isPaidPlan(stored) ? stored : "starter";
+        const grants: PlanGrant[] = [];
+        let trial = false;
+        let comp = false;
+        for (const row of rows) {
+          if (!this.#rowOn(row, now, firstPaidAt, trialKind)) continue;
+          if (row.subscription_id.startsWith("complimentary_")) {
+            // ENG-26: a complimentary plan from the admin tools (no Stripe subscription) is not paying.
+            comp = true;
+            continue;
+          }
+          // ENG-1195: a trialing subscription (Stripe status trialing) is a trial, not a paying plan.
+          if (row.trialing === 1) {
+            trial = true;
+            continue;
+          }
+          grants.push({ tier: isPaidPlan(row.tier) ? row.tier : fallback, seats: normalizeSeats(row.seats) });
+        }
+        // ENG-753: the highest paying plan among the subscriptions that are on right now (the
+        // planState rule), not the primary subscription's.
+        const highest = highestPlanOf(grants);
+        const plan = highest !== undefined && isPaidPlan(highest) ? highest : undefined;
+        if (plan !== undefined) return isFastPlan(plan) ? "fast" : plan;
+        if (comp) return "comp";
+        if (trial) return "trial";
+        // An on subscription with no tier recorded (a legacy single-row account): legacy Pro.
+        return "pro";
+      }
+      // No subscription rows (the pre-ENG-753 single-row account): billing is the only record.
+      if (this.#billing().subscriptionId?.startsWith("complimentary_")) return "comp";
+      if (this.#billing().trialing) return "trial";
+      const stored = this.#billing().tier ?? readMeta(this.ctx.storage.sql, META.tier);
+      if (isPaidPlan(stored)) return isFastPlan(stored) ? "fast" : stored;
+      return "pro";
+    }
+    return this.#onFreePlan() || this.#lapsedToFree(now) || this.#packOnEndedPlan(now) ? "free" : "none";
   }
 
   /**
@@ -2042,6 +2099,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     costUsdNow: number,
     paid: boolean,
     estimate: NoUsageEstimate | undefined,
+    planTier: string,
   ): Promise<Alert[] | undefined> {
     if (!input.record || !this.env.DIRECTORY) return undefined;
     const recordedAt = input.record.at;
@@ -2072,6 +2130,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         costUsd: costUsdNow,
         creditUsd,
         ...(paid ? { paid: true } : {}),
+        planTier,
       },
       input.policy,
       input.serving,
@@ -3555,6 +3614,9 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           creditUsd,
           ...(reservation.key_id !== null ? { keyId: reservation.key_id } : {}),
           ...(reservation.paid === 1 ? { paid: true } : {}),
+          // ENG-1195: an abandoned reservation is still a request row: the account's plan tier
+          // now, like settle() (a Free plan's aborted stream was landing in the paid bucket).
+          planTier: this.#planTierName(now),
           family: familyOfPool(reservation.pool),
           providerAttempt,
         });
