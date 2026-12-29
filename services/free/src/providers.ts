@@ -143,7 +143,7 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     kind: "registry",
     // The Fast plans' upstream (ENG-274) and a per-person pilot (ENG-266): only an account on a
     // Fast plan or a GitHub id on `providerAllowlist.fireworks` reaches it as a first choice, and it
-    // is never named in a public list. Its one ungated route is Hy4 Flash's backup (ENG-604):
+    // is never named in a public list. Its one ungated route is Hy4.1 Flash's backup (ENG-604):
     // every plan fails over to it when DeepInfra can't serve.
     allowlistedOnly: true,
     fastTier: true,
@@ -1101,7 +1101,7 @@ export function publicUpstreams(config: ProviderConfig & ProviderKeys, model: Fr
 /**
  * What /v1/providers, /v1/models and /v1/me say about a model's access. `free`: the models the
  * Free plan serves (DeepSeek V4.1 Flash); `trusted`: GPT-6; `pro`: dl Pro only; `opt-in`: a
- * credit-limited provider; `plan`: a paid-plan model (GLM 5.3 Flash, Hy4 Flash: on the paid
+ * credit-limited provider; `plan`: a paid-plan model (GLM 5.3 Flash, Hy4.1 Flash: on the paid
  * plans with their own weekly caps, never on Free, which is DeepSeek only).
  */
 export type Access = "free" | "trusted" | "opt-in" | "pro" | "plan";

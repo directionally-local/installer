@@ -4,7 +4,7 @@ import type { EmailBinding } from "./alerts.js";
 import type { Fetch } from "../../shared/src/github.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides, type Overrides } from "./runtime-config.js";
-import { DEEPSEEK_MODEL, modelById, onUpstream, ULTRAFAST_MODEL, type FreeModel } from "./models.js";
+import { DEEPSEEK_MODEL, HY4_MODEL, modelById, onUpstream, ULTRAFAST_MODEL, type FreeModel } from "./models.js";
 import { firstChoicePercentCapped, isRegistryProvider, providerKey, providerModels, providerSettings, PROVIDERS, ultrafastBlock, upstreamBlock, type ProviderId, type ProviderSpend } from "./providers.js";
 import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js";
 
@@ -15,7 +15,7 @@ import { slotOf, type StatusObject, type UptimeReport } from "./status-object.js
  * minute, its hour and its day.
  *
  * The targets are the models the page names, from the live config: DeepSeek on its own provider,
- * Ultra Fast on the Fast plans' upstream, Kimi, Hy4 Flash and GLM 5.3 Flash. A target whose
+ * Ultra Fast on the Fast plans' upstream, Kimi, Hy4.1 Flash and GLM 5.3 Flash. A target whose
  * provider has no key, is paused or doesn't serve the model is left out, never an error.
  *
  * The probe's key is one of the admins' API tokens (STATUS_PROBE_KEY, a secret): without it
@@ -98,7 +98,7 @@ export function statusTargets(config: FreeConfig, spend: ProviderSpend = EMPTY_S
   }
   add("kimi", "Kimi K3.1", modelById("moonshotai/kimi-k3.1-pro"), false);
   add("glm", "GLM 5.3 Flash", modelById("z-ai/glm-5.3-flash"), false);
-  add("hy4", "Hy4 Flash", modelById("tencent/hy4-flash"), false);
+  add("hy4", "Hy4.1 Flash", modelById(HY4_MODEL), false);
   return out;
 }
 
@@ -154,7 +154,7 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
     return fast && ultrafastBlock(config, model, spend) === undefined ? [fast.id] : [];
   }
   if (isRegistryProvider(model.provider)) {
-    // ENG-604: a backup upstream is a route people get too (Hy4 Flash's Fireworks), so the page
+    // ENG-604: a backup upstream is a route people get too (Hy4.1 Flash's Fireworks), so the page
     // probes it: with DeepInfra paused, Hy4 is served by Fireworks, not dark.
     const own = ready(model.provider) ? [model.provider] : [];
     const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => ready(provider));

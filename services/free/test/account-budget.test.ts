@@ -16,7 +16,7 @@ import { readFreeConfig } from "../src/config.js";
 
 const DAY = 86_400_000;
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 const BASE = { TOKEN_SIGNING_KEY: "x".repeat(32), OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "i", GITHUB_CLIENT_SECRET: "s" };
 const KEYS = { OPENAI_API_KEY: "sk-openai-test", LUMINAL_API_KEY: "lum-test" };

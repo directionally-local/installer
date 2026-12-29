@@ -82,7 +82,7 @@ describe("OpenCode harness keys", () => {
     assert.equal(response.status, 200);
     const body = (await response.json()) as { data: Array<{ id: string; context_window: number; max_output_tokens: number; vision: boolean }> };
     // GPT-6 is Autopilot only (gpt6Clients "autopilot", the default).
-    assert.deepEqual(body.data.map((model) => model.id), [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4-flash"]);
+    assert.deepEqual(body.data.map((model) => model.id), [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4.1-flash"]);
     assert.deepEqual(body.data.find((model) => model.id === MODEL), { id: MODEL, object: "model", owned_by: "luminal", name: "DeepSeek V4.1 Flash 1214", context_window: 1_048_576, max_output_tokens: 65_536, vision: true, access: "free" });
   });
 

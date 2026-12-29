@@ -371,7 +371,7 @@ export const RUNTIME_SETTINGS = {
   "providerOptIn.fireworks": { kind: "flag", env: "FIREWORKS_OPT_IN" },
   /** Who gets Fireworks: "pro" (the default; the allowlist still gates it) or "all". */
   "providerPlans.fireworks": { kind: "providerPlans", env: "FIREWORKS_PLANS" },
-  /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast (the pilot) and Hy4 Flash (its second upstream). */
+  /** The Fireworks models that are on, by id; [] for none. Default: DeepSeek V4.1 Flash Ultra-fast (the pilot) and Hy4.1 Flash (its second upstream). */
   "providerModels.fireworks": { kind: "models", env: "FIREWORKS_MODELS" },
   /** The balance under which Fireworks' low-balance alert posts to #product-eng (ENG-604), USD; 0 turns it off. */
   "providerLowBalance.fireworks": { kind: "amount", env: "FIREWORKS_LOW_BALANCE_USD" },
@@ -529,7 +529,7 @@ export const RUNTIME_SETTINGS = {
   "planTokens.lite.deepseek": { kind: "tokens", env: "PLAN_TOKENS_LITE_DEEPSEEK" },
   /** Starter's DeepSeek V4.1 Flash a week (default 62M). */
   "planTokens.starter.deepseek": { kind: "tokens", env: "PLAN_TOKENS_STARTER_DEEPSEEK" },
-  /** Starter's Hy4 Flash a week (default 100M, ENG-287). */
+  /** Starter's Hy4.1 Flash a week (default 100M, ENG-287). */
   "planTokens.starter.hy4": { kind: "tokens", env: "PLAN_TOKENS_STARTER_HY4" },
   /** Starter's GLM 5.3 Flash a week (default 20M, ENG-287). */
   "planTokens.starter.glm": { kind: "tokens", env: "PLAN_TOKENS_STARTER_GLM" },
@@ -537,7 +537,7 @@ export const RUNTIME_SETTINGS = {
   "planTokens.plus.deepseek": { kind: "tokens", env: "PLAN_TOKENS_PLUS_DEEPSEEK" },
   /** Plus's Kimi K3.1 a week (default 1.5M). */
   "planTokens.plus.kimi": { kind: "tokens", env: "PLAN_TOKENS_PLUS_KIMI" },
-  /** Plus's Hy4 Flash a week (default 450M, ENG-287). */
+  /** Plus's Hy4.1 Flash a week (default 450M, ENG-287). */
   "planTokens.plus.hy4": { kind: "tokens", env: "PLAN_TOKENS_PLUS_HY4" },
   /** Plus's GLM 5.3 Flash a week (default 90M, ENG-287). */
   "planTokens.plus.glm": { kind: "tokens", env: "PLAN_TOKENS_PLUS_GLM" },
@@ -545,7 +545,7 @@ export const RUNTIME_SETTINGS = {
   "planTokens.max.deepseek": { kind: "tokens", env: "PLAN_TOKENS_MAX_DEEPSEEK" },
   /** Max's Kimi K3.1 a week (default 4M). */
   "planTokens.max.kimi": { kind: "tokens", env: "PLAN_TOKENS_MAX_KIMI" },
-  /** Max's Hy4 Flash a week (default 1.5B, ENG-287). */
+  /** Max's Hy4.1 Flash a week (default 1.5B, ENG-287). */
   "planTokens.max.hy4": { kind: "tokens", env: "PLAN_TOKENS_MAX_HY4" },
   /** Max's GLM 5.3 Flash a week (default 300M, ENG-287). */
   "planTokens.max.glm": { kind: "tokens", env: "PLAN_TOKENS_MAX_GLM" },
@@ -596,7 +596,7 @@ export const RUNTIME_SETTINGS = {
   freePlan: { kind: "freePlanMode", env: "FREE_PLAN" },
   /** Real tokens a week (95.5% caching applied) of DeepSeek V4.1 Flash on Free (default 10M; enforced as counted). */
   freePlanWeeklyRealTokens: { kind: "tokens", env: "FREE_PLAN_WEEKLY_REAL_TOKENS" },
-  /** Free's Hy4 Flash a week (default 16M; enforced as counted; ENG-287). */
+  /** Free's Hy4.1 Flash a week (default 16M; enforced as counted; ENG-287). */
   "freePlanTokens.hy4": { kind: "tokens", env: "FREE_PLAN_TOKENS_HY4" },
   /** Free's GLM 5.3 Flash a week (default 3M; ENG-287). */
   "freePlanTokens.glm": { kind: "tokens", env: "FREE_PLAN_TOKENS_GLM" },

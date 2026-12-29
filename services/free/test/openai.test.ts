@@ -15,7 +15,7 @@ const SOL = "gpt-6.1-sol";
 const ASTRA = "gpt-6-astra";
 const DEEPSEEK = MODEL;
 const KIMI = "moonshotai/kimi-k3.1-pro";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
 
 const OPENAI = { OPENAI_API_KEY: "sk-openai-test", DEEPINFRA_API_KEY: "sk-di-test", DEEPINFRA_STATUS: "on" };

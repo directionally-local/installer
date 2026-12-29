@@ -13,7 +13,7 @@ import { routeCallers, routeUsable, type ProviderSpend } from "../src/providers.
 const { modelAvailability, runUpstreamSafety } = await import("../src/app.js");
 
 const DEEPSEEK = DEEPSEEK_MODEL;
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const ULTRA = ULTRAFAST_MODEL;
 const SLACK = "https://hooks.slack.com/services/test";
@@ -99,7 +99,7 @@ describe("ENG-880 auto-pause guard is route-aware", () => {
     assert.equal(JSON.parse(setting!.value), "paused");
   });
 
-  it("provider-wide collateral: pausing DI for DeepSeek is refused when Hy4 Flash would go dark", async () => {
+  it("provider-wide collateral: pausing DI for DeepSeek is refused when Hy4.1 Flash would go dark", async () => {
     // DeepSeek keeps Luminal, but Hy4's only upstream is DeepInfra (no Fireworks key): the pause
     // would take the other model's last route away.
     const env = { ...FAST_ONLY_FIREWORKS, LUMINAL_CREDIT_USD: "100", FIREWORKS_API_KEY: "", DEEPINFRA_MODELS: [DEEPSEEK, HY4].join(",") };
@@ -108,8 +108,8 @@ describe("ENG-880 auto-pause guard is route-aware", () => {
     const { posts, fetcher } = slackCapture();
     await runUpstreamSafety(service.env as never, fetcher as never, () => NOW);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(override(service, "providerStatus.deepinfra"), undefined, "Hy4 Flash is protected");
-    assert.match(posts.join("\n"), /left deepinfra on \(last upstream for .*Hy4 Flash/);
+    assert.equal(override(service, "providerStatus.deepinfra"), undefined, "Hy4.1 Flash is protected");
+    assert.match(posts.join("\n"), /left deepinfra on \(last upstream for .*Hy4.1 Flash/);
   });
 
   it("pro-only Kimi K3.1 Pro is protected for paid callers", async () => {

@@ -18,7 +18,7 @@
  * GPT-6 is in no plan. Paying accounts may get GPT-6.1 Sol as a launch bonus (gpt6-bonus.ts).
  */
 
-import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, canonicalModelId, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
+import { DEEPSEEK_MODEL, HY4_MODEL, ULTRAFAST_MODEL, canonicalModelId, creditPrices, modelById, upstreamsOf, type FreeModel, type Provider } from "./models.js";
 import type { CostGuardMode, Prices } from "./config.js";
 import { timeLeft, weekEnd } from "./week.js";
 import { TEAM_TIERS, TEAM_TIER_DEFAULTS, isTeamTier, teamTierName, type TeamTier, type TeamTiersConfig } from "./team-plans.js";
@@ -98,7 +98,7 @@ export function isPlanOnSale(plan: PaidPlan): boolean {
 export const PLAN_MODEL_KEYS = {
   deepseek: DEEPSEEK_MODEL,
   kimi: "moonshotai/kimi-k3.1-pro",
-  hy4: "tencent/hy4-flash",
+  hy4: HY4_MODEL,
   glm: "z-ai/glm-5.3-flash",
 } as const;
 export type PlanModelKey = keyof typeof PLAN_MODEL_KEYS;
@@ -231,8 +231,9 @@ export type PlanLimitsConfig = PlanSettingsConfig & { cachedTokenWeight: number;
  * K3.1 is outside the budget (ENG-310): its planTokens figure is its own weekly allowance, on its
  * own meter. The Fast plans are DeepSeek only.
  *
- * Hy4 Flash and GLM 5.3 Flash (ENG-287, served by DeepInfra): Hy4 $0.0075, GLM 5.3 Flash
- * $0.0379 per 1M real tokens against DeepSeek's $0.0122, which is where the rates come from.
+ * Hy4.1 Flash and GLM 5.3 Flash (ENG-287, served by DeepInfra): Hy4.1 $0.0060 (billed 20% off
+ * list, ENG-1185), GLM 5.3 Flash $0.0379 per 1M real tokens against DeepSeek's $0.0122, which is
+ * where the rates come from.
  */
 export const PLAN_DEFAULTS: PlanSettingsConfig = {
   ...PLAN_COST_DEFAULTS,
@@ -685,7 +686,8 @@ export function planSharesBudget(plan: Plan): boolean {
 
 /** Whether a model id spends the shared budget (DeepSeek, Hy4, GLM); Kimi and anything else don't. */
 export function isBudgetModel(modelId: string): boolean {
-  return BUDGET_MODELS.some((key) => PLAN_MODEL_KEYS[key] === modelId);
+  const id = canonicalModelId(modelId);
+  return BUDGET_MODELS.some((key) => PLAN_MODEL_KEYS[key] === id);
 }
 
 /**

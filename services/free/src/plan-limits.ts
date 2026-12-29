@@ -124,7 +124,7 @@ function lowCacheNote(week: OwnWeek | undefined, plan: Plan, config: PlanLimitsC
 
 /**
  * The 100% error. On a standard plan with the one budget on (`safetyCap`), a model's cap is a
- * ceiling inside that budget, not an allowance of its own: "Hy4 Flash safety cap reached for this
+ * ceiling inside that budget, not an allowance of its own: "Hy4.1 Flash safety cap reached for this
  * week (inside your one weekly budget). Resets Mon 00:00 UTC (in 4d 12h). Your other models draw
  * on the same weekly budget." The week is not over, so the other models still serve. On the Fast
  * line the model IS the plan's allowance: "DeepSeek V4.1 Flash weekly limit reached, resumes Mon

@@ -14,14 +14,14 @@ import { adminCookie } from "./admin-web.js";
 
 /**
  * The provider registry (providers.ts): OpenAI and Luminal moved into it unchanged, Open Relay,
- * DeepInfra, Fireworks and Autoloops as registry providers (Kimi K3.1 Pro, Hy4 Flash and
+ * DeepInfra, Fireworks and Autoloops as registry providers (Kimi K3.1 Pro, Hy4.1 Flash and
  * GLM 5.3 Flash), the shared open-models budget, the per-person cap, out-of-credit hiding, the
  * 80% alert, the speed probes, and the public GET /v1/providers.
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
 const GLM_FLASH = "z-ai/glm-5.3-flash";
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const RELAY_KEY = "or-architect-test-secret";
 const HOOK = "https://alerts.test/hook";
 /** Open Relay with a key and on, for every plan. */
@@ -387,7 +387,7 @@ describe("opt-in cap", () => {
 
 describe("out of credit", () => {
   it("hides the provider's models and answers 402 with DeepSeek as the alternative", async () => {
-    const { service, token, admin } = await member({ ...DEEPINFRA_ON, DEEPINFRA_CREDIT_USD: "0.002", DEEPINFRA_PERSON_WEEKLY_USD: "none" });
+    const { service, token, admin } = await member({ ...DEEPINFRA_ON, DEEPINFRA_CREDIT_USD: "0.0015", DEEPINFRA_PERSON_WEEKLY_USD: "none" });
     service.setDeepInfra(() => completion(luminalUsage(30_000, 10)));
     assert.equal((await chat(service, token, HY4)).status, 200);
     assert.ok(!(await listed(service, token)).includes(HY4));
@@ -425,8 +425,8 @@ describe("credit alerts at 50/70/80/100%", () => {
   it("alerts once per threshold as DeepInfra's credit is used", async () => {
     const { service, token } = await member({ ...DEEPINFRA_ON, DEEPINFRA_CREDIT_USD: "1", DEEPINFRA_WEEKLY_CREDIT_USD: "none", DEEPINFRA_PERSON_WEEKLY_USD: "none" });
     for (const charge of [0.5, 0.05, 0.2, 0.1, 0.05]) {
-      // Hy4 input is $0.07/M: this many prompt tokens cost exactly `charge` on DeepInfra's credit.
-      service.setDeepInfra(() => completion(luminalUsage(Math.round((charge / 0.07) * 1_000_000), 0)));
+      // Hy4.1 input is $0.056/M: this many prompt tokens cost exactly `charge` on DeepInfra's credit.
+      service.setDeepInfra(() => completion(luminalUsage(Math.round((charge / 0.056) * 1_000_000), 0)));
       assert.equal((await chat(service, token, HY4)).status, 200);
     }
     const alerts = alertTexts(service).filter((text) => text.includes("DeepInfra credit used"));
@@ -439,10 +439,10 @@ describe("credit alerts at 50/70/80/100%", () => {
 
   it("a raised balance re-arms them", async () => {
     const { service, token, admin } = await member({ ...DEEPINFRA_ON, DEEPINFRA_CREDIT_USD: "1", DEEPINFRA_WEEKLY_CREDIT_USD: "none", DEEPINFRA_PERSON_WEEKLY_USD: "none" });
-    service.setDeepInfra(() => completion(luminalUsage(Math.round((0.75 / 0.07) * 1_000_000), 0)));
+    service.setDeepInfra(() => completion(luminalUsage(Math.round((0.75 / 0.056) * 1_000_000), 0)));
     assert.equal((await chat(service, token, HY4)).status, 200);
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { "providerCredit.deepinfra": 1.1 } })).status, 200);
-    service.setDeepInfra(() => completion(luminalUsage(Math.round((0.05 / 0.07) * 1_000_000), 0)));
+    service.setDeepInfra(() => completion(luminalUsage(Math.round((0.05 / 0.056) * 1_000_000), 0)));
     assert.equal((await chat(service, token, HY4)).status, 200);
     const alerts = alertTexts(service).filter((text) => text.includes("DeepInfra credit used"));
     assert.equal(alerts.length, 2, alerts.join("\n"));
@@ -451,7 +451,7 @@ describe("credit alerts at 50/70/80/100%", () => {
 
   it("puts DeepInfra's credit in the daily digest once it's on", async () => {
     const { service, token } = await member({ ...DEEPINFRA_ON, DEEPINFRA_CREDIT_USD: "100", DEEPINFRA_PERSON_WEEKLY_USD: "none" });
-    service.setDeepInfra(() => completion(luminalUsage(Math.round((2 / 0.07) * 1_000_000), 0)));
+    service.setDeepInfra(() => completion(luminalUsage(Math.round((2 / 0.056) * 1_000_000), 0)));
     assert.equal((await chat(service, token, HY4)).status, 200);
     service.clock.now += 86_400_000;
     await scheduled(service, "0 1 * * *");
@@ -615,7 +615,7 @@ describe("GET /v1/providers", () => {
         },
         {
           id: HY4,
-          name: "Hy4 Flash",
+          name: "Hy4.1 Flash",
           family: "hy4",
           contextWindow: 1_048_576,
           access: "plan",

@@ -10,13 +10,13 @@ const { upstreamCooldownSeconds } = await import("../src/app.js");
 /**
  * ENG-618: a 429 from an upstream is remembered per (provider, model), so the next request for
  * that model starts on the next upstream instead of costing another hop on the rate-limited one.
- * Hy4 Flash on DeepInfra is the live case: DeepInfra 429s it, Fireworks serves, and Hy4 keeps
+ * Hy4.1 Flash on DeepInfra is the live case: DeepInfra 429s it, Fireworks serves, and Hy4 keeps
  * skipping DeepInfra until the window ends while DeepInfra keeps serving the other models.
  */
 
-const HY4 = "tencent/hy4-flash";
+const HY4 = "tencent/hy4.1-flash";
 const GLM = "z-ai/glm-5.3-flash";
-const HY4_WIRE = "tencent/Hy4-flash";
+const HY4_WIRE = "tencent/Hy4.1-flash";
 const GLM_WIRE = "zai-org/GLM-5.3-Flash";
 const DAY = 86_400_000;
 const DI_KEY = "di_test_secret";
