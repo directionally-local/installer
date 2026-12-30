@@ -240,11 +240,13 @@ async function settleEfw(c: Ctx, efw: Record<string, any>, efwId: string, autoRe
     try { await dir.clearBillingEvent(marker); } catch { /* ignore */ }
     throw error;
   }
-  // The money has moved: the EFW is refunded for good from here on. The claim row becomes the
-  // refunded row (one per EFW id, never cleared again); only a failed refund (above) clears it.
+  // The money has moved: the EFW is refunded for good from here on. Write the pending-cancel
+  // marker FIRST, so a storage failure between these writes can never lose the cancel (the next
+  // sweep retries it from efw-cancel:<id>). Then the claim row becomes the refunded row (one per
+  // EFW id, never cleared again); only a failed refund (above) clears it.
+  await dir.markBillingEvent(cancelMarker(efwId), "efw.cancel_pending", c.now());
   await dir.clearBillingEvent(marker);
   await dir.markBillingEvent(marker, "efw.refunded", c.now());
-  await dir.markBillingEvent(cancelMarker(efwId), "efw.cancel_pending", c.now());
   const refundedCents = num(refund.amount) || amount;
   const currency = typeof refund.currency === "string" ? refund.currency : "usd";
   // #growth hears money leave right away (ENG-560); a notice failure never undoes the refund.

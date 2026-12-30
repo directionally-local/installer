@@ -185,6 +185,34 @@ describe("ENG-1213 review fixes", () => {
     void account;
   });
 
+  it("the pending-cancel marker is written before efw:<id> is re-marked: a failed refunded re-mark keeps the cancel retriable", async () => {
+    const { service, stripe } = await world();
+    const { session, person } = await paidAccount(service, stripe);
+    efwFor(stripe, "ch_first_1", "in_first_1");
+    // Simulate a storage write failing on the efw:<id> re-mark (after the refund POST returned).
+    const dir = service.directory();
+    const origMark = dir.markBillingEvent.bind(dir);
+    let broke = false;
+    (dir as any).markBillingEvent = async (id: string, kind: string, now: number) => {
+      if (!broke && id === "efw:issfr_1" && kind === "efw.refunded") {
+        broke = true;
+        throw new Error("storage write failed");
+      }
+      return origMark(id, kind, now);
+    };
+    await tick(service);
+    assert.equal(broke, true, "the re-mark failure was hit");
+    assert.equal(stripe.refunds.length, 1);
+    // The cancel marker was written before the failed re-mark, so the next sweep still cancels.
+    const rows = (service.directory().ctx.storage.sql.exec("SELECT id, kind FROM billing_events WHERE id LIKE 'efw%'").toArray() as Array<{ id: string; kind: string }>);
+    assert.ok(rows.some((r) => r.id === "efw-cancel:issfr_1"), "pending-cancel marker survived the failure");
+    service.clock.now += 20 * 60_000;
+    await tick(service);
+    assert.equal(stripe.subscriptions.get(session.subscription!)!.status, "canceled", "cancel still happened on retry");
+    assert.equal(await person.paidPlan(service.clock.now), null);
+    assert.equal(stripe.refunds.length, 1, "no second refund");
+  });
+
   it("GET /admin/paid/efw-sweep is a dry run (no writes); POST runs the real sweep", async () => {
     const { service, stripe } = await world();
     const { session } = await paidAccount(service, stripe);
