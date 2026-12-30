@@ -4121,6 +4121,26 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-1180: the last UTC day (ms of its 01:00 UTC run) the daily low-cache pass ran, or null when
+   * never. The daily pass was moved off the 01:00 UTC cron onto the 10-minute tick after it (see
+   * `lowCacheDailyDue` in app.ts) so the daily digest and the heavy candidate query never share
+   * one DirectoryObject call; this marker keeps it to one pass a day.
+   */
+  lowCacheDailyAt(): number | null {
+    const row = this.ctx.storage.sql
+      .exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", "low_cache_daily_at")
+      .toArray()[0];
+    if (row === undefined) return null;
+    const parsed = Number(row.value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  /** ENG-1180: records the 01:00 UTC run the daily low-cache pass ran for. */
+  setLowCacheDailyAt(at: number): void {
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", "low_cache_daily_at", String(at));
+  }
+
+  /**
    * ENG-666: one account's cache share this week, from the request log: the prompt tokens it was
    * served and how many of those came from the cache. null when the week has no prompt tokens yet
    * (nothing to judge).

@@ -702,6 +702,15 @@ const EMAIL_GAP_MS = 600;
 /** ENG-676: how recent a request must be for the 10-minute tick to scan that account (tick + 5 min margin). */
 const LOW_CACHE_TICK_ACTIVE_MS = 15 * 60_000;
 /**
+ * ENG-1180: the daily low-cache pass runs on the 01:05 UTC tick (the 10-minute PROBE_CRON is
+ * "5-59/10 * * * *", so 01:05 is the first tick after the 01:00 UTC DIGEST_CRON). It used to run
+ * inside the 01:00 digest call, which then held the DirectoryObject for 9 s (digest) plus 34 s
+ * and 32.5 s CPU (lowCacheCandidates, exceededCpu and the DO reset) and overloaded every queued
+ * caller at 01:01 UTC on 30 Dec. Running it on its own tick keeps the two heavy calls apart and
+ * gives the pass the tick's 15-minute activeSince bound instead of the whole week.
+ */
+const LOW_CACHE_DAILY_RUN_MS = 5 * 60_000;
+/**
  * ENG-1180: how long a handler keeps the last successful Directory `gate()` answer (ms). During
  * that time a request makes no Directory call for the gate, so a Directory reset (or a
  * Cloudflare-side restart of the object) does not turn every request into a queued RPC.
@@ -917,12 +926,22 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("support slack (paid follow-up): run failed", error instanceof Error ? error.name : "error");
         }
+        // ENG-1180: the daily low-cache pass moved here from the 01:00 UTC digest cron. It runs
+        // once a day on the first tick after 01:00 UTC (01:05), gated by lowCacheDailyDue.
+        try {
+          const at = now();
+          if (await lowCacheDailyDue(env, at)) {
+            await scheduledLowCache(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, at, emailGapMs, { daily: true });
+          }
+        } catch (error) {
+          console.error("user emails (c1_low_cache): daily pass failed", error instanceof Error ? error.name : "error");
+        }
         // ENG-676 (Sina's rule: judged soon after crossing request 30, not up to a day late): the
-        // low-cache warning runs on this 10-minute tick too, not only on the 01:00 UTC daily run.
+        // low-cache warning runs on this 10-minute tick too, not only on the daily pass above.
         // Only accounts with a request in the last 15 minutes are scanned, so the week's request
-        // log is not re-read for every active account 144 times a day; the daily run stays as the
+        // log is not re-read for every active account 144 times a day; the daily pass stays as the
         // backstop for an account that crossed the rule and then went quiet. Flag-gated inside
-        // scheduledLowCache, and the claim + 4-week cooldown stop a double send with the daily run.
+        // scheduledLowCache, and the claim + 4-week cooldown stop a double send with the daily pass.
         try {
           const at = now();
           await scheduledLowCache(env, readFreeConfig(env as unknown as Record<string, unknown>), fetcher, at, emailGapMs, { activeSince: at - LOW_CACHE_TICK_ACTIVE_MS });
@@ -990,12 +1009,9 @@ export function createHandler(options: HandlerOptions = {}): {
       } catch (error) {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
       }
-      // The low-cache warning (ENG-665), off by default: nothing goes until lowCacheWarning is on.
-      try {
-        await scheduledLowCache(env, config, fetcher, now(), emailGapMs);
-      } catch (error) {
-        console.error("user emails (c1_low_cache): run failed", error instanceof Error ? error.name : "error");
-      }
+      // ENG-1180: the low-cache warning no longer runs here. It was the heavy call in this
+      // 01:00 UTC digest (lowCacheCandidates 32.5 s CPU, DO reset, overloaded callers 01:01 UTC on
+      // 30 Dec); the 01:05 UTC tick runs the daily pass, gated by lowCacheDailyDue.
       // After the daily emails, so they go first within the day's limit.
       try {
         await scheduledWeeklyReset(env, config, fetcher, now(), emailGapMs, "daily");
@@ -3336,17 +3352,33 @@ export interface LowCacheRunCounts {
 }
 
 /**
- * The low-cache warning email, c1_low_cache (c1.ts, user-emails.ts). Runs in the daily run and,
- * on demand, from POST /admin/low-cache/run. Earlier than the cap (Sina 15 Dec 10:36: "let's
- * fix it before you fail"), a Free or Starter account with 30+ requests on 2+ UTC days and 2+ UTC
- * days left whose week has a 10-request boundary from request 30 on where both adjacent windows
- * of 10 are under 80% cached
+ * ENG-1180: whether the daily low-cache pass is due at `at`. It runs once a day on the first
+ * 10-minute tick after 01:00 UTC (the 01:05 tick) and was moved off the 01:00 UTC digest cron so
+ * the daily digest and the heavy candidate query never share a Directory call. `at` must stay in
+ * the [01:05, 01:15) UTC window: a missed day is skipped rather than run late in the day.
+ */
+async function lowCacheDailyDue(env: Env, at: number): Promise<boolean> {
+  const date = new Date(at);
+  if (date.getUTCHours() !== 1) return false;
+  const sinceHour = date.getUTCMinutes() * 60_000 + date.getUTCSeconds() * 1000;
+  if (sinceHour < LOW_CACHE_DAILY_RUN_MS || sinceHour >= LOW_CACHE_DAILY_RUN_MS + 10 * 60_000) return false;
+  const runAt = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 1, 0, 0);
+  const store = directoryFor(env, "cron:low-cache-daily", () => at);
+  return (await store.lowCacheDailyAt()) !== runAt;
+}
+
+/**
+ * The low-cache warning email, c1_low_cache (c1.ts, user-emails.ts). Runs in the daily pass (on
+ * the 01:05 UTC tick since ENG-1180) and, on demand, from POST /admin/low-cache/run. Earlier than
+ * the cap (Sina 15 Dec 10:36: "let's fix it before you fail"), a Free or Starter account with
+ * 30+ requests on 2+ UTC days and 2+ UTC days left whose week has a 10-request boundary from
+ * request 30 on where both adjacent windows of 10 are under 80% cached
  * (c1.ts lowCacheWindowsDue) is emailed, no holdout (ENG-665). The send is claimed and goes
  * through deliverUserEmail with a 4-week cooldown;
  * c1_sent is written only when the provider accepted it. Needs `userEmails` and
  * `lowCacheWarning` on. Never throws for one bad account.
  */
-async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number, options: { activeSince?: number } = {}): Promise<LowCacheRunCounts> {
+async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch, now: number, gapMs: number, options: { activeSince?: number; daily?: boolean } = {}): Promise<LowCacheRunCounts> {
   const counts: LowCacheRunCounts = { candidates: 0, sent: 0, failed: 0, skipped: 0, notDue: 0, notCovered: 0 };
   const transport = userEmailVia({ env, config: envConfig, fetch: fetcher });
   if (!transport) return counts;
@@ -3356,6 +3388,13 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
   const daysLeft = Math.floor((weekEnd(now) - now) / DAY_MS);
   if (daysLeft < C1_MIN_DAYS_LEFT) return counts;
   const week = weekStart(now);
+  // ENG-1180: the daily pass records its 01:00 UTC day the moment it starts, so the once-a-day
+  // gate holds even if the send loop below takes a while or the run dies mid-way (the user_emails
+  // claim keeps a half-finished pass from emailing anyone twice).
+  if (options.daily === true) {
+    const date = new Date(now);
+    await store.setLowCacheDailyAt(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 1, 0, 0));
+  }
   // ENG-1179: on the 10-minute tick (activeSince set), only run the heavy candidate query when
   // an account newly crossed the 30-request threshold since the last tick; otherwise the answer
   // cannot have changed and the tick returns the zero counts without touching the request log.
@@ -3369,6 +3408,15 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
       return counts;
     }
   }
+  // ENG-1180: the daily pass is bounded the same way as the tick — only accounts with a request
+  // in the last 15 minutes are scanned by the heavy candidate query. The unbounded full-week
+  // scan on the 01:00 UTC digest call was the 32.5 s CPU / exceededCpu that reset the Directory
+  // DO and overloaded every queued caller at 01:01 UTC on 30 Dec (2 s for the bounded tick
+  // query on the same data). An account that crossed 30 and then went quiet is judged on the
+  // tick that runs next to a new crossing (ENG-1179 gate) or by a later day's pass; the
+  // low-cache warning is a nudge, not an enforcement (ENG-676), so up to a day late is the
+  // accepted trade.
+  const passActiveSince = options.activeSince ?? (options.daily === true ? now - LOW_CACHE_TICK_ACTIVE_MS : undefined);
   const candidates = await store.lowCacheCandidates({
     weekFrom: week,
     weekTo: now + 1,
@@ -3378,7 +3426,7 @@ async function scheduledLowCache(env: Env, envConfig: FreeConfig, fetcher: Fetch
     adminIds: [...config.adminGithubIds],
     includeAdmins: config.userEmailsToAdmins,
     minRequests: C1_MIN_REQUESTS,
-    ...(options.activeSince === undefined ? {} : { activeSince: options.activeSince }),
+    ...(passActiveSince === undefined ? {} : { activeSince: passActiveSince }),
   });
   if (options.activeSince !== undefined) await store.setLowCacheTickAt(now);
   counts.candidates = candidates.length;
