@@ -9593,10 +9593,16 @@ export class DirectoryObject extends DurableObject {
       )
       .toArray()
       .map((entry) => ({ date: new Date(entry.day).toISOString().slice(0, 10), cohortActualUsd: entry.cohort ?? 0, allActualUsd: entry.total ?? 0 }));
+    // ENG-1199: one row per (account, plan), not MAX(plan) over strings ('starter' sorts above
+    // 'plus'/'max'/'lite'/'free'). The top 100 accounts by spend, each with its plan breakdown.
     const accounts = sql
       .exec<{ github_id: number; plan: string; actual: number | null; shadow: number | null; incremental: number | null; attempts: number; last: number | null }>(
-        `SELECT github_id, MAX(plan) AS plan, SUM(actual_usd) AS actual, SUM(shadow_usd) AS shadow, SUM(incremental_usd) AS incremental, COUNT(*) AS attempts, MAX(at) AS last
-           FROM provider_attempts WHERE week_start = ? AND uncapped = 1 GROUP BY github_id ORDER BY actual DESC LIMIT 100`,
+        `SELECT github_id, plan, SUM(actual_usd) AS actual, SUM(shadow_usd) AS shadow, SUM(incremental_usd) AS incremental, COUNT(*) AS attempts, MAX(at) AS last
+           FROM provider_attempts WHERE week_start = ? AND uncapped = 1 AND github_id IN (
+             SELECT github_id FROM provider_attempts WHERE week_start = ? AND uncapped = 1 GROUP BY github_id ORDER BY SUM(actual_usd) DESC LIMIT 100
+           )
+           GROUP BY github_id, plan ORDER BY actual DESC, github_id, plan`,
+        week,
         week,
       )
       .toArray()
