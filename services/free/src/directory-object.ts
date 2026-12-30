@@ -7792,9 +7792,22 @@ export class DirectoryObject extends DurableObject {
     return paymentAlert({ login, kind: input.kind, renewal: input.renewal === true, amountCents: input.amountCents, payments: totals.payments, payers: totals.payers, totalCents: totals.cents, ...(input.product ? { product: input.product } : {}) });
   }
 
-  /** Every mirrored account subscription (github_id, state, period_end): local side of the Stripe subscription reconciliation (app.ts runSubscriptionReconcile). */
-  async subscriptionMirror(): Promise<Array<{ githubId: number; state: string; periodEnd: number | null }>> {
-    return this.ctx.storage.sql.exec<{ githubId: number; state: string; periodEnd: number | null }>("SELECT github_id AS githubId, state, period_end AS periodEnd FROM subscriptions").toArray();
+  /**
+   * Every mirrored account subscription (github_id, state, period_end, excluded): local side of the
+   * Stripe subscription reconciliation (app.ts runSubscriptionReconcile). excluded (ENG-1221) marks
+   * internal service accounts and throwaway @synthetic.dl.new test accounts: they are not paying
+   * users, so reconcileSubscriptions ignores them on both sides.
+   */
+  async subscriptionMirror(): Promise<Array<{ githubId: number; state: string; periodEnd: number | null; excluded: boolean }>> {
+    return this.ctx.storage.sql
+      .exec<{ githubId: number; state: string; periodEnd: number | null; excluded: number }>(
+        `SELECT s.github_id AS githubId, s.state AS state, s.period_end AS periodEnd,
+                (EXISTS (SELECT 1 FROM internal_accounts i WHERE i.account = s.github_id)
+                 OR EXISTS (SELECT 1 FROM people sp WHERE sp.github_id = s.github_id AND sp.email_norm LIKE '%@synthetic.dl.new')) AS excluded
+         FROM subscriptions s`,
+      )
+      .toArray()
+      .map((row) => ({ githubId: row.githubId, state: row.state, periodEnd: row.periodEnd, excluded: row.excluded !== 0 }));
   }
 
   /**
