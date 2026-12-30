@@ -273,7 +273,9 @@ describe("Durable Object method detection (ENG-1148)", () => {
     const names = (config.durable_objects.bindings as Array<{ class_name: string }>).map((b) => b.class_name);
     assert.ok(names.includes("DirectoryObject"));
     for (const name of names) {
-      const files = execFileSync("git", ["ls-tree", "-r", "--name-only", "HEAD", "--", "services/free/src"], { cwd: repo, encoding: "utf8" }).split(/\r?\n/);
+      // A new DO class (ENG-1131 VitalsObject) may be uncommitted when this runs locally: read the
+      // working tree's files (tracked + untracked, not ignored) instead of HEAD's tree.
+      const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", "services/free/src"], { cwd: repo, encoding: "utf8" }).split(/\r?\n/);
       const hit = files.find((file) => file.endsWith(".ts") && new RegExp(`^export class ${name}\\b`, "m").test(readFileSync(join(repo, file), "utf8")));
       assert.ok(hit, `${name} is declared in services/free/src`);
       const methods = durableObjectMethods(readFileSync(join(repo, hit), "utf8"), name);
