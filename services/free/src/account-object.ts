@@ -1942,7 +1942,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
         isAdmin: record.isAdmin,
         // ENG-1199: the attempt's plan is the same tier as requests.plan_tier (ENG-1195), not the
         // legacy tierOf(META.tier) that was never written in prod and read 'starter' for everyone.
-        plan: planTier,
+        plan: planTier === "none" ? "free" : planTier,
         model: reservation.model ?? record.model,
         provider: record.upstream ?? "openrouter",
         promptTokens: ledgerUsage?.promptTokens ?? 0,
@@ -3583,7 +3583,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           githubId: row.github_id,
           isAdmin: row.is_admin === 1,
           // ENG-1199: the same tier as requests.plan_tier below.
-          plan: planTier,
+          plan: planTier === "none" ? "free" : planTier,
           model: model?.id ?? DEFAULT_MODEL,
           provider,
           promptTokens: prompt?.promptTokens ?? 0,
