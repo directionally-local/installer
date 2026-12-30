@@ -423,7 +423,7 @@ export function servedRecently(service: Service, upstream: string, model: string
   dropGateMemo(dir);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }, { VitalsObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/accounts.js"),
     import("../src/auth-object.js"),
@@ -433,6 +433,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     import("../src/status-object.js"),
     import("../src/stop-loss-object.js"),
     import("../src/heartbeat-object.js"),
+    import("../src/vitals-object.js"),
   ]);
   const envRef: { env: Record<string, unknown> } = { env: {} };
   const namespaces = {
@@ -443,6 +444,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     STATUS: new FakeNamespace(StatusObject as never, envRef),
     STOPLOSS: new FakeNamespace(StopLossObject as never, envRef),
     HEARTBEAT: new FakeNamespace(HeartbeatObject as never, envRef),
+    VITALS: new FakeNamespace(VitalsObject as never, envRef),
   };
   envRef.env = {
     OPENROUTER_API_KEY: "sk-or-test",

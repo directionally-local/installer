@@ -48,6 +48,9 @@ import { summarizeSupplierCostDailyRows } from "./supplier-cost-daily.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
 import { HEARTBEAT_CRON, HEARTBEAT_OBJECT_NAME, HEARTBEAT_STALE_MS, parseHeartbeat, runHeartbeatWatch } from "./heartbeat.js";
 import type { HeartbeatObject } from "./heartbeat-object.js";
+import { VITALS_OBJECT_NAME } from "./vitals-usage.js";
+import type { VitalsObject } from "./vitals-object.js";
+import { refreshRollupUsage } from "./rollup-usage.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -452,6 +455,8 @@ export interface Env {
   STOPLOSS?: DurableObjectNamespace<StopLossObject>;
   /** ENG-1204: the dl-test heartbeat's state, its own DO (heartbeat-object.ts), off the Directory. */
   HEARTBEAT?: DurableObjectNamespace<HeartbeatObject>;
+  /** ENG-1131: the light usage rollup's state, its own DO (vitals-object.ts), off the Directory. */
+  VITALS?: DurableObjectNamespace<VitalsObject>;
   /** ENG-1204: the secret the dl-test heartbeat presents as a bearer to POST /admin/heartbeat. */
   HEARTBEAT_KEY?: string;
   /** ENG-1210: read-only key for GET /v1/health/dl-test (the uptime dashboard's freshness monitor). Never logged. */
@@ -891,6 +896,14 @@ export function createHandler(options: HandlerOptions = {}): {
           await refreshDashboardCsvCache(env, now);
         } catch (error) {
           console.error("dashboard csv cache: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1131: refresh the light usage rollup in the VITALS DO (one bounded Directory RPC, no gate()).
+        try {
+          const at = now();
+          const adminIds = [...readFreeConfig(env as unknown as Record<string, unknown>).adminGithubIds];
+          await refreshRollupUsage({ DIRECTORY: env.DIRECTORY, VITALS: env.VITALS }, at, adminIds);
+        } catch (error) {
+          console.error("rollup usage: run failed", error instanceof Error ? error.name : "error");
         }
         // Mondays from 01:30 UTC through Tuesday, it carries on the weekly_reset email where the
         // daily run stopped (nothing on other days, without touching the Directory).
@@ -11055,6 +11068,15 @@ async function dlTestHeartbeatFreshness(c: Ctx): Promise<Response> {
   return json(body, fresh ? 200 : 503, headers);
 }
 
+/** ENG-1131: GET /admin/rollup-usage.json, the light usage rollup from the VITALS DO only (never the Directory). */
+async function adminRollupUsage(c: Ctx): Promise<Response> {
+  const vitals = c.env.VITALS?.getByName(VITALS_OBJECT_NAME);
+  if (!vitals) return apiError(503, "unavailable", "Rollup usage storage is not configured.");
+  const usage = await vitals.rollupUsage();
+  if (!usage) return apiError(503, "rollup_usage_unavailable", "The usage rollup has not been built yet.");
+  return json(usage);
+}
+
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-1204: the dl-test heartbeat beat has its own credential (HEARTBEAT_KEY secret, so it still
   // posts when the admin login on the box is down) or an admin session. A refused POST is only
@@ -11388,6 +11410,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     const githubId = githubIdRaw === null ? undefined : Number(githubIdRaw);
     if (githubIdRaw !== null && (!Number.isSafeInteger(githubId) || !(githubId! > 0))) return apiError(400, "invalid_request", "Use ?githubId=<positive integer>.");
     return json(await directory(c).customerSupplierCost({ since, until, adminIds: [...c.config.adminGithubIds], rawLogKeepDays: c.config.rawLogKeepDays, ...(by === "account" ? { by } : {}), ...(githubId !== undefined ? { githubId } : {}) }));
+  }
+  // ENG-1131: light usage rollup read (the VITALS DO only, never the Directory): the stats feed's
+  // source while adminReportsOff is on. Deliberately not in HEAVY_ADMIN_REPORT_READS.
+  if (method === "GET" && rest === "rollup-usage.json") {
+    return adminRollupUsage(c);
   }
   // ENG-1197: light supplier-cost rollup read (supplier_cost_daily only, admins left out): per UTC
   // day and per upstream totals plus coverage (oldest kept day). Deliberately not in

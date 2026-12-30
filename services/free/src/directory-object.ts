@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import type { RollupActiveDay, RollupPerson, RollupPersonDay } from "./vitals-usage.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, freeCapacityFullByDay as readFreeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
@@ -10379,6 +10380,35 @@ export class DirectoryObject extends DurableObject {
       .exec<{ n: number; cents: number | null }>("SELECT COUNT(*) AS n, SUM(amount_cents) AS cents FROM payments WHERE at >= ? AND at < ?", from, until)
       .toArray()[0];
     return { count: row?.n ?? 0, usd: (row?.cents ?? 0) / 100 };
+  }
+
+  /**
+   * ENG-1131 / ENG-1180: the bounded fragments the 10-minute tick's rollup writer
+   * (rollup-usage.ts) needs for the light usage rollup stored in the VITALS DO: person_daily rows
+   * for days [sinceDay, untilDay), every people row (small: no email; the admin/synthetic
+   * exclusions need the login and admitted_via of active people too) and the active days
+   * (person_daily UNION daily_activity WHERE events > 0) for [sinceDay, untilDay). One RPC, no
+   * gate() and no other Directory work.
+   */
+  async rollupUsageRows(input: { sinceMs: number; untilMs: number; sinceDay: number; untilDay: number }): Promise<{ rows: RollupPersonDay[]; people: RollupPerson[]; activeDays: RollupActiveDay[] }> {
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{ day: number; githubId: number; isAdmin: number; requests: number; promptTokens: number; cachedTokens: number; completionTokens: number; costUsd: number; errors: number }>(
+        "SELECT day, github_id AS githubId, is_admin AS isAdmin, requests, prompt_tokens AS promptTokens, cached_tokens AS cachedTokens, completion_tokens AS completionTokens, cost_usd AS costUsd, errors FROM person_daily WHERE day >= ? AND day < ?",
+        input.sinceDay,
+        input.untilDay,
+      )
+      .toArray()
+      .map((row) => ({ ...row, isAdmin: row.isAdmin !== 0 }));
+    const people = sql
+      .exec<{ githubId: number; login: string; admittedAt: number; admittedVia: string; status: string }>(
+        "SELECT github_id AS githubId, login, admitted_at AS admittedAt, admitted_via AS admittedVia, status FROM people",
+      )
+      .toArray();
+    const activeDays = sql
+      .exec<{ day: number; githubId: number }>(`SELECT day, github_id AS githubId FROM ${ACTIVE_DAYS} WHERE day >= ? AND day < ?`, input.sinceDay, input.untilDay)
+      .toArray();
+    return { rows, people, activeDays };
   }
 
   /**
