@@ -89,6 +89,31 @@ describe("ENG-873: reconcileSubscriptions (pure)", () => {
     assert.equal(drift.ok, false);
     assert.deepEqual(drift.statusMismatch, [{ account: 7, stripe: "active", dl: "past_due" }]);
   });
+
+  it("ENG-1221: a synthetic or internal paid row with no Stripe subscription produces no drift", () => {
+    // A test account put on a paid plan by a live check: dl says active, Stripe has never heard of it.
+    const drift = reconcileSubscriptions([{ ...mirror(7, "active"), excluded: true }], []);
+    assert.equal(drift.ok, true);
+    assert.deepEqual(drift.dlOnly, []);
+    assert.deepEqual(drift.stripeOnly, []);
+    assert.deepEqual(drift.statusMismatch, []);
+  });
+
+  it("ENG-1221: real accounts are still compared when an excluded account sits beside them", () => {
+    const drift = reconcileSubscriptions([{ ...mirror(7, "active"), excluded: true }, mirror(9, "active")], []);
+    assert.equal(drift.ok, false);
+    assert.deepEqual(drift.dlOnly, [{ account: 9, state: "active" }]);
+  });
+
+  it("ENG-1221: an excluded account's own Stripe subscription is not counted either way", () => {
+    // A stale live sub on an excluded account is not drift; a live sub on a real account with no row still is.
+    const drift = reconcileSubscriptions(
+      [{ ...mirror(7, "active"), excluded: true }, { ...mirror(8, "canceled"), excluded: true }],
+      [sub("sub_excluded", "active", 7), sub("sub_real", "active", 9)],
+    );
+    assert.equal(drift.ok, false);
+    assert.deepEqual(drift.stripeOnly, [{ subscriptionId: "sub_real", account: 9, status: "active" }]);
+  });
 });
 
 describe("ENG-873: runSubscriptionReconcile (cron integration)", () => {
@@ -166,5 +191,47 @@ describe("ENG-873: runSubscriptionReconcile (cron integration)", () => {
     assert.equal(result.status, 200);
     await tick(service);
     assert.equal(driftAlerts(service).length, 0);
+  });
+
+  it("ENG-1221: a synthetic and an internal account on a paid plan with no Stripe sub are not drift, a real one still is", async () => {
+    const { service } = await world({
+      PILOT_SIGNUP: "1",
+      PILOT_EMAILS: "@synthetic.dl.new, real-user@example.com",
+      OPENROUTER_API_KEY: "k",
+      GLOBAL_WEEKLY_USD_CAP: "250",
+      GLOBAL_TOTAL_USD_CAP: "1000",
+    });
+    const sql = () => (service.namespaces.DIRECTORY!.instances.get("directory") as { state: { storage: { sql: { exec(sql: string, ...args: unknown[]): unknown } } } }).state.storage.sql;
+    const directory = service.directory() as unknown as {
+      mirrorSubscription(input: { githubId: number; state: string; periodEnd: number | null; eventAt: number }): Promise<void>;
+    };
+
+    // The synthetic monitor's account: a real signed-up Free account with an @synthetic.dl.new
+    // address (via the pilot sign-up path), then put on a paid plan with no Stripe sub and mirrored active.
+    const synthetic = await emailSignIn(service, "synthetic-check@synthetic.dl.new");
+    const syntheticAccount = parseAccountId(synthetic.account.accountId)!;
+    await directory.mirrorSubscription({ githubId: syntheticAccount, state: "active", periodEnd: null, eventAt: service.clock.now });
+
+    // An internal service account (internal_accounts row), mirrored active with no Stripe sub.
+    const internalAccount = syntheticAccount + 1;
+    sql().exec("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (?, ?, ?, ?, ?)", internalAccount, "internal-agent", "admin", service.clock.now, "admin");
+    sql().exec("INSERT INTO internal_accounts (account, name, created_at, created_by) VALUES (?, ?, ?, ?)", internalAccount, "internal-agent", service.clock.now, 1);
+    await directory.mirrorSubscription({ githubId: internalAccount, state: "active", periodEnd: null, eventAt: service.clock.now });
+
+    await tick(service);
+    assert.equal(driftAlerts(service).length, 0, "excluded accounts are not drift");
+
+    // A genuinely drifted real account (active on dl, no Stripe sub) is still alerted, without the excluded ones.
+    const real = await emailSignIn(service, "real-user@example.com");
+    const realAccount = parseAccountId(real.account.accountId)!;
+    assert.ok(realAccount !== syntheticAccount);
+    await directory.mirrorSubscription({ githubId: realAccount, state: "active", periodEnd: null, eventAt: service.clock.now });
+    service.clock.now += 60 * 60_000 + 1;
+    await tick(service);
+    const alerts = driftAlerts(service);
+    assert.equal(alerts.length, 1);
+    assert.ok(alerts[0]!.body.includes(accountIdOf(realAccount)));
+    assert.ok(!alerts[0]!.body.includes(accountIdOf(syntheticAccount)));
+    assert.ok(!alerts[0]!.body.includes(accountIdOf(internalAccount)));
   });
 });

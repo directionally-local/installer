@@ -60,6 +60,8 @@ export interface SubscriptionMirrorRow {
   githubId: number;
   state: string;
   periodEnd: number | null;
+  /** ENG-1221: internal service account or @synthetic.dl.new test account; not a paying user, so not drift. */
+  excluded?: boolean;
 }
 
 export interface SubscriptionDrift {
@@ -72,24 +74,42 @@ export interface SubscriptionDrift {
   statusMismatch: Array<{ account: number; stripe: "active" | "past_due"; dl: string }>;
 }
 
+/**
+ * ENG-1221: dl-side accounts the Stripe reconciliation must ignore: internal service accounts
+ * (`internal_accounts`, a hosted product's service key or an internal agent) and throwaway
+ * @synthetic.dl.new test accounts (the synthetic new-user monitor, live verification checks).
+ * Neither is a paying user; a paid row on one of them with no Stripe subscription is not drift,
+ * and any Stripe subscription on one of them is not counted either. The same set the stats feed
+ * and digest leave out (ENG-1112/1113: notInternalOrSynthetic in dashboard-data.ts).
+ */
+export function excludedFromReconcile(row: SubscriptionMirrorRow): boolean {
+  return row.excluded === true;
+}
+
 /** Stripe's live plan subscriptions against dl's mirrored account subscriptions (read-only). */
 export function reconcileSubscriptions(mirror: SubscriptionMirrorRow[], stripe: StripePlanSubscription[]): SubscriptionDrift {
   const stripeOnly: SubscriptionDrift["stripeOnly"] = [];
   const dlOnly: SubscriptionDrift["dlOnly"] = [];
   const statusMismatch: SubscriptionDrift["statusMismatch"] = [];
+  const skipAccounts = new Set<number>();
+  const dlLive = new Map<number, SubscriptionMirrorRow>();
+  for (const row of mirror) {
+    if (excludedFromReconcile(row)) {
+      skipAccounts.add(row.githubId);
+      continue;
+    }
+    if (row.state === "active" || row.state === "past_due") dlLive.set(row.githubId, row);
+  }
   const stripeByAccount = new Map<number, StripePlanSubscription[]>();
   for (const sub of stripe) {
     if (sub.account === null) {
       stripeOnly.push({ subscriptionId: sub.subscriptionId, account: null, status: sub.status });
       continue;
     }
+    if (skipAccounts.has(sub.account)) continue;
     const list = stripeByAccount.get(sub.account);
     if (list) list.push(sub);
     else stripeByAccount.set(sub.account, [sub]);
-  }
-  const dlLive = new Map<number, SubscriptionMirrorRow>();
-  for (const row of mirror) {
-    if (row.state === "active" || row.state === "past_due") dlLive.set(row.githubId, row);
   }
   for (const [account, row] of dlLive) {
     const subs = stripeByAccount.get(account);
