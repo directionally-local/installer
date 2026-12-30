@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import type { RollupActiveDay, RollupPerson, RollupPersonDay } from "./vitals-usage.js";
+import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, freeCapacityFullByDay as readFreeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
@@ -10383,32 +10383,161 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-1131 / ENG-1180: the bounded fragments the 10-minute tick's rollup writer
-   * (rollup-usage.ts) needs for the light usage rollup stored in the VITALS DO: person_daily rows
-   * for days [sinceDay, untilDay), every people row (small: no email; the admin/synthetic
-   * exclusions need the login and admitted_via of active people too) and the active days
-   * (person_daily UNION daily_activity WHERE events > 0) for [sinceDay, untilDay). One RPC, no
-   * gate() and no other Directory work.
+   * ENG-1131 / ENG-1180 (Ash review): the light usage rollup's totals, counted in SQL inside the
+   * Directory so the hourly tick's rollup writer (rollup-usage.ts) never ships the people table or
+   * 28 days of person_daily rows over the RPC. Window: the last `days` UTC days ending with now's
+   * UTC day (from = start of (today - days + 1) UTC day, to = now). daily has one row per day in
+   * the window, oldest first; weeklyActive has every UTC week (Monday start) that overlaps the
+   * window, oldest first. One RPC, no gate() and no other Directory work.
+   *
+   * Exclusions (the "external" numbers): adminIds, any githubId with a person_daily row
+   * is_admin = 1, any githubId whose people row has admitted_via = 'admin', any githubId whose
+   * people.login ends with "@synthetic.dl.new", and internal service accounts (internal_accounts).
+   * The *InclInternal numbers apply no exclusions. Blocked (people.status = 'blocked') only
+   * affects the *NotBlocked weekly numbers. Usage sums (requests, tokens, cost, errors) are the
+   * non-admin person_daily rows only (is_admin = 0), internal/synthetic rows included.
    */
-  async rollupUsageRows(input: { sinceMs: number; untilMs: number; sinceDay: number; untilDay: number }): Promise<{ rows: RollupPersonDay[]; people: RollupPerson[]; activeDays: RollupActiveDay[] }> {
+  async rollupUsageSummary(input: { now: number; days: number; adminIds: readonly number[] }): Promise<RollupUsage> {
     const sql = this.ctx.storage.sql;
-    const rows = sql
-      .exec<{ day: number; githubId: number; isAdmin: number; requests: number; promptTokens: number; cachedTokens: number; completionTokens: number; costUsd: number; errors: number }>(
-        "SELECT day, github_id AS githubId, is_admin AS isAdmin, requests, prompt_tokens AS promptTokens, cached_tokens AS cachedTokens, completion_tokens AS completionTokens, cost_usd AS costUsd, errors FROM person_daily WHERE day >= ? AND day < ?",
-        input.sinceDay,
-        input.untilDay,
+    const days = Math.max(1, Math.floor(input.days));
+    const today = Math.floor(input.now / DAY_MS);
+    const firstDay = today - days + 1;
+    const untilDay = today + 1;
+    const from = firstDay * DAY_MS;
+    const until = untilDay * DAY_MS;
+    const adminSet = new Set<number>(input.adminIds);
+    // External = not an admin (ADMIN_GITHUB_IDS, admitted_via 'admin' or an is_admin person_daily
+    // row), not a synthetic login and not an internal service account: the same population as
+    // externalActivity (users.csv). Only tiny lookup sets are read into memory here (admin ids
+    // from config, internal accounts, synthetic logins, blocked ids); every per-day count and sum
+    // is done in SQL below, so no rows go over the RPC. The excluded ids are passed to SQL as one
+    // JSON array, bound once per json_each (no ? inside the boolean expression, so the binding
+    // order is plain left to right).
+    const idSet = (ids: Iterable<number>) => JSON.stringify([...ids]);
+    const internalIds = sql.exec<{ account: number }>("SELECT account FROM internal_accounts").toArray().map((row) => row.account);
+    const syntheticIds = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE login LIKE '%@synthetic.dl.new'").toArray().map((row) => row.github_id);
+    const blockedIds = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE status = 'blocked'").toArray().map((row) => row.github_id);
+    const excluded = new Set<number>([...adminSet, ...internalIds, ...syntheticIds]);
+    for (const row of sql.exec<{ github_id: number }>("SELECT DISTINCT github_id FROM person_daily WHERE is_admin = 1").toArray()) excluded.add(row.github_id);
+    for (const row of sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE admitted_via = 'admin'").toArray()) excluded.add(row.github_id);
+    const excludedRows = idSet(excluded);
+    const blockedRows = idSet(blockedIds);
+    // isExternal(column) / isBlocked(column): SQL boolean expressions with one json_each(?)
+    // placeholder each. Iron's SQLite binds the ?s by the order they first appear in the
+    // statement text (a CASE in the SELECT list before a WHERE), so each query below binds
+    // excludedRows / blockedRows at the position its placeholders appear.
+    const isExternal = (column: string) => `${column} NOT IN (SELECT value FROM json_each(?))`;
+    const isBlocked = (column: string) => `${column} IN (SELECT value FROM json_each(?))`;
+
+    const activeByDay = new Map(
+      sql
+        .exec<{ day: number; activePeople: number; activePeopleInclInternal: number }>(
+          `SELECT a.day AS day,
+                  SUM(CASE WHEN ${isExternal("a.github_id")} THEN 1 ELSE 0 END) AS activePeople,
+                  COUNT(*) AS activePeopleInclInternal
+           FROM (SELECT DISTINCT day, github_id FROM ${ACTIVE_DAYS} WHERE day >= ? AND day < ?) a
+           GROUP BY a.day`,
+          excludedRows,
+          firstDay,
+          untilDay,
+        )
+        .toArray()
+        .map((row) => [row.day, row] as const),
+    );
+    const signupsByDay = new Map(
+      sql
+        .exec<{ day: number; newSignups: number; newSignupsInclInternal: number }>(
+          `SELECT p.admitted_at / ${DAY_MS} AS day,
+                  SUM(CASE WHEN ${isExternal("p.github_id")} THEN 1 ELSE 0 END) AS newSignups,
+                  COUNT(*) AS newSignupsInclInternal
+           FROM people p
+           WHERE p.admitted_at >= ? AND p.admitted_at < ?
+           GROUP BY day`,
+          excludedRows,
+          from,
+          until,
+        )
+        .toArray()
+        .map((row) => [row.day, row] as const),
+    );
+    const usageByDay = new Map(
+      sql
+        .exec<{ day: number; requests: number; tokensIn: number; tokensCached: number; tokensOut: number; costUsd: number; errors: number }>(
+          `SELECT day, SUM(requests) AS requests, SUM(prompt_tokens) AS tokensIn, SUM(cached_tokens) AS tokensCached,
+                  SUM(completion_tokens) AS tokensOut, SUM(cost_usd) AS costUsd, SUM(errors) AS errors
+           FROM person_daily WHERE day >= ? AND day < ? AND is_admin = 0 GROUP BY day`,
+          firstDay,
+          untilDay,
+        )
+        .toArray()
+        .map((row) => [row.day, row] as const),
+    );
+
+    const daily: RollupUsageDaily[] = [];
+    for (let day = firstDay; day < untilDay; day += 1) {
+      const active = activeByDay.get(day);
+      const signups = signupsByDay.get(day);
+      const sums = usageByDay.get(day);
+      const tokensIn = sums?.tokensIn ?? 0;
+      const tokensCached = sums?.tokensCached ?? 0;
+      daily.push({
+        date: isoDay(day * DAY_MS),
+        activePeople: active?.activePeople ?? 0,
+        newSignups: signups?.newSignups ?? 0,
+        activePeopleInclInternal: active?.activePeopleInclInternal ?? 0,
+        newSignupsInclInternal: signups?.newSignupsInclInternal ?? 0,
+        requests: sums?.requests ?? 0,
+        tokensIn,
+        tokensCached,
+        tokensOut: sums?.tokensOut ?? 0,
+        cachedShare: tokensIn > 0 ? round(tokensCached / tokensIn, 4) : 0,
+        costUsd: round(sums?.costUsd ?? 0, 2),
+        errors: sums?.errors ?? 0,
+      });
+    }
+
+    // Distinct people per UTC week (Monday start) over the window's active days: the external
+    // and not-blocked counts are SQL aggregates over the per-day rows of each person.
+    const weeklyActive: RollupUsageWeekly[] = sql
+      .exec<{ weekStartDay: number; activePeople: number; activePeopleNotBlocked: number; activePeopleInclInternal: number; activePeopleInclInternalNotBlocked: number }>(
+        `WITH active AS (
+           SELECT DISTINCT day, github_id FROM ${ACTIVE_DAYS} WHERE day >= ? AND day < ?
+         ), per_person AS (
+           SELECT DISTINCT ${WEEK_OF_DAY("day")} / ${DAY_MS} AS weekStartDay, github_id,
+                  CASE WHEN ${isExternal("github_id")} THEN 1 ELSE 0 END AS isExternal,
+                  CASE WHEN ${isBlocked("github_id")} THEN 1 ELSE 0 END AS isBlocked
+           FROM active
+         )
+         SELECT weekStartDay,
+                SUM(isExternal) AS activePeople,
+                SUM(CASE WHEN isExternal = 1 AND isBlocked = 0 THEN 1 ELSE 0 END) AS activePeopleNotBlocked,
+                COUNT(*) AS activePeopleInclInternal,
+                SUM(CASE WHEN isBlocked = 0 THEN 1 ELSE 0 END) AS activePeopleInclInternalNotBlocked
+         FROM per_person
+         GROUP BY 1
+         ORDER BY 1`,
+        firstDay,
+        untilDay,
+        excludedRows,
+        blockedRows,
       )
       .toArray()
-      .map((row) => ({ ...row, isAdmin: row.isAdmin !== 0 }));
-    const people = sql
-      .exec<{ githubId: number; login: string; admittedAt: number; admittedVia: string; status: string }>(
-        "SELECT github_id AS githubId, login, admitted_at AS admittedAt, admitted_via AS admittedVia, status FROM people",
-      )
-      .toArray();
-    const activeDays = sql
-      .exec<{ day: number; githubId: number }>(`SELECT day, github_id AS githubId FROM ${ACTIVE_DAYS} WHERE day >= ? AND day < ?`, input.sinceDay, input.untilDay)
-      .toArray();
-    return { rows, people, activeDays };
+      .map((row) => ({
+        weekStart: isoDay(row.weekStartDay * DAY_MS),
+        activePeople: row.activePeople,
+        activePeopleNotBlocked: row.activePeopleNotBlocked,
+        activePeopleInclInternal: row.activePeopleInclInternal,
+        activePeopleInclInternalNotBlocked: row.activePeopleInclInternalNotBlocked,
+      }));
+
+    return {
+      source: "rollup",
+      generatedAt: new Date(input.now).toISOString(),
+      from: new Date(from).toISOString(),
+      to: new Date(input.now).toISOString(),
+      daily,
+      weeklyActive,
+    };
   }
 
   /**

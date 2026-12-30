@@ -897,7 +897,8 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("dashboard csv cache: run failed", error instanceof Error ? error.name : "error");
         }
-        // ENG-1131: refresh the light usage rollup in the VITALS DO (one bounded Directory RPC, no gate()).
+        // ENG-1131: refresh the light usage rollup in the VITALS DO at most once an hour (one bounded
+        // Directory RPC of SQL-counted totals, no gate(); a tick sooner than an hour skips it).
         try {
           const at = now();
           const adminIds = [...readFreeConfig(env as unknown as Record<string, unknown>).adminGithubIds];

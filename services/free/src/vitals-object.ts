@@ -3,14 +3,16 @@ import type { RollupUsage } from "./vitals-usage.js";
 
 /**
  * ENG-1131 / ENG-1180: the light usage rollup's storage, a tiny Durable Object of its own
- * (binding VITALS, class VitalsObject), NOT the Directory DO. The 10-minute tick writes the
- * rollup here (rollup-usage.ts) and GET /v1/admin/rollup-usage.json reads it, so the stats feed
- * keeps working while adminReportsOff is on and the heavy admin report reads answer 503.
+ * (binding VITALS, class VitalsObject), NOT the Directory DO. The tick writes the rollup here
+ * at most once an hour (rollup-usage.ts) and GET /v1/admin/rollup-usage.json reads it, so the
+ * stats feed keeps working while adminReportsOff is on and the heavy admin report reads answer
+ * 503.
  *
  * One row (id = 1) in one SQLite table: generated_at (epoch ms) and body (JSON RollupUsage).
  *
  *   saveRollupUsage({at, usage})  INSERT OR REPLACE row 1.
  *   rollupUsage()                 the stored RollupUsage, or null when absent/unparseable.
+ *   rollupUsageAt()               the stored generated_at (epoch ms), or null when absent.
  */
 
 const SCHEMA = [
@@ -47,5 +49,11 @@ export class VitalsObject extends DurableObject {
     } catch {
       return null;
     }
+  }
+
+  /** The stored rollup's generated_at (epoch ms), or null when absent. Never loads the body. */
+  async rollupUsageAt(): Promise<number | null> {
+    const row = this.ctx.storage.sql.exec<{ generated_at: number }>("SELECT generated_at FROM rollup_usage WHERE id = 1").toArray()[0];
+    return row ? row.generated_at : null;
   }
 }
