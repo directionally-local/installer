@@ -5,6 +5,7 @@ import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
 import { weekStart } from "../src/week.js";
+import type { DatabaseSync } from "node:sqlite";
 
 /**
  * ENG-1195: requests.paid was set by the reservation path (every metered reservation wrote
@@ -317,6 +318,23 @@ describe("ENG-1199: provider_attempts.plan carries the real plan, not tierOf(MET
     assert.equal((await chat(service, key)).status, 200);
     assert.deepEqual(attemptPlans(service), ["free"]);
     assert.equal(requestRows(service)[0]!.plan_tier, "free");
+  });
+
+  it("abandoned sweep: a 'none' tier attempt is logged plan 'free', while requests.plan_tier stays 'none'", async () => {
+    // 'none' is a non-paying account that is not on the Free plan (planState has no plan for it).
+    // The legacy mapping keeps writing 'free' on provider_attempts.plan; requests.plan_tier stays 'none'.
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { account } = await freeAccount(service, { id: 9107, login: "notier", email: "notier@example.com" });
+    // Put the account in the 'none' state: no Free plan, no paid plan.
+    const db = (service.namespaces.ACCOUNT as any).instances.get(`acct:${account}`).state.db as DatabaseSync;
+    db.prepare("DELETE FROM meta WHERE key = 'free_plan_since'").run();
+    const person = service.account(account);
+    const reserved = await person.reserve({ pool: "deepseek", model: MODEL, promptEstimate: 100, requestedMaxTokens: 400, limits: { weeklyTokens: 50_000_000, weeklyUsd: 5 }, now: service.clock.now });
+    assert.equal(reserved.ok, true, JSON.stringify(reserved));
+    service.clock.now += 31 * 60_000;
+    assert.equal(await person.sweep(service.clock.now), 1, "the abandoned reservation was swept");
+    assert.deepEqual(attemptPlans(service), ["free"], "provider_attempts.plan keeps the legacy none -> free mapping");
+    assert.equal(requestRows(service)[0]!.plan_tier, "none", "requests.plan_tier is the raw tier, not remapped");
   });
 
   it("deepseekTestReport lists one row per (account, plan), not MAX(plan) over strings", async () => {
