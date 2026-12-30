@@ -634,7 +634,7 @@ async function countCampaign(c: Ctx, count: () => Promise<unknown>): Promise<voi
 }
 
 /** Writes one funnel row (funnel-events.ts); never fails the request or the webhook for it. */
-async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
+export async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
   try {
     await directory(c).funnelEvent(input);
   } catch (error) {
@@ -3213,6 +3213,8 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     });
   }
   if (method === "POST" && rest === "refund") return adminRefund(c);
+  // ENG-1213: run one early-fraud-warning auto-refund sweep now (admin proof endpoint).
+  if (method === "GET" && rest === "efw-sweep") return (await import("./efw-refund.js")).efwSweepAdmin(c);
   // The free trials (trials.ts): both budgets (spent, projected, fully claimed) and the latest trials.
   if (method === "GET" && rest === "trials") {
     const { config } = await runtime(c);
@@ -3436,7 +3438,7 @@ async function adminRefund(c: Ctx): Promise<Response> {
 const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 
 /** The account a Stripe charge belongs to: metadata, its customer (directory map), else its invoice's subscription's Checkout row. */
-async function chargeAccount(c: Ctx, charge: Record<string, any>): Promise<number | undefined> {
+export async function chargeAccount(c: Ctx, charge: Record<string, any>): Promise<number | undefined> {
   const fromMetadata = githubIdFrom(charge.metadata?.github_id) ?? parseAccountId(charge.metadata?.account_id);
   if (fromMetadata !== undefined) return fromMetadata;
   const dir = directory(c);
@@ -3463,7 +3465,7 @@ async function chargeAccount(c: Ctx, charge: Record<string, any>): Promise<numbe
 }
 
 /** Only a plan subscription on this account that the charge's invoice explicitly identifies. */
-async function chargeSubscriptionId(c: Ctx, charge: Record<string, any>, person: ReturnType<typeof account>): Promise<string | undefined> {
+export async function chargeSubscriptionId(c: Ctx, charge: Record<string, any>, person: ReturnType<typeof account>): Promise<string | undefined> {
   const invoiceId = idOf(charge.invoice);
   if (invoiceId && c.config.stripe.secretKey) {
     const invoice = await stripeRequest(c.fetch, c.config.stripe.secretKey, "GET", `/v1/invoices/${encodeURIComponent(invoiceId)}`);
@@ -3474,7 +3476,7 @@ async function chargeSubscriptionId(c: Ctx, charge: Record<string, any>, person:
 }
 
 /** Ends only the identified, owned plan after Stripe cancellation succeeds. */
-async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId: string; funnelId: string; amountCents: number }): Promise<{ remaining: boolean }> {
+export async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId: string; funnelId: string; amountCents: number; reason?: string }): Promise<{ remaining: boolean }> {
   const person = account(c, accountNumber);
   const dir = directory(c);
   const key = c.config.stripe.secretKey;
@@ -3495,7 +3497,7 @@ async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscript
   }
   const summary = await person.subscriptionSummary();
   await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt });
-  await recordFunnel(c, { id: opts.funnelId, at: c.now(), event: "refunded", account: accountNumber, props: { amountCents: opts.amountCents } });
+  await recordFunnel(c, { id: opts.funnelId, at: c.now(), event: "refunded", account: accountNumber, props: { amountCents: opts.amountCents, ...(opts.reason ? { reason: opts.reason } : {}) } });
   return { remaining };
 }
 

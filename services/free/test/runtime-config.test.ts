@@ -234,6 +234,8 @@ describe("runtime settings (units)", () => {
       lowCacheWarning: false,
       adminReportsOff: false,
       renewalEmails: false,
+      // ENG-1213: early-fraud-warning auto-refund, on by default.
+      efwAutoRefund: true,
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

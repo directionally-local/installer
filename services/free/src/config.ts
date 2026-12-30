@@ -479,6 +479,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   renewalEmails: boolean;
   /**
+   * ENG-1213: auto-refund a charge when Stripe raises an actionable early fraud warning
+   * (radar.early_fraud_warning; efw-refund.ts) on or off (EFW_AUTO_REFUND, default on); also a
+   * runtime setting. Off keeps the log and Slacks and does not refund or cancel.
+   */
+  efwAutoRefund: boolean;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -1186,6 +1192,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     lowCacheWarning: flag(env.LOW_CACHE_WARNING, false, "LOW_CACHE_WARNING"),
     adminReportsOff: flag(env.ADMIN_REPORTS_OFF, false, "ADMIN_REPORTS_OFF"),
     renewalEmails: flag(env.RENEWAL_EMAILS, false, "RENEWAL_EMAILS"),
+    efwAutoRefund: flag(env.EFW_AUTO_REFUND, true, "EFW_AUTO_REFUND"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),
