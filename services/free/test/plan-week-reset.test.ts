@@ -103,7 +103,8 @@ describe("POST /admin/people/:id/reset-week (ENG-1119)", () => {
     assert.equal(error.code, "plan_limit");
     assert.equal(error.reason, "budget");
     // ENG-1212: Max shares its weekly budget, so the refusal names the shared budget and the split.
-    assert.ok(String(error.message).startsWith("Your Max weekly budget is used up:"), error.message);
+    assert.ok(String(error.message).startsWith("Your Max week is used up:"), error.message);
+    assert.match(String(error.message), /Shared weekly budget: /, error.message);
   });
 
   it("leaves other accounts' meters alone and checks its inputs", async () => {

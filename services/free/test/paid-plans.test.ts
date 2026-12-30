@@ -159,7 +159,7 @@ describe("paid plans: the numbers", () => {
     // The budget names what is still served: Kimi is outside it (ENG-310), so it still has room.
     assert.equal(
       top.kind === "refuse" && top.message,
-      "Weekly budget used: 100%. Spent: DeepSeek ~1000M. 1B DeepSeek, or 1.5B Hy4.1, or 300M GLM a week, plus 4M Kimi on top. DeepSeek, Hy4.1 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4.1 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
+      "Weekly budget used: 100% (DeepSeek 100%). 1B DeepSeek, or 1.5B Hy4.1, or 300M GLM a week, plus 4M Kimi on top. DeepSeek, Hy4.1 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4.1 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Kimi K3.1 still has ~4M left: switch your model to moonshotai/kimi-k3.1-pro.",
     );
     const starter = decide({ ...base, plan: "starter", requested: KIMI, counted: {} });
     assert.equal(
@@ -182,16 +182,16 @@ describe("paid plans: the numbers", () => {
     const refused = decide({ ...plus, requested: MODEL, counted: { [HY4]: 20_000_000, [GLM]: 2_000_000 } });
     assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
     const message = refused.kind === "refuse" ? refused.message : "";
-    // ENG-1212: the refusal opens with who spent the shared budget (no week numbers here, so the
-    // counted draw at the plan mix: Hy4.1 ~312M and GLM ~31.2M, 20M and 2M counted).
-    assert.ok(message.startsWith("Weekly budget used: 100%. Spent: Hy4.1 ~312M, GLM ~31.2M. "), message);
+    // ENG-1212: the refusal opens with the shares of who spent the shared budget, after the
+    // budget's own share (counted draw 20M Hy4.1 x 2/3 and 2M GLM x 10/3: 67% and 33% of it).
+    assert.ok(message.startsWith("Weekly budget used: 100% (Hy4.1 67%, GLM 33%). "), message);
     assert.ok(message.includes(SHARED_BUDGET_HINT), message);
     // All five facts a developer reading this in a terminal needs.
     assert.match(message, /DeepSeek, Hy4.1 and GLM share it/, message);
     assert.match(message, /a GLM token costs 3\.33 times a DeepSeek one, a Hy4.1 token less/, message);
     assert.match(message, /one model can use it all while another stays under 100%/, message);
     assert.match(message, /Kimi is separate/, message);
-    assert.ok(message.startsWith("Weekly budget used: 100%."), message);
+    assert.ok(message.startsWith("Weekly budget used: 100% (Hy4.1 67%, GLM 33%)."), message);
     // Still one sentence's worth of extra text, not a paragraph.
     assert.ok(message.length < 520, `${message.length}: ${message}`);
   });
@@ -211,7 +211,7 @@ describe("paid plans: the numbers", () => {
     // at the plan mix ~300M, the whole 300M budget.
     assert.ok(
       lowMessage.startsWith(
-        "Your Plus weekly budget is used up: DeepSeek ~300M (shared weekly budget: 100% used; DeepSeek 100%). Your week resets Mon 00:00 UTC. At this cache rate the same work costs about 7x more tokens. How to fix it, with worked examples: https://dl.new/caching",
+        "Your Plus week is used up: 46M real tokens, 59.5% cached. Shared weekly budget: DeepSeek 100%. Your week resets Mon 00:00 UTC. At this cache rate the same work costs about 7x more tokens. How to fix it, with worked examples: https://dl.new/caching",
       ),
       lowMessage,
     );
@@ -239,7 +239,7 @@ describe("paid plans: the numbers", () => {
     const under = decide({ ...plus, requested: MODEL, counted: { [MODEL]: cap }, week: { share: 0.95, realUsed: 290_000_000 } });
     assert.match(
       under.kind === "refuse" ? under.message : "",
-      /^Your Plus weekly budget is used up: DeepSeek ~300M \(shared weekly budget: 100% used; DeepSeek 100%\)\. Your week resets Mon 00:00 UTC\. At this cache rate the same work costs about 1\.1x more tokens\. How to fix it, with worked examples: https:\/\/dl\.new\/caching Kimi K3\.1 still has ~1\.5M left/,
+      /^Your Plus week is used up: 290M real tokens, 95% cached\. Shared weekly budget: DeepSeek 100%\. Your week resets Mon 00:00 UTC\. At this cache rate the same work costs about 1\.1x more tokens\. How to fix it, with worked examples: https:\/\/dl\.new\/caching Kimi K3\.1 still has ~1\.5M left/,
       under.kind === "refuse" ? under.message : "",
     );
     // No week's numbers (an older caller): the line stays as it was.
@@ -353,7 +353,7 @@ describe("paid plans: through the API", () => {
     // whole 66.7M budget (the cached share is what makes it cost about 8x that in real tokens).
     assert.equal(
       error.message,
-      "Your Starter weekly budget is used up: DeepSeek ~66.7M (shared weekly budget: 100% used; DeepSeek 100%). Your week resets Mon 00:00 UTC. At this cache rate the same work costs about 8x more tokens. How to fix it, with worked examples: https://dl.new/caching",
+      "Your Starter week is used up: 8M real tokens, 47.5% cached. Shared weekly budget: DeepSeek 100%. Your week resets Mon 00:00 UTC. At this cache rate the same work costs about 8x more tokens. How to fix it, with worked examples: https://dl.new/caching",
     );
     assert.equal(error.upgradeUrl, "https://dl.new/upgrade");
     // Monday 00:00 UTC: a new week.
@@ -665,7 +665,7 @@ describe("Kimi K3.1: its own weekly allowance, outside the shared budget (ENG-31
     assert.equal(refused.kind, "refuse");
     assert.equal(refused.kind === "refuse" && refused.code, "plan_limit");
     assert.equal(refused.kind === "refuse" && refused.details.reason, "budget");
-    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 100%. Spent: DeepSeek ~300M. 300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4.1 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4.1 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
+    assert.equal(refused.kind === "refuse" && refused.message, "Weekly budget used: 100% (DeepSeek 100%). 300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4.1 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4.1 token less), so one model can use it all while another stays under 100%. Kimi is separate. Resets Mon 00:00 UTC (in 4d 12h). Upgrade to Max for 1B DeepSeek a week: dl.new/upgrade");
   });
 
   it("serves Kimi through the API with the budget spent, without reserving against the budget", async () => {

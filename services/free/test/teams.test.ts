@@ -167,7 +167,7 @@ describe("team plans: the manual set-up (ENG-189)", () => {
     // ENG-490: the seat's own week and cache rate, the reset, and where the fix is; no plan figure.
     // ENG-1212: a team tier shares its weekly budget, so the first sentence names the shared budget
     // and the model that spent it (DeepSeek's counted draw at the plan mix, ~4.46K, the budget).
-    assert.match(error.message, /^Your Team weekly budget is used up: DeepSeek ~4\.46K \(shared weekly budget: 100% used; DeepSeek 100%\)\. Your week resets Mon 00:00 UTC\. At this cache rate the same work costs about 1\.1x more tokens\. How to fix it, with worked examples: https:\/\/dl\.new\/caching Kimi K3\.1 still has ~94 left/);
+    assert.match(error.message, /^Your Team week is used up: 4\.01K real tokens, 95% cached\. Shared weekly budget: DeepSeek 100%\. Your week resets Mon 00:00 UTC\. At this cache rate the same work costs about 1\.1x more tokens\. How to fix it, with worked examples: https:\/\/dl\.new\/caching Kimi K3\.1 still has ~94 left/);
     assert.doesNotMatch(error.message, /\$|\/mo|real tokens a week/, error.message);
 
     // Bob's own meter is untouched: no pooling.

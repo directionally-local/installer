@@ -148,30 +148,23 @@ export function budgetModelSplit(
   });
 }
 
-/** "DeepSeek ~4.48M, Hy4.1 ~133M" (ENG-1212): each model that spent something, "~<real>" like the week's own figure. */
-function splitTokensText(split: readonly BudgetModelSpend[]): string {
-  return split.filter((spend) => spend.realTokens > 0).map((spend) => `${spend.name} ~${realText(spend.realTokens)}`).join(", ");
-}
-
 /**
- * ENG-1212: the first sentence of the shared-budget refusal on a plan whose budget more than one
- * model draws on (planSharesBudget): who spent it, then the shared budget's share and each
- * spending model's share of it. Only the models that spent something are named; a model at 0 adds
- * nothing to read. A model's share is the real tokens it spent at its rate over the budget, in
- * whole percents. The counted draw at the plan mix can read a few units past the drawn budget, so
- * when the shares would add to more than the budget's own percentage (and only then) they are
- * scaled down to it in proportion to what each model spent, which keeps a model whose own tokens
- * exceed the budget (133M Hy4.1 tokens at 0.667 = 1.33x a 66.7M budget) from being shown over
- * 100%. On a drawn week they are the plain shares ("DeepSeek 55%, Hy4.1 43%" of 97%). The
- * tokens are the counted draw at the plan mix (counted / countedFactor), the currency the budget
- * is enforced in. The ENG-1212 case: 1.17M counted DeepSeek = 18.25M real and 5.59M counted
- * Hy4.1 = 87.2M real, the week's realUsed being 137M at 95.5% cache; the refusal reads "DeepSeek
- * ~18.3M, Hy4.1 ~87.2M (shared weekly budget: 100% used; DeepSeek 24%, Hy4.1 76%)". No plan figure:
+ * ENG-1212: the shares-only split of the shared weekly budget: "DeepSeek 24%, Hy4.1 76%".
+ * Only the models that spent something are named; a model at 0 adds nothing to read. A model's
+ * share is the budget it cost (its counted tokens at the plan mix, x its rate) over the budget,
+ * in whole percents. The shares are of the budget's own percentage (budgetUsedUnits /
+ * budgetLimitUnits): when the plain rounded shares would add to more than it (and only then)
+ * they are scaled down to it in proportion to what each model spent, so they always add up to
+ * the budget's share and a model whose own tokens exceed the budget (133M Hy4.1 tokens at 0.667
+ * = 1.33x a 66.7M budget) is never shown over 100%. No token counts: the sentence that carries
+ * the split carries no numbers that could disagree with /usage's real tokens. Undefined when
+ * nothing was counted (an older caller).
  *
- *   Your Starter weekly budget is used up: DeepSeek ~4.48M, Hy4.1 ~133M (shared weekly budget: 100% used; DeepSeek 7%, Hy4.1 93%). Your week resets Mon 00:00 UTC.
+ *   ENG-1212 week (1.17M counted DeepSeek, 5.59M counted Hy4.1): "DeepSeek 24%, Hy4.1 76%".
  */
-function sharedBudgetFirstSentence(plan: Plan, split: readonly BudgetModelSpend[], budgetSharePct: number): string {
+function sharedBudgetSplitText(split: readonly BudgetModelSpend[], budgetSharePct: number): string | undefined {
   const spending = split.filter((spend) => spend.realTokens > 0);
+  if (spending.length === 0) return undefined;
   const total = spending.reduce((sum, spend) => sum + spend.share, 0);
   const plain = spending.map((spend) => Math.max(1, Math.round(spend.share * 100)));
   const over = plain.reduce((sum, value) => sum + value, 0) > budgetSharePct;
@@ -203,14 +196,7 @@ function sharedBudgetFirstSentence(plan: Plan, split: readonly BudgetModelSpend[
     shares[largest]! -= 1;
     excess -= 1;
   }
-  const shareText = spending.map((spend, index) => `${spend.name} ${shares[index]}%`).join(", ");
-  return `Your ${planName(plan)} weekly budget is used up: ${splitTokensText(spending)} (shared weekly budget: ${budgetSharePct}% used; ${shareText}). Your week resets ${RESET_LABEL}.`;
-}
-
-/** ENG-1212: the split appended to the at/above-mix budget message on a shared plan: " Spent: DeepSeek ~1000M." Undefined when nothing was counted (an older caller). */
-function splitSentence(split: readonly BudgetModelSpend[]): string | undefined {
-  const text = splitTokensText(split);
-  return text ? ` Spent: ${text}.` : undefined;
+  return spending.map((spend, index) => `${spend.name} ${shares[index]}%`).join(", ");
 }
 
 /**
@@ -223,11 +209,16 @@ function splitSentence(split: readonly BudgetModelSpend[]): string | undefined {
  *   At this cache rate the same work costs about 7x more tokens.
  *   How to fix it, with worked examples: https://dl.new/caching
  *
+ * ENG-1212: on a shared-budget plan (Starter, Plus, Max, teams) a `split` ("DeepSeek 24%, Hy4.1
+ * 76%", sharedBudgetSplitText) goes after the cache share, before the reset, shares only:
+ *
+ *   Your Starter week is used up: 137M real tokens, 93.2% cached. Shared weekly budget: DeepSeek 24%, Hy4.1 76%. Your week resets Mon 00:00 UTC.
+ *
  * The multiplier is how much dearer their counted-per-real is than the plan mix's, so it is true at
  * any share (95.5% is ~1.0x, 59.5% ~7x, 50% ~10x) and never names the week's figure. Undefined at
  * or above the mix, or without the week's numbers.
  */
-function lowCacheNote(week: OwnWeek | undefined, plan: Plan, config: PlanLimitsConfig, sharedFirst?: string): string | undefined {
+function lowCacheNote(week: OwnWeek | undefined, plan: Plan, config: PlanLimitsConfig, split?: string): string | undefined {
   // The same threshold as the Free copy (free-plan.ts belowPlanMix): a 95.5%-cached week is the
   // mix, and at or above it the plan's own figure is true and the copy is unchanged.
   if (!week || week.share === null || !Number.isFinite(week.share)) return undefined;
@@ -240,9 +231,9 @@ function lowCacheNote(week: OwnWeek | undefined, plan: Plan, config: PlanLimitsC
   const weekRate = weigh(week.share);
   const ratio = mixRate > 0 ? weekRate / mixRate : 1;
   const times = ratio >= 1.5 ? `${Math.round(ratio)}x` : `${(Math.round(ratio * 10) / 10).toFixed(1)}x`;
-  // ENG-1212: on a shared-budget plan the first sentence names the shared weekly budget and the
-  // per-model split of what spent it; a one-model plan (Lite, Fast) keeps its own sentence.
-  const first = sharedFirst ?? `Your ${planName(plan)} week is used up: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached. Your week resets Mon 00:00 UTC.`;
+  // ENG-1212: on a shared-budget plan the split of what spent the budget follows the week's own
+  // numbers (shares only). A one-model plan (Lite, Fast) keeps its own sentence.
+  const first = `Your ${planName(plan)} week is used up: ${realText(week.realUsed)} real tokens, ${cacheText(week.share)} cached.${split ? ` Shared weekly budget: ${split}.` : ""} Your week resets Mon 00:00 UTC.`;
   const why = ` At this cache rate the same work costs about ${times} more tokens.`;
   return `${first}${why} How to fix it, with worked examples: ${PLAN_GUIDE_URL}`;
 }
@@ -477,7 +468,7 @@ export function decide(input: {
  * allowances come from planAllowanceText(plan, config) - the same words as dl.new/pricing and
  * every other surface - so the message names only the models this plan includes.
  */
-export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra, lowCache?: string, allowance?: string, split?: readonly BudgetModelSpend[]): string {
+export function budgetMessage(usedReal: number, limitReal: number, now: number, plan: Plan, config: PlanDecisionConfig, upgrade?: { plan: Plan; realTokens: number; model: string }, available?: string, extra?: PlanExtra, lowCache?: string, allowance?: string, sharesText?: string): string {
   // ENG-490: a below-mix cache week gets its own numbers and no bigger plan's figure.
   if (lowCache) return `${lowCache}${available ? ` ${available}.` : ""}`;
   const share = limitReal > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / limitReal) * 100))) : 100;
@@ -486,10 +477,11 @@ export function budgetMessage(usedReal: number, limitReal: number, now: number, 
   // The shared-budget explanation only fits a plan whose budget more than one model draws on. On
   // Lite (DeepSeek only, ENG-454) it would name models the plan doesn't include.
   const hint = planSharesBudget(plan) ? ` ${SHARED_BUDGET_HINT}` : "";
-  // ENG-1212: on a shared plan the at/above-mix message names the per-model split of what spent
-  // the budget, right after the share.
-  const spent = (planSharesBudget(plan) && split ? splitSentence(split) : undefined) ?? "";
-  const base = `Weekly budget used: ${share}%.${spent} ${allowance ?? planAllowanceText(plan, config, extra, now)}.${hint} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
+  // ENG-1212: on a shared plan the at/above-mix message names the shares of what spent the
+  // budget, right after the share, in parentheses: "Weekly budget used: 100% (DeepSeek 24%,
+  // Hy4.1 76%).". `sharesText` comes from budgetRefusal only for a shared plan with meters.
+  const shares = planSharesBudget(plan) && sharesText ? ` (${sharesText})` : "";
+  const base = `Weekly budget used: ${share}%${shares}. ${allowance ?? planAllowanceText(plan, config, extra, now)}.${hint} Resets ${RESET_LABEL} (in ${timeLeft(now, weekEnd(now))}).`;
   const next = available ? ` ${available}.` : "";
   return `${base}${next}${upgrade ? ` Upgrade to ${planName(upgrade.plan)} for ${allowanceTokens(upgrade.realTokens)} ${rateName(upgrade.model)} a week: ${UPGRADE_SHOWN}` : ""}`;
 }
@@ -514,21 +506,22 @@ export function budgetRefusal(
   const usedReal = usedUnits / countedFactor(config.cachedTokenWeight);
   const available = counted ? capacityStillAvailableLine(capacityValue, counted, config, meter.model, drawn, extra, now) : undefined;
   // ENG-1212: on a plan whose budget more than one model draws on, the refusal names the shared
-  // weekly budget and the per-model split of what spent it (each model's counted tokens at the
-  // plan mix, the currency the budget is spent in). Without the week's meters (an older caller),
-  // no split: the message is the plain budget one. A one-model plan (Lite, Fast) keeps its own
-  // message byte for byte.
+  // weekly budget's per-model shares (from each model's counted tokens at the plan mix, the
+  // currency the budget is spent in; shares only, never token counts, so nothing can disagree
+  // with /usage's real tokens). Below the mix the split follows the week's own real tokens and
+  // cache share; at or above it, it sits in parentheses after the budget's share. Without the
+  // week's meters (an older caller) no split: the message is the plain budget one. A one-model
+  // plan (Lite, Fast) keeps its own message byte for byte.
   const budgetSharePct = budget.realUnits > 0 ? Math.min(100, Math.max(0, Math.round((usedReal / budget.realUnits) * 100))) : 100;
-  const split = planSharesBudget(plan) && counted ? budgetModelSplit(plan, counted, budget, config) : undefined;
-  const sharedFirst = split && split.some((spend) => spend.realTokens > 0) ? sharedBudgetFirstSentence(plan, split, budgetSharePct) : undefined;
-  const lowCache = lowCacheNote(week, plan, config, sharedFirst);
+  const shares = planSharesBudget(plan) && counted ? sharedBudgetSplitText(budgetModelSplit(plan, counted, budget, config), budgetSharePct) : undefined;
+  const lowCache = lowCacheNote(week, plan, config, shares);
   // ENG-753: the allowance sentence is the account's summed capacity, not one plan's.
   const allowance = capacityAllowanceText(capacityValue, config, extra, now);
   return {
     kind: "refuse",
     status: 402,
     code: "plan_limit",
-    message: budgetMessage(usedReal, budget.realUnits, now, plan, copyConfig, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined, available, extra, lowCache, allowance, split),
+    message: budgetMessage(usedReal, budget.realUnits, now, plan, copyConfig, upgrade ? { plan: upgrade.plan, realTokens: upgrade.limit.realTokens, model: meter.model } : undefined, available, extra, lowCache, allowance, shares),
     details: {
       plan,
       model: meter.model,
