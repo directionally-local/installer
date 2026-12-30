@@ -46,7 +46,7 @@ import { KEY_SAFETY_SUBJECT } from "./key-safety.js";
 import { priceDriftChecks, priceDriftMessage, PRICE_DRIFT_ALERT_WINDOW_MS, PRICE_DRIFT_THRESHOLD, PRICE_DRIFT_WINDOW_MS, type PriceDriftCheck } from "./price-drift.js";
 import { summarizeSupplierCostDailyRows } from "./supplier-cost-daily.js";
 import { burnAlert, burnFlags, type BurnAccount, type BurnFlag, type BurnThresholds } from "./burn-alert.js";
-import { HEARTBEAT_CRON, HEARTBEAT_OBJECT_NAME, parseHeartbeat, runHeartbeatWatch } from "./heartbeat.js";
+import { HEARTBEAT_CRON, HEARTBEAT_OBJECT_NAME, HEARTBEAT_STALE_MS, parseHeartbeat, runHeartbeatWatch } from "./heartbeat.js";
 import type { HeartbeatObject } from "./heartbeat-object.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
@@ -454,6 +454,8 @@ export interface Env {
   HEARTBEAT?: DurableObjectNamespace<HeartbeatObject>;
   /** ENG-1204: the secret the dl-test heartbeat presents as a bearer to POST /admin/heartbeat. */
   HEARTBEAT_KEY?: string;
+  /** ENG-1210: read-only key for GET /v1/health/dl-test (the uptime dashboard's freshness monitor). Never logged. */
+  DL_TEST_HEARTBEAT_READ_KEY?: string;
   ALERT_TELEGRAM_CHAT_ID?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_EMAIL_FROM?: string;
@@ -1119,6 +1121,7 @@ async function route(c: Ctx): Promise<Response> {
   if (method === "POST" && path === "/v1/token/revoke") return revoke(c);
   if (path === "/v1/keys" || path.startsWith("/v1/keys/")) return keys(c, path.slice("/v1/keys".length).replace(/^\//, ""), method);
   if (path === "/v1/status" && (method === "GET" || method === "OPTIONS")) return status(c);
+  if (path === "/v1/health/dl-test" && (method === "GET" || method === "HEAD")) return dlTestHeartbeatFreshness(c);
   if (path === "/v1/health/uptime" && (method === "GET" || method === "HEAD")) return healthUptime(c);
   if (path === "/v1/providers" && (method === "GET" || method === "OPTIONS")) return providersPublic(c);
   if (method === "GET" && path === "/v1/me") return me(c);
@@ -11014,6 +11017,42 @@ async function heartbeatBeat(c: Ctx): Promise<Response> {
     },
   });
   return json({ ok: stored.accepted, ...(stored.previousReceivedAt !== undefined ? { previousReceivedAt: stored.previousReceivedAt } : {}) }, stored.accepted ? 200 : 429);
+}
+
+// ---- ENG-1210: public dl-test heartbeat freshness for the internal uptime dashboard ----
+// GET /v1/health/dl-test (also HEAD). The dashboard's Uptime Kuma monitor runs on a box that
+// must not hold an admin token, so it reads *only* how old the last accepted dl-test beat is:
+// {fresh, ageSeconds, staleAfterSeconds} and 200 when fresh, 503 when there is no beat or the
+// last accepted beat is HEARTBEAT_STALE_MS (4 min) old or older (the same boundary the watcher
+// alerts on: silenceMs >= HEARTBEAT_STALE_MS). Never the beat's checks, detail, bootId, incident
+// or refusals. A 503 status is what Uptime Kuma's "200 - Keyword" monitor turns into a down
+// alert. The key is a dedicated Worker secret (DL_TEST_HEARTBEAT_READ_KEY, 32+ random bytes),
+// constant-time compared; it is read from `Authorization: Bearer <key>` (so the monitor never
+// has to keep the secret in a URL), or `x-dl-heartbeat-key`, or the legacy `?key=` query. When
+// the secret is not set the route is 503 misconfigured, never open. Rate-limited on its own
+// per-network bucket.
+async function dlTestHeartbeatFreshness(c: Ctx): Promise<Response> {
+  const expected = (c.env.DL_TEST_HEARTBEAT_READ_KEY ?? "").trim();
+  if (expected.length === 0) return apiError(503, "misconfigured", "The dl-test heartbeat read key isn't configured.");
+  const bearer = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "")?.[1];
+  const given = (bearer ?? (c.request.headers.get("x-dl-heartbeat-key") ?? "").trim()) || (c.url.searchParams.get("key") ?? "");
+  if (given.length === 0 || !timingSafeEqual(given, expected)) return apiError(401, "unauthorized", "Send Authorization: Bearer <dl-test heartbeat read key>.");
+  const retry = await limited(c, `dl-test-hb:ip:${c.ipNet}`, LIMITS.statusIp);
+  if (retry !== undefined) return rateLimited(retry);
+  const beat = heartbeatObject(c);
+  const state = beat ? await beat.state() : {};
+  const receivedAt = state.record?.receivedAt;
+  const now = c.now();
+  const ageMs = typeof receivedAt === "number" && Number.isFinite(receivedAt) ? now - receivedAt : undefined;
+  const fresh = ageMs !== undefined && ageMs >= 0 && ageMs < HEARTBEAT_STALE_MS;
+  const body = {
+    fresh,
+    ageSeconds: ageMs === undefined ? null : Math.max(0, Math.round(ageMs / 1000)),
+    staleAfterSeconds: HEARTBEAT_STALE_MS / 1000,
+  };
+  const headers = { "cache-control": "no-store" };
+  if (c.request.method === "HEAD") return new Response(null, { status: fresh ? 200 : 503, headers });
+  return json(body, fresh ? 200 : 503, headers);
 }
 
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
