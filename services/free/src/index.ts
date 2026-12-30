@@ -12,3 +12,4 @@ export { StatusObject } from "./status-object.js";
 export { StopLossObject } from "./stop-loss-object.js";
 export { HeartbeatObject } from "./heartbeat-object.js";
 export { VitalsObject } from "./vitals-object.js";
+export { FraudLevelObject } from "./fraud-levels-object.js";

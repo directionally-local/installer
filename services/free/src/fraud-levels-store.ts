@@ -1,0 +1,115 @@
+/**
+ * ENG-1230: the SQLite layer of the FraudLevelObject (fraud-levels-object.ts).
+ *
+ * APPEND-ONLY: every classification is a new row in `fraud_level_changes`; nothing is ever
+ * updated or deleted. The current level of an account is its newest row (by id). A reversal is
+ * a new row naming the level it came from (`prev_level`), so the full history is the table.
+ *
+ * No Directory reads, no Directory writes, no blocking: this store only records a level.
+ * No PII: account ids (acct_…), Stripe ids and reason codes only.
+ */
+import type { FraudLevel } from "./fraud-scorer.js";
+
+export const FRAUD_LEVELS_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS fraud_level_changes (
+     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+     account_id   TEXT NOT NULL,
+     level        TEXT NOT NULL,
+     prev_level   TEXT NOT NULL,
+     reasons      TEXT NOT NULL,
+     set_by       TEXT NOT NULL,
+     at           INTEGER NOT NULL,
+     account_type TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS fraud_level_account ON fraud_level_changes (account_id, id)`,
+  `CREATE TABLE IF NOT EXISTS fraud_level_alerts (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     key        TEXT UNIQUE NOT NULL,
+     kind       TEXT NOT NULL,
+     count      INTEGER NOT NULL,
+     ids        TEXT NOT NULL,
+     window_start INTEGER NOT NULL,
+     window_end   INTEGER NOT NULL,
+     posted_at    INTEGER NOT NULL
+   )`,
+];
+
+export interface FraudLevelChangeRow {
+  id: number;
+  account_id: string;
+  level: FraudLevel;
+  prev_level: FraudLevel;
+  reasons: string[];
+  set_by: string;
+  at: number;
+  account_type: string | null;
+}
+
+/** Minimal exec surface shared by the DO's sql and the tests' fake sql. */
+export interface SqlLike {
+  exec<T = Record<string, unknown>>(query: string, ...params: unknown[]): Iterable<T>;
+}
+
+/** The newest classification of one account, or undefined. */
+export function currentFraudLevel(sql: SqlLike, accountId: string): FraudLevelChangeRow | undefined {
+  const row = [...sql.exec<Record<string, unknown>>("SELECT id, account_id, level, prev_level, reasons, set_by, at, account_type FROM fraud_level_changes WHERE account_id = ? ORDER BY id DESC LIMIT 1", accountId)][0];
+  return row ? hydrate(row) : undefined;
+}
+
+/** Every classification of one account, oldest first (the append-only history). */
+export function fraudLevelHistory(sql: SqlLike, accountId: string): FraudLevelChangeRow[] {
+  return [...sql.exec<Record<string, unknown>>("SELECT id, account_id, level, prev_level, reasons, set_by, at, account_type FROM fraud_level_changes WHERE account_id = ? ORDER BY id ASC", accountId)].map(hydrate);
+}
+
+/**
+ * Appends a classification row. Returns the new row (with its id). The caller decides the level
+ * and passes prev_level = the current level (or legitimate for a new account); a change that
+ * repeats the current level with the same reasons is still appended only when the caller asks
+ * (append-always is the safe default: every call is a new event, ids are deterministic on the
+ * row id so a retried webhook cannot duplicate because the caller checks `fraudLevelEvent`.
+ */
+export function appendFraudLevel(
+  sql: SqlLike,
+  input: { accountId: string; level: FraudLevel; prevLevel: FraudLevel; reasons: readonly string[]; setBy: string; at: number; accountType?: string | null },
+): FraudLevelChangeRow {
+  const result = sql.exec("INSERT INTO fraud_level_changes (account_id, level, prev_level, reasons, set_by, at, account_type) VALUES (?, ?, ?, ?, ?, ?, ?)", input.accountId, input.level, input.prevLevel, JSON.stringify([...new Set(input.reasons)]), input.setBy, input.at, input.accountType ?? null);
+  // Workers' DO sql returns the insert's rowid on the exec result; keep a fallback for a shim
+  // that does not: read the newest row's id for this account.
+  const lastId = Number((result as unknown as { lastInsertRowid?: number | bigint }).lastInsertRowid ?? 0);
+  const id = lastId > 0 ? lastId : Number([...sql.exec<{ id: number }>("SELECT MAX(id) AS id FROM fraud_level_changes WHERE account_id = ?", input.accountId)][0]?.id ?? 0);
+  return { id, account_id: input.accountId, level: input.level, prev_level: input.prevLevel, reasons: [...new Set(input.reasons)], set_by: input.setBy, at: input.at, account_type: input.accountType ?? null };
+}
+
+function hydrate(row: Record<string, unknown>): FraudLevelChangeRow {
+  let reasons: string[] = [];
+  try {
+    const parsed = JSON.parse(String(row.reasons ?? "[]"));
+    if (Array.isArray(parsed)) reasons = parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    reasons = [];
+  }
+  return {
+    id: Number(row.id),
+    account_id: String(row.account_id),
+    level: String(row.level) as FraudLevel,
+    prev_level: String(row.prev_level) as FraudLevel,
+    reasons,
+    set_by: String(row.set_by),
+    at: Number(row.at),
+    account_type: row.account_type === null || row.account_type === undefined ? null : String(row.account_type),
+  };
+}
+
+/** Records an alert as posted; true when this call claimed the key (first time), false if already posted. */
+export function claimFraudAlert(sql: SqlLike, input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): boolean {
+  const before = [...sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM fraud_level_alerts WHERE key = ?", input.key)][0]?.n ?? 0;
+  if (before > 0) return false;
+  sql.exec("INSERT INTO fraud_level_alerts (key, kind, count, ids, window_start, window_end, posted_at) VALUES (?, ?, ?, ?, ?, ?, ?)", input.key, input.kind, input.count, JSON.stringify(input.ids), input.windowStart, input.windowEnd, input.at);
+  return true;
+}
+
+/** How many accounts are currently suspected or confirmed (for the jump alert and the admin view). */
+export function countByLevel(sql: SqlLike, level: FraudLevel): number {
+  const rows = [...sql.exec<{ account_id: string; level: string }>("SELECT c.account_id, c.level FROM fraud_level_changes c JOIN (SELECT account_id, MAX(id) AS id FROM fraud_level_changes GROUP BY account_id) m ON m.id = c.id")];
+  return rows.filter((r) => r.level === level).length;
+}
