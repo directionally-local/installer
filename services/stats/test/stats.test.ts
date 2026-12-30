@@ -588,3 +588,66 @@ test("unknown path is 404 and other methods are 405 with Allow", async () => {
   assert.equal(alertMethod.status, 405);
   assert.equal(alertMethod.headers.get("allow"), "POST");
 });
+
+test("GET /stats.json is 503 partial when reportsOffSkipped is non-empty (ENG-1180)", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  const body = JSON.stringify({ generatedAt, usage: null, reportsOffSkipped: ["usage", "people", "week"] });
+  kv.seed("latest", body, { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "stale", reason: "partial" });
+  assert.equal(res.headers.get("x-feed-stale"), "1");
+  assert.equal(res.headers.get("x-feed-stale-reason"), "partial");
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal(res.headers.get("x-generated-at"), generatedAt);
+  // the human summary and CSV are not JSON snapshots: unchanged contract
+  const md = "hello";
+  kv.seed("latest-md", md, { generatedAt });
+  const mdRes = await handleFetch(new Request(`${BASE}/stats.md`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(mdRes.status, 200);
+});
+
+test("GET /stats.json is 503 partial when the run recorded source errors", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  kv.seed("latest", JSON.stringify({ generatedAt, errors: { providers: "HTTPError: 500" } }), { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "stale", reason: "partial" });
+});
+
+test("GET /stats.json is 503 when a section carries its own generatedAt older than 6h", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  const oldSection = new Date(NOW - 8 * 3600 * 1000).toISOString();
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt: oldSection, requests: 1 }, siteFunnel: { generatedAt } });
+  kv.seed("latest", body, { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "stale", reason: "stale-section:usage" });
+  assert.equal(res.headers.get("x-feed-stale-reason"), "stale-section:usage");
+  // a fresh section stamp is fine
+  const ok = JSON.parse(body) as Record<string, unknown>;
+  ok.usage = { generatedAt, requests: 1 };
+  kv.seed("latest", JSON.stringify(ok), { generatedAt });
+  const okRes = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(okRes.status, 200);
+});
+
+test("GET /stats.json with reportsOffSkipped empty and no errors is still 200", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  kv.seed("latest", JSON.stringify({ generatedAt, usage: { requests: 1 }, reportsOffSkipped: [] }), { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 200);
+});
+
+test("scheduled: a fresh but partial snapshot alerts and is not served", async () => {
+  const { env, kv, email } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  kv.seed("latest", JSON.stringify({ generatedAt, usage: null, reportsOffSkipped: ["usage"] }), { generatedAt });
+  assert.equal(await runScheduled(env, NOW), true);
+  assert.equal(email.sent.length, 1);
+  assert.ok(decodeBody(email.sent[0]!.raw).includes("stats feed not servable (503): partial"));
+});

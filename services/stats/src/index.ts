@@ -71,14 +71,50 @@ function generatedAtFromJson(value: string): string | undefined {
   return undefined;
 }
 
-function staleResponse(raw: string | undefined): Response {
+function staleResponse(raw: string | undefined, reason?: string): Response {
   const headers: Record<string, string> = {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-feed-stale": "1",
   };
   if (raw !== undefined) headers["x-generated-at"] = raw;
-  return new Response(JSON.stringify({ error: "stale" }), { status: 503, headers });
+  if (reason !== undefined) headers["x-feed-stale-reason"] = reason;
+  const body = reason === undefined ? { error: "stale" } : { error: "stale", reason };
+  return new Response(JSON.stringify(body), { status: 503, headers });
+}
+
+/**
+ * ENG-1180 (30 Dec): why a stored stats.json must not be served, beyond top-level generatedAt.
+ * The snapshot script stamps generatedAt when it starts and fills the heavy sections
+ * (usage, weekUsage, ...) only when /v1/admin/metrics answers; while adminReportsOff is on it
+ * publishes the cheap sources with those sections null and names the skipped reads under
+ * reportsOffSkipped. A partial run (reportsOffSkipped non-empty), a run with errors, or any
+ * section that carries its own generatedAt older than MAX_AGE_MS is not fresh data: 503.
+ * Returns the reason, or undefined when the snapshot is whole and fresh.
+ */
+export function feedStaleReason(value: string, now: number): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return "invalid-json";
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "invalid-json";
+  const record = parsed as Record<string, unknown>;
+  const skipped = record.reportsOffSkipped;
+  if (Array.isArray(skipped) && skipped.length > 0) return "partial";
+  const errors = record.errors;
+  if (errors !== null && typeof errors === "object" && !Array.isArray(errors) && Object.keys(errors as object).length > 0) {
+    return "partial";
+  }
+  for (const [section, body] of Object.entries(record)) {
+    if (body === null || typeof body !== "object" || Array.isArray(body)) continue;
+    const stamp = (body as Record<string, unknown>).generatedAt;
+    if (typeof stamp !== "string") continue;
+    const ms = Date.parse(stamp);
+    if (!Number.isFinite(ms) || now - ms > MAX_AGE_MS) return `stale-section:${section}`;
+  }
+  return undefined;
 }
 
 async function getArtifact(env: Env, artifact: Artifact, path: string, now: number): Promise<Response> {
@@ -94,6 +130,10 @@ async function getArtifact(env: Env, artifact: Artifact, path: string, now: numb
   const parsedMs = raw === undefined ? NaN : Date.parse(raw);
   if (raw === undefined || Number.isNaN(parsedMs)) return staleResponse(raw);
   if (now - parsedMs > MAX_AGE_MS) return staleResponse(raw);
+  if (path === "/stats.json") {
+    const reason = feedStaleReason(value, now);
+    if (reason !== undefined) return staleResponse(raw, reason);
+  }
 
   return new Response(value, {
     status: 200,
@@ -211,6 +251,10 @@ export async function runScheduled(env: Env, now: number): Promise<boolean> {
     if (age > MAX_AGE_MS) {
       const hours = (age / 3600000).toFixed(1);
       return await maybeAlert(env, `stats feed stale: generatedAt ${raw} (${hours}h old)`, now);
+    }
+    const reason = feedStaleReason(value, now);
+    if (reason !== undefined) {
+      return await maybeAlert(env, `stats feed not servable (503): ${reason}, generatedAt ${raw}`, now);
     }
     return false;
   } catch (error) {
