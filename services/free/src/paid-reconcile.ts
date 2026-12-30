@@ -72,6 +72,18 @@ export interface SubscriptionDrift {
   statusMismatch: Array<{ account: number; stripe: "active" | "past_due"; dl: string }>;
 }
 
+/**
+ * The accounts the reconciliation leaves out: our own internal service accounts and @synthetic.dl.new
+ * test accounts. A synthetic test account on a paid plan has no Stripe subscription and never will,
+ * so left in the mirror it reads as permanent "dl only" drift (ENG-1221). Callers pass the ids
+ * the Directory's `notInternalOrSynthetic` rule finds.
+ */
+export function reconcileExcluded(mirror: SubscriptionMirrorRow[], excluded: readonly number[] = []): SubscriptionMirrorRow[] {
+  if (excluded.length === 0) return mirror;
+  const skip = new Set(excluded);
+  return mirror.filter((row) => !skip.has(row.githubId));
+}
+
 /** Stripe's live plan subscriptions against dl's mirrored account subscriptions (read-only). */
 export function reconcileSubscriptions(mirror: SubscriptionMirrorRow[], stripe: StripePlanSubscription[]): SubscriptionDrift {
   const stripeOnly: SubscriptionDrift["stripeOnly"] = [];

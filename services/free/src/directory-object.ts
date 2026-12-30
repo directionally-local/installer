@@ -7798,6 +7798,21 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-1221: the accounts whose mirrored subscription the Stripe reconciliation leaves out —
+   * internal service accounts and @synthetic.dl.new test accounts (the same rule as the stats
+   * feed, notInternalOrSynthetic). A synthetic account put on a paid plan by a live check has no
+   * Stripe subscription and would otherwise be reported as "dl only" drift every hour.
+   */
+  async subscriptionReconcileExcluded(): Promise<number[]> {
+    return this.ctx.storage.sql
+      .exec<{ githubId: number }>(
+        `SELECT s.github_id AS githubId FROM subscriptions s WHERE NOT (${notInternalOrSynthetic("s.github_id")})`,
+      )
+      .toArray()
+      .map((row) => row.githubId);
+  }
+
+  /**
    * ENG-1003: the accounts whose mirrored subscription is past_due (the account-level mirror
    * written by mirrorSubscription), oldest id first, at most `limit`. The renewal downgrade
    * email's candidates; the Account Object is the authority on which rows are still past_due.

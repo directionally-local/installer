@@ -4,7 +4,8 @@ import { createService, type Service } from "./harness.js";
 import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, webhook } from "./paid-fixtures.js";
 import { accountIdOf, parseAccountId } from "../src/accounts.js";
 import { PROBE_CRON } from "../src/probes.js";
-import { reconcileSubscriptions, type StripePlanSubscription, type SubscriptionMirrorRow } from "../src/paid-reconcile.js";
+import { reconcileExcluded, reconcileSubscriptions, type StripePlanSubscription, type SubscriptionMirrorRow } from "../src/paid-reconcile.js";
+import { adminCookie } from "./admin-web.js";
 
 /**
  * ENG-873: hourly Stripe-to-dl subscription reconciliation (read-only, alert-only on drift).
@@ -89,6 +90,16 @@ describe("ENG-873: reconcileSubscriptions (pure)", () => {
     assert.equal(drift.ok, false);
     assert.deepEqual(drift.statusMismatch, [{ account: 7, stripe: "active", dl: "past_due" }]);
   });
+
+  it("reconcileExcluded drops the excluded accounts and leaves the rest alone (ENG-1221)", () => {
+    const rows = [mirror(7, "active"), mirror(8, "active"), mirror(9, "past_due")];
+    assert.deepEqual(reconcileExcluded(rows, [8, 9]).map((row) => row.githubId), [7]);
+    assert.deepEqual(reconcileExcluded(rows, []).map((row) => row.githubId), [7, 8, 9]);
+    // A synthetic paid row with no Stripe subscription produces no drift once excluded.
+    const drift = reconcileSubscriptions(reconcileExcluded([mirror(7, "active"), mirror(8, "active")], [8]), [sub("sub_1", "active", 7)]);
+    assert.equal(drift.ok, true);
+    assert.deepEqual(drift.dlOnly, []);
+  });
 });
 
 describe("ENG-873: runSubscriptionReconcile (cron integration)", () => {
@@ -166,5 +177,41 @@ describe("ENG-873: runSubscriptionReconcile (cron integration)", () => {
     assert.equal(result.status, 200);
     await tick(service);
     assert.equal(driftAlerts(service).length, 0);
+  });
+
+  it("case 6: a @synthetic.dl.new test account on a paid plan is not drift (ENG-1221)", async () => {
+    const { service } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "@synthetic.dl.new" });
+    const email = "synthetic-live-check@synthetic.dl.new";
+    const signedIn = await emailSignIn(service, email);
+    const account = parseAccountId(signedIn.account.accountId)!;
+    // The live check puts the account on a paid plan with no Stripe subscription: the mirror row
+    // the reconcile reads (what a completed Checkout's webhook writes, with no Stripe side).
+    await service.directory().mirrorSubscription({ githubId: account, state: "active", periodEnd: null, eventAt: Math.floor(service.clock.now / 1000) });
+    assert.equal((await service.directory().subscriptionMirror()).some((row: { githubId: number }) => row.githubId === account), true, "mirror has the synthetic paid row");
+    await tick(service);
+    assert.equal(driftAlerts(service).length, 0);
+  });
+
+  it("case 7: an internal service account on a paid plan is not drift either (ENG-1221)", async () => {
+    const { service } = await world();
+    const admin = await adminCookie(service);
+    const made = await service.request("POST", "/admin/internal-accounts", { headers: { cookie: admin }, body: { name: "reconcile-check" } });
+    assert.equal(made.status, 201, await made.clone().text());
+    const account = ((await made.json()) as { account: { githubId: number } }).account.githubId;
+    await service.directory().mirrorSubscription({ githubId: account, state: "active", periodEnd: null, eventAt: Math.floor(service.clock.now / 1000) });
+    await tick(service);
+    assert.equal(driftAlerts(service).length, 0);
+  });
+
+  it("case 8: a real account with no Stripe subscription still alerts (the exclusion is not a blanket)", async () => {
+    const { service } = await world({ PILOT_SIGNUP: "1", PILOT_EMAILS: "real-customer@example.com" });
+    const signedIn = await emailSignIn(service, "real-customer@example.com");
+    const account = parseAccountId(signedIn.account.accountId)!;
+    await service.directory().mirrorSubscription({ githubId: account, state: "active", periodEnd: null, eventAt: Math.floor(service.clock.now / 1000) });
+    await tick(service);
+    const alerts = driftAlerts(service);
+    assert.equal(alerts.length, 1);
+    assert.ok(alerts[0]!.body.includes("dl only"));
+    assert.ok(alerts[0]!.body.includes(accountIdOf(account)));
   });
 });

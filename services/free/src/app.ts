@@ -32,7 +32,7 @@ import { ConfigError, luminalFirstByteTimeoutForPrompt, PAID_FIRST_BYTE_BASE_SEC
 import { PROVIDER_REPORT_MAX_WINDOW_MS, PROVIDERS_ADMIN_CACHE_MS, PRUNE_BATCH_ROWS, REQUEST_FINANCE_BACKFILL_ROWS, type DirectoryObject, type Gate, type GithubCheckOutcome, type HostFailure, type LevelSignalRow, type PersonRow, type PersonState, type PersonStatus, type ProvidersAdminView, type SpendSummary, type UseClient } from "./directory-object.js";
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
-import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
+import { reconcileExcluded, reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isFreePlanPoolAlert, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
@@ -5252,7 +5252,10 @@ export async function runSubscriptionReconcile(env: Env, fetcher: Fetch, now: ()
     console.error("subscription reconcile: Stripe listing failed", error instanceof StripeError ? `stripe ${error.status}` : error instanceof Error ? error.name : "error");
     return undefined;
   }
-  const drift = reconcileSubscriptions(await directoryStub.subscriptionMirror(), stripeSubs);
+  // ENG-1221: internal service accounts and @synthetic.dl.new test accounts are not customers and
+  // never have a Stripe subscription, so they are left out of the mirror side before comparing.
+  const mirror = reconcileExcluded(await directoryStub.subscriptionMirror(), await directoryStub.subscriptionReconcileExcluded());
+  const drift = reconcileSubscriptions(mirror, stripeSubs);
   if (drift.ok) return drift;
   const signature = JSON.stringify([
     drift.stripeOnly.map((s) => `${s.subscriptionId}:${s.account ?? "?"}:${s.status}`).sort(),
