@@ -118,6 +118,8 @@ export class FakeStripe {
   /** ENG-1135: charge id -> invoice id, so the invoice lookup finds the charge (`pay()` fills it). */
   chargeInvoices = new Map<string, string>();
   charges = new Map<string, Record<string, any>>();
+  /** ENG-1213: early fraud warnings the list endpoint returns (newest first as Stripe sorts). */
+  efws: Array<Record<string, any>> = [];
   customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
   /** The customer id each billing portal session was opened for (ENG-753). */
@@ -136,6 +138,8 @@ export class FakeStripe {
   declineTrialEnd = false;
   /** Set to make ending a trial now fail as a Stripe error (not a decline). */
   failTrialEnd = false;
+  /** ENG-1213: set to make the next subscription cancel (DELETE /v1/subscriptions/:id) fail once. */
+  failNextCancel = false;
   /** Every subscription update's form, in order. */
   updates: Array<{ id: string; form: URLSearchParams }> = [];
   /** Coupons Stripe knows, with their percent off (duration once); others are refused at Checkout as Stripe does. */
@@ -355,6 +359,10 @@ export class FakeStripe {
         return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: { id: "in_seats", amount_paid: 0 } });
       }
       if (method === "DELETE") {
+        if (this.failNextCancel) {
+          this.failNextCancel = false;
+          return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
+        }
         subscription.status = "canceled";
         return Response.json(this.subscriptionObject(subscription));
       }
@@ -413,6 +421,19 @@ export class FakeStripe {
       const charge = this.charges.get(match[1]!);
       if (!charge) return Response.json({ error: { message: "No such charge", code: "resource_missing" } }, { status: 404 });
       return Response.json(charge);
+    }
+    if (method === "GET" && path === "/v1/radar/early_fraud_warnings") {
+      // ENG-1213: list early fraud warnings, created[gte] filtered and paginated as Stripe does.
+      const createdGte = Number(form.get("created[gte]") ?? Number.NaN);
+      let efws = [...this.efws].sort((a, b) => Number(b.created ?? 0) - Number(a.created ?? 0));
+      if (Number.isFinite(createdGte)) efws = efws.filter((efw) => Number(efw.created ?? 0) >= createdGte);
+      const startingAfter = form.get("starting_after");
+      if (startingAfter) {
+        const index = efws.findIndex((efw) => efw.id === startingAfter);
+        if (index >= 0) efws = efws.slice(index + 1);
+      }
+      const limit = Number(form.get("limit") ?? 100);
+      return Response.json({ object: "list", data: efws.slice(0, limit), has_more: efws.length > limit });
     }
     if (method === "POST" && path === "/v1/refunds") {
       // Stripe refuses to refund a payment that was refunded in full already.

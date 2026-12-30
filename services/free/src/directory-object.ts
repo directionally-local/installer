@@ -7748,6 +7748,11 @@ export class DirectoryObject extends DurableObject {
     return this.ctx.storage.sql.exec("INSERT INTO billing_events (id, kind, at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id", id, kind, now).toArray().length > 0;
   }
 
+  /** ENG-1213: releases a claimed billing event (an EFW claim whose refund failed), so a retry can act. */
+  async clearBillingEvent(id: string): Promise<void> {
+    this.ctx.storage.sql.exec("DELETE FROM billing_events WHERE id = ?", id);
+  }
+
   /** Claims the owner's payment email for a Stripe event; false when it was already sent (or is being sent). */
   async markOwnerPaymentAlert(eventId: string, now: number): Promise<boolean> {
     return this.ctx.storage.sql.exec("INSERT INTO owner_payment_alerts (event_id, at) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING RETURNING event_id", eventId, now).toArray().length > 0;

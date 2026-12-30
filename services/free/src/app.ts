@@ -139,6 +139,7 @@ import { publicSpeedFromPolicy, speedTierFor, tieredSpeedRules, tierOrder, tierS
 import { conversationKeyFor, type ConversationServe } from "./conversation-affinity.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { expireUnclaimedCheckouts, sendDueClaimEmails } from "./claim-backfill.js";
+import { runEfwAutoRefundCron } from "./efw-refund.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
@@ -850,6 +851,13 @@ export function createHandler(options: HandlerOptions = {}): {
           await runSubscriptionReconcile(env, fetcher, now);
         } catch (error) {
           console.error("subscription reconcile: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1213: refund a charge on an actionable Stripe early fraud warning and cancel its
+        // subscription (at most one sweep per 15 minutes, claimed in the Directory; default on).
+        try {
+          await runEfwAutoRefundCron(env, fetcher, now);
+        } catch (error) {
+          console.error("efw auto refund: run failed", error instanceof Error ? error.name : "error");
         }
         // The same 10-minute tick prunes the raw log in small steps.
         try {
