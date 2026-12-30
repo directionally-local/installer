@@ -84,16 +84,13 @@ function staleResponse(raw: string | undefined, reason?: string): Response {
 }
 
 /**
- * ENG-1180 + ENG-1131 (30 Dec): why a stored stats.json must not be served, beyond top-level
- * generatedAt. The snapshot script stamps generatedAt when it starts and fills the heavy
- * sections (usage, weekUsage, ...) only when /v1/admin/metrics answers; while
- * adminReportsOff is on it publishes the cheap sources with those sections null and names
- * the skipped reads under reportsOffSkipped. A partial run (reportsOffSkipped non-empty), a
- * run with errors, a usage section that is null/missing or carries its own generatedAt older
- * than MAX_AGE_MS (or unparseable) — usage is the feed's core source and may legitimately be
- * the only stale thing even when the top-level generatedAt is fresh — or any section that
- * carries its own generatedAt older than MAX_AGE_MS is not fresh data: 503.
- * Returns the reason, or undefined when the snapshot is whole and fresh.
+ * ENG-1131 (30 Dec, Ash review 02:16Z): 503 only when the snapshot's usage section is not
+ * fresh — null/missing, or its own generatedAt unparseable or older than MAX_AGE_MS — even
+ * when the top-level generatedAt (stamped at run start) is recent. A routine partial run
+ * (errors from the ENG-1133 people/plan_week timeouts, reportsOffSkipped, or a non-usage
+ * section with a stale stamp) is NOT a reason to refuse the feed: those stay 200 and are
+ * surfaced by feedPartialParts() in the x-feed-partial header instead.
+ * Returns the reason, or undefined when the usage section is fresh.
  */
 export function feedStaleReason(value: string, now: number): string | undefined {
   let parsed: unknown;
@@ -104,12 +101,6 @@ export function feedStaleReason(value: string, now: number): string | undefined 
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "invalid-json";
   const record = parsed as Record<string, unknown>;
-  const skipped = record.reportsOffSkipped;
-  if (Array.isArray(skipped) && skipped.length > 0) return "partial";
-  const errors = record.errors;
-  if (errors !== null && typeof errors === "object" && !Array.isArray(errors) && Object.keys(errors as object).length > 0) {
-    return "partial";
-  }
   const usage = record.usage;
   if (usage === null || usage === undefined || typeof usage !== "object" || Array.isArray(usage)) {
     return "usage-stale";
@@ -118,14 +109,40 @@ export function feedStaleReason(value: string, now: number): string | undefined 
   if (typeof usageStamp !== "string") return "usage-stale";
   const usageMs = Date.parse(usageStamp);
   if (!Number.isFinite(usageMs) || now - usageMs > MAX_AGE_MS) return "usage-stale";
+  return undefined;
+}
+
+/**
+ * Named gaps in an otherwise-servable snapshot: sources the run skipped (reportsOffSkipped),
+ * sources that failed (errors keys), and non-usage sections whose own generatedAt is older
+ * than MAX_AGE_MS. Empty when the snapshot is whole. Callers put this in `x-feed-partial` so
+ * readers can say which section is missing instead of quoting a gap as live data.
+ */
+export function feedPartialParts(value: string, now: number): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return [];
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const record = parsed as Record<string, unknown>;
+  const parts = new Set<string>();
+  const skipped = record.reportsOffSkipped;
+  if (Array.isArray(skipped)) for (const name of skipped) if (typeof name === "string") parts.add(name);
+  const errors = record.errors;
+  if (errors !== null && typeof errors === "object" && !Array.isArray(errors)) {
+    for (const name of Object.keys(errors as object)) parts.add(name);
+  }
   for (const [section, body] of Object.entries(record)) {
+    if (section === "usage") continue;
     if (body === null || typeof body !== "object" || Array.isArray(body)) continue;
     const stamp = (body as Record<string, unknown>).generatedAt;
     if (typeof stamp !== "string") continue;
     const ms = Date.parse(stamp);
-    if (!Number.isFinite(ms) || now - ms > MAX_AGE_MS) return `stale-section:${section}`;
+    if (!Number.isFinite(ms) || now - ms > MAX_AGE_MS) parts.add(section);
   }
-  return undefined;
+  return [...parts].sort();
 }
 
 async function getArtifact(env: Env, artifact: Artifact, path: string, now: number): Promise<Response> {
@@ -143,19 +160,19 @@ async function getArtifact(env: Env, artifact: Artifact, path: string, now: numb
   if (now - parsedMs > MAX_AGE_MS) return staleResponse(raw);
   // ENG-1131: only /stats.json is the stored snapshot JSON; md and csv are separate plain-text
   // artifacts with their own top-level generatedAt, so they keep the age-only contract.
+  const headers: Record<string, string> = {
+    "content-type": artifact.contentType,
+    "cache-control": "no-store",
+    "x-generated-at": raw,
+  };
   if (path === "/stats.json") {
     const reason = feedStaleReason(value, now);
     if (reason !== undefined) return staleResponse(raw, reason);
+    const partial = feedPartialParts(value, now);
+    if (partial.length > 0) headers["x-feed-partial"] = partial.join(",");
   }
 
-  return new Response(value, {
-    status: 200,
-    headers: {
-      "content-type": artifact.contentType,
-      "cache-control": "no-store",
-      "x-generated-at": raw,
-    },
-  });
+  return new Response(value, { status: 200, headers });
 }
 
 async function putArtifact(request: Request, env: Env, artifact: Artifact, path: string): Promise<Response> {
