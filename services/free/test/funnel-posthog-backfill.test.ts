@@ -1,0 +1,119 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseArgs, PAGE_SIZE, MIN_INTERVAL_MS, readAdminBearer, runBackfill } from "../scripts/funnel-posthog-backfill.mjs";
+
+/**
+ * ENG-1231 backfill script (services/free/scripts/funnel-posthog-backfill.mjs): flag parsing, the
+ * (at, id) cursor paging, historical_migration at top level and per event, the throttle (>=1.1 s
+ * between any two HTTP calls), the one retry on a failed batch, and no token in any log line.
+ */
+
+const ROWS = [
+  { id: "a", at: 1000, event: "web_visit", account: null, install: null, visitor: "visitor1234567", props: { path: "/" } },
+  { id: "b", at: 2000, event: "account_created", account: 42, install: null, visitor: "visitor1234567", props: null },
+  { id: "c", at: 3000, event: "install_finished", account: null, install: "a".repeat(32), visitor: null, props: { os: "linux", result: "ok", ua: "curl" } },
+];
+
+function fakeWorld(opts: { pageSize?: number; failFirstBatch?: boolean } = {}) {
+  const calls: Array<{ kind: "get" | "post"; url: string; at: number; body?: any }> = [];
+  let now = 0;
+  let failNext = opts.failFirstBatch ?? false;
+  // The script records the call time after its sleep; stamp each call with its own time here
+  // (fake timers start at 0, where -Infinity-derived waits are exact).
+  const fetchImpl = async (url: string, init?: RequestInit) => {
+    const at = now;
+    if (String(url).includes("/admin/funnel/rows")) {
+      calls.push({ kind: "get", url: String(url), at });
+      const u = new URL(String(url));
+      const afterAt = u.searchParams.get("afterAt");
+      const afterId = u.searchParams.get("afterId");
+      const limit = Number(u.searchParams.get("limit"));
+      const after = afterAt === null ? ROWS : ROWS.filter((r) => r.at > Number(afterAt) || (r.at === Number(afterAt) && r.id > (afterId ?? "")));
+      return Response.json({ rows: after.slice(0, Math.min(limit, opts.pageSize ?? 2)) });
+    }
+    const body = JSON.parse(String(init?.body));
+    calls.push({ kind: "post", url: String(url), at, body });
+    if (failNext) { failNext = false; return new Response("err", { status: 500 }); }
+    return Response.json({ status: "Ok" });
+  };
+  const sleepMs = async (ms: number) => { now += ms; };
+  // runBackfill's clock and the fetch see the same fake time (fetch is called right after pace()).
+  return { calls, fetchImpl, sleepMs, now: () => now };
+}
+
+describe("funnel-posthog-backfill: flags and auth", () => {
+  it("parses the flags and rejects unknown ones or a cursor without afterAt", () => {
+    const a = parseArgs(["--api-base=https://free.test/", "--start-after-at=2000", "--start-after-id=b", "--dry-run"]);
+    assert.equal(a.apiBase, "https://free.test");
+    assert.equal(a.startAfterAt, 2000);
+    assert.equal(a.startAfterId, "b");
+    assert.equal(a.dryRun, true);
+    assert.throws(() => parseArgs(["--bogus"]));
+    assert.throws(() => parseArgs(["--start-after-id=b"]));
+  });
+
+  it("reads the cached admin bearer from the .session file and refuses a missing or expired one", () => {
+    const dir = mkdtempSync(join(tmpdir(), "eng1231-"));
+    const file = join(dir, "admin-tok.json");
+    writeFileSync(file + ".session", JSON.stringify({ access_token: "tok-abc", expires_at: 2000 }));
+    assert.equal(readAdminBearer(file, 1000 * 1000), "tok-abc");
+    assert.throws(() => readAdminBearer(file, 1999 * 1000 + 500_000), /expired/);
+    assert.throws(() => readAdminBearer(join(dir, "nope.json"), 1000), /no cached admin session/);
+  });
+});
+
+describe("funnel-posthog-backfill: one pass", () => {
+  it("pages by (at, id), sends historical batches, stitches $identify, throttles >=1.1s between calls, no token in logs", async () => {
+    const world = fakeWorld();
+    const lines: string[] = [];
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world.fetchImpl as any, sleepMs: world.sleepMs, now: world.now, pageSize: 2, minIntervalMs: MIN_INTERVAL_MS, onProgress: (l: string) => lines.push(l) });
+    assert.equal(stats.pages, 2);
+    assert.equal(stats.rows, 3);
+    assert.equal(stats.sent, 4, "3 events + 1 $identify");
+    assert.equal(stats.identified, 1);
+    assert.equal(stats.failedBatches, 0);
+    // Every two consecutive HTTP calls are at least minIntervalMs apart — measured at the moment each
+    // fetch is made (the script's own clock: runBackfill's now() is what pace() reads; the fake clock
+    // advances only in sleepMs, so a missing sleep shows as a 0 gap).
+    for (let i = 1; i < world.calls.length; i++) assert.ok(world.calls[i]!.at - world.calls[i - 1]!.at >= MIN_INTERVAL_MS, `gap ${i}: ${world.calls[i]!.at - world.calls[i - 1]!.at}`);
+    assert.equal(world.calls[2]!.kind, "get");
+    assert.match(world.calls[2]!.url, /afterAt=2000&afterId=b/);
+    const posts = world.calls.filter((c) => c.kind === "post");
+    for (const post of posts) {
+      assert.equal(post.url, "https://us.i.posthog.com/batch/");
+      assert.equal(post.body.historical_migration, true);
+      for (const event of post.body.batch) assert.equal(event.properties.historical_migration, true);
+    }
+    const allEvents = posts.flatMap((p) => p.body.batch);
+    assert.deepEqual(allEvents.map((e: any) => e.event).sort(), ["$identify", "funnel_account_created", "funnel_install_finished", "funnel_web_visit"]);
+    const identify = allEvents.find((e: any) => e.event === "$identify");
+    assert.equal(identify.properties.$anon_distinct_id, "v:visitor1234567");
+    assert.equal(identify.distinct_id, `acct_${(42).toString(36)}`);
+    assert.ok(!allEvents.some((e: any) => e.properties?.ua), "ua dropped");
+    assert.ok(!JSON.stringify(lines).includes("phc_secret"), "token never logged");
+  });
+
+  it("resumes from the cursor and tolerates a failed batch with one retry", async () => {
+    const world = fakeWorld({ failFirstBatch: true, pageSize: 2 });
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world.fetchImpl as any, sleepMs: world.sleepMs, startAfterAt: 1000, startAfterId: "a", pageSize: 2 });
+    assert.equal(stats.rows, 2, "resumes after a");
+    assert.equal(stats.failedBatches, 1, "first POST failed once");
+    assert.equal(stats.sent, 3, "retried batch was sent (b event + c event + $identify)");
+    assert.deepEqual(stats.cursor, { afterAt: 3000, afterId: "c" });
+    const firsts = world.calls[0]!;
+    assert.match(firsts.url, /afterAt=1000&afterId=a/);
+  });
+
+  it("dry run (no token) pages and reports but sends nothing", async () => {
+    const world = fakeWorld({ pageSize: 10 });
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "", fetchImpl: world.fetchImpl as any, sleepMs: world.sleepMs });
+    assert.equal(stats.pages, 1);
+    assert.equal(stats.sent, 4);
+    assert.equal(world.calls.filter((c) => c.kind === "post").length, 0);
+  });
+});
+
+void PAGE_SIZE;
