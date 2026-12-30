@@ -379,6 +379,8 @@ describe("opt-in cap", () => {
     assert.equal((await chat(service, admin, HY4)).status, 200);
     assert.equal((await chat(service, token, HY4)).status, 200);
     assert.equal((await chat(service, token, HY4)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS).
+    service.clock.now += 2_000;
     const stopped = await chat(service, token, HY4);
     assert.equal(stopped.status, 402);
     assert.equal((await errorOf(stopped)).reason, "weekly_budget");
@@ -556,6 +558,9 @@ describe("speed probes", () => {
     service.setOpenRelay(() => openRelayCompletion(openRelayUsage(100, 10), 2_000_000));
     assert.equal((await chat(service, admin, KIMI)).status, 200);
     const before = service.calls.openrelay.length;
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the probe run's
+    // gate() reads clock.now, so advance it past the window to see the exhausted credit.
+    service.clock.now += 2_000;
     const at = Date.parse("2026-11-04T13:00:00.000Z");
     await scheduled(service, PROBE_CRON, at);
     assert.equal(service.calls.openrelay.length, before);

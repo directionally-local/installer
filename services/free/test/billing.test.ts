@@ -365,6 +365,8 @@ describe("Pro through its payment events", () => {
     assert.equal((await chat(svc, pro.key)).status, 200);
     assert.equal((await chat(svc, pro.key)).status, 200);
     assert.equal((await chat(svc, free.key)).status, 200, "free spend is still $0");
+    // ENG-1180: gate() memoises spend for 2 s (GATE_MEMO_TTL_MS); advance the clock past it.
+    svc.clock.now += 2_000;
     assert.equal((await chat(svc, free.key)).status, 503, "now the free $1 cap is reached");
     assert.equal((await chat(svc, pro.key)).status, 200, "Pro carries on");
     const spend = svc.directory().spend(svc.clock.now);
@@ -418,6 +420,8 @@ describe("top-ups", () => {
     svc.setOpenRouter(() => completion(usage(10, 10, 0, 1)));
     const free = await person(svc, 100);
     assert.equal((await chat(svc, free.key)).status, 200); // $1: the free cap and the queue threshold
+    // ENG-1180: gate() memoises spend for 2 s (GATE_MEMO_TTL_MS); advance the clock past it.
+    svc.clock.now += 2_000;
     assert.equal((await chat(svc, free.key)).status, 503);
     await deliver(svc, "checkout.session.completed", topupSession(100));
     assert.equal((await chat(svc, free.key)).status, 200, "a top-up is paid usage");

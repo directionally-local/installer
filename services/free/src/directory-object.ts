@@ -875,7 +875,7 @@ export const PROVIDERS_ADMIN_CACHE_MS = 60_000;
 
 /**
  * ENG-1180: how long gate() keeps its read-only sub-results per DirectoryObject instance
- * (Ash, 30 Dec: at most 2 s). See DirectoryObject.#gateMemo.
+ * (Ash, 30 Dec: at most 2 s). See GateMemo and DirectoryObject.gate.
  */
 export const GATE_MEMO_TTL_MS = 2_000;
 
@@ -2165,6 +2165,35 @@ function lowCacheWindowsOf(blocks: ReadonlyArray<{ b: number; n: number; p: numb
   return windows;
 }
 
+/**
+ * ENG-1180: read-only gate() sub-results memoised per DirectoryObject instance for
+ * GATE_MEMO_TTL_MS (2 s): overrides, spend, provider spend + model week spend, recentlyOk.
+ * Never memoised: the caller's person state (per request), cooled-down providers and the
+ * pause switch — those are re-read on every call. Overrides are dropped at once when the
+ * overrides store is written (#overridesGen, bumped by updateOverrides, setPaused,
+ * applyAutoPause and the model-id override migration); spend and recentlyOk rely on the 2 s
+ * TTL alone (Ash review, 30 Dec: up to 2 s of spend drift on the global caps is accepted, and
+ * dropping on every write would clear the memo on every recordRequest under load).
+ */
+interface GateMemo {
+  overrides?: { gen: number; at: number; value: Overrides };
+  spend?: { at: number; value: SpendSummary };
+  providerSpend?: { at: number; value: ProviderSpend };
+  recentlyOk?: { at: number; value: { recentlyOk?: Array<{ upstream: string; model: string }> } };
+}
+
+/** The gate memos, keyed by DirectoryObject instance (not a class field so tests can drop one). */
+const gateMemos = new WeakMap<object, GateMemo>();
+
+/**
+ * ENG-1180 tests only: drop an instance's gate memo. Tests' `servedRecently` fixture writes
+ * upstream_last_ok straight into the storage (not through recordRequest), and the memo of
+ * recentlyOk is TTL-only, so a fixture inserting the row after a gate() read must say so.
+ */
+export function dropGateMemoForTests(dir: object): void {
+  gateMemos.delete(dir);
+}
+
 export class DirectoryObject extends DurableObject {
   /** ENG-781: the last modelMeasures read, kept a minute so performance routing doesn't scan traffic on every request. */
   #performanceMeasuresCache?: { at: number; measures: Map<string, ModelMeasure> };
@@ -2179,21 +2208,12 @@ export class DirectoryObject extends DurableObject {
    */
   #providersAdminCache?: { at: number; since: number; usageDays: number; policyFingerprint: string; view: ProvidersAdminView };
   #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
-  /**
-   * ENG-1180: read-only gate() sub-results memoised per DirectoryObject instance for
-   * GATE_MEMO_TTL_MS (2 s): overrides, spend, provider spend + model week spend, recentlyOk.
-   * Never memoised: the caller's person state (per request), cooled-down providers and the
-   * pause switch — those are re-read on every call. The memo is dropped as soon as the DO has
-   * written anything: #gateMemoWrites snapshots SQLite's total_changes() and any difference at
-   * the next gate() call clears the memo.
-   */
-  #gateMemo?: {
-    overrides?: { at: number; value: Overrides };
-    spend?: { at: number; value: SpendSummary };
-    providerSpend?: { at: number; value: ProviderSpend };
-    recentlyOk?: { at: number; value: { recentlyOk?: Array<{ upstream: string; model: string }> } };
-  };
-  #gateMemoWrites?: number;
+  /** Bumped on every write to the overrides store; a memo overrides entry of an older gen never hits. */
+  #overridesGen = 0;
+  /** Per-minute gate memo tally (hit = gate() call served entirely from the memo) for the canary logs. */
+  #gateMemoMinute?: number;
+  #gateMemoHits = 0;
+  #gateMemoMisses = 0;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -2374,6 +2394,8 @@ export class DirectoryObject extends DurableObject {
           migrateDirectoryModelId(sql, migration.oldId, migration.newId, overrideKeys);
           sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", migration.marker);
         });
+        // ENG-1180: the migration may move override keys; the next gate() must read them again.
+        if (overrideKeys.length > 0) this.#overridesWritten();
       }
     } catch (error) {
       this.#modelIdMigrationDue = true;
@@ -5083,6 +5105,8 @@ export class DirectoryObject extends DurableObject {
       const before = this.#paused();
       this.ctx.storage.sql.exec("INSERT INTO settings (key, value) VALUES ('paused', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", paused ? "1" : "0");
       if (actor && before !== paused) this.#log("paused", before, paused, actor);
+      // ENG-1180: a config write drops the memoised overrides at the next gate() (bumps the generation).
+      this.#overridesWritten();
       return before !== paused;
     });
   }
@@ -5115,6 +5139,8 @@ export class DirectoryObject extends DurableObject {
         this.#log(change.key, before, change.value, actor);
       }
     });
+    // ENG-1180: the next gate() reads the overrides again (never the memo from before this write).
+    this.#overridesWritten();
     return this.#overrides();
   }
 
@@ -5347,47 +5373,85 @@ export class DirectoryObject extends DurableObject {
     return entry !== undefined && now >= entry.at && now - entry.at < GATE_MEMO_TTL_MS;
   }
 
+  /** ENG-1180: true when the memoised overrides are from the current overrides generation and fresh. */
+  #gateMemoOverridesFresh(entry: { gen: number; at: number } | undefined, now: number): entry is { gen: number; at: number } {
+    return entry !== undefined && entry.gen === this.#overridesGen && this.#gateMemoFresh(entry, now);
+  }
+
   /**
-   * ENG-1180: drop the gate memo when the DO has written anything since it was filled. SQLite's
-   * total_changes() counts every INSERT/UPDATE/DELETE on this connection (the DO instance's
-   * storage), so any write from the DO itself — recordRequest, recordEvents, updateOverrides,
-   * setPaused, routing evaluations, … — invalidates the memo on the next gate() call. The check
-   * is one scalar read that changes nothing itself.
+   * ENG-1180: an overrides write happened (updateOverrides, setPaused, applyAutoPause, the
+   * model-id override migration). Bumps the generation so the next gate() re-reads the
+   * overrides at once, the same moment the write lands. Spend and recentlyOk are not touched:
+   * they rely on the 2 s TTL (Ash review, 30 Dec).
    */
-  #syncGateMemoWrites(): void {
-    const changes = this.ctx.storage.sql.exec<{ n: number }>("SELECT total_changes() AS n").toArray()[0]?.n ?? 0;
-    if (this.#gateMemoWrites !== changes) {
-      this.#gateMemo = undefined;
-      this.#gateMemoWrites = changes;
+  #overridesWritten(): void {
+    this.#overridesGen++;
+  }
+
+  /**
+   * ENG-1180: per-minute memo tally for the canary logs: one line per minute one gate ran in.
+   * A gate() call counts as a hit when all four sub-results (overrides, spend, providerSpend,
+   * recentlyOk) came from the memo, else a miss. Never logs per request.
+   */
+  #noteGateMemo(now: number, hit: boolean): void {
+    try {
+      const minute = Math.floor(now / 60_000);
+      if (this.#gateMemoMinute === undefined) {
+        this.#gateMemoMinute = minute;
+      } else if (minute !== this.#gateMemoMinute) {
+        this.#flushGateMemoLog(this.#gateMemoMinute);
+        this.#gateMemoMinute = minute;
+        this.#gateMemoHits = 0;
+        this.#gateMemoMisses = 0;
+      }
+      if (hit) this.#gateMemoHits++;
+      else this.#gateMemoMisses++;
+    } catch {
+      // Tallying must never break a gate call.
     }
   }
 
-  #memoOf() {
-    if (this.#gateMemo === undefined) this.#gateMemo = {};
-    return this.#gateMemo;
+  #flushGateMemoLog(minute: number): void {
+    const hits = this.#gateMemoHits;
+    const misses = this.#gateMemoMisses;
+    if (hits + misses === 0) return;
+    const stamp = new Date(minute * 60_000).toISOString().slice(0, 16) + "Z";
+    console.log(`gate memo ${stamp} calls=${hits + misses} hits=${hits} misses=${misses}`);
+  }
+
+  #memoOf(): GateMemo {
+    let memo = gateMemos.get(this);
+    if (memo === undefined) {
+      memo = {};
+      gateMemos.set(this, memo);
+    }
+    return memo;
   }
 
   async gate(now: number, envPolicy?: Policy, githubId?: number): Promise<Gate> {
     this.#retryModelIdMigration();
-    this.#syncGateMemoWrites();
-    const memo = this.#gateMemo;
+    let hit = true;
     let overrides: Overrides;
-    if (this.#gateMemoFresh(memo?.overrides, now)) overrides = memo.overrides.value;
+    const memo = gateMemos.get(this);
+    if (this.#gateMemoOverridesFresh(memo?.overrides, now)) overrides = memo.overrides.value;
     else {
+      hit = false;
       overrides = this.#overrides();
-      this.#memoOf().overrides = { at: now, value: overrides };
+      this.#memoOf().overrides = { gen: this.#overridesGen, at: now, value: overrides };
     }
     const policy = envPolicy ? applyOverrides(envPolicy, overrides) : undefined;
     if (policy) this.#runWeeklyQueue(now, policy);
     let spend: SpendSummary;
-    if (this.#gateMemoFresh(this.#gateMemo?.spend, now)) spend = this.#gateMemo.spend.value;
+    if (this.#gateMemoFresh(memo?.spend, now)) spend = memo.spend.value;
     else {
+      hit = false;
       spend = this.#spendSync(now);
       this.#memoOf().spend = { at: now, value: spend };
     }
     let providerSpendView: ProviderSpend;
-    if (this.#gateMemoFresh(this.#gateMemo?.providerSpend, now)) providerSpendView = this.#gateMemo.providerSpend.value;
+    if (this.#gateMemoFresh(memo?.providerSpend, now)) providerSpendView = memo.providerSpend.value;
     else {
+      hit = false;
       providerSpendView = { ...providerSpend(this.ctx.storage.sql, now, spend), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
       this.#memoOf().providerSpend = { at: now, value: providerSpendView };
     }
@@ -5406,11 +5470,13 @@ export class DirectoryObject extends DurableObject {
       }
     }
     let recentlyOk: { recentlyOk?: Array<{ upstream: string; model: string }> };
-    if (this.#gateMemoFresh(this.#gateMemo?.recentlyOk, now)) recentlyOk = this.#gateMemo.recentlyOk.value;
+    if (this.#gateMemoFresh(memo?.recentlyOk, now)) recentlyOk = memo.recentlyOk.value;
     else {
+      hit = false;
       recentlyOk = this.#recentlyOk(now);
       this.#memoOf().recentlyOk = { at: now, value: recentlyOk };
     }
+    this.#noteGateMemo(now, hit);
     return {
       paused: this.#paused(),
       weekUsd: spend.capWeekUsd,
@@ -8419,6 +8485,8 @@ export class DirectoryObject extends DurableObject {
       // Stored as JSON like updateOverrides does, so readOverrides reads it back.
       sql.exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", `override:${key}`, JSON.stringify("paused"));
       this.#log(key, before, "paused", { githubId: 0, login: "auto: error rate", now });
+      // ENG-1180: an override write drops the memoised overrides at the next gate().
+      this.#overridesWritten();
       return true;
     });
   }

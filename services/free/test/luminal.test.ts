@@ -291,6 +291,9 @@ describe("Luminal credit", () => {
     assert.equal((await chat(service, token)).status, 200); // 0.17 of 0.30
     assert.equal((await chat(service, token)).status, 200); // 0.34: past the balance
     const calls = service.calls.luminal.length;
+    // ENG-1180: gate() memoises the spend and provider spend for 2 s (GATE_MEMO_TTL_MS), so
+    // advance the clock past it before the next gate() has to see the balance.
+    service.clock.now += 2_000;
 
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
@@ -357,6 +360,8 @@ describe("global caps and the queue with Luminal", () => {
     for (let index = 0; index < 3; index++) assert.equal((await chat(service, adminToken)).status, 200);
     assert.equal((await chat(service, token)).status, 200); // ~0.17 of Luminal credit
     assert.equal((await chat(service, token)).status, 200); // ~0.34: past the weekly cap
+    // ENG-1180: gate() memoises the spend rollup for 2 s (GATE_MEMO_TTL_MS).
+    service.clock.now += 2_000;
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
     assert.equal((await errorOf(refused)).code, "global_weekly_budget_reached");
@@ -368,6 +373,7 @@ describe("global caps and the queue with Luminal", () => {
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { primaryUpstream: "openrouter", globalWeeklyUsdCap: "none" } })).status, 200);
     service.setOpenRouter(() => completion(usage(10, 10, 0, 0.25)));
     assert.equal((await chat(service, token)).status, 200);
+    service.clock.now += 2_000;
     const stopped = await chat(service, token);
     assert.equal(stopped.status, 503);
     assert.equal((await errorOf(stopped)).code, "global_total_budget_reached");

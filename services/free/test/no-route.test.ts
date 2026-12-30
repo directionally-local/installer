@@ -50,6 +50,8 @@ describe("ENG-898 / ENG-1047: a no-route 503 is a retryable upstream_unavailable
     // credit, so a top-up pause alert would fire if the old credit branch were taken.
     service.setLuminal(() => completion(luminalUsage(200_000, 50_000)));
     assert.equal((await chat(service, token)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the credit is seen next.
+    service.clock.now += 2_000;
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
     assert.equal(refused.headers.get("retry-after"), "30");
@@ -69,6 +71,8 @@ describe("ENG-898 / ENG-1047: a no-route 503 is a retryable upstream_unavailable
     });
     service.setLuminal(() => completion(luminalUsage(200_000, 50_000)));
     assert.equal((await chat(service, token)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the credit is seen next.
+    service.clock.now += 2_000;
     const refused = await chat(service, token);
     assert.equal(refused.status, 503);
     assert.equal(refused.headers.get("retry-after"), "30");

@@ -30,6 +30,9 @@ registerHooks({
   },
 });
 
+// ENG-1180: loaded after the loader hooks above so the cloudflare:workers stub resolves (gate memo test drop).
+const { dropGateMemoForTests: dropGateMemo } = await import("../src/directory-object.js");
+
 type Row = Record<string, unknown>;
 
 class FakeSql {
@@ -412,9 +415,12 @@ export function sse(chunks: string[], options: { split?: boolean } = {}): Respon
  * already carrying traffic has this row; a suite about routing — not the canary — starts with it.
  */
 export function servedRecently(service: Service, upstream: string, model: string = MODEL, at: number = NOW): void {
-  service.directory();
+  const dir = service.directory();
   const db = (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
   db.prepare("INSERT INTO upstream_last_ok (upstream, model, at) VALUES (?, ?, ?) ON CONFLICT(upstream, model) DO UPDATE SET at = MAX(upstream_last_ok.at, excluded.at)").run(upstream, model, at);
+  // ENG-1180: gate() memoises its recentlyOk read for 2 s; a fixture writing the row straight into
+  // the storage (as if it existed before the test) must drop the memo so the next gate() sees it.
+  dropGateMemo(dir);
 }
 
 export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }] = await Promise.all([
