@@ -11027,15 +11027,15 @@ async function heartbeatBeat(c: Ctx): Promise<Response> {
 // alerts on: silenceMs >= HEARTBEAT_STALE_MS). Never the beat's checks, detail, bootId, incident
 // or refusals. A 503 status is what Uptime Kuma's "200 - Keyword" monitor turns into a down
 // alert. The key is a dedicated Worker secret (DL_TEST_HEARTBEAT_READ_KEY, 32+ random bytes),
-// constant-time compared; it is read from `Authorization: Bearer <key>` (so the monitor never
-// has to keep the secret in a URL), or `x-dl-heartbeat-key`, or the legacy `?key=` query. When
+// constant-time compared; it is read from `Authorization: Bearer <key>` (or `x-dl-heartbeat-key`),
+// never a query parameter: a key in the URL ends up in access logs (Ash, ENG-1210 review). When
 // the secret is not set the route is 503 misconfigured, never open. Rate-limited on its own
 // per-network bucket.
 async function dlTestHeartbeatFreshness(c: Ctx): Promise<Response> {
   const expected = (c.env.DL_TEST_HEARTBEAT_READ_KEY ?? "").trim();
   if (expected.length === 0) return apiError(503, "misconfigured", "The dl-test heartbeat read key isn't configured.");
   const bearer = /^Bearer\s+(\S+)$/i.exec(c.request.headers.get("authorization") ?? "")?.[1];
-  const given = (bearer ?? (c.request.headers.get("x-dl-heartbeat-key") ?? "").trim()) || (c.url.searchParams.get("key") ?? "");
+  const given = bearer ?? (c.request.headers.get("x-dl-heartbeat-key") ?? "").trim();
   if (given.length === 0 || !timingSafeEqual(given, expected)) return apiError(401, "unauthorized", "Send Authorization: Bearer <dl-test heartbeat read key>.");
   const retry = await limited(c, `dl-test-hb:ip:${c.ipNet}`, LIMITS.statusIp);
   if (retry !== undefined) return rateLimited(retry);
