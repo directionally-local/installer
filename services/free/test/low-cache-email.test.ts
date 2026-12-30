@@ -90,9 +90,13 @@ async function week(s: Service, githubId: number, prompt = 5_000_000, share = 0.
   const each = Math.floor(prompt / count);
   const remainder = prompt - each * count;
   const firstDay = Math.ceil(count / 2);
+  // ENG-1180: the daily pass is bounded to accounts with a request in the last 15 minutes (like
+  // the tick), so the second day's requests land in the 00:45-01:00 UTC window before RUN: the
+  // 01:05 UTC pass sees them, and a POST /admin/low-cache/run at the RUN clock also sees them
+  // (its query is unbounded). The first day's stay a day earlier (the 2-UTC-day rule).
   for (let i = 0; i < count; i++) {
     const p = each + (i === count - 1 ? remainder : 0);
-    const at = i < firstDay ? RUN - DAY + i * 60_000 : RUN - 3_600_000 + (i - firstDay) * 60_000;
+    const at = i < firstDay ? RUN - DAY + i * 60_000 : RUN - 15 * 60_000 + (i - firstDay) * 60_000;
     await usage(s, githubId, at, p, Math.round(p * share));
   }
 }
@@ -105,10 +109,16 @@ async function subscribe(s: Service, githubId: number, tier: "starter" | "plus" 
   assert.equal(await s.account(githubId).setPlanTier(tier), true);
 }
 
-/** The daily run. */
+/** The daily run: the 01:00 UTC digest cron, then the 01:05 UTC tick that runs the daily low-cache pass (ENG-1180). */
 async function daily(s: Service, at = RUN): Promise<void> {
   s.clock.now = at;
   await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: DIGEST_CRON, scheduledTime: at }, s.env as never);
+  // ENG-1180: the daily low-cache pass runs on the first tick after 01:00 UTC (01:05), not inside
+  // the digest call; the 01:05 tick is a PROBE_CRON run on the same UTC day as `at`.
+  const d = new Date(at);
+  const passAt = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 1, 5, 0);
+  s.clock.now = passAt;
+  await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: PROBE_CRON, scheduledTime: passAt }, s.env as never);
 }
 
 /** One 10-minute PROBE_CRON tick: the path that also runs tips and nudge. */
@@ -223,14 +233,16 @@ describe("c1_low_cache: who gets it", () => {
     assert.equal(c1Sent(s).length, 1, "the cold boundary fires even though the last 20 are warm");
   });
 
-  it("scans only accounts with a request in the last 15 minutes on the tick; the daily run still catches the rest (ENG-676)", async () => {
+  it("scans only accounts with a request in the last 15 minutes on the tick; the bounded daily pass too, and the next request catches a quiet one on the tick (ENG-1180)", async () => {
     const s = await world();
     const quiet = await idWithVariant(s, "email", 5200);
-    await week(s, quiet); // last request ~46 min before RUN
-    await tick(s, RUN);
-    assert.equal(c1Sent(s).length, 0, "no request in the tick window: not scanned");
+    await week(s, quiet); // last request at 00:59 UTC, 6 minutes before the 01:05 daily pass
+    await tick(s, RUN - 15 * 60_000);
+    assert.equal(c1Sent(s).length, 0, "a tick before the request's window: not scanned");
+    // The bounded daily pass (01:05 UTC, activeSince = now - 15 min) covers 00:50-01:05, so it
+    // catches `quiet` whose last request is at 00:59.
     await daily(s);
-    assert.equal(c1Sent(s).length, 1, "the daily run still catches it");
+    assert.equal(c1Sent(s).length, 1, "the bounded daily pass catches it (last request in its window)");
   });
 
   it("has no holdout: the account sha256 puts in the old control arm is emailed too (ENG-665)", async () => {
@@ -292,7 +304,7 @@ describe("c1_low_cache: who gets it", () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     // All 30 requests on Wednesday, not Tuesday and Wednesday.
-    await requestsAt(s, id, 30, 0.5, RUN - 3_600_000);
+    await requestsAt(s, id, 30, 0.5, RUN - 15 * 60_000);
 
     await daily(s);
 
@@ -303,7 +315,7 @@ describe("c1_low_cache: who gets it", () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await requestsAt(s, id, 20, 0, RUN - DAY);
-    await requestsAt(s, id, 20, 0.96, RUN - 3_600_000);
+    await requestsAt(s, id, 20, 0.96, RUN - 15 * 60_000);
 
     await daily(s);
 
@@ -323,8 +335,8 @@ describe("c1_low_cache: who gets it", () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await requestsAt(s, id, 20, 0.5, RUN - DAY);
-    await requestsAt(s, id, 10, 0.78, RUN - 3_600_000);
-    await requestsAt(s, id, 10, 0.7, RUN - 3_600_000 + 20 * 60_000);
+    await requestsAt(s, id, 10, 0.78, RUN - 15 * 60_000);
+    await requestsAt(s, id, 10, 0.7, RUN - 15 * 60_000 + 10 * 60_000);
 
     await daily(s);
 
@@ -335,8 +347,8 @@ describe("c1_low_cache: who gets it", () => {
     const s = await world();
     const id = await idWithVariant(s, "email", 5000);
     await requestsAt(s, id, 20, 0.5, RUN - DAY);
-    await requestsAt(s, id, 10, 0.84, RUN - 3_600_000);
-    await requestsAt(s, id, 10, 0.7, RUN - 3_600_000 + 20 * 60_000);
+    await requestsAt(s, id, 10, 0.84, RUN - 15 * 60_000);
+    await requestsAt(s, id, 10, 0.7, RUN - 15 * 60_000 + 10 * 60_000);
 
     await daily(s);
 
@@ -633,8 +645,9 @@ describe("c1_low_cache: config", () => {
 describe("c1_low_cache: ENG-1179 bounded tick", () => {
   // Node's sqlite compares some 15-digit integer bindings as REAL against the integer column
   // (1800000000000 > 1797382800000), so these tests tick at an hour-aligned time: TRUN is
-  // 01:00 UTC on Wed 16 Dec.
-  const TRUN = Date.parse("2026-12-16T01:00:00Z");
+  // 02:00 UTC on Wed 16 Dec (the daily low-cache pass owns the 01:05-01:15 UTC window since
+  // ENG-1180, so ticks here stay clear of it).
+  const TRUN = Date.parse("2026-12-16T02:00:00Z");
 
   /**
    * 30 requests at 75% cached over two UTC days with the 30th at `end`: 15 at 00:10..00:24 UTC
@@ -689,7 +702,7 @@ describe("c1_low_cache: ENG-1179 bounded tick", () => {
     assert.equal(c1Sent(s).length, 1, "the 30th request is emailed at tick 2");
   });
 
-  it("the tick emails only accounts with a request in its 15-minute window; the daily run catches the quiet ones", async () => {
+  it("the tick emails only accounts with a request in its 15-minute window; a quiet account is caught by the bounded daily pass only if it was active in that window, else by its next request's tick (ENG-1180)", async () => {
     const s = await world();
     const active = await idWithVariant(s, "email", 6050);
     const late = await idWithVariant(s, "email", 6150);
@@ -697,7 +710,10 @@ describe("c1_low_cache: ENG-1179 bounded tick", () => {
     const quiet = await idWithVariant(s, "email", 6400);
     // All four have 30 requests at 75% cached over two UTC days.
     // `early` and `quiet` crossed 30 on Mon 14 Dec 23:10 and have had no request for more than a
-    // day: two UTC days (Mon 14 Dec 00:10 and 23:10), so the daily run judges them.
+    // day: two UTC days (Mon 14 Dec 00:10 and 23:10). Since ENG-1180 the daily pass is bounded
+    // to the last 15 minutes like the tick, so neither the tick nor the daily pass scans them
+    // (an account that crossed 30 and went quiet is not revisited unless it newly crosses 30 in
+    // a tick window, or is active in the 01:05 daily pass window).
     for (const id of [early, quiet]) {
       await requestsAt(s, id, 15, 0.75, Date.parse("2026-12-14T00:10:00Z"));
       await requestsAt(s, id, 15, 0.75, Date.parse("2026-12-15T00:10:00Z"));
@@ -717,15 +733,23 @@ describe("c1_low_cache: ENG-1179 bounded tick", () => {
     assert.deepEqual(
       c1Sent(s).map((call) => String((call.body.to as string[])[0])),
       [`u${active}@example.com`, `u${late}@example.com`],
-      "tick 2 emails the account that newly crossed 30 and is active; early and quiet wait for the daily run",
+      "tick 2 emails the account that newly crossed 30 and is active; early and quiet are not in any tick's window",
     );
 
+    // The daily pass at TRUN + 10m (02:00 UTC) is not in its 01:05-01:15 UTC window, and after
+    // the move it no longer runs the unbounded full-week query: early and quiet stay unemailed.
     await daily(s, TRUN + 10 * 60_000);
     assert.deepEqual(
       c1Sent(s).map((call) => String((call.body.to as string[])[0])),
-      [`u${active}@example.com`, `u${late}@example.com`, `u${early}@example.com`, `u${quiet}@example.com`],
-      "the daily run catches the quiet accounts",
+      [`u${active}@example.com`, `u${late}@example.com`],
+      "the bounded daily pass does not scan the quiet accounts",
     );
+    // A quiet account whose next request makes it newly cross 30 inside a tick window is judged
+    // by that tick (lowCacheTickDueSince gates the heavy query on a new crossing, ENG-1179).
+    const fresh = await idWithVariant(s, "email", 6500);
+    await history(s, fresh, TRUN + 20 * 60_000 + 30_000);
+    await tick(s, TRUN + 30 * 60_000);
+    assert.ok(c1Sent(s).some((call) => String((call.body.to as string[])[0]) === `u${fresh}@example.com`), "a new crossing in the tick window is caught by that tick");
   });
 
   it("lowCacheCandidates with activeSince returns the same rows as the full query for the active accounts", async () => {
@@ -764,5 +788,44 @@ describe("c1_low_cache: ENG-1179 bounded tick", () => {
     assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 10 * 60_000 + 1, since: TRUN }), false, "no account has a request since the last tick");
     // The positive case still holds: with `since` at the week start, every account crossed 30.
     assert.equal(await dir.lowCacheTickDueSince({ weekFrom: WEEK, weekTo: TRUN + 10 * 60_000 + 1, since: WEEK }), true, "all five crossed 30 this week");
+  });
+});
+
+describe("c1_low_cache: daily pass moved off the 01:00 UTC digest cron (ENG-1180)", () => {
+  const RUN_0100 = Date.parse("2026-12-16T01:00:00Z");
+  const RUN_0105 = Date.parse("2026-12-16T01:05:00Z");
+  const RUN_0115 = Date.parse("2026-12-16T01:15:00Z");
+
+  it("the 01:00 UTC digest cron sends no low-cache email; the 01:05 UTC tick runs the daily pass once", async () => {
+    const s = await world();
+    const quiet = await idWithVariant(s, "email", 6800);
+    // 30 requests at 75% cached over two UTC days, the second day's 15 requests at 00:45-00:59
+    // UTC: the 01:05 UTC daily pass (bounded to the last 15 minutes, 00:50-01:05) sees them.
+    await week(s, quiet);
+
+    // The digest cron alone (01:00 UTC): it used to run the heavy lowCacheCandidates call in the
+    // same Directory call; since ENG-1180 it no longer sends the low-cache email.
+    s.clock.now = RUN_0100;
+    await (s.handler as unknown as { scheduled(controller: { cron: string; scheduledTime: number }, env: never): Promise<void> }).scheduled({ cron: DIGEST_CRON, scheduledTime: RUN_0100 }, s.env as never);
+    assert.equal(c1Sent(s).length, 0, "the digest cron sends no low-cache email");
+
+    // 01:05 UTC tick: the bounded daily pass catches the account whose last requests are in its
+    // 00:50-01:05 window.
+    await tick(s, RUN_0105);
+    assert.deepEqual(c1Sent(s).map((call) => String((call.body.to as string[])[0])), [`u${quiet}@example.com`], "the 01:05 tick runs the daily pass");
+
+    // 01:15 UTC tick: the daily pass already ran today; its gate holds even for another quiet account.
+    const quiet2 = await idWithVariant(s, "email", 6800 + 100);
+    await week(s, quiet2);
+    await tick(s, RUN_0115);
+    assert.equal(c1Sent(s).length, 1, "the daily pass runs once a day");
+  });
+
+  it("lowCacheDailyAt records the 01:00 UTC run and gates the second call", async () => {
+    const s = await world();
+    const dir = s.directory();
+    assert.equal(await dir.lowCacheDailyAt(), null, "no daily pass recorded yet");
+    await daily(s, RUN_0100);
+    assert.equal(await dir.lowCacheDailyAt(), RUN_0100, "the daily pass recorded its 01:00 UTC run");
   });
 });
