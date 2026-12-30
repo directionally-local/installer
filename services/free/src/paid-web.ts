@@ -3213,8 +3213,10 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     });
   }
   if (method === "POST" && rest === "refund") return adminRefund(c);
-  // ENG-1213: run one early-fraud-warning auto-refund sweep now (admin proof endpoint).
-  if (method === "GET" && rest === "efw-sweep") return (await import("./efw-refund.js")).efwSweepAdmin(c);
+  // ENG-1213: early-fraud-warning auto-refund sweep. GET is a dry run (lists what it would do and
+  // writes nothing; admin GETs are auto-allowed reads); POST runs the real sweep (moves money).
+  if (method === "GET" && rest === "efw-sweep") return (await import("./efw-refund.js")).efwSweepAdmin(c, true);
+  if (method === "POST" && rest === "efw-sweep") return (await import("./efw-refund.js")).efwSweepAdmin(c, false);
   // The free trials (trials.ts): both budgets (spent, projected, fully claimed) and the latest trials.
   if (method === "GET" && rest === "trials") {
     const { config } = await runtime(c);
@@ -3498,6 +3500,38 @@ export async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { su
   const summary = await person.subscriptionSummary();
   await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt });
   await recordFunnel(c, { id: opts.funnelId, at: c.now(), event: "refunded", account: accountNumber, props: { amountCents: opts.amountCents, ...(opts.reason ? { reason: opts.reason } : {}) } });
+  return { remaining };
+}
+
+/**
+ * ENG-1213: cancels the subscription an early-fraud-warning charge's invoice identifies, whatever
+ * its tier (a plan, a teams subscription, a Fast plan) — a flagged card must not keep being billed.
+ * Only a subscription on this account's own rows is touched. The ENG-415 bookkeeping (plan ended,
+ * refunded markers, subscription mirror, one funnel `refunded` row with reason `efw`) matches
+ * endPlanForRefund; used only by efw-refund.ts so the admin refund and charge.refunded paths keep
+ * their plan-only behaviour.
+ */
+export async function cancelSubscriptionForEfwRefund(c: Ctx, accountNumber: number, opts: { subscriptionId: string; funnelId: string; amountCents: number }): Promise<{ remaining: boolean }> {
+  const person = account(c, accountNumber);
+  const dir = directory(c);
+  const key = c.config.stripe.secretKey;
+  const eventAt = Math.floor(c.now() / 1000);
+  const rows = await person.listSubscriptions();
+  const target = rows.find((row) => row.subscriptionId === opts.subscriptionId);
+  if (!target) throw new Error("Refund subscription is not on this account");
+  if (target.state === "active" || target.state === "past_due") {
+    if (!key) throw new Error("Stripe is not configured");
+    await cancelSubscription(c.fetch, key, target.subscriptionId);
+    await person.applySubscription({ subscriptionId: target.subscriptionId, state: "canceled", periodEnd: null, eventAt });
+  }
+  const remaining = (await person.listSubscriptions()).some((row) => row.state === "active" || row.state === "past_due");
+  if (!remaining) {
+    await person.markRefunded(c.now());
+    await dir.markRefunded(accountNumber, c.now());
+  }
+  const summary = await person.subscriptionSummary();
+  await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt });
+  await recordFunnel(c, { id: opts.funnelId, at: c.now(), event: "refunded", account: accountNumber, props: { amountCents: opts.amountCents, reason: "efw" } });
   return { remaining };
 }
 

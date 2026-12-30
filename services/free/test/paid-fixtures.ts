@@ -138,6 +138,8 @@ export class FakeStripe {
   declineTrialEnd = false;
   /** Set to make ending a trial now fail as a Stripe error (not a decline). */
   failTrialEnd = false;
+  /** ENG-1213: set to make the next subscription cancel (DELETE /v1/subscriptions/:id) fail once. */
+  failNextCancel = false;
   /** Every subscription update's form, in order. */
   updates: Array<{ id: string; form: URLSearchParams }> = [];
   /** Coupons Stripe knows, with their percent off (duration once); others are refused at Checkout as Stripe does. */
@@ -357,6 +359,10 @@ export class FakeStripe {
         return Response.json({ ...this.subscriptionObject(subscription), latest_invoice: { id: "in_seats", amount_paid: 0 } });
       }
       if (method === "DELETE") {
+        if (this.failNextCancel) {
+          this.failNextCancel = false;
+          return Response.json({ error: { type: "api_error", message: "An error occurred with our connection to Stripe." } }, { status: 500 });
+        }
         subscription.status = "canceled";
         return Response.json(this.subscriptionObject(subscription));
       }
