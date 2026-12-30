@@ -22,7 +22,6 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, M
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYNTHETIC_ACCOUNT_RETENTION_DAYS, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
-import { sendStripeAnalytics } from "./stripe-analytics.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
@@ -447,8 +446,6 @@ export interface Env {
   SLACK_FEEDBACK_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #growth, posted on every real payment. Never logged. Unused when unset. */
   GROWTH_WEBHOOK_URL?: string;
-  /** ENG-1228: PostHog project ingestion token (write-only); unset = stripe_* analytics not sent. */
-  POSTHOG_INGESTION_TOKEN?: string;
   /** A secret: a Slack Incoming Webhook for #support (ENG-1054 paid-sub lines to Nicole). Never logged. Unused when unset. */
   SUPPORT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for the routing-safety alerts (ENG-385). Never logged. Unused when unset. */
@@ -6379,8 +6376,6 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // payment we may not have granted.
   await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
-  // ENG-1228: stripe_* analytics events (ids only, never PII) to PostHog in the background; never fails the webhook.
-  await sendStripeAnalytics(c, event);
   return json({ received: true, outcome });
 }
 

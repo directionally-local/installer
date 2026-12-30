@@ -5,7 +5,7 @@ import { PAID_VARS, PRICES, WEBHOOK_SECRET } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the module reaches app.ts, which needs its cloudflare: stubs.
-const { stripeEvent, uuidV5, POSTHOG_BATCH_URL } = await import("../src/stripe-analytics.js");
+const { stripeEvent, uuidV5 } = await import("../src/stripe-analytics.js");
 
 /** ENG-1228: stripe_* analytics events, ids only. No email, name, address or card data. */
 
@@ -117,59 +117,19 @@ describe("stripeEvent builder", () => {
   });
 });
 
-async function world() {
-  return createService({ ...PAID_VARS, POSTHOG_INGESTION_TOKEN: TOKEN });
-}
-
-async function post(service: Service, type: string, object: Record<string, unknown>, id: string): Promise<{ status: number; body: Record<string, unknown> }> {
-  const { signatureHeader } = await import("../src/stripe.js");
-  const created = Math.floor(service.clock.now / 1000);
-  const body = JSON.stringify({ id, object: "event", type, created, data: { object } });
-  const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) } });
-  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
-}
-
-describe("webhook -> PostHog stripe_* events", () => {
-  it("sends an invoice.paid batch to PostHog in the background, once per event id", async () => {
-    const service = await world();
-    const batches: Array<{ url: string; body: Record<string, any> }> = [];
-    service.setExternalFetch((url, init) => {
-      batches.push({ url, body: JSON.parse(String(init.body)) });
-      return new Response("{}", { status: 200 });
-    });
-    const result = await post(service, "invoice.paid", invoice(), "evt_ph1");
-    assert.equal(result.status, 200);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(batches.length, 1);
-    assert.equal(batches[0]!.url, POSTHOG_BATCH_URL);
-    assert.equal(batches[0]!.body.api_key, TOKEN);
-    assert.equal(batches[0]!.body.batch[0].event, "stripe_invoice_paid");
-    assert.equal(batches[0]!.body.batch[0].distinct_id, "acct_abc");
-    // Retry of the same event id: duplicate, no second batch.
-    const again = await post(service, "invoice.paid", invoice(), "evt_ph1");
-    assert.equal(again.body.duplicate, true);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(batches.length, 1);
-  });
-
-  it("a PostHog failure never fails the webhook", async () => {
-    const service = await world();
-    service.setExternalFetch(() => {
-      throw new Error("posthog down");
-    });
-    const result = await post(service, "invoice.paid", invoice(), "evt_ph2");
-    assert.equal(result.status, 200);
-  });
-
-  it("without the ingestion token nothing is sent", async () => {
+describe("webhook makes no direct analytics send (Ash, 30 Dec: outbox only)", () => {
+  it("handles an invoice.paid with no PostHog request and no token", async () => {
     const service = await createService({ ...PAID_VARS });
     let called = 0;
     service.setExternalFetch(() => {
       called++;
       return new Response("{}");
     });
-    const result = await post(service, "invoice.paid", invoice(), "evt_ph3");
-    assert.equal(result.status, 200);
+    const { signatureHeader } = await import("../src/stripe.js");
+    const created = Math.floor(service.clock.now / 1000);
+    const body = JSON.stringify({ id: "evt_ph3", object: "event", type: "invoice.paid", created, data: { object: invoice() } });
+    const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) } });
+    assert.equal(response.status, 200);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(called, 0);
   });

@@ -1,19 +1,13 @@
-import type { Ctx } from "./app.js";
-import { accountIdOf } from "./accounts.js";
-import { directory } from "./app.js";
 import { isPlanId, PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
 import { invoiceAmount, invoiceChargedPrices, invoiceSubscription, type StripeEvent } from "./stripe.js";
 
 /**
  * ENG-1228: Stripe events for analytics (shared/analytics-events.md, the `stripe_*` rows).
  * Ids and amounts only: no email, name, address, login, GitHub id or card data beyond the card
- * brand, country and cvc_check. Sent to PostHog as a fire-and-forget background task from the
- * de-duplicated webhook handler; a failed send never fails the webhook. When the outbox lands
- * (ENG-1226) the same builder feeds its rows.
+ * brand, country and cvc_check. There is NO direct send: the de-duplicated webhook handler writes
+ * these as outbox rows once ENG-1226 lands (same canary), and the outbox sender ships them to
+ * PostHog and our R2 copy. Until then nothing is emitted from the webhook.
  */
-
-/** PostHog US cloud batch endpoint (project 857154, write-only ingestion token). */
-export const POSTHOG_BATCH_URL = "https://us.i.posthog.com/batch/";
 
 /** A fixed namespace for UUIDv5 of `stripe:<Stripe event id>` (any constant works; never change it). */
 const STRIPE_NAMESPACE = "6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14";
@@ -237,43 +231,3 @@ function accountIdFromMetadata(event: StripeEvent): string | undefined {
 }
 
 /** `internal` (service accounts, admins) or `test` (@synthetic.dl.new); else `real`. */
-async function accountTypeOf(c: Ctx, accountId: string): Promise<AccountType> {
-  try {
-    const number = parseInt(accountId.slice("acct_".length), 36);
-    if (!Number.isFinite(number)) return "real";
-    const dir = directory(c);
-    if (await dir.isInternalAccount(number)) return "internal";
-    if (c.config.adminGithubIds?.has?.(number)) return "internal";
-    return (await dir.isSyntheticAccount(number)) ? "test" : "real";
-  } catch {
-    return "real";
-  }
-}
-
-/**
- * Resolves the analytics ids for a Stripe event without new Directory reads: the account id comes
- * from the event's metadata or the existing customer mapping, the account type from the account
- * record already in play. The webhook calls this after markBillingEvent and sends in the background.
- */
-export async function sendStripeAnalytics(c: Ctx, event: StripeEvent): Promise<void> {
-  try {
-    const token = c.env?.POSTHOG_INGESTION_TOKEN;
-    if (!token) return;
-    const object = (event.data?.object ?? {}) as Record<string, any>;
-    let accountId = accountIdFromMetadata(event);
-    const customerId = idOf(object.customer);
-    if (!accountId && customerId) {
-      const githubId = await directory(c).customerOwner(customerId);
-      if (githubId !== undefined) accountId = accountIdOf(githubId);
-    }
-    const accountType = accountId ? await accountTypeOf(c, accountId) : undefined;
-    const built = await stripeEvent({ prices: c.config.stripe.prices ?? {}, accountId, accountType }, event);
-    if (!built) return;
-    const body = JSON.stringify({ api_key: token, historical_migration: false, batch: [{ event: built.event, uuid: built.uuid, distinct_id: built.distinctId, timestamp: built.timestamp, properties: built.properties }] });
-    const task = c.fetch(POSTHOG_BATCH_URL, { method: "POST", headers: { "content-type": "application/json" }, body }).then(() => undefined, () => undefined);
-    if (c.background) c.background(task);
-    else await task;
-  } catch {
-    // analytics never fails the webhook or a payment
-  }
-}
