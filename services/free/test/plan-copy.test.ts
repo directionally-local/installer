@@ -107,7 +107,8 @@ describe("plan copy: the budget models share one budget, Kimi is on top (ENG-315
       });
       assert.equal(decision.kind, "refuse", plan);
       const message = decision.kind === "refuse" ? decision.message : "";
-      assert.ok(message.includes(`Weekly budget used: 100%. ${SENTENCES[plan]}.`), `${plan}: ${message}`);
+      // ENG-1212: a shared plan's at/above-mix message names the per-model split right after the share.
+      assert.ok(message.includes(`Weekly budget used: 100%. Spent: DeepSeek ~${plan === "starter" ? "66.7M" : plan === "plus" ? "300M" : "1000M"}. ${SENTENCES[plan]}.`), `${plan}: ${message}`);
       assert.doesNotMatch(message, OLD_COPY, `${plan}: ${message}`);
     }
   });
