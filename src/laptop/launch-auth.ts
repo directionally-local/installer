@@ -1,10 +1,15 @@
 import { browserSignIn, type DlKey, type SignInIO } from "./dl-key.js";
 
+/** Default budget for GET /v1/me when verifying a saved key on launch (matches harness-launch's
+ * 10 s request budget; the old 2 s cut off launches whenever /v1/me took 2–6 s). */
+export const CHECK_KEY_TIMEOUT_MS = 10_000;
+
 export interface LaunchAuthDeps {
   env?: Record<string, string | undefined>;
   terminal?: boolean;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   signIn?: () => Promise<DlKey | undefined>;
+  timeoutMs?: number;
 }
 
 export type DlKeyCheck = "valid" | "invalid" | "unavailable";
@@ -14,12 +19,12 @@ export type DlKeyCheck = "valid" | "invalid" | "unavailable";
  * status, network error or timeout is "unavailable" (a launch must not mistake a service outage
  * for a revoked key). An unclaimed try-key is "valid" without any request. Never deletes saved state.
  */
-export async function checkDlKey(saved: DlKey, deps: Pick<LaunchAuthDeps, "fetch"> = {}): Promise<DlKeyCheck> {
+export async function checkDlKey(saved: DlKey, deps: Pick<LaunchAuthDeps, "fetch" | "timeoutMs"> = {}): Promise<DlKeyCheck> {
   if (saved.unclaimed) return "valid"; // Try-key expiry/claiming stays with the existing try-key flow.
   try {
     const response = await (deps.fetch ?? fetch)(saved.baseUrl.replace(/\/+$/, "") + "/v1/me", {
       headers: { accept: "application/json", authorization: ["Bearer", saved.key].join(" ") },
-      redirect: "error", signal: AbortSignal.timeout(2_000),
+      redirect: "error", signal: AbortSignal.timeout(deps.timeoutMs ?? CHECK_KEY_TIMEOUT_MS),
     });
     // Only the status is needed; release even a streaming or stalled response immediately.
     void response.body?.cancel().catch(() => undefined);
