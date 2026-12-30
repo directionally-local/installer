@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+// ENG-1231: one-off backfill of existing funnel_events rows to PostHog (lossy class, shared/analytics-events.md).
+//
+// Run from dl-test (off-peak, one pass), through tsx because it imports the TS event builder:
+//
+//   POSTHOG_TOKEN=... npx tsx services/free/scripts/funnel-posthog-backfill.mjs \
+//        --admin-token-file=/root/work/secrets/admin-tok.json \
+//        [--api-base=https://free.directionallylocal.com] [--start-after-at=<ms> --start-after-id=<id>] [--dry-run]
+//
+// The PostHog ingestion token comes from the POSTHOG_TOKEN environment variable only: checked for
+// presence, never printed, never written to disk, never in the admin log lines. Admin auth reuses
+// dl-test's shared rotating login (/root/work/secrets/admin-tok.json + its .session cache, read-only
+// here; an expired session is just an error: run tools/adm.py once to refresh it under the flock).
+//
+// One pass, oldest first, resumable with --start-after-at/--start-after-id. Every HTTP page and every
+// /batch/ POST waits at least 1100 ms after the previous one (<=1 req/s on the DO). Each batch has
+// historical_migration: true at the top level and on every event, so a re-run is idempotent by uuid
+// (UUIDv5 of "funnel:<funnel_events.id>"). A failed batch retries once after 5 s, then is skipped:
+// this is lossy and must never stall.
+
+import { readFileSync } from "node:fs";
+import { capturesForRow, forwardFunnelRows } from "../src/funnel-posthog.ts";
+
+export const PAGE_SIZE = 500;
+export const MIN_INTERVAL_MS = 1100;
+
+/** Parse the flags; unknown flags are fatal (a typo must not silently change the pass). */
+export function parseArgs(argv) {
+  const out = { apiBase: "https://free.directionallylocal.com", tokenFile: "/root/work/secrets/admin-tok.json", startAfterAt: undefined, startAfterId: undefined, dryRun: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    const value = () => (inline !== undefined ? inline : argv[++i]);
+    if (flag === "--admin-token-file") out.tokenFile = value();
+    else if (flag === "--api-base") out.apiBase = value().replace(/\/+$/, "");
+    else if (flag === "--start-after-at") out.startAfterAt = Number(value());
+    else if (flag === "--start-after-id") out.startAfterId = value();
+    else if (flag === "--dry-run") out.dryRun = true;
+    else throw new Error(`unknown argument ${flag}`);
+  }
+  if (out.startAfterId !== undefined && out.startAfterAt === undefined) throw new Error("--start-after-id needs --start-after-at");
+  if (out.startAfterAt !== undefined && !Number.isSafeInteger(out.startAfterAt)) throw new Error("--start-after-at must be a Unix time in ms");
+  return out;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The cached admin bearer from the shared login's .session file (same file adm.py keeps, read-only
+ * here). Expired or absent: throws, so the operator refreshes through tools/adm.py under its flock
+ * rather than this script racing it.
+ */
+export function readAdminBearer(file, now = Date.now()) {
+  let session;
+  try {
+    session = JSON.parse(readFileSync(file + ".session", "utf8"));
+  } catch {
+    throw new Error("no cached admin session; run `python3 /root/work/tools/adm.py GET /admin/config` on dl-test once to refresh it");
+  }
+  if (!session || typeof session.access_token !== "string" || session.expires_at * 1000 - 120_000 <= now) throw new Error("admin session cache expired; refresh it with tools/adm.py on dl-test");
+  return session.access_token;
+}
+
+/** The backfill loop over an injected fetch/clock, so tests can run it without the network. */
+export async function runBackfill({ apiBase, bearer, token, fetchImpl = fetch, now = Date.now, sleepMs = sleep, startAfterAt, startAfterId, pageSize = PAGE_SIZE, minIntervalMs = MIN_INTERVAL_MS, onProgress = () => {} }) {
+  const stats = { pages: 0, rows: 0, events: 0, identified: 0, skippedNoId: 0, sent: 0, failedBatches: 0, cursor: { afterAt: startAfterAt, afterId: startAfterId } };
+  let lastRequest = -Infinity;
+  // A call stamp: real time is now(); the fake clock in tests advances through sleepMs, so the
+  // wait is computed from the clock the fetch sees.
+  const stamp = () => { const t = now(); return Number.isFinite(t) ? t : 0; };
+  const pace = async () => { if (lastRequest >= 0) { const wait = lastRequest + minIntervalMs - stamp(); if (wait > 0) await sleepMs(wait); } lastRequest = stamp(); };
+  let afterAt = startAfterAt;
+  let afterId = startAfterId;
+  for (;;) {
+    const query = new URLSearchParams({ limit: String(pageSize) });
+    if (afterAt !== undefined) { query.set("afterAt", String(afterAt)); if (afterId !== undefined) query.set("afterId", afterId); }
+    await pace();
+    const response = await fetchImpl(`${apiBase}/admin/funnel/rows?${query}`, { headers: { authorization: `Bearer ${bearer}`, "user-agent": "dl-admin/1" } });
+    if (!response.ok) throw new Error(`GET /admin/funnel/rows answered ${response.status}`);
+    const body = await response.json();
+    const rows = Array.isArray(body?.rows) ? body.rows : [];
+    if (rows.length === 0) break;
+    stats.pages += 1;
+    stats.rows += rows.length;
+    const events = [];
+    for (const row of rows) {
+      const captures = capturesForRow(row, { historical: true });
+      if (captures.length === 0) stats.skippedNoId += 1;
+      for (const capture of captures) { events.push(capture); if (capture.event === "$identify") stats.identified += 1; }
+    }
+    stats.events += events.length;
+    if (events.length > 0 && token) {
+      await pace();
+      let result = await forwardFunnelRows(token, events, { historical: true, fetchImpl });
+      if (!result.ok) {
+        stats.failedBatches += 1;
+        await sleepMs(5000);
+        await pace();
+        result = await forwardFunnelRows(token, events, { historical: true, fetchImpl });
+        if (!result.ok) stats.failedBatches += 1;
+      }
+      stats.sent += result.sent;
+      onProgress(`page ${stats.pages}: rows ${stats.rows}, sent ${result.sent}, status ${result.status}`);
+    } else {
+      stats.sent += events.length;
+      onProgress(`page ${stats.pages}: rows ${stats.rows}, would send ${events.length}${token ? "" : " (dry run: no POSTHOG_TOKEN)"}`);
+    }
+    const last = rows[rows.length - 1];
+    afterAt = last.at;
+    afterId = last.id;
+    stats.cursor = { afterAt, afterId };
+    if (rows.length < pageSize) break;
+  }
+  return stats;
+}
+
+const invokedPath = process.argv[1] ?? "";
+if (invokedPath.endsWith("funnel-posthog-backfill.mjs")) {
+  const args = parseArgs(process.argv.slice(2));
+  const token = process.env.POSTHOG_TOKEN ?? "";
+  if (!token && !args.dryRun) { console.error("POSTHOG_TOKEN is not set; pass it in this shell's environment (never written to disk) or use --dry-run."); process.exit(2); }
+  const bearer = readAdminBearer(args.tokenFile);
+  const stats = await runBackfill({ apiBase: args.apiBase, bearer, token: args.dryRun ? "" : token, startAfterAt: args.startAfterAt, startAfterId: args.startAfterId, onProgress: (line) => console.log(line) });
+  console.log(`done: pages ${stats.pages}, rows ${stats.rows}, events ${stats.events}, sent ${stats.sent}, identify ${stats.identified}, skipped-no-id ${stats.skippedNoId}, failed-batches ${stats.failedBatches}, resume afterAt=${stats.cursor.afterAt} afterId=${stats.cursor.afterId}`);
+}

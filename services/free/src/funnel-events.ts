@@ -1305,3 +1305,25 @@ export function countCopyMethods(rows: Array<{ props: string | null }>): CopyMet
   }
   return counts;
 }
+
+/** ENG-1231: one raw funnel row for the PostHog backfill (funnel-posthog.ts), in (at, id) order. */
+export interface FunnelBackfillRow {
+  id: string;
+  at: number;
+  event: string;
+  account: number | null;
+  install: string | null;
+  visitor: string | null;
+  props: Record<string, unknown> | null;
+}
+
+/**
+ * ENG-1231: a page of funnel rows after the (at, id) cursor, oldest first, for the one-off
+ * PostHog backfill (GET /admin/funnel/rows). `afterAt`/`afterId` absent = from the start.
+ */
+export function backfillRows(sql: Sql, after: { afterAt?: number; afterId?: string }, limit = 500): FunnelBackfillRow[] {
+  const rows = after.afterAt === undefined
+    ? sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null }>("SELECT id, at, event, account, install, visitor, props FROM funnel_events ORDER BY at, id LIMIT ?", limit).toArray()
+    : sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null }>("SELECT id, at, event, account, install, visitor, props FROM funnel_events WHERE at > ? OR (at = ? AND id > ?) ORDER BY at, id LIMIT ?", after.afterAt, after.afterAt, after.afterId ?? "", limit).toArray();
+  return rows.map((row) => ({ id: row.id, at: row.at, event: row.event, account: row.account, install: row.install, visitor: row.visitor, props: row.props ? parseProps(row.props) : null }));
+}
