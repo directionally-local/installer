@@ -4,6 +4,7 @@ import { completion, createService, luminalUsage, MODEL, type Service } from "./
 import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_VERIFIER } from "./paid-fixtures.js";
 import { parseAccountId } from "../src/accounts.js";
 import { adminCookie } from "./admin-web.js";
+import { weekStart } from "../src/week.js";
 
 /**
  * ENG-1195: requests.paid was set by the reservation path (every metered reservation wrote
@@ -284,3 +285,62 @@ describe("ENG-1195: plan_tier on each request", () => {
   });
 });
 
+
+describe("ENG-1199: provider_attempts.plan carries the real plan, not tierOf(META.tier)", () => {
+  function attemptPlans(service: Service): string[] {
+    return (service.directory().ctx.storage.sql.exec("SELECT plan FROM provider_attempts ORDER BY id").toArray() as Array<{ plan: string }>).map((row) => row.plan);
+  }
+
+  it("a Plus subscriber's provider attempt is logged plan 'plus' (not the legacy 'starter')", async () => {
+    const service = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
+    service.clock.now = NOW;
+    service.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: NOW + 60 * DAY, eventAt: 1, tier: "plus" });
+    assert.equal((await chat(service, token)).status, 200);
+    assert.deepEqual(attemptPlans(service), ["plus"]);
+    // The ledger row and the request row name the same plan (ENG-1195 plan_tier).
+    assert.equal(requestRows(service)[0]!.plan_tier, "plus");
+  });
+
+  it("a Max subscriber's provider attempt is logged plan 'max'; a Free plan account's is 'free'", async () => {
+    const paid = await createService({ OPEN_ADMISSION: "true", PAID_PLANS: "true", ...KEYS, LUMINAL_API_KEY: "lum-test" });
+    paid.clock.now = NOW;
+    paid.setLuminal(() => completion(luminalUsage(4_000, 10, 3_800)));
+    const token = (await paid.signIn({ id: 100, login: "alice" })).access_token;
+    await paid.account(100).applySubscription({ subscriptionId: "sub_max", state: "active", periodEnd: NOW + 60 * DAY, eventAt: 1, tier: "max" });
+    assert.equal((await chat(paid, token)).status, 200);
+    assert.deepEqual(attemptPlans(paid), ["max"]);
+
+    const service = await world({ FREE_PLAN: "on", ...SMALL });
+    const { key } = await freeAccount(service, { id: 9106, login: "freeplan", email: "freeplan@example.com" });
+    assert.equal((await chat(service, key)).status, 200);
+    assert.deepEqual(attemptPlans(service), ["free"]);
+    assert.equal(requestRows(service)[0]!.plan_tier, "free");
+  });
+
+  it("deepseekTestReport lists one row per (account, plan), not MAX(plan) over strings", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true" });
+    service.clock.now = NOW;
+    const week = weekStart(NOW);
+    const sql = service.directory().ctx.storage.sql;
+    const insert = (githubId: number, plan: string, actual: number, uncapped: number) => sql.exec(
+      `INSERT INTO provider_attempts (at, github_id, is_admin, plan, model, provider, prompt_tokens, cached_tokens, completion_tokens, rate_version, actual_usd, reported_usd, shadow_usd, incremental_usd, status, estimated, uncapped, internal, week_start)
+       VALUES (?, ?, 0, ?, ?, 'luminal', 10, 0, 5, 'v1', ?, NULL, 0, 0, 'ok', 0, ?, 0, ?)`,
+      NOW, githubId, plan, MODEL, actual, uncapped, week,
+    );
+    // Account 1 used Starter then Max this week; 'starter' sorts above 'max', so MAX(plan) would
+    // have reported 'starter' for the whole week.
+    insert(1, "starter", 0.01, 1);
+    insert(1, "max", 0.03, 1);
+    // Account 2 is on Plus the whole week.
+    insert(2, "plus", 0.02, 1);
+    const report = (await service.directory().deepseekTestReport({ now: NOW })) as { accounts: Array<{ githubId: number; plan: string; actualUsd: number }> };
+    const rows = report.accounts.filter((row) => row.githubId === 1 || row.githubId === 2);
+    assert.deepEqual(
+      rows.map((row) => `${row.githubId}:${row.plan}:${row.actualUsd}`),
+      ["1:max:0.03", "2:plus:0.02", "1:starter:0.01"],
+      "one row per (account, plan), highest spend first, no MAX(plan) collapse",
+    );
+  });
+});

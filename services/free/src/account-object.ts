@@ -1935,13 +1935,14 @@ export class AccountObject extends DurableObject<AccountEnv> {
 const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledgerCounted, capCounted) - Math.min(beforeCounted, capCounted)) : 0;
       const incrementalUsd = reservation.uncapped === 1 && ledgerCounted > 0 ? Math.max(0, (actualUsd * (ledgerCounted - underCounted)) / ledgerCounted) : 0;
       const shadowUsd = Math.max(0, actualUsd - incrementalUsd);
-      const tier = tierOf(this.#plan(input.now) === "pro", readMeta(this.ctx.storage.sql, META.tier));
       const record = input.record;
       providerAttempt = {
         at: record.at,
         githubId: record.githubId,
         isAdmin: record.isAdmin,
-        plan: tier === "none" ? "free" : tier,
+        // ENG-1199: the attempt's plan is the same tier as requests.plan_tier (ENG-1195), not the
+        // legacy tierOf(META.tier) that was never written in prod and read 'starter' for everyone.
+        plan: planTier,
         model: reservation.model ?? record.model,
         provider: record.upstream ?? "openrouter",
         promptTokens: ledgerUsage?.promptTokens ?? 0,
@@ -3565,7 +3566,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
       if (row && this.env.DIRECTORY) {
         // ENG-514: an abandoned reservation is still a provider attempt: the prompt it read is
         // costed at the serving upstream's list prices, with the plan-mix shadow beside it.
-        const tier = tierOf(this.#plan(now) === "pro", readMeta(this.ctx.storage.sql, META.tier));
+        const planTier = this.#planTierName(now);
         const prices = model ? attemptListPrices(model, provider) : undefined;
         const realTokens = prompt ? prompt.promptTokens + prompt.completionTokens : 0;
         const actualUsd = prompt && prices ? costAtPrices(prompt, prices) : 0;
@@ -3581,7 +3582,8 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           at: reservation.created_at,
           githubId: row.github_id,
           isAdmin: row.is_admin === 1,
-          plan: tier === "none" ? "free" : tier,
+          // ENG-1199: the same tier as requests.plan_tier below.
+          plan: planTier,
           model: model?.id ?? DEFAULT_MODEL,
           provider,
           promptTokens: prompt?.promptTokens ?? 0,
@@ -3616,7 +3618,7 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           ...(reservation.paid === 1 ? { paid: true } : {}),
           // ENG-1195: an abandoned reservation is still a request row: the account's plan tier
           // now, like settle() (a Free plan's aborted stream was landing in the paid bucket).
-          planTier: this.#planTierName(now),
+          planTier,
           family: familyOfPool(reservation.pool),
           providerAttempt,
         });
