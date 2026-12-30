@@ -150,7 +150,9 @@ describe("ENG-287: a spent cap falls back to DeepSeek, never overage", () => {
       assert.equal(fell.kind === "refuse" && fell.code, "plan_limit");
       assert.equal(fell.kind === "refuse" && fell.details.reason, "budget");
       const message = fell.kind === "refuse" ? fell.message : "";
-      assert.ok(message.includes("Weekly budget used: 100%. 300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4.1 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4.1 token less), so one model can use it all while another stays under 100%. Kimi is separate."));
+      // ENG-1212: the at/above-mix message names the per-model shares right after the share.
+      const spent = model === HY4 ? "Hy4.1 100%" : "GLM 100%";
+      assert.ok(message.includes(`Weekly budget used: 100% (${spent}). 300M DeepSeek, or 450M Hy4.1, or 90M GLM a week, plus 1.5M Kimi on top. DeepSeek, Hy4.1 and GLM share it (a GLM token costs 3.33 times a DeepSeek one, a Hy4.1 token less), so one model can use it all while another stays under 100%. Kimi is separate.`), message);
       assert.ok(message.includes("Upgrade to Max for "));
       // The fallback being off changes nothing: the budget is spent either way.
       const off = decide({ ...base, fallback: false });
