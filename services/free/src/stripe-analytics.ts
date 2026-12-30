@@ -9,8 +9,28 @@ import { invoiceAmount, invoiceChargedPrices, invoiceSubscription, type StripeEv
  * PostHog and our R2 copy. Until then nothing is emitted from the webhook.
  */
 
-/** A fixed namespace for UUIDv5 of `stripe:<Stripe event id>` (any constant works; never change it). */
+/** A fixed namespace for the stripe_* event uuids (any constant works; never change it). */
 const STRIPE_NAMESPACE = "6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14";
+
+/**
+ * The uuid of a stripe_* event: UUIDv5 of `stripe:<Stripe object id>:<event name>` (Ash, 30 Dec).
+ * Derived from the object, not the Stripe event id, so the live webhook and the one-off history
+ * backfill (which rebuilds events from objects) produce the same uuid for the same event; the
+ * backfill stops at the outbox-live cutover, so the shared uuid is only a backstop.
+ */
+export function stripeAnalyticsUuid(objectId: string, eventName: string): Promise<string> {
+  return uuidV5(STRIPE_NAMESPACE, `stripe:${objectId}:${eventName}`);
+}
+
+/** The Stripe object id a stripe_* event is about (disputes/EFWs: their own id; refunds: the refund id when given). */
+export function stripeAnalyticsObjectId(event: StripeEvent, eventName: string): string {
+  const object = (event.data?.object ?? {}) as Record<string, any>;
+  if (eventName === "stripe_refund" && event.type === "charge.refunded") {
+    const refundId = str(object.refunds?.data?.[0]?.id);
+    if (refundId) return refundId;
+  }
+  return str(object.id) ?? str(object.invoice?.id) ?? str(object.charge?.id) ?? str(object.payment_intent) ?? event.id;
+}
 
 export type AccountType = "real" | "internal" | "test";
 
@@ -175,7 +195,7 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
       } else {
         return undefined;
       }
-      const uuid = await uuidV5(STRIPE_NAMESPACE, `stripe:${event.id}`);
+      const uuid = await stripeAnalyticsUuid(stripeAnalyticsObjectId(event, name), name);
       return finish(name, uuid, ids, event, common(plan, subscriptionId, extra), object);
     }
     case "charge.refunded": {
@@ -210,7 +230,7 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
     default:
       return undefined;
   }
-  const uuid = await uuidV5(STRIPE_NAMESPACE, `stripe:${event.id}`);
+  const uuid = await stripeAnalyticsUuid(stripeAnalyticsObjectId(event, name), name);
   return finish(name, uuid, ids, event, common(plan, subscriptionId, extra), object);
 }
 

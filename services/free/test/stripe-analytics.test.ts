@@ -5,7 +5,7 @@ import { PAID_VARS, PRICES, WEBHOOK_SECRET } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the module reaches app.ts, which needs its cloudflare: stubs.
-const { stripeEvent, uuidV5 } = await import("../src/stripe-analytics.js");
+const { stripeEvent, uuidV5, stripeAnalyticsUuid } = await import("../src/stripe-analytics.js");
 
 /** ENG-1228: stripe_* analytics events, ids only. No email, name, address or card data. */
 
@@ -110,6 +110,21 @@ describe("stripeEvent builder", () => {
     const efw = await stripeEvent(IDS, ev("radar.early_fraud_warning.created", "evt_e1", { id: "issfr_1", charge: { id: "ch_1", customer: "cus_1", amount: 2000, currency: "usd" }, fraud_type: "unauthorized_card_use" }));
     assert.equal(efw?.event, "stripe_efw");
     assert.equal(await stripeEvent(IDS, ev("payment_intent.created", "evt_x", {})), undefined);
+  });
+
+  it("uuid comes from the object id and event name, not the Stripe event id (backfill and live share it)", async () => {
+    // The same invoice delivered as two different Stripe events (e.g. a replayed or a rebuilt one)
+    // gets one uuid: a backfill-built stripe_invoice_paid and the live webhook event collide as one row.
+    const live = await stripeEvent(IDS, ev("invoice.paid", "evt_live", invoice()));
+    const backfill = await stripeEvent(IDS, ev("invoice.paid", "evt_backfill_rebuilt", invoice()));
+    assert.equal(live?.uuid, backfill?.uuid);
+    assert.equal(live?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+    // Different events about the same object stay distinct (a started and an ended subscription).
+    const sub = { id: "sub_9", customer: "cus_1", currency: "usd", items: { data: [{ price: { id: PRICES.plus } }] } };
+    const started = await stripeEvent(IDS, ev("customer.subscription.created", "evt_a", sub));
+    const ended = await stripeEvent(IDS, ev("customer.subscription.deleted", "evt_b", sub));
+    assert.notEqual(started?.uuid, ended?.uuid);
+    assert.equal(started?.uuid, await stripeAnalyticsUuid("sub_9", "stripe_subscription_started"));
   });
 
   it("uuid is RFC 4122 v5 (test vector: DNS namespace, example.com)", async () => {
