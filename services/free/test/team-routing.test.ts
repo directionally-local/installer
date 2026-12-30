@@ -111,6 +111,9 @@ describe("team routing: DeepSeek on Luminal (ENG-189)", () => {
     await service.settle();
     assert.equal(service.calls.luminal.length, 1, "the setup request spends Luminal's weekly budget");
     assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { [split]: 100 } })).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the Luminal spend
+    // above is seen by the next gate() after that window.
+    service.clock.now += 2_000;
     const response = await chat(service, alice, MODEL);
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(service.calls.autoloops.length, 0);

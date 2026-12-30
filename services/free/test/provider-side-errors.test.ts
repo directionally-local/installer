@@ -121,6 +121,8 @@ describe("ENG-1047 case 2: our provider credit used up is a retryable 503 upstre
     const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
     service.setLuminal(() => completion(luminalUsage(200_000, 50_000)));
     assert.equal((await chat(service, token, MODEL)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the credit is seen next.
+    service.clock.now += 2_000;
     const response = await chat(service, token, MODEL);
     assertChatProviderSideError(response, await errorOf(response), "upstream_unavailable");
   });
@@ -131,6 +133,8 @@ describe("ENG-1047 case 2: our provider credit used up is a retryable 503 upstre
     const key = await mint(service, token);
     service.setLuminal(() => completion(luminalUsage(200_000, 50_000)));
     assert.equal((await messages(service, key)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS).
+    service.clock.now += 2_000;
     const response = await messages(service, key);
     assertAnthropicProviderSideError(response, await anthropicError(response), "upstream_unavailable");
   });

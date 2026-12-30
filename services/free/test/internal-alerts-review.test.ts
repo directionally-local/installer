@@ -76,9 +76,13 @@ describe("ENG-821 review: product-eng pages", () => {
       { key: "modelWeeklyCredit.openrelay." + modelKey(modelById(MODEL)!), value: 10 },
     ], { githubId: 1, login: "test", now: NOW });
     const { posts, fetcher } = capture();
+    // ENG-1180: gate() memoises its provider spend for 2 s (GATE_MEMO_TTL_MS); each round reads
+    // the spend recorded before it, so give the 100% round a clock past that window.
+    let round = 0;
     for (const [usd, threshold] of [[8, "80%"], [2, "100%"]] as const) {
       await dir.recordRequest({ ...request("openrelay", "ok", NOW + usd), creditUsd: usd });
-      await runInternalAlerts(service.env as never, fetcher, () => NOW + 10);
+      const at = NOW + 10 + round++ * 2_000;
+      await runInternalAlerts(service.env as never, fetcher, () => at);
       const pages = posts.filter((p) => p.url === PRODUCT && p.text.includes("weekly credit budget " + threshold));
       assert.equal(pages.length, 2, "provider and model allocation each page");
       assert.ok(pages.every((p) => p.text.includes(PRODUCT_ENG_OWNER_MENTION)));

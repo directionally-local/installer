@@ -275,6 +275,8 @@ describe("OpenRouter cash accounting", () => {
     const { service, token } = await member({ OPENROUTER_WEEKLY_CREDIT_USD: "0.1" });
     service.setOpenRouter(() => completion(usage(1000, 50, 0, 0.125)));
     assert.equal((await chat(service, token)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS).
+    service.clock.now += 2_000;
     assert.equal((await chat(service, token)).status, 503);
     assert.equal(service.calls.openRouter.length, 1);
   });

@@ -390,9 +390,14 @@ describe("kill switch and global caps", () => {
   it("stops at the global weekly cap, not counting admins", async () => {
     const { service, token, adminToken } = await member({ GLOBAL_WEEKLY_USD_CAP: "0.05" });
     service.setOpenRouter(() => completion(usage(1000, 10, 0, 0.03)));
-    for (let index = 0; index < 3; index++) assert.equal((await chat(service, adminToken)).status, 200, "admin spend is tracked apart");
+    // ENG-1180: gate() memoises its spend rollup for 2 s (GATE_MEMO_TTL_MS), so advance the clock
+    // past that window after each spend for the next gate() to see it (Ash, 30 Dec: 2 s drift ok).
+    const tick = () => { service.clock.now += 2_000; };
+    for (let index = 0; index < 3; index++) { assert.equal((await chat(service, adminToken)).status, 200, "admin spend is tracked apart"); tick(); }
     assert.equal((await chat(service, token)).status, 200);
+    tick();
     assert.equal((await chat(service, token)).status, 200);
+    tick();
     const stopped = await chat(service, token);
     assert.equal(stopped.status, 503);
     const body = (await stopped.json()) as { error: { code: string; reason: string; resetsAt: string; message: string; pausedForEveryone: boolean } };

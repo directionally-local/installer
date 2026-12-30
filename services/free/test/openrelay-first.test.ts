@@ -196,6 +196,9 @@ describe("Open Relay first: DeepSeek", () => {
     const { service, token } = await member({ ...FIRST, OPENRELAY_WEEKLY_CREDIT_USD: "0.0001" });
     service.setOpenRelay(() => answer(cachedUsage(1_000, 0, 10), 150_000));
     assert.equal((await chat(service, token, MODEL)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the first
+    // request's spend passes the weekly budget only after that window.
+    service.clock.now += 2_000;
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.equal((await chat(service, token, MODEL)).status, 200);
     assert.deepEqual(rows(service).map((row) => row.upstream), ["openrelay", "luminal", "luminal"]);

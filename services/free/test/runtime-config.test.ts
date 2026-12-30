@@ -519,11 +519,16 @@ describe("admin config", () => {
     const { service, admin, token } = await setup();
     service.setOpenRouter(() => completion(usage(100, 10, 0, 0.03)));
     assert.equal((await chat(service, token)).status, 200);
+    // ENG-1180: gate() memoises its spend rollup for 2 s, so the spend the chat above recorded is
+    // seen by the next gate() only after that window (Ash, 30 Dec: up to 2 s of spend drift on
+    // the global caps is accepted). Advance the clock past it before checking the caps.
+    service.clock.now += 2_000;
 
     await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalWeeklyUsdCap: 0.02 } });
     assert.equal(await errorCode(await chat(service, token)), "global_weekly_budget_reached");
     await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalWeeklyUsdCap: "none" } });
     assert.equal((await chat(service, token)).status, 200);
+    service.clock.now += 2_000;
 
     await service.request("POST", "/admin/config", { headers: { cookie: await adminCookie(service) }, body: { globalTotalUsdCap: 0.05 } });
     assert.equal(await errorCode(await chat(service, token)), "global_total_budget_reached");

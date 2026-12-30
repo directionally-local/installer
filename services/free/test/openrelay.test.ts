@@ -273,6 +273,9 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     assert.equal((await chat(service, admin, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS); the spend above
+    // passes the weekly budget for the next gate() only after that window.
+    service.clock.now += 2_000;
     const stopped = await errorOf(await chat(service, token, GLM_FLASH));
     assert.equal(stopped.reason, "weekly_budget");
     assert.match(stopped.message, /^GLM 5\.3 Flash is unavailable right now\. It resets on Monday 9 Nov, 00:00 UTC\. Use /);
@@ -292,6 +295,8 @@ describe("Open Relay: past a limit, DeepSeek", () => {
     const { service, token } = await member({ ...ON, OPENRELAY_CREDIT_USD: "0.00004", GLM_5_3_FLASH_PERSON_WEEKLY_USD: "none" });
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
     assert.equal((await chat(service, token, GLM_FLASH)).status, 200);
+    // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS).
+    service.clock.now += 2_000;
     const texts = service.calls.webhooks.map((hook) => String(hook.body.text));
     assert.ok(texts.some((text) => text.includes("Open Relay credit used") && text.includes("At 100%: Kimi K3.1 moves to DeepInfra; GLM 5.3 Flash moves to DeepInfra, then DeepSeek V4.1 Flash 1214.") && text.includes("providerCredit.openrelay")), texts.join("\n"));
     const refused = await errorOf(await chat(service, token, GLM_FLASH));

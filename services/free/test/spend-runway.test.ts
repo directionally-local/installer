@@ -87,6 +87,8 @@ describe("global caps: every provider's free spend", () => {
     const alerts = (await record(service, { upstream: "openrelay", usd: 10, model: "z-ai/glm-5.3-flash" })) as Array<{ text: string }>;
     // The 100% alert counts it too.
     assert.ok(alerts.some((alert) => alert.text.includes("$10 of the $10 weekly cap used (100%)")), JSON.stringify(alerts));
+    // ENG-1180: gate() memoises the spend rollup for 2 s (GATE_MEMO_TTL_MS); sign-in read it empty.
+    service.clock.now += 2_000;
     const response = await service.request("POST", "/v1/chat/completions", { token, ip: "10.8.0.1", body: { model: MODEL, messages: [{ role: "user", content: "hi" }] } });
     assert.equal(response.status, 503);
     assert.equal(((await response.json()) as { error: { code: string } }).error.code, "global_weekly_budget_reached");
@@ -97,6 +99,8 @@ describe("global caps: every provider's free spend", () => {
     const { access_token: token } = await service.signIn({ id: 100, login: "alice" });
     await record(service, { upstream: "openai", usd: 12, at: NOW - 14 * DAY });
     await record(service, { upstream: "deepinfra", usd: 8, at: NOW - 7 * DAY, model: "z-ai/glm-5.3-flash" });
+    // ENG-1180: gate() memoises the spend rollup for 2 s (GATE_MEMO_TTL_MS); sign-in read it empty.
+    service.clock.now += 2_000;
     const response = await service.request("POST", "/v1/chat/completions", { token, ip: "10.8.0.2", body: { model: MODEL, messages: [{ role: "user", content: "hi" }] } });
     assert.equal(response.status, 503);
     assert.equal(((await response.json()) as { error: { code: string } }).error.code, "global_total_budget_reached");
