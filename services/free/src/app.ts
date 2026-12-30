@@ -751,8 +751,6 @@ export interface CachedCallerPerson {
 export interface RuntimeCache {
   /** The last successful caller-less gate and the time (now()) it was read. */
   gate?: { gate: Gate; at: number };
-  /** A caller-less gate read in flight, so concurrent requests share one Directory call. */
-  pending?: Promise<Gate>;
   /** The last successful caller-less gate even if older than RUNTIME_CACHE_MS: served when the Directory call fails, up to RUNTIME_STALE_MAX_MS old. */
   stale?: { gate: Gate; at: number };
   /** Per-caller person records from successful gate(person) reads, for the fallback when the caller's own read fails. */
@@ -1875,22 +1873,18 @@ async function gateFor(c: Ctx): Promise<Gate> {
     if (hit && cacheFresh(hit.at, now, RUNTIME_CACHE_MS)) return hit.gate;
     const hasFallback = cache.stale !== undefined && cacheFresh(cache.stale.at, now, RUNTIME_STALE_MAX_MS);
     const busted = cache.busted;
-    let pending = cache.pending;
-    if (!pending) {
-      pending = (async () => {
-        try {
-          const gate = await read(hasFallback);
-          if (cache.busted === busted) {
-            cache.gate = { gate, at: now };
-            cache.stale = { gate, at: now };
-          }
-          return gate;
-        } finally {
-          if (cache.pending === pending) cache.pending = undefined;
-        }
-      })();
-      cache.pending = pending;
-    }
+    // ENG-1180 hotfix (30 Dec): no single-flight promise shared across requests. Workers only
+    // lets a promise settle in the request that created it, so a shared in-flight read threw
+    // 1101 in every waiting request once the request that started it ended. Each caller-less
+    // request on a cache miss does its own read; hits are still served from the 30 s cache.
+    const pending = (async () => {
+      const gate = await read(hasFallback);
+      if (cache.busted === busted) {
+        cache.gate = { gate, at: now };
+        cache.stale = { gate, at: now };
+      }
+      return gate;
+    })();
     try {
       return await pending;
     } catch (error) {
