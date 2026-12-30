@@ -97,7 +97,7 @@ function decodeBody(raw: string): string {
 test("GET /stats.json requires the read key", async () => {
   const { env, kv } = makeEnv();
   const generatedAt = "2026-12-17T11:00:00.000Z";
-  const body = JSON.stringify({ generatedAt, value: 1 });
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt }, value: 1 });
   kv.seed("latest", body, { generatedAt });
 
   const missing = await handleFetch(new Request(`${BASE}/stats.json`), env, NOW);
@@ -129,7 +129,7 @@ test("GET /stats.json stale boundary: 7h stale, 5h59m fresh, exactly 6h fresh", 
   for (const c of cases) {
     const { env, kv } = makeEnv();
     const generatedAt = new Date(NOW - c.ageMs).toISOString();
-    const body = JSON.stringify({ generatedAt, ok: true });
+    const body = JSON.stringify({ generatedAt, usage: { generatedAt }, ok: true });
     kv.seed("latest", body, { generatedAt });
     const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
     assert.equal(res.status, c.status, `age ${c.ageMs}`);
@@ -164,7 +164,7 @@ test("GET /stats.json with missing or invalid generatedAt is stale", async () =>
 
   // Falls back to the JSON body's generatedAt when metadata has none.
   const generatedAt = "2026-12-17T11:00:00.000Z";
-  const body = JSON.stringify({ generatedAt });
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt } });
   kv.seed("latest", body, null);
   const res3 = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
   assert.equal(res3.status, 200);
@@ -273,7 +273,7 @@ test("PUT /stats.json rejects the read key", async () => {
 test("PUT then GET /stats.json returns byte-for-byte the same JSON text", async () => {
   const { env } = makeEnv();
   const generatedAt = "2026-12-17T07:15:00.000Z";
-  const body = `{\n  "generatedAt": "${generatedAt}",\n  "note": "spacing preserved"\n}`;
+  const body = `{\n  "generatedAt": "${generatedAt}",\n  "usage": { "generatedAt": "${generatedAt}" },\n  "note": "spacing preserved"\n}`;
   const put = await handleFetch(
     new Request(`${BASE}/stats.json`, { method: "PUT", headers: auth("write-secret"), body }),
     env,
@@ -504,7 +504,7 @@ test("POST /stats/alert failure does not set alert:last and returns sent:false",
 test("scheduled: fresh feed sends nothing, stale/missing/invalid sends one email", async () => {
   const fresh = makeEnv();
   const generatedAt = "2026-12-17T11:00:00.000Z";
-  fresh.kv.seed("latest", JSON.stringify({ generatedAt }), { generatedAt });
+  fresh.kv.seed("latest", JSON.stringify({ generatedAt, usage: { generatedAt } }), { generatedAt });
   assert.equal(await runScheduled(fresh.env, NOW), false);
   assert.equal(fresh.email.sent.length, 0);
 
@@ -592,7 +592,7 @@ test("unknown path is 404 and other methods are 405 with Allow", async () => {
 test("GET /stats.json is 503 partial when reportsOffSkipped is non-empty (ENG-1180)", async () => {
   const { env, kv } = makeEnv();
   const generatedAt = new Date(NOW - 60 * 1000).toISOString();
-  const body = JSON.stringify({ generatedAt, usage: null, reportsOffSkipped: ["usage", "people", "week"] });
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt }, reportsOffSkipped: ["usage", "people", "week"] });
   kv.seed("latest", body, { generatedAt });
   const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
   assert.equal(res.status, 503);
@@ -621,15 +621,15 @@ test("GET /stats.json is 503 when a section carries its own generatedAt older th
   const { env, kv } = makeEnv();
   const generatedAt = new Date(NOW - 60 * 1000).toISOString();
   const oldSection = new Date(NOW - 8 * 3600 * 1000).toISOString();
-  const body = JSON.stringify({ generatedAt, usage: { generatedAt: oldSection, requests: 1 }, siteFunnel: { generatedAt } });
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt, requests: 1 }, siteFunnel: { generatedAt: oldSection } });
   kv.seed("latest", body, { generatedAt });
   const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
   assert.equal(res.status, 503);
-  assert.deepEqual(await res.json(), { error: "stale", reason: "stale-section:usage" });
-  assert.equal(res.headers.get("x-feed-stale-reason"), "stale-section:usage");
+  assert.deepEqual(await res.json(), { error: "stale", reason: "stale-section:siteFunnel" });
+  assert.equal(res.headers.get("x-feed-stale-reason"), "stale-section:siteFunnel");
   // a fresh section stamp is fine
   const ok = JSON.parse(body) as Record<string, unknown>;
-  ok.usage = { generatedAt, requests: 1 };
+  ok.siteFunnel = { generatedAt };
   kv.seed("latest", JSON.stringify(ok), { generatedAt });
   const okRes = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
   assert.equal(okRes.status, 200);
@@ -638,7 +638,7 @@ test("GET /stats.json is 503 when a section carries its own generatedAt older th
 test("GET /stats.json with reportsOffSkipped empty and no errors is still 200", async () => {
   const { env, kv } = makeEnv();
   const generatedAt = new Date(NOW - 60 * 1000).toISOString();
-  kv.seed("latest", JSON.stringify({ generatedAt, usage: { requests: 1 }, reportsOffSkipped: [] }), { generatedAt });
+  kv.seed("latest", JSON.stringify({ generatedAt, usage: { generatedAt, requests: 1 }, reportsOffSkipped: [] }), { generatedAt });
   const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
   assert.equal(res.status, 200);
 });
@@ -650,4 +650,86 @@ test("scheduled: a fresh but partial snapshot alerts and is not served", async (
   assert.equal(await runScheduled(env, NOW), true);
   assert.equal(email.sent.length, 1);
   assert.ok(decodeBody(email.sent[0]!.raw).includes("stats feed not servable (503): partial"));
+});
+
+test("GET /stats.json is 200 when top-level generatedAt is 1 min old and usage is 2 min old (ENG-1131)", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  const usageGeneratedAt = new Date(NOW - 2 * 60 * 1000).toISOString();
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt: usageGeneratedAt, requests: 1 } });
+  kv.seed("latest", body, { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), body);
+  assert.equal(res.headers.get("x-generated-at"), generatedAt);
+  assert.equal(res.headers.get("x-feed-stale"), null);
+});
+
+test("GET /stats.json is 503 usage-stale when top-level generatedAt is 70 s old but usage is 7 h old (ENG-1131)", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 70 * 1000).toISOString();
+  const usageGeneratedAt = new Date(NOW - 7 * 3600 * 1000).toISOString();
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt: usageGeneratedAt, requests: 1 } });
+  kv.seed("latest", body, { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "stale", reason: "usage-stale" });
+  assert.equal(res.headers.get("x-feed-stale"), "1");
+  assert.equal(res.headers.get("x-feed-stale-reason"), "usage-stale");
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal(res.headers.get("x-generated-at"), generatedAt);
+});
+
+test("GET /stats.json is 503 usage-stale when usage is null (ENG-1131)", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  const body = JSON.stringify({ generatedAt, usage: null });
+  kv.seed("latest", body, { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "stale", reason: "usage-stale" });
+  assert.equal(res.headers.get("x-feed-stale"), "1");
+  assert.equal(res.headers.get("x-feed-stale-reason"), "usage-stale");
+  assert.equal(res.headers.get("x-generated-at"), generatedAt);
+});
+
+test("GET /stats.json is 503 usage-stale when usage.generatedAt is malformed or missing (ENG-1131)", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  for (const usage of [{ generatedAt: "not-a-date", requests: 1 }, { requests: 1 }, { generatedAt: 123 }, { generatedAt: generatedAt }]) {
+    if (typeof usage.generatedAt === "string" && usage.generatedAt === generatedAt) continue;
+    const body = JSON.stringify({ generatedAt, usage });
+    kv.seed("latest", body, { generatedAt });
+    const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), env, NOW);
+    assert.equal(res.status, 503, JSON.stringify(usage));
+    assert.deepEqual(await res.json(), { error: "stale", reason: "usage-stale" });
+    assert.equal(res.headers.get("x-feed-stale"), "1");
+    assert.equal(res.headers.get("x-feed-stale-reason"), "usage-stale");
+    assert.equal(res.headers.get("x-generated-at"), generatedAt);
+  }
+});
+
+test("GET /stats.md and /stats/users.csv keep the age-only contract on the same stale usage snapshot (ENG-1131)", async () => {
+  const { env, kv } = makeEnv();
+  const generatedAt = new Date(NOW - 60 * 1000).toISOString();
+  const usageGeneratedAt = new Date(NOW - 71 * 60 * 1000).toISOString();
+  const body = JSON.stringify({ generatedAt, usage: { generatedAt: usageGeneratedAt, requests: 1 } });
+  kv.seed("latest-md", body, { generatedAt });
+  kv.seed("latest-users-csv", body, { generatedAt });
+  for (const path of ["/stats.md", "/stats/users.csv"]) {
+    const res = await handleFetch(new Request(`${BASE}${path}`, { headers: auth("read-secret") }), env, NOW);
+    assert.equal(res.status, 200, path);
+    assert.equal(await res.text(), body);
+    assert.equal(res.headers.get("x-generated-at"), generatedAt);
+  }
+});
+
+test("scheduled: a fresh top-level generatedAt with a stale usage section alerts (ENG-1131)", async () => {
+  const { env, kv, email } = makeEnv();
+  const generatedAt = new Date(NOW - 70 * 1000).toISOString();
+  const usageGeneratedAt = new Date(NOW - 7 * 3600 * 1000).toISOString();
+  kv.seed("latest", JSON.stringify({ generatedAt, usage: { generatedAt: usageGeneratedAt } }), { generatedAt });
+  assert.equal(await runScheduled(env, NOW), true);
+  assert.equal(email.sent.length, 1);
+  assert.ok(decodeBody(email.sent[0]!.raw).includes("stats feed not servable (503): usage-stale"));
 });
