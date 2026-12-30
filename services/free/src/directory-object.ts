@@ -874,6 +874,12 @@ export const PROVIDERS_ADMIN_MAX_PROBES_WINDOW_MS = DAY_MS;
 export const PROVIDERS_ADMIN_CACHE_MS = 60_000;
 
 /**
+ * ENG-1180: how long gate() keeps its read-only sub-results per DirectoryObject instance
+ * (Ash, 30 Dec: at most 2 s). See DirectoryObject.#gateMemo.
+ */
+export const GATE_MEMO_TTL_MS = 2_000;
+
+/**
  * A short fingerprint of the policy GET /admin/providers' answer depends on (provider status,
  * credit, model lists, routing rules), so a cached view is only reused while the settings that
  * shape it are unchanged: a settings change shows on the next call, never up to a minute later.
@@ -2173,6 +2179,21 @@ export class DirectoryObject extends DurableObject {
    */
   #providersAdminCache?: { at: number; since: number; usageDays: number; policyFingerprint: string; view: ProvidersAdminView };
   #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
+  /**
+   * ENG-1180: read-only gate() sub-results memoised per DirectoryObject instance for
+   * GATE_MEMO_TTL_MS (2 s): overrides, spend, provider spend + model week spend, recentlyOk.
+   * Never memoised: the caller's person state (per request), cooled-down providers and the
+   * pause switch — those are re-read on every call. The memo is dropped as soon as the DO has
+   * written anything: #gateMemoWrites snapshots SQLite's total_changes() and any difference at
+   * the next gate() call clears the memo.
+   */
+  #gateMemo?: {
+    overrides?: { at: number; value: Overrides };
+    spend?: { at: number; value: SpendSummary };
+    providerSpend?: { at: number; value: ProviderSpend };
+    recentlyOk?: { at: number; value: { recentlyOk?: Array<{ upstream: string; model: string }> } };
+  };
+  #gateMemoWrites?: number;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
@@ -5321,13 +5342,55 @@ export class DirectoryObject extends DurableObject {
     return row.length > 0;
   }
 
+  /** ENG-1180: true while `entry` is at most GATE_MEMO_TTL_MS old; a clock that went backwards never hits. */
+  #gateMemoFresh(entry: { at: number } | undefined, now: number): entry is { at: number } {
+    return entry !== undefined && now >= entry.at && now - entry.at < GATE_MEMO_TTL_MS;
+  }
+
+  /**
+   * ENG-1180: drop the gate memo when the DO has written anything since it was filled. SQLite's
+   * total_changes() counts every INSERT/UPDATE/DELETE on this connection (the DO instance's
+   * storage), so any write from the DO itself — recordRequest, recordEvents, updateOverrides,
+   * setPaused, routing evaluations, … — invalidates the memo on the next gate() call. The check
+   * is one scalar read that changes nothing itself.
+   */
+  #syncGateMemoWrites(): void {
+    const changes = this.ctx.storage.sql.exec<{ n: number }>("SELECT total_changes() AS n").toArray()[0]?.n ?? 0;
+    if (this.#gateMemoWrites !== changes) {
+      this.#gateMemo = undefined;
+      this.#gateMemoWrites = changes;
+    }
+  }
+
+  #memoOf() {
+    if (this.#gateMemo === undefined) this.#gateMemo = {};
+    return this.#gateMemo;
+  }
+
   async gate(now: number, envPolicy?: Policy, githubId?: number): Promise<Gate> {
     this.#retryModelIdMigration();
-    const overrides = this.#overrides();
+    this.#syncGateMemoWrites();
+    const memo = this.#gateMemo;
+    let overrides: Overrides;
+    if (this.#gateMemoFresh(memo?.overrides, now)) overrides = memo.overrides.value;
+    else {
+      overrides = this.#overrides();
+      this.#memoOf().overrides = { at: now, value: overrides };
+    }
     const policy = envPolicy ? applyOverrides(envPolicy, overrides) : undefined;
     if (policy) this.#runWeeklyQueue(now, policy);
-    const spend = this.#spendSync(now);
-    const providerSpendView: ProviderSpend = { ...providerSpend(this.ctx.storage.sql, now, spend), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
+    let spend: SpendSummary;
+    if (this.#gateMemoFresh(this.#gateMemo?.spend, now)) spend = this.#gateMemo.spend.value;
+    else {
+      spend = this.#spendSync(now);
+      this.#memoOf().spend = { at: now, value: spend };
+    }
+    let providerSpendView: ProviderSpend;
+    if (this.#gateMemoFresh(this.#gateMemo?.providerSpend, now)) providerSpendView = this.#gateMemo.providerSpend.value;
+    else {
+      providerSpendView = { ...providerSpend(this.ctx.storage.sql, now, spend), modelWeekUsd: modelWeekSpend(this.ctx.storage.sql, now) };
+      this.#memoOf().providerSpend = { at: now, value: providerSpendView };
+    }
     // ENG-781: off by default; on, the active first-choice evaluation runs at most every
     // PERFORMANCE_EVAL_INTERVAL_MS and the measures are read at most once a minute.
     const performance = policy?.performanceRouting === true ? this.#performanceRouting(now, policy, providerSpendView) : undefined;
@@ -5341,6 +5404,12 @@ export class DirectoryObject extends DurableObject {
       } catch (error) {
         console.error("selector shadow: evaluation failed", error instanceof Error ? error.name : "error");
       }
+    }
+    let recentlyOk: { recentlyOk?: Array<{ upstream: string; model: string }> };
+    if (this.#gateMemoFresh(this.#gateMemo?.recentlyOk, now)) recentlyOk = this.#gateMemo.recentlyOk.value;
+    else {
+      recentlyOk = this.#recentlyOk(now);
+      this.#memoOf().recentlyOk = { at: now, value: recentlyOk };
     }
     return {
       paused: this.#paused(),
@@ -5356,7 +5425,7 @@ export class DirectoryObject extends DurableObject {
       providerSpend: providerSpendView,
       ...(githubId !== undefined ? { personProviderWeekUsd: personProviderWeek(this.ctx.storage.sql, githubId, now) } : {}),
       ...cooledDownProviders(this.ctx.storage.sql, now),
-      ...this.#recentlyOk(now),
+      ...recentlyOk,
       ...(performance ? { performance } : {}),
       ...(tiered ? { tiered } : {}),
     };
