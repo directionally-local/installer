@@ -58,25 +58,41 @@ function authorize(request: Request, secret: string | undefined): Response | und
   return undefined;
 }
 
-function generatedAtFromJson(value: string): string | undefined {
+/** What the feed Worker needs from a /stats.json body: its timestamp and how much it skipped. */
+interface FeedSummary {
+  generatedAt?: string;
+  /** Length of a top-level `reportsOffSkipped` array; 0 when absent or not an array. */
+  reportsOffSkipped: number;
+}
+
+function summarizeJson(value: string): FeedSummary {
+  const summary: FeedSummary = { reportsOffSkipped: 0 };
   try {
     const parsed = JSON.parse(value) as unknown;
     if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const generatedAt = (parsed as Record<string, unknown>).generatedAt;
-      if (typeof generatedAt === "string") return generatedAt;
+      const record = parsed as Record<string, unknown>;
+      const generatedAt = record.generatedAt;
+      if (typeof generatedAt === "string") summary.generatedAt = generatedAt;
+      const skipped = record.reportsOffSkipped;
+      if (Array.isArray(skipped)) summary.reportsOffSkipped = skipped.length;
     }
   } catch {
-    /* invalid JSON has no generatedAt */
+    /* invalid JSON has no generatedAt and no skipped reads */
   }
-  return undefined;
+  return summary;
 }
 
-function staleResponse(raw: string | undefined): Response {
+/**
+ * The 503 for a feed that must not be served. `partial` marks a snapshot the job published
+ * with heavy reads skipped (ENG-1180): fresh `generatedAt`, but `usage` and friends are null.
+ */
+function staleResponse(raw: string | undefined, partial = false): Response {
   const headers: Record<string, string> = {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-feed-stale": "1",
   };
+  if (partial) headers["x-feed-partial"] = "1";
   if (raw !== undefined) headers["x-generated-at"] = raw;
   return new Response(JSON.stringify({ error: "stale" }), { status: 503, headers });
 }
@@ -86,14 +102,19 @@ async function getArtifact(env: Env, artifact: Artifact, path: string, now: numb
   if (value == null || value === "") {
     return jsonResponse({ error: "no-feed" }, 503, { "cache-control": "no-store" });
   }
+  // Only /stats.json carries reportsOffSkipped; /stats.md and /stats/users.csv are served as-is.
+  const summary = path === "/stats.json" ? summarizeJson(value) : undefined;
   let raw: string | undefined;
   const metaGeneratedAt = metadata?.generatedAt;
   if (typeof metaGeneratedAt === "string") raw = metaGeneratedAt;
-  else if (path === "/stats.json") raw = generatedAtFromJson(value);
+  else if (summary !== undefined) raw = summary.generatedAt;
 
+  const partial = summary !== undefined && summary.reportsOffSkipped > 0;
   const parsedMs = raw === undefined ? NaN : Date.parse(raw);
-  if (raw === undefined || Number.isNaN(parsedMs)) return staleResponse(raw);
-  if (now - parsedMs > MAX_AGE_MS) return staleResponse(raw);
+  if (raw === undefined || Number.isNaN(parsedMs)) return staleResponse(raw, partial);
+  if (now - parsedMs > MAX_AGE_MS) return staleResponse(raw, partial);
+  // A partial snapshot is never served, however fresh: agents would quote null usage as real data.
+  if (partial) return staleResponse(raw, true);
 
   return new Response(value, {
     status: 200,
@@ -200,10 +221,11 @@ export async function runScheduled(env: Env, now: number): Promise<boolean> {
     if (value == null || value === "") {
       return await maybeAlert(env, "stats feed has no snapshot", now);
     }
+    const summary = summarizeJson(value);
     let raw: string | undefined;
     const metaGeneratedAt = metadata?.generatedAt;
     if (typeof metaGeneratedAt === "string") raw = metaGeneratedAt;
-    else raw = generatedAtFromJson(value);
+    else raw = summary.generatedAt;
     if (raw === undefined) return await maybeAlert(env, "stats feed has no valid generatedAt", now);
     const parsedMs = Date.parse(raw);
     if (Number.isNaN(parsedMs)) return await maybeAlert(env, "stats feed has no valid generatedAt", now);
@@ -211,6 +233,14 @@ export async function runScheduled(env: Env, now: number): Promise<boolean> {
     if (age > MAX_AGE_MS) {
       const hours = (age / 3600000).toFixed(1);
       return await maybeAlert(env, `stats feed stale: generatedAt ${raw} (${hours}h old)`, now);
+    }
+    // Fresh but partial (ENG-1180): the feed is 503 for readers, so alert on it like staleness.
+    if (summary.reportsOffSkipped > 0) {
+      return await maybeAlert(
+        env,
+        `stats feed partial: generatedAt ${raw} (reportsOffSkipped: ${summary.reportsOffSkipped} reads skipped)`,
+        now,
+      );
     }
     return false;
   } catch (error) {

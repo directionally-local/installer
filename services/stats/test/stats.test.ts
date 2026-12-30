@@ -146,6 +146,72 @@ test("GET /stats.json stale boundary: 7h stale, 5h59m fresh, exactly 6h fresh", 
   }
 });
 
+test("GET /stats.json never serves a partial snapshot (reportsOffSkipped)", async () => {
+  const generatedAt = "2026-12-17T11:00:00.000Z";
+
+  // Fresh generatedAt, but the job skipped heavy reads: 503, not the body.
+  const partial = makeEnv();
+  const partialBody = JSON.stringify({ generatedAt, usage: null, reportsOffSkipped: ["usage", "models"] });
+  partial.kv.seed("latest", partialBody, { generatedAt });
+  const res = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), partial.env, NOW);
+  assert.equal(res.status, 503);
+  assert.equal(await res.text(), '{"error":"stale"}');
+  assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal(res.headers.get("x-feed-stale"), "1");
+  assert.equal(res.headers.get("x-feed-partial"), "1");
+  assert.equal(res.headers.get("x-generated-at"), generatedAt);
+
+  // An empty array is a complete snapshot.
+  const empty = makeEnv();
+  const emptyBody = JSON.stringify({ generatedAt, usage: { requests: 1 }, reportsOffSkipped: [] });
+  empty.kv.seed("latest", emptyBody, { generatedAt });
+  const resEmpty = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), empty.env, NOW);
+  assert.equal(resEmpty.status, 200);
+  assert.equal(await resEmpty.text(), emptyBody);
+  assert.equal(resEmpty.headers.get("x-feed-partial"), null);
+  assert.equal(resEmpty.headers.get("x-feed-stale"), null);
+
+  // Absent field is a complete snapshot too.
+  const absent = makeEnv();
+  const absentBody = JSON.stringify({ generatedAt, usage: { requests: 1 } });
+  absent.kv.seed("latest", absentBody, { generatedAt });
+  const resAbsent = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), absent.env, NOW);
+  assert.equal(resAbsent.status, 200);
+  assert.equal(await resAbsent.text(), absentBody);
+  assert.equal(resAbsent.headers.get("x-feed-partial"), null);
+
+  // A non-array reportsOffSkipped is ignored.
+  const notArray = makeEnv();
+  const notArrayBody = JSON.stringify({ generatedAt, reportsOffSkipped: "usage" });
+  notArray.kv.seed("latest", notArrayBody, { generatedAt });
+  const resNotArray = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), notArray.env, NOW);
+  assert.equal(resNotArray.status, 200);
+  assert.equal(await resNotArray.text(), notArrayBody);
+  assert.equal(resNotArray.headers.get("x-feed-partial"), null);
+
+  // Stale and partial: still 503, both markers set.
+  const stalePartial = makeEnv();
+  const oldGeneratedAt = new Date(NOW - 7 * 3600 * 1000).toISOString();
+  stalePartial.kv.seed("latest", JSON.stringify({ generatedAt: oldGeneratedAt, reportsOffSkipped: ["usage"] }), {
+    generatedAt: oldGeneratedAt,
+  });
+  const resStale = await handleFetch(new Request(`${BASE}/stats.json`, { headers: auth("read-secret") }), stalePartial.env, NOW);
+  assert.equal(resStale.status, 503);
+  assert.equal(await resStale.text(), '{"error":"stale"}');
+  assert.equal(resStale.headers.get("x-feed-stale"), "1");
+  assert.equal(resStale.headers.get("x-feed-partial"), "1");
+  assert.equal(resStale.headers.get("x-generated-at"), oldGeneratedAt);
+
+  // /stats.md is unaffected by a partial /stats.json.
+  const md = "# Stats\n";
+  partial.kv.seed("latest-md", md, { generatedAt });
+  const resMd = await handleFetch(new Request(`${BASE}/stats.md`, { headers: auth("read-secret") }), partial.env, NOW);
+  assert.equal(resMd.status, 200);
+  assert.equal(await resMd.text(), md);
+  assert.equal(resMd.headers.get("x-feed-partial"), null);
+});
+
 test("GET /stats.json with missing or invalid generatedAt is stale", async () => {
   const { env, kv } = makeEnv();
   kv.seed("latest", JSON.stringify({ ok: true }), null);
@@ -536,6 +602,30 @@ test("scheduled: fresh feed sends nothing, stale/missing/invalid sends one email
   broken.kv.failGet = true;
   assert.equal(await runScheduled(broken.env, NOW), false);
   assert.equal(broken.email.sent.length, 0);
+});
+
+test("scheduled: fresh but partial feed alerts once naming reportsOffSkipped", async () => {
+  const partial = makeEnv();
+  const generatedAt = "2026-12-17T11:00:00.000Z";
+  partial.kv.seed("latest", JSON.stringify({ generatedAt, usage: null, reportsOffSkipped: ["usage", "models"] }), {
+    generatedAt,
+  });
+  assert.equal(await runScheduled(partial.env, NOW), true);
+  assert.equal(partial.email.sent.length, 1);
+  const expected = `stats feed partial: generatedAt ${generatedAt} (reportsOffSkipped: 2 reads skipped)`;
+  assert.match(partial.email.sent[0]!.raw, new RegExp(`\\r\\nSubject: ${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\r\\n`));
+  assert.ok(decodeBody(partial.email.sent[0]!.raw).includes(expected));
+  // Rate-limited like any other alert.
+  assert.equal(await runScheduled(partial.env, NOW + 30 * 60 * 1000), false);
+  assert.equal(partial.email.sent.length, 1);
+
+  // A complete fresh snapshot still sends nothing.
+  const complete = makeEnv();
+  complete.kv.seed("latest", JSON.stringify({ generatedAt, usage: { requests: 1 }, reportsOffSkipped: [] }), {
+    generatedAt,
+  });
+  assert.equal(await runScheduled(complete.env, NOW), false);
+  assert.equal(complete.email.sent.length, 0);
 });
 
 test("unconfigured secrets fail closed with 503 not-configured", async () => {

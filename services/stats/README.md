@@ -16,6 +16,8 @@ Auth is `Authorization: Bearer <token>`. The read key never authorizes writes an
 
 GET returns the stored bytes with `cache-control: no-store` and `x-generated-at`. A missing feed is `503 {"error":"no-feed"}`; a feed older than 6 hours (or with a missing/invalid `generatedAt`) is `503 {"error":"stale"}` with `x-feed-stale: 1` and no old data.
 
+A **partial snapshot** is never served, however fresh its `generatedAt`. When the snapshot job runs with `adminReportsOff` on it publishes a fresh timestamp but skips the heavy reads (`usage: null`) and records them in a top-level `reportsOffSkipped` array. If `/stats.json` has a non-empty `reportsOffSkipped` array, GET returns the same `503 {"error":"stale"}` response with `x-feed-stale: 1`, `x-generated-at`, `cache-control: no-store` and an extra `x-feed-partial: 1`; the body is not served. An empty array, an absent field, or a non-array value is a normal snapshot and is served as `200`. `/stats.md` and `/stats/users.csv` are unaffected.
+
 PUT `/stats.json` requires a JSON object with a string `generatedAt`; `/stats.md` and `/stats/users.csv` require the `x-generated-at` header. Bodies over 2 MiB are rejected with `413`. Each write stores the base key with no expiry and a history copy at `<base>:<YYYY-MM-DDTHH>` with a 30-day TTL.
 
 ## KV keys
@@ -26,7 +28,7 @@ PUT `/stats.json` requires a JSON object with a string `generatedAt`; `/stats.md
 
 ## Alerts
 
-`POST /stats/alert` (write key) sends one plain-text email to `ALERT_EMAIL_TO` from `ALERT_EMAIL_FROM` (default `alerts@dl.new`) through the `ALERT_EMAIL` `send_email` binding, at most once per hour. The hourly cron (`17 * * * *`) checks `latest` and alerts when the snapshot is missing, has no valid `generatedAt`, or is older than 6 hours.
+`POST /stats/alert` (write key) sends one plain-text email to `ALERT_EMAIL_TO` from `ALERT_EMAIL_FROM` (default `alerts@dl.new`) through the `ALERT_EMAIL` `send_email` binding, at most once per hour. The hourly cron (`17 * * * *`) checks `latest` and alerts when the snapshot is missing, has no valid `generatedAt`, is older than 6 hours, or is fresh but partial (`reportsOffSkipped` non-empty, e.g. `stats feed partial: generatedAt <raw> (reportsOffSkipped: <n> reads skipped)`). All alerts share the same one-per-hour rate limit.
 
 ## Deploy config
 
