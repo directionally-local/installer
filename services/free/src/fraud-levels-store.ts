@@ -22,6 +22,14 @@ export const FRAUD_LEVELS_SCHEMA = [
      account_type TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS fraud_level_account ON fraud_level_changes (account_id, id)`,
+  `CREATE TABLE IF NOT EXISTS fraud_level_signals (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     kind       TEXT NOT NULL,
+     ids        TEXT NOT NULL,
+     amount_usd REAL,
+     at         INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS fraud_level_signals_kind_at ON fraud_level_signals (kind, at)`,
   `CREATE TABLE IF NOT EXISTS fraud_level_alerts (
      id         INTEGER PRIMARY KEY AUTOINCREMENT,
      key        TEXT UNIQUE NOT NULL,
@@ -106,6 +114,43 @@ export function claimFraudAlert(sql: SqlLike, input: { key: string; kind: string
   if (before > 0) return false;
   sql.exec("INSERT INTO fraud_level_alerts (key, kind, count, ids, window_start, window_end, posted_at) VALUES (?, ?, ?, ?, ?, ?, ?)", input.key, input.kind, input.count, JSON.stringify(input.ids), input.windowStart, input.windowEnd, input.at);
   return true;
+}
+
+/** One signal event for the 5-minute alert windows (failed payment, CVC fail, small first charge, card reuse, signup burst). Opaque ids only. */
+export type FraudSignalKind = "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "signup_burst" | "suspected";
+
+export function recordFraudSignal(sql: SqlLike, input: { kind: FraudSignalKind; ids: readonly string[]; amountUsd?: number | null; at: number }): void {
+  sql.exec("INSERT INTO fraud_level_signals (kind, ids, amount_usd, at) VALUES (?, ?, ?, ?)", input.kind, JSON.stringify(input.ids), input.amountUsd ?? null, input.at);
+}
+
+/** The signal counts of a window [start, end): one count per alert kind plus the distinct ids. */
+export function fraudWindowCounts(sql: SqlLike, start: number, end: number): { windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] } {
+  const rows = [...sql.exec<{ kind: string; ids: string }>("SELECT kind, ids FROM fraud_level_signals WHERE at >= ? AND at < ?", start, end)];
+  const count = (kind: FraudSignalKind): number => rows.filter((r) => r.kind === kind).length;
+  const ids = new Set<string>();
+  for (const r of rows) {
+    try {
+      for (const id of JSON.parse(r.ids) as unknown[]) if (typeof id === "string") ids.add(id);
+    } catch {
+      // skip a malformed row
+    }
+  }
+  return {
+    windowStart: start,
+    windowEnd: end,
+    failedPayments: count("failed_payment"),
+    cvcFails: count("cvc_fail"),
+    smallFirstCharges: count("small_first_charge"),
+    cardAcrossAccounts: count("card_across_accounts"),
+    signupBurstNetwork: count("signup_burst"),
+    newSuspected: count("suspected"),
+    ids: [...ids].slice(0, 12),
+  };
+}
+
+/** Drops signal rows older than the keep window (called by the 5-minute tick). */
+export function pruneFraudSignals(sql: SqlLike, before: number): void {
+  sql.exec("DELETE FROM fraud_level_signals WHERE at < ?", before);
 }
 
 /** How many accounts are currently suspected or confirmed (for the jump alert and the admin view). */

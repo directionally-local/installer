@@ -1056,6 +1056,13 @@ export function createHandler(options: HandlerOptions = {}): {
         } catch (error) {
           console.error("status probe: run failed", error instanceof Error ? error.name : "error");
         }
+        // ENG-1230: the 5-minute fraud alert tick (one alert per kind per window bucket).
+        try {
+          const { runFraudAlertTick } = await import("./fraud-signals.js");
+          await runFraudAlertTick({ env, now: now(), fetch: fetcher });
+        } catch (error) {
+          console.error("fraud alert tick: run failed", error instanceof Error ? error.name : "error");
+        }
         return;
       }
       // ENG-1204: the off-box dead-man watcher for dl-test, every 2 minutes. HEARTBEAT_WATCH=false

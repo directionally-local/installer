@@ -17,7 +17,7 @@
  *  - claimAlert({ key, kind, count, ids, windowStart, windowEnd, at }): dedupe for one alert post.
  */
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { appendFraudLevel, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow } from "./fraud-levels-store.js";
+import { appendFraudLevel, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, pruneFraudSignals, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
 import type { FraudLevel } from "./fraud-scorer.js";
 
 export interface FraudLevelsEnv {
@@ -47,6 +47,17 @@ export class FraudLevelObject extends DurableObject<FraudLevelsEnv> {
   /** Every classification of an account, oldest first. */
   async fraudLevelHistory(accountId: string): Promise<FraudLevelChangeRow[]> {
     return fraudLevelHistory(this.ctx.storage.sql, accountId);
+  }
+
+  /** Records one alert-window signal (failed payment, CVC fail, small charge, card reuse, signup burst, suspected). */
+  async recordSignal(input: { kind: FraudSignalKind; ids: readonly string[]; amountUsd?: number | null; at: number }): Promise<void> {
+    recordFraudSignal(this.ctx.storage.sql, input);
+  }
+
+  /** The signal counts of the window [start, end), pruned to the last 2 days. */
+  async signalCounts(start: number, end: number): Promise<{ windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] }> {
+    pruneFraudSignals(this.ctx.storage.sql, end - 2 * 86_400_000);
+    return fraudWindowCounts(this.ctx.storage.sql, start, end);
   }
 
   /** Claims an alert key; true the first time only (so one alert per window bucket posts once). */

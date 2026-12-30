@@ -102,10 +102,15 @@ export function signalsFromReview(reviewSignals: readonly string[], card?: { car
  * ledger is keyed by the account id when the owner is known, else by the Stripe customer id's
  * account handle (the claim binds it once the account exists).
  */
-export async function classifyFromPaymentReview(c: Ctx, input: { githubId: number | null; customerId: string | null; reviewSignals: readonly string[]; card?: { cardCountry?: string | null; billingCountry?: string | null } }): Promise<{ result: ClassifiedResult; event: ReturnType<typeof fraudLevelChangedEvent> | null }> {
+export async function classifyFromPaymentReview(c: Ctx, input: { githubId: number | null; customerId: string | null; reviewSignals: readonly string[]; card?: { cardCountry?: string | null; billingCountry?: string | null }; amountCents?: number | null }): Promise<{ result: ClassifiedResult; event: ReturnType<typeof fraudLevelChangedEvent> | null }> {
   const accountId = input.githubId !== null ? accountIdOf(input.githubId) : input.customerId ? `stripe:${input.customerId}` : null;
   if (!accountId) return { result: { level: null, changed: false, score: null }, event: null };
-  return classifyAccount(c, { accountId, signals: signalsFromReview(input.reviewSignals, input.card) });
+  const out = await classifyAccount(c, { accountId, signals: signalsFromReview(input.reviewSignals, input.card) });
+  // ENG-1230: alert-window signals, from the same verdict (never blocks anything).
+  if (input.reviewSignals.includes("cvc_fail")) await noteFraudSignal(c, "cvc_fail", [accountId]);
+  if (typeof input.amountCents === "number" && isSmallFirstCharge(input.amountCents)) await noteFraudSignal(c, "small_first_charge", [accountId], input.amountCents / 100);
+  if (out.result.changed && (out.result.level === "suspected" || out.result.level === "confirmed")) await noteFraudSignal(c, "suspected", [accountId]);
+  return out;
 }
 
 /**
@@ -134,6 +139,62 @@ export async function postFraudAlert(c: Ctx, alert: FraudAlert): Promise<boolean
     return false;
   }
   return postSlackText(url, text, c.fetch, 3000, "fraud alert");
+}
+
+/**
+ * The 5-minute alert tick (STATUS_CRON, every 5 minutes): read the last window's signal counts
+ * from the ledger, raise one alert per kind per bucket to #product-eng. No Directory reads.
+ * Never throws: a cron must not fail on a missing binding or a Slack hiccup.
+ */
+export interface FraudTickEnv {
+  FRAUD_LEVELS?: { getByName(name: string): { signalCounts(start: number, end: number): Promise<{ windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] }>; claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean> } };
+  SLACK_ALERT_WEBHOOK_URL?: string;
+  PRODUCT_ENG_WEBHOOK_URL?: string;
+  FRAUD_RULES?: unknown;
+}
+
+/**
+ * The 5-minute alert tick (STATUS_CRON, every 5 minutes): read the last window's signal counts
+ * from the ledger, raise one alert per kind per bucket to #product-eng. No Directory reads and
+ * no request context needed (only env, now and fetch). Never throws.
+ */
+export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number; fetch: Ctx["fetch"]; windowMs?: number }): Promise<FraudAlert[]> {
+  const windowMs = input.windowMs ?? 10 * 60_000;
+  const end = input.now;
+  const start = end - windowMs;
+  const post = async (alert: FraudAlert): Promise<boolean> => {
+    const url = input.env.SLACK_ALERT_WEBHOOK_URL ?? input.env.PRODUCT_ENG_WEBHOOK_URL;
+    const text = [`FRAUD ALERT (ENG-1230): ${alert.kind}`, `count: ${alert.count} in ${Math.round((alert.windowEnd - alert.windowStart) / 60000)} min`, alert.ids.length > 0 ? `ids: ${alert.ids.slice(0, 12).join(", ")}` : null, "Classification only: nothing was blocked, refunded or suspended."]
+      .filter((line): line is string => line !== null)
+      .join("\n");
+    if (!url) {
+      console.log(`fraud alert: no webhook configured: ${text}`);
+      return false;
+    }
+    return postSlackText(url, text, input.fetch, 3000, "fraud alert");
+  };
+  try {
+    const object = input.env.FRAUD_LEVELS?.getByName(FRAUD_LEVELS_OBJECT);
+    if (!object) return [];
+    const counts = await object.signalCounts(start, end);
+    const due = evaluateFraudAlerts(counts, parseFraudRules(input.env.FRAUD_RULES));
+    const posted: FraudAlert[] = [];
+    for (const alert of due) {
+      const claimed = await object.claimAlert({ key: alert.key, kind: alert.kind, count: alert.count, ids: alert.ids, windowStart: alert.windowStart, windowEnd: alert.windowEnd, at: end });
+      if (!claimed) continue;
+      await post(alert);
+      posted.push(alert);
+    }
+    return posted;
+  } catch (error) {
+    console.error("fraud alert tick failed", error instanceof Error ? error.name : "error");
+    return [];
+  }
+}
+
+/** Record one alert-window signal in the ledger (best effort, never throws). */
+export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "signup_burst" | "suspected", ids: readonly string[], amountUsd?: number | null): Promise<void> {
+  await fraudLevelCall(c, (object) => object.recordSignal({ kind, ids, amountUsd: amountUsd ?? null, at: c.now() }), undefined);
 }
 
 export { isSmallFirstCharge, FALLBACK_RULES };
