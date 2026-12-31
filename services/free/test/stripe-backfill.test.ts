@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { PAID_VARS, PRICES } from "./paid-fixtures.js";
+import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the modules reach app.ts, which needs its cloudflare: stubs.
 const { buildBackfill, beforeCutover, invoiceBackfillTime, runBackfill, BACKFILL_BATCH_MAX } = await import("../src/stripe-backfill.js");
-const { stripeAnalyticsUuid } = await import("../src/stripe-analytics.js");
+const { stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
 
 const CUTOVER = Date.parse("2027-01-01T02:30:00Z");
 const before = Math.floor(CUTOVER / 1000) - 3600;
@@ -111,6 +112,50 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.equal(efw?.properties.amount_cents, 2000);
   });
 
+  it("paid_at falling back to created → fidelity partial; plan change from proration lines → stripe_subscription_changed partial", async () => {
+    const legacy = inv({ status_transitions: undefined, paid_at: before });
+    const change = inv({
+      id: "in_chg",
+      billing_reason: "subscription_update",
+      lines: { data: [
+        { price: { id: PRICES.plus }, amount: -1000, proration: true },
+        { price: { id: PRICES.max }, amount: 4000, proration: true },
+        { price: { id: PRICES.max }, amount: 6000, proration: false },
+      ] },
+    });
+    const rows = await buildBackfill(
+      { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [legacy, change], refunds: [], disputes: [], earlyFraudWarnings: [] },
+      () => undefined,
+    );
+    const legacyRow = rows.find((r) => r.objectId === "in_1" && r.event === "stripe_invoice_paid");
+    assert.equal(legacyRow?.properties.fidelity, "partial");
+    const chg = rows.find((r) => r.event === "stripe_subscription_changed");
+    assert.ok(chg, "no plan-change row");
+    assert.equal(chg?.uuid, await stripeAnalyticsUuid("sub_1", "stripe_subscription_changed"));
+    assert.equal(chg?.properties.from_plan, "plus");
+    assert.equal(chg?.properties.to_plan, "max");
+    assert.equal(chg?.properties.proration_cents, 4000);
+    assert.equal(chg?.properties.fidelity, "partial");
+    // no account metadata: stripe:<cus> + account_unresolved, never stripe_customer:
+    const unresolved = await buildBackfill(
+      { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv({ parent: { subscription_details: { subscription: "sub_1", metadata: {} } } })], refunds: [], disputes: [], earlyFraudWarnings: [] },
+      () => undefined,
+    );
+    const paid = unresolved.find((r) => r.event === "stripe_invoice_paid");
+    assert.equal(paid?.distinctId, "stripe:cus_1");
+    assert.equal(paid?.properties.account_unresolved, true);
+    assert.ok(!JSON.stringify(unresolved).includes("stripe_customer:"));
+  });
+
+  it("live webhook event and the backfill row for the same invoice share one outbox uuid", async () => {
+    const ids = { prices: PRICES as Record<string, string>, accountId: "acct_abc" };
+    const live = await enqueueStripeAnalytics((args) => ({ uuid: String(args.uuid), inserted: true }), ids, ev("invoice.paid", "evt_live_1", inv()));
+    const rows = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv()], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
+    const backfill = rows.find((r) => r.event === "stripe_invoice_paid");
+    assert.equal(live?.uuid, backfill?.uuid);
+    assert.equal(live?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+  });
+
   it("no PII in a backfilled payload", async () => {
     const rows = await buildBackfill(
       {
@@ -172,3 +217,7 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.equal(BACKFILL_BATCH_MAX, 100);
   });
 });
+
+function ev(type: string, id: string, object: Record<string, unknown>): StripeEvent {
+  return { id, type, created: before, data: { object } } as StripeEvent;
+}

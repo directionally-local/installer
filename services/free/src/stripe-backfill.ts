@@ -21,6 +21,7 @@
  */
 import { PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
 import { stripeAnalyticsObjectId, stripeAnalyticsUuid, stripeEvent, type AnalyticsEvent, type StripeAnalyticsIds } from "./stripe-analytics.js";
+import { invoiceSubscription } from "./stripe.js";
 import { STRIPE_API, type StripeEvent } from "./stripe.js";
 
 export const BACKFILL_BATCH_MAX = 100;
@@ -86,6 +87,49 @@ function metadataAccountId(object: Record<string, any>): string | undefined {
  * Rebuilds the backfill rows for a set of Stripe objects, all strictly before the cutover.
  * `prices`: c.config.stripe.prices, to map price → plan exactly as the webhook does.
  */
+/** Proration plan changes rebuilt from paid invoices: to_plan from the charged line, from_plan from the credit line, partial. */
+async function changedPlanRows(input: { invoice: Record<string, any>; ids: StripeAnalyticsIds; cutoverMs: number; objectId: string }): Promise<BackfillRow[]> {
+  const { invoice, ids, cutoverMs } = input;
+  const lines = (invoice.lines?.data ?? []) as Array<Record<string, any>>;
+  const charged = lines.filter((l) => typeof l.amount === "number" && l.amount > 0 && l.price?.id);
+  const credited = lines.filter((l) => typeof l.amount === "number" && l.amount < 0 && l.price?.id && l.proration !== false);
+  if (credited.length === 0 || charged.length === 0) return [];
+  const subscriptionId = invoiceSubscription(invoice).subscriptionId;
+  if (!subscriptionId) return [];
+  const to = planOfPrice(ids.prices, charged[0]?.price?.id);
+  const from = planOfPrice(ids.prices, credited[0]?.price?.id);
+  if (!from || !to || from === to) return [];
+  const at = invoiceBackfillTime(invoice);
+  if (!beforeCutover(at, cutoverMs)) return [];
+  const proration = lines.filter((l) => l.proration === true && typeof l.amount === "number").reduce((sum, l) => sum + Math.max(0, l.amount), 0);
+  return [
+    {
+      event: "stripe_subscription_changed",
+      uuid: await stripeAnalyticsUuid(String(subscriptionId), "stripe_subscription_changed"),
+      distinctId: ids.accountId ?? `stripe:${typeof invoice.customer === "string" ? invoice.customer : "unknown"}`,
+      timestamp: new Date(at! * 1000).toISOString(),
+      properties: {
+        stripe_customer: typeof invoice.customer === "string" ? invoice.customer : null,
+        stripe_subscription: subscriptionId,
+        plan: to,
+        interval: "month",
+        currency: typeof invoice.currency === "string" ? invoice.currency.toLowerCase() : "usd",
+        from_plan: from,
+        to_plan: to,
+        proration_cents: proration,
+        backfill: true,
+        fidelity: "partial",
+        ...(ids.accountId ? {} : { account_unresolved: true }),
+      },
+      objectId: input.objectId,
+    },
+  ];
+}
+
+/**
+ * Rebuilds the backfill rows for a set of Stripe objects, all strictly before the cutover.
+ * `prices`: c.config.stripe.prices, to map price → plan exactly as the webhook does.
+ */
 export async function buildBackfill(
   input: {
     prices: Partial<Record<PlanId, string>>;
@@ -108,9 +152,6 @@ export async function buildBackfill(
     if (e) out.push(label(e, objectId, fidelity));
   };
 
-  // Subscriptions: the Shopify-style lifecycle is only available as the object's latest state, so a
-  // started row is complete; a cancel_at on an active sub is a scheduled cancel (partial, because a
-  // later update could have moved it); an ended row is complete.
   for (const sub of input.subscriptions) {
     const times = subscriptionBackfillTime(sub);
     const ids = idsFor(sub);
@@ -121,19 +162,20 @@ export async function buildBackfill(
     }
     if (beforeCutover(times.ended, input.cutoverMs)) push(await stripeEvent(ids, asEvent("customer.subscription.deleted", sub, times.ended!)), String(sub.id), "complete");
   }
-  // Invoices: paid → stripe_invoice_paid, open/uncollectible/past-due → stripe_payment_failed.
   for (const invoice of input.invoices) {
     const paidAt = invoiceBackfillTime(invoice);
     const ids = idsFor(invoice);
+    // paid_at falling back to created (older API shapes) is partial fidelity.
+    const paidTimeIsCreated = typeof invoice.status_transitions?.paid_at !== "number" && typeof invoice.paid_at === "number";
     if (beforeCutover(paidAt, input.cutoverMs)) {
-      push(await stripeEvent(ids, asEvent("invoice.paid", invoice, paidAt!)), String(invoice.id), "complete");
+      push(await stripeEvent(ids, asEvent("invoice.paid", invoice, paidAt!)), String(invoice.id), paidTimeIsCreated ? "partial" : "complete");
     } else if (invoice.status === "open" || invoice.status === "uncollectible") {
       const at = objectBackfillTime(invoice);
       if (beforeCutover(at, input.cutoverMs)) push(await stripeEvent(ids, asEvent("invoice.payment_failed", invoice, at!)), String(invoice.id), "complete");
     }
+    // Plan changes rebuilt from the invoice's proration lines (partial: the object has no history).
+    for (const row of await changedPlanRows({ invoice, ids, cutoverMs: input.cutoverMs, objectId: String(invoice.id) })) out.push(row);
   }
-  // Refunds: read /v1/refunds directly (each is its own object with its own amount, never the
-  // cumulative charge.amount_refunded).
   for (const refund of input.refunds) {
     const at = objectBackfillTime(refund);
     const charge = typeof refund.charge === "object" && refund.charge ? refund.charge : { id: refund.charge };
@@ -143,7 +185,7 @@ export async function buildBackfill(
     const accountId = refundCustomer ? accountOf(refundCustomer) : undefined;
     const ids: StripeAnalyticsIds = { prices: input.prices, ...(accountId ? { accountId } : {}) };
     if (beforeCutover(at, input.cutoverMs)) {
-      const e = await stripeEvent(ids, asEvent("charge.refunded", { id: refund.charge, customer: customerId, currency: refund.currency, amount_refunded: refund.amount, refunds: { data: [{ id: refund.id, reason: refund.reason }] }, ...(charge.id ? {} : {}) }, at!) as StripeEvent);
+      const e = await stripeEvent(ids, asEvent("charge.refunded", { id: refund.charge, customer: refundCustomer, currency: refund.currency, amount_refunded: refund.amount, refunds: { data: [{ id: refund.id, reason: refund.reason }] }, ...(charge.id ? {} : {}) }, at!) as StripeEvent);
       if (e) out.push(label(e, String(refund.id), "complete"));
     }
   }
