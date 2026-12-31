@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
@@ -2219,7 +2220,7 @@ export class DirectoryObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA, ...PAYMENT_REVIEW_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA, ...PAYMENT_REVIEW_SCHEMA, ...ANALYTICS_OUTBOX_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
       const added = new Set<string>();
       for (const [table, column, definition] of ADDED_COLUMNS) {
@@ -10253,6 +10254,76 @@ export class DirectoryObject extends DurableObject {
       data.referrals.peopleWithBonus = granted.size;
     }
     return data;
+  }
+
+  /**
+   * ENG-1226: writes one analytics event to analytics_outbox in the caller's transaction (same
+   * `sql` handle as the product write, never the network). Returns the row uuid; a duplicate
+   * (same uuid) is a no-op. The first unacked row arms the DO alarm, which drains the outbox
+   * every 30s while anything is unacked.
+   */
+  async analyticsEnqueue(args: AnalyticsEnqueueArgs): Promise<{ uuid: string; inserted: boolean }> {
+    const result = enqueueAnalyticsOutbox(this.ctx.storage.sql, args);
+    if (result.inserted) {
+      const alarm = await this.ctx.storage.getAlarm();
+      if (alarm === null) await this.ctx.storage.setAlarm(Date.now() + ANALYTICS_ALARM_MS);
+    }
+    return result;
+  }
+
+  /**
+   * ENG-1226: the alarm body. Drains the outbox (PostHog /batch, then the R2 copy, then the
+   * ack; a failure backs the batch off) and re-arms the alarm 30s out while rows are unacked.
+   * Never throws: the alarm retry is the re-arm, not an exception.
+   */
+  async drainAnalyticsOutbox(): Promise<void> {
+    const store = sqlOutboxStore(this.ctx.storage.sql);
+    try {
+      const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket; ANALYTICS_FETCH?: AnalyticsFetch };
+      // Workers' global fetch on the platform; the harness injects its fake through ANALYTICS_FETCH.
+      const fetcher: AnalyticsFetch = env.ANALYTICS_FETCH ?? ((input, init) => fetch(input, init));
+      await analyticsOutboxDrain({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => Date.now() });
+    } catch (error) {
+      console.error("analytics outbox: drain failed", error instanceof Error ? error.name : "error");
+    }
+    if (store.hasUnacked()) await this.ctx.storage.setAlarm(Date.now() + ANALYTICS_ALARM_MS);
+  }
+
+  /** The DO's alarm dispatcher: account sweeps are not here; the outbox is the only alarm this object arms. */
+  async alarm(): Promise<void> {
+    await this.drainAnalyticsOutbox();
+  }
+
+  /**
+   * ENG-1226: the 10-minute cron tick. Drains (the alarm does the work; a tick is a backstop if
+   * the alarm was lost) and, once per UTC day, runs the count+sum check of yesterday's window
+   * (ledger vs PostHog vs R2) and posts to #product-eng only on a mismatch. `post` is the
+   * #product-eng webhook post (the cron owns the webhook URL).
+   */
+  async analyticsOutboxCron(fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at: number = Date.now()): Promise<void> {
+    const store = sqlOutboxStore(this.ctx.storage.sql);
+    const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket };
+    try {
+      await analyticsOutboxDrain({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => at });
+    } catch (error) {
+      console.error("analytics outbox: cron drain failed", error instanceof Error ? error.name : "error");
+    }
+    // The daily check runs on the first tick after 00:10 UTC (yesterday is closed and the
+    // usage_day rows are in), once per UTC day whatever the tick's wall time.
+    const utcDayStart = Math.floor(at / 86_400_000) * 86_400_000;
+    if (at < utcDayStart + 10 * 60_000) return;
+    const range = yesterdayUtc(at);
+    if (!this.#markAlert(`analytics-outbox-check:${range.fromIso}`, at)) return;
+    // The PostHog read (HogQL) goes through plain fetch: the cron's own fetcher is the harness's
+    // for the drain; the query uses the env's fetch (the platform's global fetch on Workers).
+    const queryFetch: AnalyticsFetch = posthog.queryFetch ?? ((input, init) => fetch(input, init));
+    const query = posthogSourceQuery({ POSTHOG_API_KEY: posthog.key, POSTHOG_PROJECT_ID: posthog.project, POSTHOG_QUERY_URL: posthog.host } as never, queryFetch);
+    try {
+      const result = await runAnalyticsOutboxCheck({ store, posthog: query, r2Side: env.ANALYTICS_R2 ? () => readR2SideForCheck(env.ANALYTICS_R2, range as CheckRange) : undefined, range: range as CheckRange, post });
+      if (result.posted) console.error("analytics outbox: daily check posted a mismatch");
+    } catch (error) {
+      console.error("analytics outbox: daily check failed", error instanceof Error ? error.name : "error");
+    }
   }
 
   /**
