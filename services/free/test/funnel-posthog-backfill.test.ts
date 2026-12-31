@@ -170,6 +170,49 @@ describe("funnel-posthog-backfill: one pass", () => {
     assert.equal(stats.sent, 4);
     assert.equal(world.calls.filter((c) => c.kind === "post").length, 0);
   });
+
+  it("Ash review: a non-OK page (4xx) stops with the cursor on the last completed page instead of throwing", async () => {
+    const w = fakeWorld({ pageSize: 2 });
+    let gets = 0;
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/admin/funnel/rows")) {
+        gets += 1;
+        if (gets === 2) return new Response(JSON.stringify({ error: { code: "unauthorized" } }), { status: 401 });
+      }
+      return w.fetchImpl(url, init);
+    };
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: fetchImpl as any, sleepMs: w.sleepMs, pageSize: 2 });
+    assert.equal(stats.stopped, "http_401");
+    assert.equal(stats.pages, 1);
+    assert.deepEqual(stats.cursor, { afterAt: 2000, afterRowid: 2 }, "resumes at page 2, the page that failed");
+  });
+
+  it("Ash review: a batch that still fails after its retry stops the pass with the cursor on the previous page", async () => {
+    const w = fakeWorld({ pageSize: 2 });
+    let posts = 0;
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (!String(url).includes("/admin/funnel/rows")) {
+        posts += 1;
+        if (posts >= 2) return new Response("nope", { status: 500 });
+      }
+      return w.fetchImpl(url, init);
+    };
+    const lines: string[] = [];
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: fetchImpl as any, sleepMs: w.sleepMs, pageSize: 2, onProgress: (l: string) => lines.push(l) });
+    assert.equal(stats.stopped, "batch_failed");
+    assert.equal(stats.pages, 2, "page 1 sent; page 2 is the failed one");
+    assert.deepEqual(stats.cursor, { afterAt: 2000, afterRowid: 2 }, "page 2 is re-sent on resume, idempotent by uuid");
+    assert.equal(stats.failedBatches, 2, "first try plus the one retry");
+    assert.ok(lines.some((l) => l.includes("resume from afterAt=2000 afterRowid=2")), JSON.stringify(lines));
+  });
+
+  it("Ash review: each page line prints the cursor", async () => {
+    const world = fakeWorld({ pageSize: 2 });
+    const lines: string[] = [];
+    await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world.fetchImpl as any, sleepMs: world.sleepMs, now: world.now, pageSize: 2, onProgress: (l: string) => lines.push(l) });
+    assert.ok(lines.includes("page 1: stored, cursor now afterAt=2000 afterRowid=2"), JSON.stringify(lines));
+    assert.ok(lines.includes("page 2: stored, cursor now afterAt=3000 afterRowid=3"), JSON.stringify(lines));
+  });
 });
 
 void PAGE_SIZE;

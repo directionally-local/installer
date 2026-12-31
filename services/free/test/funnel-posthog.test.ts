@@ -257,6 +257,35 @@ describe("funnel-posthog: Worker path", () => {
     }
   });
 
+  it("Ash review: a re-write of an existing row that only fills the account in does not forward again", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true", POSTHOG_TOKEN: "phc_test_token" }, { userEmail: true, email: true });
+    service.clock.now = NOW;
+    await adminCookie(service);
+    const posthog: any[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      if (String(url).startsWith("https://us.i.posthog.com/")) {
+        posthog.push(JSON.parse(String(init?.body)));
+        return new Response('{"status":"Ok"}', { status: 200 });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+    try {
+      const directory = (service.namespaces.DIRECTORY as any).getByName("directory");
+      // cli_started first arrives with the install id only (no account yet), then the sign-in fills the account in on the same row.
+      await directory.funnelEvent({ id: "cli:abc", at: NOW - 60_000, event: "cli_started", install: "a".repeat(32), props: { tool: "claude" } });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(posthog.length, 1, "first write forwards once");
+      assert.equal(posthog[0].event, "funnel_cli_started");
+      assert.ok(String(posthog[0].distinct_id).startsWith("i:"), "anonymous install distinct_id before the account is known");
+      await directory.funnelEvent({ id: "cli:abc", at: NOW - 30_000, event: "cli_started", account: 4242, install: "a".repeat(32), props: { tool: "claude" } });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(posthog.length, 1, "the re-write filled the account in; it is not mirrored a second time");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
   it("backfillRows seeks on the existing funnel_events_at (at) index via (at, rowid) — no new index is built (Ash review)", async () => {
     const service = await createService({ ...PAID_VARS, ...KEYS }, { userEmail: true, email: true });
     service.clock.now = NOW;
