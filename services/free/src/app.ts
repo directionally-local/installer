@@ -628,6 +628,11 @@ export interface Ctx {
   emailGapMs: number;
   /** HandlerOptions.background. */
   background?: (task: Promise<unknown>) => void;
+  /**
+   * ENG-1240: set by chatCompletions; called when the account reservation for this request is
+   * made (a money write). Past that point the request is never run again from the top.
+   */
+  onReserve?: () => void;
 }
 
 /** The daily digest's cron: 01:00 UTC, 09:00 in Singapore. Must match `triggers.crons` in both wrangler configs. */
@@ -1098,7 +1103,12 @@ export function createHandler(options: HandlerOptions = {}): {
         customApiHost = true;
       } else if (!isFirstPartyApiHost(url.hostname, config)) {
         try {
-          const overrides = await directoryFor(env, "(pre-route) custom-api-host", () => receivedAt).overrides();
+          // ENG-1240: a pure read; one retry if the Directory DO reset on its code update (deploy).
+          const overrides = await retryDoOverload(() => directoryFor(env, "(pre-route) custom-api-host", () => receivedAt).overrides(), {
+            delays: [],
+            alsoRetry: isDoResetError,
+            resetRetryDelayMs: resetRetryDelayMsFor(env),
+          });
           const override = overrides.customApiHosts;
           const effective = Array.isArray(override) && override.every((host) => typeof host === "string") ? override : config.customApiHosts;
           customApiHost = isCustomApiHostName(effective, url.hostname);
@@ -1730,18 +1740,29 @@ export function account(c: Ctx, githubId: number) {
 
 // ENG-1180 / ENG-1201: the Directory proxy (overload retry + per-minute call log) lives in
 // ./directory-rpc.js so modules outside app.ts import it without loading `cloudflare:workers`.
-import { directory, directoryFor, directoryGate, gateRetryPlan } from "./directory-rpc.js";
+import {
+  CHAT_RESET_RETRY_MAX_WAIT_MS,
+  resetRetryDelayMsFor,
+  directory,
+  directoryFor,
+  directoryGate,
+  gateRetryPlan,
+  isDoResetError,
+  retryDoOverload,
+} from "./directory-rpc.js";
 export {
   DIRECTORY_RETRY_MAX_WAIT_MS,
   countedDirectory,
   directory,
   directoryFor,
   directoryGate,
+  directoryResetRetryDelayMs,
   directoryRetryDelays,
   gateOverloadRetryDelays,
   gateRetryPlan,
   GATE_OVERLOAD_RETRY_MAX_WAIT_MS,
   isDoOverloadError,
+  isDoResetError,
   resetDirectoryCallLogForTests,
   retryDoOverload,
 } from "./directory-rpc.js";
@@ -7450,6 +7471,14 @@ interface TranslatedChat {
 }
 
 /**
+ * ENG-1240: whether a POST /v1/chat/completions may be run again from the top after `error`:
+ * only a Directory DO reset, and only when nothing was reserved and no upstream byte was sent.
+ */
+export function chatResetRetryAllowed(state: { sent: boolean; reserved: boolean }, error: unknown): boolean {
+  return !state.sent && !state.reserved && isDoResetError(error);
+}
+
+/**
  * `POST /v1/chat/completions`: Autopilot's (a sign-in or a server key), and OpenCode's, Pi's and
  * Grok Build's through `dl opencode`, `dl pi` and `dl grok` (their harness keys). Their refusals
  * are reworded for them (`forHarness`): dl's slash commands are typed in dl.
@@ -7460,9 +7489,39 @@ async function chatCompletions(c: Ctx): Promise<Response> {
     identity.headers.set("x-dl-quota-resets-at", new Date(weekEnd(c.now())).toISOString());
     return identity;
   }
+  // ENG-1240: a deploy's Directory DO reset ("Durable Object reset because its code was updated")
+  // can hit a read before the request reaches an upstream. Then nothing was reserved or sent
+  // upstream, and the request is asked again once after the same short jittered delay as the
+  // overload retry. Once an account reservation is made or an upstream send has started, it is
+  // never asked again: the money write or the provider call may have run.
+  const state = { sent: false, reserved: false };
+  const attemptChat = () => {
+    const attemptCtx: Ctx = {
+      ...c,
+      fetch: (input, init) => {
+        state.sent = true;
+        return c.fetch(input, init);
+      },
+      onReserve: () => {
+        state.reserved = true;
+      },
+      runtimeState: undefined,
+    };
+    return chat(attemptCtx, { identity });
+  };
+  let answer: Response;
+  try {
+    answer = await attemptChat();
+  } catch (error) {
+    if (!chatResetRetryAllowed(state, error)) throw error;
+    const delay = Math.min(Math.round(resetRetryDelayMsFor(c.env) * (0.75 + 0.5 * Math.random())), CHAT_RESET_RETRY_MAX_WAIT_MS);
+    console.warn(`chat: Directory DO reset before any upstream send; retrying once in ${delay}ms`);
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    answer = await attemptChat();
+  }
   // The upstream's cost, price and host stay in our records, never in the answer (client-reply.ts).
-  const answer = await countedChat(c, identity, await clientReply(await chat(c, { identity })));
-  return identity.harness ? rewordedForHarness(answer, identity.harness) : identity.keyKind === "tool" ? reworded(answer, forTool) : answer;
+  const replied = await countedChat(c, identity, await clientReply(answer));
+  return identity.harness ? rewordedForHarness(replied, identity.harness) : identity.keyKind === "tool" ? reworded(replied, forTool) : replied;
 }
 
 /**
@@ -8445,6 +8504,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       }
       stopLossReservation = { id: verdict.id, estimateUsd };
     }
+    c.onReserve?.();
     const result = await person.reserve({
       pool,
       promptEstimate,

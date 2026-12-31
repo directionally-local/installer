@@ -44,33 +44,83 @@ export function isDoOverloadError(error: unknown): boolean {
   return message.toLowerCase().includes("durable object is overloaded");
 }
 
+/**
+ * ENG-1240: true for the reset a Directory DO throws when its code is updated under it (a
+ * deploy's 5% split or promote, or a wrangler tail reconnect): "Durable Object reset because
+ * its code was updated". The object is restarted with the new code; the call did not run (or
+ * its reply was lost), so a read can be asked again. A write that throws this may or may not
+ * have been applied before the reset, so only a caller that knows its call is idempotent
+ * passes this as an extra retryable error.
+ */
+export function isDoResetError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message.toLowerCase().includes("durable object reset because its code was updated");
+}
+
+/** ENG-1240: the one delay (ms) before asking again after a DO reset (the first overload delay from ENG-1180). */
+export const directoryResetRetryDelayMs = directoryRetryDelays[0]!;
+
+/** ENG-1240: cap on the single chat retry's wait after a DO reset (ms), before any upstream byte. */
+export const CHAT_RESET_RETRY_MAX_WAIT_MS = 1000;
+
+/**
+ * ENG-1240: the reset retry delay for this env: the first overload delay (200 ms) in prod; tests
+ * that set DO_OVERLOAD_RETRY_MS get its first entry so the retry finishes at once.
+ */
+export function resetRetryDelayMsFor(env: Pick<Env, "DO_OVERLOAD_RETRY_MS">): number {
+  if (env.DO_OVERLOAD_RETRY_MS === undefined) return directoryResetRetryDelayMs;
+  const first = directoryRetryDelaysFor(env)[0];
+  return first !== undefined && first > 0 ? first : directoryResetRetryDelayMs;
+}
+
 export interface RetryDoOverloadOptions {
   delays?: readonly number[];
   maxWaitMs?: number;
   random?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** ENG-1240: other errors this particular call may be asked again on (checked on every attempt). */
+  alsoRetry?: (error: unknown) => boolean;
+  /**
+   * ENG-1240: the delay (ms) before the one extra attempt an `alsoRetry` error (a DO reset) gets.
+   * It is asked again at most once, on the same jittered delay as the overload retry's first
+   * step; a second reset error is rethrown. Undefined: `alsoRetry` errors are not retried at all.
+   */
+  resetRetryDelayMs?: number;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** ENG-1180: retry fn while it throws the DO overload error, waiting a jittered delay between attempts within maxWaitMs; rethrow anything else at once. */
+/**
+ * ENG-1180: retry fn while it throws the DO overload error, waiting a jittered delay between
+ * attempts within maxWaitMs; rethrow anything else at once. ENG-1240: an `alsoRetry` error (the
+ * DO reset, for a call that is safe to repeat) gets one extra attempt first, after
+ * `resetRetryDelayMs`, and then the overload schedule as before.
+ */
 export async function retryDoOverload<T>(fn: () => Promise<T> | T, options: RetryDoOverloadOptions = {}): Promise<T> {
   const delays = options.delays ?? directoryRetryDelays;
   const maxWaitMs = options.maxWaitMs ?? DIRECTORY_RETRY_MAX_WAIT_MS;
   const random = options.random ?? Math.random;
   const sleep = options.sleep ?? defaultSleep;
+  const alsoRetry = options.alsoRetry;
+  const resetRetryDelayMs = options.resetRetryDelayMs;
+  let resetUsed = false;
   let attempt = 0;
   let waited = 0;
   for (;;) {
     try {
       return await fn();
     } catch (error) {
-      if (!isDoOverloadError(error) || attempt >= delays.length) throw error;
+      const reset = resetRetryDelayMs !== undefined && isDoResetError(error) && alsoRetry !== undefined && alsoRetry(error);
+      if (reset) {
+        if (resetUsed) throw error;
+        resetUsed = true;
+      }
+      if (!reset && (!isDoOverloadError(error) || attempt >= delays.length)) throw error;
       const remaining = maxWaitMs - waited;
       if (remaining <= 0) throw error;
-      const base = delays[attempt];
+      const base = reset ? resetRetryDelayMs : delays[attempt];
       if (base === undefined) throw error;
-      attempt++;
+      if (!reset) attempt++;
       const jittered = Math.round(base * (0.75 + 0.5 * random()));
       const delay = Math.min(jittered, remaining);
       waited += delay;
@@ -195,14 +245,33 @@ export function directoryGate<T>(c: Ctx, args: readonly unknown[], hasFallback: 
   const plan = gateRetryPlan(c.env, hasFallback);
   // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
   const value = Reflect.get(stub, "gate", stub) as (...a: unknown[]) => Promise<T>;
-  return retryDoOverload(() => Reflect.apply(value, stub, args as unknown[]), { delays: plan.delays, ...(plan.maxWaitMs !== undefined ? { maxWaitMs: plan.maxWaitMs } : {}) });
+  return retryDoOverload(() => Reflect.apply(value, stub, args as unknown[]), {
+    delays: plan.delays,
+    ...(plan.maxWaitMs !== undefined ? { maxWaitMs: plan.maxWaitMs } : {}),
+    // ENG-1240: the gate read is a pure read; one extra attempt if the DO reset on its code update.
+    alsoRetry: isDoResetError,
+    resetRetryDelayMs: resetRetryDelayMsFor(c.env),
+  });
+}
+
+/** ENG-1240: the countedDirectory options: whether a method may be asked again after a DO reset. */
+export interface CountedDirectoryOptions {
+  /** True for a call that is safe to run twice: a reset error is asked again once (idempotent methods only). */
+  retryOnReset?: (method: string) => boolean;
+  /** The delay (ms) of that one reset retry; absent or 0: no reset retry (tests pass 1). */
+  resetRetryMs?: number;
 }
 
 /**
  * ENG-1201: a Directory stub whose RPC calls are counted for the per-minute call log (grouped by
  * route label and method) and retried through the DO overload error with `delays` (empty: none).
+ * ENG-1240: when `options.retryOnReset(method)` is true, a call that throws the DO reset error
+ * ("Durable Object reset because its code was updated") is asked again once after
+ * `options.resetRetryMs` (one extra attempt, never more than once per call).
  */
-export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[]): T {
+export function countedDirectory<T extends object>(stub: T, route: () => string, now: () => number, delays: readonly number[], options: CountedDirectoryOptions = {}): T {
+  const retryOnReset = options.retryOnReset;
+  const resetOnReset = options.resetRetryMs;
   return new Proxy(stub, {
     get(target, prop) {
       // Test hook: the raw stub below this proxy (a test fault injected on it reaches every call).
@@ -210,14 +279,46 @@ export function countedDirectory<T extends object>(stub: T, route: () => string,
       const value = Reflect.get(target, prop, target);
       if (typeof value !== "function") return value;
       const method = typeof prop === "string" ? prop : String(prop);
+      const resetRetry = retryOnReset !== undefined && resetOnReset !== undefined && retryOnReset(method);
       // Reflect.apply, not value.apply(): on a Cloudflare RPC stub reading `.apply` is an RPC lookup.
       return (...args: unknown[]) => {
         // Count once per call, not per retry attempt inside retryDoOverload.
         recordDirectoryCall(route(), method, now());
-        return retryDoOverload(() => Reflect.apply(value, target, args), { delays });
+        return retryDoOverload(() => Reflect.apply(value, target, args), { delays, ...(resetRetry ? { alsoRetry: isDoResetError, resetRetryDelayMs: resetOnReset } : {}) });
       };
     },
   });
+}
+
+/**
+ * ENG-1240: Directory reads that may be asked again once after a DO reset: pure reads with no
+ * money or spend side effect. Never listed: recordRequest, settle and the other billing writes,
+ * recordPayment, markCheckoutExpired, markBillingEvent, logEmailEntries, the team changes, etc.
+ * `gate` is the hot-path read (a request's runtime gate); the counter and the memo it touches
+ * are rebuilt on the restarted object, so asking it again is safe. The overload retry keeps its
+ * own (longer) schedule from ENG-1180; the reset retry is one extra step before it.
+ */
+export const RESET_RETRY_DIRECTORY_METHODS: ReadonlySet<string> = new Set([
+  "gate",
+  "overrides",
+  "freePlanWeek",
+  "publicSpeed",
+  "providersAdmin",
+  "getPerson",
+  "billingEventSeen",
+  "paymentReviewRows",
+  "paymentReviewHeld",
+  "emailStats",
+  "listEmailLog",
+  "checkEmailLog",
+  "accountEmailAddresses",
+  "teamOf",
+  "team",
+]);
+
+/** ENG-1240: whether a reset of `method` may be asked again (see RESET_RETRY_DIRECTORY_METHODS). */
+export function retriesDirectoryReset(method: string): boolean {
+  return RESET_RETRY_DIRECTORY_METHODS.has(method);
 }
 
 const directoryProxies = new WeakMap<Ctx, ReturnType<Env["DIRECTORY"]["getByName"]>>();
@@ -226,7 +327,10 @@ export function directory(c: Ctx) {
   const cached = directoryProxies.get(c);
   if (cached) return cached;
   const now = () => (typeof c.now === "function" ? c.now() : Date.now());
-  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, directoryRetryDelaysFor(c.env));
+  const proxy = countedDirectory(c.env.DIRECTORY.getByName("directory"), () => directoryCallRoute(c), now, directoryRetryDelaysFor(c.env), {
+    retryOnReset: retriesDirectoryReset,
+    resetRetryMs: resetRetryDelayMsFor(c.env),
+  });
   directoryProxies.set(c, proxy);
   return proxy;
 }
