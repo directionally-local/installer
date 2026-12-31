@@ -10270,8 +10270,20 @@ export class DirectoryObject extends DurableObject {
     const sql = this.ctx.storage.sql;
     const end = until - 1;
     const admins = JSON.stringify([...policy.adminIds]);
-    const data = dashboardData(sql, { now: end, adminIds: policy.adminIds, limits: { weeklyTokens: policy.weeklyTokens, weeklyUsd: policy.perPersonWeeklyUsdCap ?? null } });
-    const day = data.installFunnel.days[0]!;
+    // Only two numbers of the dashboard are needed here: the digest day's installs and the
+    // queue's waiting count. Read them directly; dashboardData's 12-week scans are too costly
+    // for the 01:00 cron (ENG-1180). The digest day is the UTC day of `end` (until - 1), the
+    // same day installFunnel.days[0] is.
+    const digestDay = Math.floor(end / DAY_MS);
+    let installsOk = 0;
+    let installsFailed = 0;
+    for (const row of sql
+      .exec<{ result: string; n: number }>("SELECT result, SUM(installs) AS n FROM install_daily WHERE day = ? GROUP BY result", digestDay)
+      .toArray()) {
+      if (row.result === "ok") installsOk += row.n;
+      else installsFailed += row.n;
+    }
+    const queueWaiting = sql.exec<{ waiting: number | null }>("SELECT SUM(admitted_at IS NULL) AS waiting FROM queue").toArray()[0]?.waiting ?? 0;
     const week = weekStart(end);
     const live = this.#spendSync(now);
     const weekUsage = this.#usage(week, until);
@@ -10318,7 +10330,7 @@ export class DirectoryObject extends DurableObject {
       payments: this.#payments(from, until),
       // dl Pro's day, every day (zeros included): saw the prompt, clicked Upgrade, paid, cancelled.
       proLine,
-      installs: { ok: day.installsOk, failed: day.installsFailed, platforms, failedSteps },
+      installs: { ok: installsOk, failed: installsFailed, platforms, failedSteps },
       week: {
         start: isoDay(week),
         signups: weekPeople?.signups ?? 0,
@@ -10332,7 +10344,7 @@ export class DirectoryObject extends DurableObject {
         // Internal digest: include every provider that spent, even hidden pilots, and keyed OpenAI.
         .filter((provider) => provider.id !== "luminal" && (provider.usedUsd > 0 || (provider.id === "openai" && policy.openaiConfigured) || (provider.kind === "registry" && providerSpec(provider.id).hidden !== true && provider.status === "on")))
         .map((provider) => ({ name: provider.name, status: provider.status, balanceUsd: provider.balanceUsd, leftUsd: provider.leftUsd, weekUsd: provider.userWeekUsd, weeklyUsd: provider.weeklyBudgetUsd ?? undefined })),
-      queueWaiting: data.queue.waiting,
+      queueWaiting,
       paused: envPaused || this.#paused(),
       ...(this.#accessRequestsInDigest(policy, from, until) ? { accessRequests: this.#accessRequestDay(from, until) } : {}),
       ...(moderation ? { moderation } : {}),
