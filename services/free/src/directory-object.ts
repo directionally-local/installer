@@ -2261,9 +2261,6 @@ export class DirectoryObject extends DurableObject {
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_install ON funnel_events (install)");
       // ENG-988: the visitor id's indexes on old and new databases alike.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
-      // ENG-1231: the PostHog backfill pages funnel rows by (at, id). Its own name: funnel_events_at
-      // already exists on (at) alone (funnel-events.ts), so "IF NOT EXISTS" would skip this one.
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_at_id ON funnel_events (at, id)");
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
       // ENG-1138: the column was just added to older databases above, so its index is made here.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_github_verified_email ON people (github_verified_email_norm)");
@@ -7866,7 +7863,9 @@ export class DirectoryObject extends DurableObject {
       if (visitor) filled = { ...input, visitor };
     }
     const written = recordFunnelEvent(this.ctx.storage.sql, filled);
-    this._forwardFunnel(input.id);
+    // Ash review: only a real insert is mirrored; a re-write that merely fills the account in
+    // (cli_started) would otherwise resend the same event under a second distinct_id.
+    if (written) this._forwardFunnel(input.id);
     return written;
   }
 
@@ -7901,10 +7900,10 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-1231: one page of funnel rows after the (at, id) cursor, oldest first, for the one-off
+   * ENG-1231: one page of funnel rows after the (at, rowid) cursor, oldest first, for the one-off
    * PostHog backfill (GET /admin/funnel/rows, admin only). Read-only.
    */
-  async funnelRowsForBackfill(after: { afterAt?: number; afterId?: string }, limit = 500): Promise<FunnelBackfillRow[]> {
+  async funnelRowsForBackfill(after: { afterAt?: number; afterRowid?: number }, limit = 500): Promise<FunnelBackfillRow[]> {
     return readBackfillRows(this.ctx.storage.sql, after, Math.max(1, Math.min(1000, Math.floor(limit))));
   }
 
@@ -7932,7 +7931,7 @@ export class DirectoryObject extends DurableObject {
       if (seen) return false;
     }
     const written = recordFunnelEvent(sql, input);
-    this._forwardFunnel(input.id);
+    if (written) this._forwardFunnel(input.id);
     return written;
   }
 

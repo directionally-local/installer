@@ -8,7 +8,7 @@ export interface BackfillArgs {
   apiBase: string;
   tokenFile: string;
   startAfterAt?: number;
-  startAfterId?: string;
+  startAfterRowid?: number;
   dryRun: boolean;
   pageSize?: number;
   forceNow?: boolean;
@@ -23,7 +23,7 @@ export interface BackfillOptions {
   now?: () => number;
   sleepMs?: (ms: number) => Promise<void>;
   startAfterAt?: number;
-  startAfterId?: string;
+  startAfterRowid?: number;
   pageSize?: number;
   minIntervalMs?: number;
   onProgress?: (line: string) => void;
@@ -38,6 +38,6 @@ export interface BackfillStats {
   sent: number;
   failedBatches: number;
   stopped?: string;
-  cursor: { afterAt?: number; afterId?: string };
+  cursor: { afterAt?: number; afterRowid?: number };
 }
 export function runBackfill(options: BackfillOptions): Promise<BackfillStats>;

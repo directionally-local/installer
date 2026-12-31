@@ -1308,6 +1308,8 @@ export function countCopyMethods(rows: Array<{ props: string | null }>): CopyMet
 
 /** ENG-1231: one raw funnel row for the PostHog backfill (funnel-posthog.ts), in (at, id) order. */
 export interface FunnelBackfillRow {
+  /** SQLite rowid: the tie-breaker of the (at, rowid) cursor; passed back as `afterRowid`. */
+  rowid: number;
   id: string;
   at: number;
   event: string;
@@ -1318,12 +1320,14 @@ export interface FunnelBackfillRow {
 }
 
 /**
- * ENG-1231: a page of funnel rows after the (at, id) cursor, oldest first, for the one-off
- * PostHog backfill (GET /admin/funnel/rows). `afterAt`/`afterId` absent = from the start.
+ * ENG-1231: a page of funnel rows after the (at, rowid) cursor, oldest first, for the one-off
+ * PostHog backfill (GET /admin/funnel/rows). `afterAt`/`afterRowid` absent = from the start.
+ * The row-value comparison rides the existing funnel_events_at index (at) (a scan from the
+ * cursor by rowid within one `at`, no sort, no new index for the Directory DO to build).
  */
-export function backfillRows(sql: Sql, after: { afterAt?: number; afterId?: string }, limit = 500): FunnelBackfillRow[] {
+export function backfillRows(sql: Sql, after: { afterAt?: number; afterRowid?: number }, limit = 500): FunnelBackfillRow[] {
   const rows = after.afterAt === undefined
-    ? sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null }>("SELECT id, at, event, account, install, visitor, props FROM funnel_events ORDER BY at, id LIMIT ?", limit).toArray()
-    : sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null }>("SELECT id, at, event, account, install, visitor, props FROM funnel_events WHERE at > ? OR (at = ? AND id > ?) ORDER BY at, id LIMIT ?", after.afterAt, after.afterAt, after.afterId ?? "", limit).toArray();
-  return rows.map((row) => ({ id: row.id, at: row.at, event: row.event, account: row.account, install: row.install, visitor: row.visitor, props: row.props ? parseProps(row.props) : null }));
+    ? sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null; rowid: number }>("SELECT rowid, id, at, event, account, install, visitor, props FROM funnel_events ORDER BY at, rowid LIMIT ?", limit).toArray()
+    : sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null; rowid: number }>("SELECT rowid, id, at, event, account, install, visitor, props FROM funnel_events WHERE (at, rowid) > (?, ?) ORDER BY at, rowid LIMIT ?", after.afterAt, after.afterRowid ?? 0, limit).toArray();
+  return rows.map((row) => ({ rowid: row.rowid, id: row.id, at: row.at, event: row.event, account: row.account, install: row.install, visitor: row.visitor, props: row.props ? parseProps(row.props) : null }));
 }

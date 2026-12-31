@@ -12,9 +12,9 @@ import { isOffPeak, parseArgs, PAGE_SIZE, MIN_INTERVAL_MS, readAdminBearer, runB
  */
 
 const ROWS = [
-  { id: "a", at: 1000, event: "web_visit", account: null, install: null, visitor: "visitor1234567", props: { path: "/" } },
-  { id: "b", at: 2000, event: "account_created", account: 42, install: null, visitor: "visitor1234567", props: null },
-  { id: "c", at: 3000, event: "install_finished", account: null, install: "a".repeat(32), visitor: null, props: { os: "linux", result: "ok", ua: "curl" } },
+  { rowid: 1, id: "a", at: 1000, event: "web_visit", account: null, install: null, visitor: "visitor1234567", props: { path: "/" } },
+  { rowid: 2, id: "b", at: 2000, event: "account_created", account: 42, install: null, visitor: "visitor1234567", props: null },
+  { rowid: 3, id: "c", at: 3000, event: "install_finished", account: null, install: "a".repeat(32), visitor: null, props: { os: "linux", result: "ok", ua: "curl" } },
 ];
 
 function fakeWorld(opts: { pageSize?: number; failFirstBatch?: boolean } = {}) {
@@ -29,9 +29,9 @@ function fakeWorld(opts: { pageSize?: number; failFirstBatch?: boolean } = {}) {
       calls.push({ kind: "get", url: String(url), at });
       const u = new URL(String(url));
       const afterAt = u.searchParams.get("afterAt");
-      const afterId = u.searchParams.get("afterId");
+      const afterRowid = Number(u.searchParams.get("afterRowid") ?? "0");
       const limit = Number(u.searchParams.get("limit"));
-      const after = afterAt === null ? ROWS : ROWS.filter((r) => r.at > Number(afterAt) || (r.at === Number(afterAt) && r.id > (afterId ?? "")));
+      const after = afterAt === null ? ROWS : ROWS.filter((r) => r.at > Number(afterAt) || (r.at === Number(afterAt) && r.rowid > afterRowid));
       return Response.json({ rows: after.slice(0, Math.min(limit, opts.pageSize ?? 2)) });
     }
     const body = JSON.parse(String(init?.body));
@@ -46,13 +46,14 @@ function fakeWorld(opts: { pageSize?: number; failFirstBatch?: boolean } = {}) {
 
 describe("funnel-posthog-backfill: flags and auth", () => {
   it("parses the flags and rejects unknown ones or a cursor without afterAt", () => {
-    const a = parseArgs(["--api-base=https://free.test/", "--start-after-at=2000", "--start-after-id=b", "--dry-run"]);
+    const a = parseArgs(["--api-base=https://free.test/", "--start-after-at=2000", "--start-after-rowid=2", "--dry-run"]);
     assert.equal(a.apiBase, "https://free.test");
     assert.equal(a.startAfterAt, 2000);
-    assert.equal(a.startAfterId, "b");
+    assert.equal(a.startAfterRowid, 2);
     assert.equal(a.dryRun, true);
     assert.throws(() => parseArgs(["--bogus"]));
-    assert.throws(() => parseArgs(["--start-after-id=b"]));
+    assert.throws(() => parseArgs(["--start-after-rowid=2"]));
+    assert.throws(() => parseArgs(["--start-after-at=2000", "--start-after-rowid=-1"]));
   });
 
   it("reads the cached admin bearer from the .session file and refuses a missing or expired one", () => {
@@ -82,14 +83,14 @@ describe("funnel-posthog-backfill: guards (Ash review)", () => {
     assert.equal(stats.stopped, "admin_reports_off");
     assert.equal(stats.pages, 1);
     assert.equal(stats.sent, 3, "first page only: web_visit, account_created and its $identify");
-    assert.deepEqual(stats.cursor, { afterAt: 2000, afterId: "b" }, "resume point is the last stored row");
+    assert.deepEqual(stats.cursor, { afterAt: 2000, afterRowid: 2 }, "resume point is the last stored row");
     assert.equal(posts.length, 1);
     const w = fakeWorld({ pageSize: 2 });
     const world502 = { ...w, fetchImpl: async (url: string, init?: RequestInit) => (String(url).includes("/admin/funnel/rows") && String(url).includes("afterAt") ? new Response("bad gateway", { status: 502 }) : w.fetchImpl(url, init)) };
     const s2 = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world502.fetchImpl as any, sleepMs: async () => {}, pageSize: 2 });
     assert.equal(s2.stopped, "http_502");
     assert.equal(s2.pages, 1);
-    assert.deepEqual(s2.cursor, { afterAt: 2000, afterId: "b" });
+    assert.deepEqual(s2.cursor, { afterAt: 2000, afterRowid: 2 });
   });
 
   it("clamps page size to 500 and refuses the window outside 00:00-06:00 UTC", async () => {
@@ -115,7 +116,7 @@ describe("funnel-posthog-backfill: guards (Ash review)", () => {
     const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "", fetchImpl: w.fetchImpl as any, sleepMs: async () => {}, pageSize: 2, offPeakCheck: () => checks++ < 1 });
     assert.equal(stats.stopped, "off_peak");
     assert.equal(stats.pages, 1);
-    assert.deepEqual(stats.cursor, { afterAt: 2000, afterId: "b" });
+    assert.deepEqual(stats.cursor, { afterAt: 2000, afterRowid: 2 });
   });
 });
 
@@ -134,7 +135,8 @@ describe("funnel-posthog-backfill: one pass", () => {
     // advances only in sleepMs, so a missing sleep shows as a 0 gap).
     for (let i = 1; i < world.calls.length; i++) assert.ok(world.calls[i]!.at - world.calls[i - 1]!.at >= MIN_INTERVAL_MS, `gap ${i}: ${world.calls[i]!.at - world.calls[i - 1]!.at}`);
     assert.equal(world.calls[2]!.kind, "get");
-    assert.match(world.calls[2]!.url, /afterAt=2000&afterId=b/);
+    assert.match(world.calls[2]!.url, /afterAt=2000&afterRowid=2/);
+    assert.ok(world.calls.every((c) => c.kind !== "get" || !c.url.includes("afterId=")));
     const posts = world.calls.filter((c) => c.kind === "post");
     for (const post of posts) {
       assert.equal(post.url, "https://us.i.posthog.com/batch/");
@@ -152,13 +154,13 @@ describe("funnel-posthog-backfill: one pass", () => {
 
   it("resumes from the cursor and tolerates a failed batch with one retry", async () => {
     const world = fakeWorld({ failFirstBatch: true, pageSize: 2 });
-    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world.fetchImpl as any, sleepMs: world.sleepMs, startAfterAt: 1000, startAfterId: "a", pageSize: 2 });
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world.fetchImpl as any, sleepMs: world.sleepMs, startAfterAt: 1000, startAfterRowid: 1, pageSize: 2 });
     assert.equal(stats.rows, 2, "resumes after a");
     assert.equal(stats.failedBatches, 1, "first POST failed once");
     assert.equal(stats.sent, 3, "retried batch was sent (b event + c event + $identify)");
-    assert.deepEqual(stats.cursor, { afterAt: 3000, afterId: "c" });
+    assert.deepEqual(stats.cursor, { afterAt: 3000, afterRowid: 3 });
     const firsts = world.calls[0]!;
-    assert.match(firsts.url, /afterAt=1000&afterId=a/);
+    assert.match(firsts.url, /afterAt=1000&afterRowid=1/);
   });
 
   it("dry run (no token) pages and reports but sends nothing", async () => {

@@ -11,6 +11,7 @@
  */
 
 import { accountIdOf } from "./accounts.js";
+import { VISIT_PATH } from "./telemetry.js";
 
 export const POSTHOG_CAPTURE_URL = "https://us.i.posthog.com/capture/";
 export const POSTHOG_BATCH_URL = "https://us.i.posthog.com/batch/";
@@ -154,6 +155,9 @@ export function sanitizeFunnelProps(props: Record<string, unknown> | null | unde
     const mapped = PROP_ALLOW[key];
     if (mapped === undefined) continue;
     if (mapped === "path" && typeof value === "string") {
+      // Ash review: a path already through the telemetry allowlist (VISIT_PATH: marketing pages,
+      // /blog/<slug>, /vs/<slug>) is attribution we want and has no token or query — forwarded as-is.
+      if (VISIT_PATH.test(value)) { out.path = value; continue; }
       const clean = safePath(value);
       if (clean) out.path = clean;
       continue;

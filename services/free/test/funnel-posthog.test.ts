@@ -257,16 +257,24 @@ describe("funnel-posthog: Worker path", () => {
     }
   });
 
-  it("the (at, id) cursor index exists under its own name (funnel_events_at already means (at)) and survives the constructor", async () => {
+  it("backfillRows seeks on the existing funnel_events_at (at) index via (at, rowid) — no new index is built (Ash review)", async () => {
     const service = await createService({ ...PAID_VARS, ...KEYS }, { userEmail: true, email: true });
     service.clock.now = NOW;
     await adminCookie(service);
     (service.namespaces.DIRECTORY as any).getByName("directory"); // the DO is created on its first call
-    const sql = (service.namespaces.DIRECTORY as any).instances.get("directory").state.db as { prepare(sql: string): { all(...a: unknown[]): any[] } };
-    const names = sql.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'funnel_events'").all().map((r: any) => r.name);
-    assert.ok(names.includes("funnel_events_at_id"), JSON.stringify(names));
-    const cols = sql.prepare("PRAGMA index_info('funnel_events_at_id')").all().map((r: any) => r.name);
-    assert.deepEqual(cols, ["at", "id"]);
+    const state = (service.namespaces.DIRECTORY as any).instances.get("directory").state as { db: any; storage: { sql: any } };
+    const names = state.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'funnel_events'").all().map((r: any) => r.name);
+    assert.ok(!names.some((n: string) => n.includes("at_id")), `no extra cursor index: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("funnel_events_at"), "the (at) index is the one used");
+    const plan = state.db.prepare("EXPLAIN QUERY PLAN SELECT id, at, event, account, install, visitor, props, rowid FROM funnel_events WHERE (at, rowid) > (?, ?) ORDER BY at, rowid LIMIT ?").all(1000, 0, 10).map((r: any) => r.detail).join(" | ");
+    assert.ok(/USING (COVERING )?INDEX funnel_events_at/.test(plan), `uses the index: ${plan}`);
+    assert.ok(!/SCAN funnel_events/.test(plan) && !/TEMP B-TREE/.test(plan), `no scan/sort: ${plan}`);
+    // And the cursor still pages correctly across rows sharing one `at`.
+    for (const [id, at] of [["a", 1000], ["b", 2000], ["c", 2000], ["d", 3000]] as const) state.storage.sql.exec("INSERT INTO funnel_events (id, at, event, account, props, install, visitor) VALUES (?, ?, ?, NULL, NULL, NULL, ?)", id, at, "web_visit", VID);
+    const first = backfillRows(state.storage.sql, {}, 2);
+    assert.deepEqual(first.map((r) => r.id), ["a", "b"]);
+    const second = backfillRows(state.storage.sql, { afterAt: first[1]!.at, afterRowid: first[1]!.rowid }, 2);
+    assert.deepEqual(second.map((r) => r.id), ["c", "d"]);
   });
 
   it("GET /admin/funnel/rows is gated by adminReportsOff like the other funnel reads (503 admin_reports_off)", async () => {
@@ -300,11 +308,12 @@ describe("funnel-posthog: Worker path", () => {
     const rows1 = ((await page1.json()) as any).rows;
     assert.deepEqual(rows1.map((r: any) => r.id), ["a", "b"]);
     assert.equal(rows1[1].visitor, VID);
-    const page2 = await service.request("GET", `/admin/funnel/rows?limit=2&afterAt=2000&afterId=b`, { headers: { cookie } });
+    assert.equal(typeof rows1[1].rowid, "number");
+    const page2 = await service.request("GET", `/admin/funnel/rows?limit=2&afterAt=${rows1[1].at}&afterRowid=${rows1[1].rowid}`, { headers: { cookie } });
     assert.deepEqual(((await page2.json()) as any).rows.map((r: any) => r.id), ["c"]);
     assert.equal((await service.request("GET", "/admin/funnel/rows?afterAt=abc", { headers: { cookie } })).status, 400);
-    assert.equal((await service.request("GET", "/admin/funnel/rows?afterId=x", { headers: { cookie } })).status, 400);
+    assert.equal((await service.request("GET", "/admin/funnel/rows?afterRowid=-1", { headers: { cookie } })).status, 400);
     const sql = (service.namespaces.DIRECTORY!.instances.get("directory") as any).state.storage.sql;
-    assert.deepEqual(backfillRows(sql, { afterAt: 2000, afterId: "b" }, 10).map((r) => r.id), ["c"]);
+    assert.deepEqual(backfillRows(sql, { afterAt: rows1[1].at, afterRowid: rows1[1].rowid }, 10).map((r) => r.id), ["c"]);
   });
 });

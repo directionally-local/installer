@@ -137,7 +137,9 @@ export const INSTALL_METHODS = ["curl", "npm"] as const;
  * /account, /signin, /welcome or /claim/<token>); this is the allowlist of those paths. Query
  * strings are never sent: the site sends location.pathname.
  */
-const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|teams|free|caching|install|start|bill|support|blog|claude|t3|cursor|zed|grok|codex|opencode|cline|pi|vs\/[a-z0-9][a-z0-9-]{0,80}|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
+// Exported for the PostHog funnel forwarder (ENG-1231): a path that already passed this allowlist
+// (marketing pages and /blog, /vs/ slugs only) is forwarded unmasked.
+export const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|teams|free|caching|install|start|bill|support|blog|claude|t3|cursor|zed|grok|codex|opencode|cline|pi|vs\/[a-z0-9][a-z0-9-]{0,80}|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
 /** A utm tag, the same shape the site's campaign counter keeps: lowercase and plain. */
 const CAMPAIGN_TAG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const REFERRER_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?$/;
