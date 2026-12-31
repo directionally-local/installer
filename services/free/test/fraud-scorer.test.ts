@@ -9,21 +9,19 @@ import { evaluateFraudAlerts, FALLBACK_RULES, FRAUD_LEVELS, fraudLevelChangedEve
  * rules with the safe fallback rules only (no private numbers in the repo).
  */
 
-// An arbitrary rules fixture for the tests; the real thresholds live in the private rules file.
+// Deliberately arbitrary fixture numbers for these tests only (71, 137, ...), nothing like the
+// real thresholds, which live in the private rules file and never in the repo.
 const SAMPLE_RULES: FraudRules = {
   ...FALLBACK_RULES,
-  // Made-up numbers only: nothing here mirrors the private rules file.
-  weights: { cvc_fail: 17, country_mismatch: 11, efw: 83, dispute: 29, dispute_lost: 97, reviewer_block: 71, card_across_accounts: 13, small_first_charge_burst: 19, failed_payment_spike: 23, signup_burst_network: 31, github_account_age: 7 },
-  suspectedAt: 37,
-  confirmedAt: 61,
+  weights: { cvc_fail: 71, country_mismatch: 53, efw: 197, dispute: 89, dispute_lost: 199, reviewer_block: 211, card_across_accounts: 67, small_first_charge_burst: 73, failed_payment_spike: 79 },
+  suspectedAt: 137,
+  confirmedAt: 223,
   confirmReasons: ["efw", "dispute_lost", "reviewer_block"],
-  cardAcrossAccounts: 4,
-  smallFirstChargeBurst: 6,
-  failedPaymentSpike: 7,
-  signupBurstNetwork: 9,
-  githubAgeBurstDays: 11,
-  smallFirstChargeUsd: 6,
-  alert: { failedPaymentSpike: 6, cvcFailSpike: 4, smallChargeBurst: 4, cardAcrossAccounts: 4, signupBurstNetwork: 9, suspectedJump: 4, windowMin: 5 },
+  cardAcrossAccounts: 7,
+  smallFirstChargeBurst: 11,
+  failedPaymentSpike: 13,
+  smallFirstChargeUsd: 5,
+  alert: { failedPaymentSpike: 13, cvcFailSpike: 17, smallChargeBurst: 19, cardAcrossAccounts: 7, suspectedJump: 23, windowMin: 5 },
 };
 
 describe("ENG-1230 fraud scorer: levels", () => {
@@ -51,7 +49,7 @@ describe("ENG-1230 fraud scorer: hard rules", () => {
     assert.ok(fraudLevelRank(lone.level) <= fraudLevelRank("suspected"));
     assert.deepEqual(lone.reasons, ["cvc_fail"]);
     // even with a huge cvc_fail weight the clamp holds
-    const huge = scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...SAMPLE_RULES, weights: { cvc_fail: 1000 } } });
+    const huge = scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...SAMPLE_RULES, weights: { cvc_fail: 99991 } } });
     assert.equal(huge.level, "suspected");
   });
 
@@ -63,7 +61,7 @@ describe("ENG-1230 fraud scorer: hard rules", () => {
   });
 
   it("country mismatch plus CVC fail reaches confirmed by score when both are present", () => {
-    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: { ...SAMPLE_RULES, suspectedAt: 25, confirmedAt: 27 } });
+    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: { ...SAMPLE_RULES, suspectedAt: 101, confirmedAt: 119 } });
     assert.equal(s.level, "confirmed");
   });
 
@@ -89,40 +87,51 @@ describe("ENG-1230 fraud scorer: hard rules", () => {
 
 describe("ENG-1230 fraud scorer: alerts", () => {
   it("raises one alert per kind over threshold, keyed on the 5-minute bucket (floor(at/5min))", () => {
-    const alerts = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0, ids: ["acct_x"] }, SAMPLE_RULES);
+    const alerts = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000, failedPayments: 31, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, newSuspected: 0, idsByKind: { failed_payment_spike: ["acct_x"] } }, SAMPLE_RULES);
     assert.equal(alerts.length, 1);
     assert.equal(alerts[0]!.kind, "failed_payment_spike");
-    assert.equal(alerts[0]!.count, 12);
+    assert.equal(alerts[0]!.count, 31);
+    assert.deepEqual(alerts[0]!.ids, ["acct_x"]);
     assert.equal(alerts[0]!.key, `failed_payment_spike:${Math.floor(4000 / 300000)}`);
     // a second tick 5 minutes later in the same bucket is the same key; the next bucket is a new one
-    const sameBucket = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000 + 1000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0 }, SAMPLE_RULES);
+    const sameBucket = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000 + 1000, failedPayments: 31, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, newSuspected: 0 }, SAMPLE_RULES);
     assert.equal(sameBucket[0]!.key, alerts[0]!.key);
-    const nextBucket = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 300000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0 }, SAMPLE_RULES);
+    const nextBucket = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 300000, failedPayments: 31, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, newSuspected: 0 }, SAMPLE_RULES);
     assert.notEqual(nextBucket[0]!.key, alerts[0]!.key);
   });
 
-  it("all six alert kinds fire at their thresholds", () => {
+  it("an alert lists only the ids of its own kind", () => {
     const alerts = evaluateFraudAlerts(
-      { windowStart: 1, windowEnd: 2, failedPayments: 6, cvcFails: 4, smallFirstCharges: 4, cardAcrossAccounts: 4, signupBurstNetwork: 9, newSuspected: 4 },
+      { windowStart: 1, windowEnd: 2, failedPayments: 31, cvcFails: 37, smallFirstCharges: 0, cardAcrossAccounts: 0, newSuspected: 0, idsByKind: { failed_payment_spike: ["acct_fail"], cvc_fail_spike: ["acct_cvc"] } },
       SAMPLE_RULES,
     );
-    assert.deepEqual(alerts.map((a) => a.kind).sort(), ["card_across_accounts", "cvc_fail_spike", "failed_payment_spike", "signup_burst_network", "small_charge_burst", "suspected_jump"]);
+    const byKind = Object.fromEntries(alerts.map((a) => [a.kind, a.ids]));
+    assert.deepEqual(byKind.failed_payment_spike, ["acct_fail"]);
+    assert.deepEqual(byKind.cvc_fail_spike, ["acct_cvc"]);
   });
 
-  it("a small first charge is judged against the private threshold", () => {
+  it("all five alert kinds fire at their thresholds", () => {
+    const alerts = evaluateFraudAlerts(
+      { windowStart: 1, windowEnd: 2, failedPayments: 13, cvcFails: 17, smallFirstCharges: 19, cardAcrossAccounts: 7, newSuspected: 23 },
+      SAMPLE_RULES,
+    );
+    assert.deepEqual(alerts.map((a) => a.kind).sort(), ["card_across_accounts", "cvc_fail_spike", "failed_payment_spike", "small_charge_burst", "suspected_jump"]);
+  });
+
+  it("a small first charge is judged against the rules threshold", () => {
     assert.equal(isSmallFirstCharge(300, SAMPLE_RULES), true);
-    assert.equal(isSmallFirstCharge(50000, SAMPLE_RULES), false);
+    assert.equal(isSmallFirstCharge(5000, SAMPLE_RULES), false);
     assert.equal(isSmallFirstCharge(0, SAMPLE_RULES), false);
   });
 });
 
 describe("ENG-1230 fraud scorer: rules and event shape", () => {
   it("parseFraudRules accepts a JSON string (a Worker secret) and applies its thresholds", () => {
-    const fromString = parseFraudRules(JSON.stringify({ suspectedAt: 30, confirmedAt: 80, weights: { cvc_fail: 45 } }));
-    assert.equal(fromString.suspectedAt, 30);
-    assert.equal(fromString.confirmedAt, 80);
+    const fromString = parseFraudRules(JSON.stringify({ suspectedAt: 41, confirmedAt: 83, weights: { cvc_fail: 47 } }));
+    assert.equal(fromString.suspectedAt, 41);
+    assert.equal(fromString.confirmedAt, 83);
     assert.equal(scoreFraud({ signals: { cvcCheck: "fail" }, rules: fromString }).level, "suspected");
-    assert.notEqual(scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...fromString, weights: { cvc_fail: 1000 } } }).level, "confirmed");
+    assert.notEqual(scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...fromString, weights: { cvc_fail: 99991 } } }).level, "confirmed");
     assert.equal(parseFraudRules("{not json").confirmedAt, Number.POSITIVE_INFINITY);
   });
 
