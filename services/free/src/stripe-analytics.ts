@@ -29,7 +29,9 @@ export function stripeAnalyticsObjectId(event: StripeEvent, eventName: string): 
     const refundId = str(object.refunds?.data?.[0]?.id);
     if (refundId) return refundId;
   }
-  return str(object.id) ?? str(object.invoice?.id) ?? str(object.charge?.id) ?? str(object.payment_intent) ?? event.id;
+  // charge.refunded carries the charge (object.id) plus refunds.data[0].id; a /v1/refunds object IS the refund.
+  if (event.type === "charge.refunded") return str(object.refunds?.data?.[0]?.id) ?? str(object.charge) ?? str(object.id) ?? event.id;
+  return str(object.id) ?? str(object.charge) ?? str(object.invoice?.id) ?? str(object.payment_intent) ?? event.id;
 }
 
 export type AccountType = "real" | "internal" | "test";
@@ -235,12 +237,15 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
 }
 
 function finish(name: string, uuid: string, ids: StripeAnalyticsIds, event: StripeEvent, properties: Record<string, unknown>, object: Record<string, any>): AnalyticsEvent {
-  return { event: name, uuid, distinctId: distinct_idOf(ids, properties), timestamp: new Date(num(event.created) * 1000).toISOString(), properties };
+  // Ash (30 Dec): rows whose account can't be resolved still go out, as `stripe:<cus>` with
+  // account_unresolved=true so the views count them and never silently drop them.
+  const props = ids.accountId ? properties : { ...properties, account_unresolved: true };
+  return { event: name, uuid, distinctId: distinct_idOf(ids, props), timestamp: new Date(num(event.created) * 1000).toISOString(), properties: props };
 }
 
 function distinct_idOf(ids: StripeAnalyticsIds, properties: Record<string, unknown>): string {
   if (ids.accountId) return ids.accountId;
-  return `stripe_customer:${String(properties.stripe_customer ?? "unknown")}`;
+  return `stripe:${String(properties.stripe_customer ?? "unknown")}`;
 }
 
 /** The account id an event names (checkout/invoice/subscription metadata account_id), when any. */
@@ -251,3 +256,27 @@ function accountIdFromMetadata(event: StripeEvent): string | undefined {
 }
 
 /** `internal` (service accounts, admins) or `test` (@synthetic.dl.new); else `real`. */
+
+/**
+ * ENG-1228: the outbox row for a Stripe webhook event (Ash, 30 Dec: no direct send, outbox only).
+ * Same `sql` handle as the billing_events write, same transaction, no network. The precomputed
+ * `uuid` is passed as `uuid` (the outbox uses it verbatim, never rehashes it), so the row keeps
+ * exactly the uuid the builder pinned. Returns undefined for events that map to no stripe_* row;
+ * a throw from `enqueue` (a malformed call) bubbles up so the caller's transaction rolls back.
+ */
+export async function enqueueStripeAnalytics(
+  enqueue: (args: { source: "stripe"; uuid: string; event: string; distinctId: string; tsMs: number; props: Record<string, unknown> }) => { uuid: string; inserted: boolean },
+  ids: StripeAnalyticsIds,
+  event: StripeEvent,
+): Promise<{ uuid: string; inserted: boolean } | undefined> {
+  const built = await stripeEvent(ids, event);
+  if (!built) return undefined;
+  return enqueue({
+    source: "stripe",
+    uuid: built.uuid,
+    event: built.event,
+    distinctId: built.distinctId,
+    tsMs: Date.parse(built.timestamp),
+    props: built.properties,
+  });
+}

@@ -5,7 +5,7 @@ import { PAID_VARS, PRICES, WEBHOOK_SECRET } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the module reaches app.ts, which needs its cloudflare: stubs.
-const { stripeEvent, uuidV5, stripeAnalyticsUuid } = await import("../src/stripe-analytics.js");
+const { stripeEvent, uuidV5, stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
 
 /** ENG-1228: stripe_* analytics events, ids only. No email, name, address or card data. */
 
@@ -125,6 +125,36 @@ describe("stripeEvent builder", () => {
     const ended = await stripeEvent(IDS, ev("customer.subscription.deleted", "evt_b", sub));
     assert.notEqual(started?.uuid, ended?.uuid);
     assert.equal(started?.uuid, await stripeAnalyticsUuid("sub_9", "stripe_subscription_started"));
+  });
+
+  it("no account id: distinct_id stripe:<cus> and account_unresolved=true, the row still written", async () => {
+    const built = await stripeEvent({ prices: PRICES as Record<string, string> }, ev("invoice.paid", "evt_noacct", invoice({ parent: { subscription_details: { subscription: "sub_1", metadata: {} } } })));
+    assert.equal(built?.distinctId, "stripe:cus_1");
+    assert.equal(built?.properties.account_unresolved, true);
+    const resolved = await stripeEvent(IDS, ev("invoice.paid", "evt_ok", invoice()));
+    assert.equal(resolved?.distinctId, "acct_abc");
+    assert.equal(resolved?.properties.account_unresolved, undefined);
+  });
+
+  it("enqueueStripeAnalytics hands the outbox the precomputed uuid, event time and props", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const enqueue = (args: Record<string, unknown>) => {
+      calls.push(args);
+      return { uuid: String(args.uuid), inserted: true };
+    };
+    const out = await enqueueStripeAnalytics(enqueue as never, IDS, ev("invoice.paid", "evt_q", invoice()));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.source, "stripe");
+    assert.equal(calls[0]!.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+    assert.equal(out?.uuid, calls[0]!.uuid);
+    assert.equal(calls[0]!.event, "stripe_invoice_paid");
+    assert.equal(calls[0]!.distinctId, "acct_abc");
+    assert.equal(calls[0]!.tsMs, 1796544000 * 1000);
+    assert.equal((calls[0]!.props as Record<string, unknown>).amount_cents, 2000);
+    assert.equal("recordId" in (calls[0] ?? {}), false);
+    // events that map to no stripe_* row write nothing
+    assert.equal(await enqueueStripeAnalytics(enqueue as never, IDS, ev("payment_intent.created", "evt_none", {})), undefined);
+    assert.equal(calls.length, 1);
   });
 
   it("uuid is RFC 4122 v5 (test vector: DNS namespace, example.com)", async () => {
