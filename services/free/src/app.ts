@@ -33,6 +33,7 @@ import { PROVIDER_REPORT_MAX_WINDOW_MS, PROVIDERS_ADMIN_CACHE_MS, PRUNE_BATCH_RO
 import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
+import { analyticsOutboxCronFor, type AnalyticsBucket } from "./analytics-outbox.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isFreePlanPoolAlert, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
@@ -451,6 +452,15 @@ export interface Env {
   SLACK_ALERT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #product-eng (ENG-514 stop-loss notices). Never logged. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
+  /** A secret: PostHog project 857154's write-only ingestion token for the analytics outbox (ENG-1226). Unset: the drain is a no-op. Never logged. */
+  POSTHOG_TOKEN?: string;
+  /** Read-only PostHog key for the daily outbox count+sum check (HogQL query API). Never logged. */
+  POSTHOG_API_KEY?: string;
+  /** PostHog project id (857154) and web host for the daily check; defaults to "857154" / https://us.posthog.com. */
+  POSTHOG_PROJECT_ID?: string;
+  POSTHOG_HOST?: string;
+  /** The R2 bucket that keeps a copy of every drained analytics batch (ENG-1226). Optional: unset = PostHog only. */
+  ANALYTICS_R2?: AnalyticsBucket;
   /** ENG-514: the global stop-loss coordinator for the uncapped-DeepSeek test (stop-loss-object.ts). */
   STOPLOSS?: DurableObjectNamespace<StopLossObject>;
   /** ENG-1204: the dl-test heartbeat's state, its own DO (heartbeat-object.ts), off the Directory. */
@@ -900,6 +910,15 @@ export function createHandler(options: HandlerOptions = {}): {
           await refreshDashboardCsvCache(env, now);
         } catch (error) {
           console.error("dashboard csv cache: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1226: drain the analytics outbox and run the daily count+sum check (posts to
+        // #product-eng only on mismatch).
+        try {
+          const url = env.PRODUCT_ENG_WEBHOOK_URL ?? env.SLACK_ALERT_WEBHOOK_URL;
+          const post = async (text: string) => (url ? postSlackText(url, text, fetcher, 5000, "analytics outbox check") : false);
+          await analyticsOutboxCronFor(env, fetcher, post, now());
+        } catch (error) {
+          console.error("analytics outbox: cron run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-1131: refresh the light usage rollup in the VITALS DO at most once an hour (one bounded
         // Directory RPC of SQL-counted totals, no gate(); a tick sooner than an hour skips it).

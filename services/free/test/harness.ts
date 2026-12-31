@@ -227,6 +227,8 @@ export interface Service {
     userEmail: Array<Record<string, unknown>>;
     /** Calls to the status probe's public chat completions (api.dl.new or free.play.test): body and headers. */
     statusProbes: Array<{ body: Record<string, unknown>; headers: Record<string, string> }>;
+    /** PostHog /batch posts from the analytics outbox (ENG-1226): the parsed body and the status answered. */
+    posthog: Array<{ body: Record<string, unknown>; status: number }>;
   };
   /** Answers sends through the fake USER_EMAIL binding (default: `{messageId}`); throw to refuse one. */
   setUserEmail(handler: (message: Record<string, unknown>) => { messageId: string } | Promise<{ messageId: string }>): void;
@@ -464,7 +466,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     ...namespaces,
   };
   const clock = { now: NOW };
-  const calls: Service["calls"] = { openRouter: [], luminal: [], openrelay: [], deepinfra: [], relace: [], inferact: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [], statusProbes: [] };
+  const calls: Service["calls"] = { openRouter: [], luminal: [], openrelay: [], deepinfra: [], relace: [], inferact: [], fireworks: [], autoloops: [], openai: [], moderations: [], githubTokens: [], githubGraphql: [], githubProfiles: [], webhooks: [], emails: [], stripe: [], resend: [], userEmail: [], statusProbes: [], posthog: [] };
   let resend = (_body: Record<string, unknown>): Response | Promise<Response> => Response.json({ id: `email-${calls.resend.length}` });
   let stripe = (path: string, _form?: URLSearchParams, _method?: string, _rawBody?: string): Response | Promise<Response> =>
     path === "/v1/checkout/sessions"
@@ -640,8 +642,16 @@ export async function createService(vars: Record<string, string> = {}, options: 
       return new Response("ok");
     }
     if (externalFetch) return externalFetch(url, init);
+    // ENG-1226: the analytics outbox's PostHog batch posts (never the network in tests).
+    if (url === "https://us.i.posthog.com/batch/" && JSON.stringify(init.headers ?? {}).includes("dl-analytics-outbox/1")) {
+      calls.posthog.push({ body: JSON.parse(String(init.body)) as Record<string, unknown>, status: 200 });
+      return Response.json({ status: 1 });
+    }
     throw new Error(`unexpected fetch ${url}`);
   };
+  // ENG-1226: DO alarms run outside createHandler, so the Directory reaches this same fake
+  // through env.ANALYTICS_FETCH (undefined on Workers: the platform's global fetch is used).
+  envRef.env.ANALYTICS_FETCH = fetcher;
 
   const background: Array<Promise<unknown>> = [];
   // As on Workers (`executionContext`): no background option, so background work is handed to the
@@ -764,6 +774,8 @@ export async function createService(vars: Record<string, string> = {}, options: 
     namespaces: namespaces as never,
   };
   requestsOf.set(request, service);
+  // ENG-1226: the same fake for the outbox cron drain (a DO method takes the fetcher as an argument).
+  (service as unknown as { handlerFetcher?: unknown }).handlerFetcher = fetcher;
   return service;
 }
 
