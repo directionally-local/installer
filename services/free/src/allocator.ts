@@ -377,13 +377,14 @@ export function logSessions(rows: ReadonlyArray<{ at: number; sessionKey: string
   const keyed = new Map<string, number>();
   const runs: number[] = [];
   let last = -Infinity;
-  const clients = { autopilot: 0, claudeCode: 0, opencode: 0, pi: 0, codex: 0, grok: 0 };
+  const clients = { autopilot: 0, claudeCode: 0, opencode: 0, pi: 0, codex: 0, grok: 0, cline: 0 };
   for (const row of rows) {
     if (row.harness === "claude-code") clients.claudeCode++;
     else if (row.harness === "opencode") clients.opencode++;
     else if (row.harness === "pi") clients.pi++;
     else if (row.harness === "codex") clients.codex++;
     else if (row.harness === "grok") clients.grok++;
+    else if (row.harness === "cline") clients.cline++;
     else clients.autopilot++;
     if (row.sessionKey) {
       keyed.set(row.sessionKey, (keyed.get(row.sessionKey) ?? 0) + 1);

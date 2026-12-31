@@ -93,6 +93,7 @@ export const REFUSAL_CLIENTS = [
   "pi",
   "codex",
   "grok",
+  "cline",
   "tool",
   "other",
   "signin",
@@ -105,7 +106,7 @@ export function requestClient(
   harness: string | undefined,
   reason: RefusalReason,
 ): RefusalClient {
-  if (harness === "claude-code" || harness === "opencode" || harness === "pi" || harness === "codex" || harness === "grok" || harness === "tool") return harness;
+  if (harness === "claude-code" || harness === "opencode" || harness === "pi" || harness === "codex" || harness === "grok" || harness === "cline" || harness === "tool") return harness;
   if (
     harness !== undefined ||
     reason === "dl_only" ||

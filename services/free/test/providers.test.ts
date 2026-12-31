@@ -597,7 +597,7 @@ describe("GET /v1/providers", () => {
           family: "kimi",
           contextWindow: 1_048_576,
           access: "pro",
-          clients: ["autopilot", "opencode", "pi", "codex", "grok"],
+          clients: ["autopilot", "opencode", "pi", "codex", "grok", "cline"],
           status: "on",
           tokensPerSecond: null,
           ttftMs: null,
@@ -613,7 +613,7 @@ describe("GET /v1/providers", () => {
           family: "glm",
           contextWindow: 1_048_576,
           access: "plan",
-          clients: ["autopilot", "opencode", "pi", "codex", "grok"],
+          clients: ["autopilot", "opencode", "pi", "codex", "grok", "cline"],
           status: "on",
           tokensPerSecond: null,
           ttftMs: null,
@@ -627,7 +627,7 @@ describe("GET /v1/providers", () => {
           family: "hy4",
           contextWindow: 1_048_576,
           access: "plan",
-          clients: ["autopilot", "opencode", "pi", "codex", "grok"],
+          clients: ["autopilot", "opencode", "pi", "codex", "grok", "cline"],
           status: "on",
           tokensPerSecond: null,
           ttftMs: null,
@@ -638,7 +638,7 @@ describe("GET /v1/providers", () => {
       ],
     });
     const deepseek = body.providers[1].models[0];
-    assert.deepEqual([deepseek.id, deepseek.family, deepseek.access, deepseek.clients, deepseek.status], [MODEL, "deepseek", "free", ["autopilot", "claude-code", "opencode", "pi", "codex", "grok"], "on"]);
+    assert.deepEqual([deepseek.id, deepseek.family, deepseek.access, deepseek.clients, deepseek.status], [MODEL, "deepseek", "free", ["autopilot", "claude-code", "opencode", "pi", "codex", "grok", "cline"], "on"]);
     // Flat per-model providers list, sorted by provider id; no backups key anywhere.
     assert.deepEqual(deepseek.providers, [
       { provider: "deepinfra", name: "DeepInfra", website: "https://deepinfra.com/", status: "on", tokensPerSecond: null, ttftMs: null, successRate24h: null, measuredAt: null },

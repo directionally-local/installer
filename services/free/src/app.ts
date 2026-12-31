@@ -6644,7 +6644,7 @@ function modelEntry(config: FreeConfig, model: FreeModel, weekUsd: Partial<Recor
 
 async function models(c: Ctx): Promise<Response> {
   // OpenCode's and Grok Build's harness keys may list them too (dl opencode and dl grok read the list to configure themselves).
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok"], autopilotKeys: true, tryKeys: true });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "codex", "grok", "cline"], autopilotKeys: true, tryKeys: true });
   if (identity instanceof Response) return identity;
   // ENG-706: a try key sees DeepSeek V4.1 Flash only: no client ever offers a model it would refuse.
   if (identity.via === "try") {
@@ -6835,7 +6835,7 @@ async function autopilotKeys(c: Ctx, rest: string, method: string): Promise<Resp
  * Harness keys: what `dl claude` hands Claude Code, `dl opencode` OpenCode, `dl pi` Pi, `dl codex`
  * Codex and `dl grok` Grok Build (see HARNESS_KEY in account-object.ts).
  *
- *   POST   /v1/harness-keys {harness: "claude-code" | "opencode" | "pi" | "codex" | "grok"}  → 201 {id, key, harness, expiresAt, ttlSeconds, otherHarnessShare}
+ *   POST   /v1/harness-keys {harness: "claude-code" | "opencode" | "pi" | "codex" | "grok" | "cline"}  → 201 {id, key, harness, expiresAt, ttlSeconds, otherHarnessShare}
  *          (a signed-in access token only: not a server key, not another harness key)
  *   POST   /v1/harness-keys/:id/refresh                → {id, expiresAt}: another HARNESS_KEY_TTL_MS
  *   DELETE /v1/harness-keys/:id                         → {id, revoked: true}
@@ -7436,7 +7436,7 @@ interface TranslatedChat {
  * are reworded for them (`forHarness`): dl's slash commands are typed in dl.
  */
 async function chatCompletions(c: Ctx): Promise<Response> {
-  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "grok"], autopilotKeys: true, tryKeys: true });
+  const identity = await authenticate(c, { keys: true, toolKeys: true, harness: ["opencode", "pi", "grok", "cline"], autopilotKeys: true, tryKeys: true });
   if (identity instanceof Response) {
     identity.headers.set("x-dl-quota-resets-at", new Date(weekEnd(c.now())).toISOString());
     return identity;
@@ -7478,6 +7478,7 @@ const HARNESS_FAMILIES: Readonly<Record<Harness, readonly Family[]>> = {
   pi: FAMILIES,
   codex: FAMILIES,
   grok: FAMILIES,
+  cline: FAMILIES,
 };
 
 /**
