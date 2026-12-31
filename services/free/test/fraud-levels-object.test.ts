@@ -121,9 +121,9 @@ describe("ENG-1230 fraud rules from config, never a repo threshold", () => {
     const { service } = await world();
     const fallback = fraudRulesFor(service as never);
     assert.deepEqual(fallback, FALLBACK_RULES);
-    const tuned = fraudRulesFor(service as never, { suspectedAt: 45, alert: { failedPaymentSpike: 3 } });
-    assert.equal(tuned.suspectedAt, 45);
-    assert.equal(tuned.alert.failedPaymentSpike, 3);
+    const tuned = fraudRulesFor(service as never, { suspectedAt: 52, alert: { failedPaymentSpike: 9 } });
+    assert.equal(tuned.suspectedAt, 52);
+    assert.equal(tuned.alert.failedPaymentSpike, 9);
     assert.equal(tuned.confirmedAt, FALLBACK_RULES.confirmedAt);
   });
 
@@ -151,7 +151,8 @@ describe("ENG-1230 EFW and dispute", () => {
 });
 
 // Tuned rules for the alert tests (the repo default is inert: no thresholds in the repo).
-const TUNED_ALERT_RULES = { alert: { failedPaymentSpike: 5, cvcFailSpike: 5, smallChargeBurst: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, suspectedJump: 5, windowMin: 5 }, cardAcrossAccounts: 3 };
+// Made-up numbers only: nothing here mirrors the private rules file.
+const TUNED_ALERT_RULES = { alert: { failedPaymentSpike: 4, cvcFailSpike: 5, smallChargeBurst: 4, cardAcrossAccounts: 6, signupBurstNetwork: 13, suspectedJump: 4, windowMin: 5 }, cardAcrossAccounts: 6 };
 
 describe("ENG-1230 fraud alerts: 5-minute tick", () => {
   it("records signals and raises one alert per kind per 5-minute bucket to #product-eng", async () => {
@@ -218,7 +219,7 @@ describe("ENG-1230 card reuse across accounts", () => {
     const fp = "cardfp_test_abc123";
     const hash = await hashCardFingerprint(fp);
     assert.notEqual(hash, fp, "the raw fingerprint never reaches the ledger");
-    const rules = parseFraudRules({ cardAcrossAccounts: 3 });
+    const rules = parseFraudRules({ cardAcrossAccounts: 3 }); // made-up: 3 accounts in this test
     const c = { env: service.namespaces, now: () => NOW, fetch: (service as any).fetch as never } as never;
     assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_1", rules }), 1);
     assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_2", rules }), 2);

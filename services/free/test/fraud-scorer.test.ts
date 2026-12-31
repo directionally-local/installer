@@ -12,17 +12,18 @@ import { evaluateFraudAlerts, FALLBACK_RULES, FRAUD_LEVELS, fraudLevelChangedEve
 // An arbitrary rules fixture for the tests; the real thresholds live in the private rules file.
 const SAMPLE_RULES: FraudRules = {
   ...FALLBACK_RULES,
-  weights: { cvc_fail: 40, country_mismatch: 20, efw: 100, dispute: 60, dispute_lost: 100, reviewer_block: 100, card_across_accounts: 30, small_first_charge_burst: 30, failed_payment_spike: 30, signup_burst_network: 25, github_account_age: 20 },
-  suspectedAt: 60,
-  confirmedAt: 100,
+  // Made-up numbers only: nothing here mirrors the private rules file.
+  weights: { cvc_fail: 17, country_mismatch: 11, efw: 83, dispute: 29, dispute_lost: 97, reviewer_block: 71, card_across_accounts: 13, small_first_charge_burst: 19, failed_payment_spike: 23, signup_burst_network: 31, github_account_age: 7 },
+  suspectedAt: 37,
+  confirmedAt: 61,
   confirmReasons: ["efw", "dispute_lost", "reviewer_block"],
-  cardAcrossAccounts: 3,
-  smallFirstChargeBurst: 5,
-  failedPaymentSpike: 5,
-  signupBurstNetwork: 10,
-  githubAgeBurstDays: 7,
-  smallFirstChargeUsd: 8,
-  alert: { failedPaymentSpike: 5, cvcFailSpike: 5, smallChargeBurst: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, suspectedJump: 5, windowMin: 10 },
+  cardAcrossAccounts: 4,
+  smallFirstChargeBurst: 6,
+  failedPaymentSpike: 7,
+  signupBurstNetwork: 9,
+  githubAgeBurstDays: 11,
+  smallFirstChargeUsd: 6,
+  alert: { failedPaymentSpike: 6, cvcFailSpike: 4, smallChargeBurst: 4, cardAcrossAccounts: 4, signupBurstNetwork: 9, suspectedJump: 4, windowMin: 5 },
 };
 
 describe("ENG-1230 fraud scorer: levels", () => {
@@ -62,7 +63,7 @@ describe("ENG-1230 fraud scorer: hard rules", () => {
   });
 
   it("country mismatch plus CVC fail reaches confirmed by score when both are present", () => {
-    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: { ...SAMPLE_RULES, suspectedAt: 40, confirmedAt: 60 } });
+    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: { ...SAMPLE_RULES, suspectedAt: 25, confirmedAt: 27 } });
     assert.equal(s.level, "confirmed");
   });
 
@@ -102,7 +103,7 @@ describe("ENG-1230 fraud scorer: alerts", () => {
 
   it("all six alert kinds fire at their thresholds", () => {
     const alerts = evaluateFraudAlerts(
-      { windowStart: 1, windowEnd: 2, failedPayments: 5, cvcFails: 5, smallFirstCharges: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, newSuspected: 5 },
+      { windowStart: 1, windowEnd: 2, failedPayments: 6, cvcFails: 4, smallFirstCharges: 4, cardAcrossAccounts: 4, signupBurstNetwork: 9, newSuspected: 4 },
       SAMPLE_RULES,
     );
     assert.deepEqual(alerts.map((a) => a.kind).sort(), ["card_across_accounts", "cvc_fail_spike", "failed_payment_spike", "signup_burst_network", "small_charge_burst", "suspected_jump"]);
