@@ -9,6 +9,7 @@ import type { InstallState } from "../state.js";
 import { hookEntry, installHook } from "./claude-code-hook.js";
 import { removeSavedRemotes, saveRemote } from "./config.js";
 import { DL_TABLE_MARKER, setGrokModels } from "./grok.js";
+import { setClineProvider, clineSettingsPath } from "./cline.js";
 import { MARKER } from "./opencode-hook.js";
 import { MARKER as PI_MARKER } from "./pi-hook.js";
 import { t3RemoveCommand, t3SetupCommand } from "./t3-setup.js";
@@ -395,6 +396,29 @@ describe("dl uninstall on a laptop", () => {
     // Idempotent: a second run removes nothing and still succeeds.
     const again = capture();
     assert.equal(await laptopUninstall({ ...options, io: again.io }), 0, again.err());
+  });
+
+  it("undo plan finds dl's Cline provider settings, and removing them restores the person's other providers", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const path = clineSettingsPath({ HOME: home });
+    const before = `${JSON.stringify({ version: 1, lastUsedProvider: "anthropic", modes: {}, providers: { anthropic: { settings: { provider: "anthropic", apiKey: "sk-ant", model: "claude-sonnet-5.5" }, updatedAt: "2026-01-01T00:00:00.000Z", tokenSource: "manual" } } }, null, 2)}\n`;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, before);
+    const run = await setClineProvider(path, { origin: "https://free.test", key: "dl_sk_test", models: [{ id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1000, maxOutputTokens: 100, vision: false }], plan: null }, { runId: "42" });
+    assert.ok(!("error" in run));
+    assert.equal(laptopUninstallPlan({ env, home }).clineSetup, true);
+    // A backup of the changed file exists; uninstall removes dl's entry and the backup.
+    const { removeClineSetupQuietly } = await import("./cline.js");
+    const removed = await removeClineSetupQuietly({ clineSettings: path });
+    assert.equal(removed.removed, true);
+    assert.equal(removed.problem, undefined);
+    const after = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(after.providers["openai-compatible"], undefined, "dl's provider entry is gone");
+    assert.equal(after.providers.anthropic.settings.apiKey, "sk-ant", "the person's provider is untouched");
+    assert.equal(existsSync(path + ".dl-backup"), false);
+    assert.equal(laptopUninstallPlan({ env, home }).clineSetup, false);
   });
 
   it("keeps t3-setup.json and dl installed (and warns) when T3 Code is running and the undo can't run", async () => {
