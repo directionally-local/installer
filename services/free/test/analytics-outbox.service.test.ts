@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService } from "./harness.js";
-import { ANALYTICS_ALARM_MS, uuidv5 } from "../src/analytics-outbox.js";
+import { ANALYTICS_ALARM_MS, uuidv5, type AnalyticsFetch } from "../src/analytics-outbox.js";
 
 /**
  * ENG-1226 end to end in the real Directory DO (node:sqlite behind the harness): the enqueue
@@ -45,13 +45,13 @@ describe("ENG-1226 analytics outbox in the Directory", () => {
 
     await directory.alarm();
     assert.equal(service.calls.posthog.length, 1);
-    const batch = service.calls.posthog[0].body.batch as Array<{ event: string; uuid: string; distinct_id: string; timestamp: string; properties: Record<string, unknown> }>;
+    const batch = service.calls.posthog[0]!.body.batch as Array<{ event: string; uuid: string; distinct_id: string; timestamp: string; properties: Record<string, unknown> }>;
     assert.equal(batch.length, 1);
-    assert.equal(batch[0].event, "request");
-    assert.equal(batch[0].uuid, uuidv5("req:42"));
-    assert.equal(batch[0].distinct_id, "acct_abc");
-    assert.equal(batch[0].timestamp, new Date(at - 5_000).toISOString(), "event time, not send time");
-    assert.equal(service.calls.posthog[0].body.api_key, "phc_test");
+    assert.equal(batch[0]!.event, "request");
+    assert.equal(batch[0]!.uuid, uuidv5("req:42"));
+    assert.equal(batch[0]!.distinct_id, "acct_abc");
+    assert.equal(batch[0]!.timestamp, new Date(at - 5_000).toISOString(), "event time, not send time");
+    assert.equal(service.calls.posthog[0]!.body.api_key, "phc_test");
 
     // Acked: a second alarm has nothing to send and leaves no alarm armed.
     await directory.alarm();
@@ -68,9 +68,9 @@ describe("ENG-1226 analytics outbox in the Directory", () => {
     assert.equal(a.inserted, true);
     assert.equal(b.inserted, false);
     await directory.alarm();
-    const batch = service.calls.posthog[0].body.batch as Array<{ uuid: string; properties: Record<string, unknown> }>;
+    const batch = service.calls.posthog[0]!.body.batch as Array<{ uuid: string; properties: Record<string, unknown> }>;
     assert.equal(batch.length, 1);
-    assert.equal(batch[0].properties.requests, 3, "the first write wins; the retry changes nothing");
+    assert.equal(batch[0]!.properties.requests, 3, "the first write wins; the retry changes nothing");
     } finally { restore(); }
   });
 
@@ -116,7 +116,7 @@ describe("ENG-1226 analytics outbox in the Directory", () => {
         const row = body.includes("event = 'request'") ? [1, 0, 0, 0, 5, ...Array(7).fill(0)] : [0, ...zeroSums];
         return new Response(JSON.stringify({ results: [row] }), { status: 200 });
       };
-      const ph = { key: "k", project: "857154", host: "https://us.posthog.com/api/projects/857154/query/", queryFetch: agree as unknown as Fetch };
+      const ph = { key: "k", project: "857154", host: "https://us.posthog.com/api/projects/857154/query/", queryFetch: agree as unknown as AnalyticsFetch };
       await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, at + 600_000);
       assert.deepEqual(posts, [], "agreeing counts post nothing");
       // A second tick the same UTC day: the check already ran, no second post (and no second query).
@@ -142,8 +142,8 @@ describe("ENG-1226 analytics outbox in the Directory", () => {
       service.clock.now = day4;
       await directory.analyticsOutboxCron(service.handlerFetcher, post, {}, day4);
       assert.equal(posts.length, 1);
-      assert.match(posts[0], /mismatch/);
-      assert.match(posts[0], /- req: ledger 1, PostHog not checked/);
+      assert.match(posts[0]!, /mismatch/);
+      assert.match(posts[0]!, /- req: ledger 1, PostHog not checked/);
     } finally {
       restore();
     }

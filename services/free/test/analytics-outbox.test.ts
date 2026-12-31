@@ -18,16 +18,27 @@ import {
   uuidv5,
   yesterdayUtc,
   type AnalyticsBucket,
+  type CheckRange,
+  type SqlLike,
 } from "../src/analytics-outbox.js";
 
-/** node:sqlite wrapped in the SqlStorage shape (exec(...bindings).toArray()). */
-function sqlite(): { sql: { exec<T>(query: string, ...bindings: unknown[]): { toArray(): T[] } }; db: DatabaseSync } {
+/** node:sqlite wrapped in the SqlStorage shape (exec(...bindings) -> cursor). */
+function sqlite(): { sql: SqlLike; db: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
-  const sql = {
-    exec<T>(query: string, ...bindings: unknown[]): { toArray(): T[] } {
+  const sql: SqlLike = {
+    exec<T>(query: string, ...bindings: unknown[]) {
       // Like Cloudflare's SqlStorage: .all() for every statement (writes return []).
       const rows = db.prepare(query).all(...(bindings as never[])) as T[];
-      return { toArray: () => rows };
+      const cursor = {
+        toArray: () => rows,
+        one: () => {
+          if (rows.length !== 1) throw new Error(`expected one row, got ${rows.length}`);
+          return rows[0]!;
+        },
+        rowsRead: rows.length,
+        [Symbol.iterator]: () => rows[Symbol.iterator](),
+      };
+      return cursor;
     },
   };
   for (const statement of ANALYTICS_OUTBOX_SCHEMA) sql.exec(statement);
@@ -127,7 +138,7 @@ describe("analyticsEnqueue", () => {
     // a second call with recordId that would hash to a different uuid is a different row only if the uuid differs; same pre computed is a no-op
     const again = analyticsEnqueue(sql, { source: "stripe", uuid: pre, event: "stripe_invoice_paid", distinctId: "acct_abc", tsMs: CTX.tsMs, props: {} });
     assert.equal(again.inserted, false);
-    const n = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0].n;
+    const n = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n;
     assert.equal(n, 1);
   });
 
@@ -135,7 +146,7 @@ describe("analyticsEnqueue", () => {
     const { sql } = sqlite();
     assert.throws(() => analyticsEnqueue(sql, { ...CTX, distinctId: "someone@example.com" }), /must not be an email/);
     assert.throws(() => analyticsEnqueue(sql, { ...CTX, recordId: "" }), /recordId or uuid required/);
-    const n = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0].n;
+    const n = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n;
     assert.equal(n, 0);
   });
 
@@ -144,12 +155,12 @@ describe("analyticsEnqueue", () => {
     sql.exec("BEGIN");
     analyticsEnqueue(sql, CTX);
     sql.exec("ROLLBACK");
-    const n = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0].n;
+    const n = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n;
     assert.equal(n, 0, "the outbox row went back with the product write");
     sql.exec("BEGIN");
     analyticsEnqueue(sql, CTX);
     sql.exec("COMMIT");
-    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0].n, 1);
+    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n, 1);
   });
 
   it("accepts the four schema sources with their record shapes (req, stripe, day, fraud)", () => {
@@ -178,14 +189,14 @@ describe("analyticsOutboxDrain", () => {
     const result = await analyticsOutboxDrain({ store, token: "phc_test", bucket, fetch: ph.fetch, now: () => now });
     assert.deepEqual(result, { sent: 2, r2: 2, deleted: 0, failed: false });
     assert.equal(ph.calls.length, 1);
-    assert.equal(ph.calls[0].url, "https://us.i.posthog.com/batch/");
-    assert.equal(ph.calls[0].body.api_key, "phc_test");
-    assert.equal(ph.calls[0].body.batch.length, 2);
-    assert.equal(ph.calls[0].body.batch[0].uuid, uuidv5("req:1"));
-    assert.equal(ph.calls[0].body.batch[0].timestamp, new Date(1_767_225_600_000).toISOString(), "event time, not send time");
-    assert.equal(ph.calls[0].body.batch[0].distinct_id, "acct_abc");
-    assert.equal(ph.calls[0].body.batch[0].properties.$lib, "dl-analytics-outbox");
-    assert.equal(ph.calls[0].body.batch[0].historical_migration, undefined, "live rows carry no historical_migration");
+    assert.equal(ph.calls[0]!.url, "https://us.i.posthog.com/batch/");
+    assert.equal(ph.calls[0]!.body.api_key, "phc_test");
+    assert.equal(ph.calls[0]!.body.batch.length, 2);
+    assert.equal(ph.calls[0]!.body.batch[0]!.uuid, uuidv5("req:1"));
+    assert.equal(ph.calls[0]!.body.batch[0]!.timestamp, new Date(1_767_225_600_000).toISOString(), "event time, not send time");
+    assert.equal(ph.calls[0]!.body.batch[0]!.distinct_id, "acct_abc");
+    assert.equal(ph.calls[0]!.body.batch[0]!.properties.$lib, "dl-analytics-outbox");
+    assert.equal(ph.calls[0]!.body.batch[0]!.historical_migration, undefined, "live rows carry no historical_migration");
     assert.equal(bucket.objects.size, 1);
     const rows = sql.exec<{ acked_ms: number | null; r2_ms: number | null; attempts: number }>("SELECT acked_ms, r2_ms, attempts FROM analytics_outbox ORDER BY seq").toArray();
     assert.ok(rows.every((r) => r.acked_ms === now && r.r2_ms === now && r.attempts === 0));
@@ -225,7 +236,7 @@ describe("analyticsOutboxDrain", () => {
       assert.equal(res.sent, 0, "nothing is acknowledged while PostHog is down");
       assert.equal(ph.accepted.size, 0);
       // Backoff: work out when the earliest unacked row is due again from its next_try_ms.
-      const nextDue = sql.exec<{ due: number | null }>("SELECT MIN(next_try_ms) AS due FROM analytics_outbox WHERE acked_ms IS NULL").toArray()[0].due ?? now + ANALYTICS_ALARM_MS;
+      const nextDue = sql.exec<{ due: number | null }>("SELECT MIN(next_try_ms) AS due FROM analytics_outbox WHERE acked_ms IS NULL").toArray()[0]!.due ?? now + ANALYTICS_ALARM_MS;
       nextAlarm = Math.max(now + ANALYTICS_ALARM_MS, nextDue);
       oks++;
     }
@@ -236,7 +247,7 @@ describe("analyticsOutboxDrain", () => {
     // empty: the first due batch goes out, and retries that fail back off again.
     ph.setMode("ok");
     let sent = 0;
-    let at = Math.max(now, sql.exec<{ due: number }>("SELECT MIN(next_try_ms) AS due FROM analytics_outbox WHERE acked_ms IS NULL").toArray()[0].due);
+    let at = Math.max(now, sql.exec<{ due: number }>("SELECT MIN(next_try_ms) AS due FROM analytics_outbox WHERE acked_ms IS NULL").toArray()[0]!.due);
     for (let firing = 0; firing < 120 && store.hasUnacked(); firing++) {
       const res = await analyticsOutboxDrain({ store, token: "phc_test", bucket, fetch: ph.fetch, now: () => at, limit: 5 });
       sent += res.sent;
@@ -271,7 +282,7 @@ describe("analyticsOutboxDrain", () => {
     const res = await analyticsOutboxDrain({ store, token: undefined, bucket: fakeBucket(), fetch: ph.fetch, now: () => 1 });
     assert.equal(res.sent, 0);
     assert.equal(ph.calls.length, 0);
-    assert.equal(sql.exec<{ acked_ms: unknown }>("SELECT acked_ms FROM analytics_outbox").toArray()[0].acked_ms, null);
+    assert.equal(sql.exec<{ acked_ms: unknown }>("SELECT acked_ms FROM analytics_outbox").toArray()[0]!.acked_ms, null);
   });
 
   it("backs off the whole batch on failure: next_try_ms = now + backoff, attempts up, no ack, no R2", async () => {
@@ -285,15 +296,15 @@ describe("analyticsOutboxDrain", () => {
     const res = await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => now });
     assert.equal(res.failed, true);
     assert.equal(res.backoffMs, ANALYTICS_BACKOFF_MS[0]);
-    const row = sql.exec<{ acked_ms: number | null; attempts: number; next_try_ms: number; last_error: string }>("SELECT acked_ms, attempts, next_try_ms, last_error FROM analytics_outbox").toArray()[0];
+    const row = sql.exec<{ acked_ms: number | null; attempts: number; next_try_ms: number; last_error: string }>("SELECT acked_ms, attempts, next_try_ms, last_error FROM analytics_outbox").toArray()[0]!;
     assert.equal(row.acked_ms, null);
     assert.equal(row.attempts, 1);
-    assert.equal(row.next_try_ms, now + ANALYTICS_BACKOFF_MS[0]);
+    assert.equal(row.next_try_ms, now + ANALYTICS_BACKOFF_MS[0]!);
     assert.match(row.last_error, /posthog 429/);
     assert.equal(bucket.objects.size, 0, "nothing copied to R2 for an unaccepted batch");
     // Before the backoff expires the row is not due.
-    assert.equal(store.due(200, now + ANALYTICS_BACKOFF_MS[0] - 1).length, 0);
-    assert.equal(store.due(200, now + ANALYTICS_BACKOFF_MS[0]).length, 1);
+    assert.equal(store.due(200, now + ANALYTICS_BACKOFF_MS[0]! - 1).length, 0);
+    assert.equal(store.due(200, now + ANALYTICS_BACKOFF_MS[0]!).length, 1);
   });
 
   it("keeps an accepted row acked but un-copied when R2 fails, and the retry pass copies it later", async () => {
@@ -307,14 +318,14 @@ describe("analyticsOutboxDrain", () => {
     const res = await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => now });
     assert.equal(res.sent, 1);
     assert.equal(res.r2, 0);
-    let row = sql.exec<{ acked_ms: number | null; r2_ms: number | null }>("SELECT acked_ms, r2_ms FROM analytics_outbox").toArray()[0];
+    let row = sql.exec<{ acked_ms: number | null; r2_ms: number | null }>("SELECT acked_ms, r2_ms FROM analytics_outbox").toArray()[0]!;
     assert.equal(row.acked_ms, now, "PostHog accepted it, so it is never re-sent");
     assert.equal(row.r2_ms, null);
     bucket.failPut = false;
     const retry = await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => now + 60_000 });
     assert.equal(retry.sent, 0, "no re-send of an acked row");
     assert.equal(retry.r2, 1);
-    row = sql.exec<{ acked_ms: number | null; r2_ms: number | null }>("SELECT acked_ms, r2_ms FROM analytics_outbox").toArray()[0];
+    row = sql.exec<{ acked_ms: number | null; r2_ms: number | null }>("SELECT acked_ms, r2_ms FROM analytics_outbox").toArray()[0]!;
     assert.equal(row.r2_ms, now + 60_000);
     assert.equal(ph.calls.length, 1);
   });
@@ -334,20 +345,21 @@ describe("analyticsOutboxDrain", () => {
     // A real drain at 13d23h59m59s from the ack leaves the row in place.
     const early = await analyticsOutboxDrain({ store, token: "t", bucket: fakeBucket(), fetch: ph.fetch, now: () => ackedAt + keep - 1000 });
     assert.equal(early.deleted, 0);
-    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0].n, 1);
+    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n, 1);
     // A drain at +14d (the next alarm tick past the window) prunes it.
     const due = await analyticsOutboxDrain({ store, token: "t", bucket: fakeBucket(), fetch: ph.fetch, now: () => ackedAt + keep + 30_000 });
     assert.equal(due.deleted, 1);
-    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0].n, 0);
+    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n, 0);
   });
 
   it("marks historical_migration on backfill rows and carries props through untouched", () => {
     const ev = posthogEventFor({ uuid: uuidv5("stripe:in_1:stripe_invoice_paid"), event: "stripe_invoice_paid", distinct_id: "acct_a", ts_ms: 1_700_000_000_000, props: JSON.stringify({ amount_cents: 700, historical_migration: true, plan: "plus" }) });
-    assert.equal(ev.historical_migration, true);
-    assert.equal(ev.properties.historical_migration, undefined);
-    assert.deepEqual({ amount_cents: ev.properties.amount_cents, plan: ev.properties.plan, lib: ev.properties.$lib }, { amount_cents: 700, plan: "plus", lib: "dl-analytics-outbox" });
+    assert.equal((ev as { historical_migration?: boolean }).historical_migration, true);
+    const props = ev.properties as Record<string, unknown>;
+    assert.equal(props.historical_migration, undefined);
+    assert.deepEqual({ amount_cents: props.amount_cents, plan: props.plan, lib: props.$lib }, { amount_cents: 700, plan: "plus", lib: "dl-analytics-outbox" });
     const live = posthogEventFor({ uuid: uuidv5("req:1"), event: "request", distinct_id: "acct_a", ts_ms: 1, props: "{}" });
-    assert.equal(live.historical_migration, undefined);
+    assert.equal((live as { historical_migration?: boolean }).historical_migration, undefined);
   });
 });
 
@@ -364,7 +376,7 @@ describe("daily count+sum check", () => {
     const ackAt = now - 1000;
     await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => ackAt });
     const range = { fromMs: now - 86_400_000, toMs: now + 86_400_000, fromIso: new Date(now - 86_400_000).toISOString(), toIso: new Date(now + 86_400_000).toISOString() };
-    const posthog = async (source: string) => {
+    const posthog = async (source: string, _range: CheckRange): Promise<{ count: number; sums: Record<string, number> } | null> => {
       const events = [...ph.accepted.values()].filter((e) => sourceOfEvent(e.event) === source);
       const sums: Record<string, number> = {};
       for (const e of events) for (const [k, v] of Object.entries(e.properties as Record<string, unknown>)) if (typeof v === "number" && k in Object.fromEntries(["tokens_counted", "cost_billed_nano"].map((f) => [f, 1]))) sums[k] = (sums[k] ?? 0) + v;
@@ -373,9 +385,9 @@ describe("daily count+sum check", () => {
     const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post });
     assert.equal(res.posted, false);
     assert.deepEqual(posts, []);
-    assert.equal(res.checks.req.ledger.count, 5);
-    assert.equal(res.checks.req.posthog.count, 5);
-    assert.equal(res.checks.req.r2?.count, 5);
+    assert.equal(res.checks.req!.ledger.count, 5);
+    assert.equal(res.checks.req!.posthog.count, 5);
+    assert.equal(res.checks.req!.r2?.count, 5);
   });
 
   it("posts to #product-eng on mismatch with the per-source counts and sums", async () => {
@@ -390,13 +402,13 @@ describe("daily count+sum check", () => {
     const posts: string[] = [];
     const range = { fromMs: now - 86_400_000, toMs: now + 86_400_000, fromIso: new Date(now - 86_400_000).toISOString(), toIso: new Date(now + 86_400_000).toISOString() };
     // PostHog lost one event (say a dropped project export): says 1, ledger says 2.
-    const posthog = async (source: string) => (source === "req" ? { count: 1, sums: { tokens_counted: 10 } } : { count: 0, sums: {} });
-    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post: async (t: string) => (posts.push(t), true) as Promise<boolean> });
+    const posthog = async (source: string, _range: CheckRange): Promise<{ count: number; sums: Record<string, number> } | null> => (source === "req" ? { count: 1, sums: { tokens_counted: 10 } } : { count: 0, sums: {} });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post: async (t: string) => (posts.push(t), true) });
     assert.equal(res.posted, true);
     assert.equal(posts.length, 1);
-    assert.match(posts[0], /mismatch/);
-    assert.match(posts[0], /- req: ledger 2, PostHog 1, R2 2/);
-    assert.match(posts[0], /tokens_counted=10/);
+    assert.match(posts[0]!, /mismatch/);
+    assert.match(posts[0]!, /- req: ledger 2, PostHog 1, R2 2/);
+    assert.match(posts[0]!, /tokens_counted=10/);
   });
 
   it("posts when PostHog is not configured: a silent skip is never reported as ok", async () => {
@@ -409,9 +421,9 @@ describe("daily count+sum check", () => {
     await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => now - 1000 });
     const posts: string[] = [];
     const range = { fromMs: now - 86_400_000, toMs: now + 86_400_000, fromIso: new Date(now - 86_400_000).toISOString(), toIso: new Date(now + 86_400_000).toISOString() };
-    const res = await runAnalyticsOutboxCheck({ store, r2: bucket, posthog: null, range, post: async (t: string) => (posts.push(t), true) as Promise<boolean> });
+    const res = await runAnalyticsOutboxCheck({ store, r2Side: () => readR2SideForCheck(bucket, range), posthog: null, range, post: async (t: string) => (posts.push(t), true) });
     assert.equal(res.posted, true);
-    assert.match(posts[0], /PostHog not checked/);
+    assert.match(posts[0]!, /PostHog not checked/);
   });
 
   it("the PostHog query is outbox-only, per source, and null without a read key", async () => {
@@ -429,14 +441,14 @@ describe("daily count+sum check", () => {
     const req = await runner("req", range);
     assert.equal(req?.count, 3);
     assert.equal(req?.sums.tokens_in_fresh, 30);
-    assert.match(calls[0], /properties\.\$lib = 'dl-analytics-outbox'/);
-    assert.match(calls[0], /event = 'request'/);
+    assert.match(calls[0]!, /properties\.\$lib = 'dl-analytics-outbox'/);
+    assert.match(calls[0]!, /event = 'request'/);
     await runner("stripe", range);
-    assert.match(calls[1], /event LIKE 'stripe_%'/);
+    assert.match(calls[1]!, /event LIKE 'stripe_%'/);
     await runner("day", range);
-    assert.match(calls[2], /event = 'usage_day'/);
+    assert.match(calls[2]!, /event = 'usage_day'/);
     await runner("fraud", range);
-    assert.match(calls[3], /event = 'fraud_level_changed'/);
+    assert.match(calls[3]!, /event = 'fraud_level_changed'/);
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: undefined, POSTHOG_PROJECT_ID: "857154" }, fetch), null);
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: "k", POSTHOG_PROJECT_ID: undefined }, fetch), null);
     void assertQuery;

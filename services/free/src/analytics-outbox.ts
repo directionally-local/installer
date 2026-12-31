@@ -57,6 +57,9 @@ export const ANALYTICS_BATCH_SIZE = 200;
 /** Backoff after a failed drain: 30s, 60s, 2m, 4m, 8m, 15m, capped at 15 minutes. */
 export const ANALYTICS_BACKOFF_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 900_000];
 
+/** The fetch shape the outbox and the daily check use (the Worker's global fetch). */
+export type AnalyticsFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
 /** Alarm cadence when there is nothing due yet. */
 export const ANALYTICS_ALARM_MS = 30_000;
 
@@ -122,8 +125,8 @@ function sha1(data: Uint8Array): Uint8Array {
   const rotl = (x: number, n: number) => ((x << n) | (x >>> (32 - n))) >>> 0;
   for (let off = 0; off < padded.length; off += 64) {
     for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
-    for (let i = 16; i < 80; i++) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    let [a, b, c, d, e] = h;
+    for (let i = 16; i < 80; i++) w[i] = rotl(w[i - 3]! ^ w[i - 8]! ^ w[i - 14]! ^ w[i - 16]!, 1);
+    let [a, b, c, d, e] = h as [number, number, number, number, number];
     for (let i = 0; i < 80; i++) {
       let f: number;
       let k: number;
@@ -140,18 +143,18 @@ function sha1(data: Uint8Array): Uint8Array {
         f = b ^ c ^ d;
         k = 0xca62c1d6;
       }
-      const t = (rotl(a, 5) + f + e + k + w[i]) >>> 0;
+      const t = (rotl(a, 5) + f + e + k + w[i]!) >>> 0;
       e = d;
       d = c;
       c = rotl(b, 30);
       b = a;
       a = t;
     }
-    h[0] = (h[0] + a) >>> 0;
-    h[1] = (h[1] + b) >>> 0;
-    h[2] = (h[2] + c) >>> 0;
-    h[3] = (h[3] + d) >>> 0;
-    h[4] = (h[4] + e) >>> 0;
+    h[0] = (h[0]! + a) >>> 0;
+    h[1] = (h[1]! + b) >>> 0;
+    h[2] = (h[2]! + c) >>> 0;
+    h[3] = (h[3]! + d) >>> 0;
+    h[4] = (h[4]! + e) >>> 0;
   }
   const out = new Uint8Array(20);
   const ov = new DataView(out.buffer);
@@ -301,7 +304,7 @@ export function sqlOutboxStore(sql: SqlLike): OutboxStore {
       // One backoff for the whole batch (its most-tried row's): the rows stay in order and come
       // back together, so a retry is one batch again, not rows trickling out one per alarm.
       const maxAttempts = Math.max(1, ...attempts.map((a) => a.attempts));
-      const delay = ANALYTICS_BACKOFF_MS[Math.min(maxAttempts - 1, ANALYTICS_BACKOFF_MS.length - 1)];
+      const delay = ANALYTICS_BACKOFF_MS[Math.min(maxAttempts - 1, ANALYTICS_BACKOFF_MS.length - 1)] ?? ANALYTICS_BACKOFF_MS[0]!;
       for (const uuid of uuids) {
         // A fresh failure counts from the last failure, not from a first attempt hours ago: a row
         // that failed before but just got retried and failed again is at attempt 2.
@@ -384,7 +387,7 @@ export interface DrainDeps {
   /** R2 bucket binding (env.ANALYTICS_R2). Unset: events go to PostHog only (the daily check reports R2 as not checked). */
   bucket: AnalyticsBucket | undefined;
   /** fetch for the PostHog POST. */
-  fetch: Fetch;
+  fetch: AnalyticsFetch;
   now: () => number;
   limit?: number;
 }
@@ -413,8 +416,10 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
   // 1. Due unacked rows.
   const dueRows = store.due(limit, at);
   if (dueRows.length > 0) {
-    const payload = dueRows.map((row) => posthogEventFor(row, row.source));
-    const batchUuid = uuidv5(`batch:${dueRows[0].uuid}:${dueRows[dueRows.length - 1].uuid}:${at}`);
+    const payload = dueRows.map((row) => posthogEventFor(row));
+    const first = dueRows[0]!;
+    const last = dueRows[dueRows.length - 1]!;
+    const batchUuid = uuidv5(`batch:${first.uuid}:${last.uuid}:${at}`);
     const response = await fetcher(POSTHOG_BATCH_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", "User-Agent": "dl-analytics-outbox/1" },
@@ -424,7 +429,7 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
         sent_at: new Date(at).toISOString(),
       }),
       signal: AbortSignal.timeout(10_000),
-    }).catch((error) => ({ ok: false, status: 0, text: async () => String(error) }) as unknown as Response);
+    }).catch((error: unknown) => ({ ok: false, status: 0, text: async () => String(error) }) as unknown as Response);
     if (response.ok) {
       // The batch was accepted. Copy to R2 first, then ack (an R2 failure leaves acked set and
       // r2_ms NULL so the retry pass below copies it later; nothing is lost).
@@ -558,7 +563,7 @@ function sumsOf(props: Record<string, unknown>): Record<string, number> {
 }
 
 function fmtSums(sums: Record<string, number>): string {
-  const parts = CHECK_SUM_FIELDS.filter((f) => (sums[f] ?? 0) !== 0).map((f) => `${f}=${Math.round(sums[f])}`);
+  const parts = CHECK_SUM_FIELDS.filter((f) => (sums[f] ?? 0) !== 0).map((f) => `${f}=${Math.round(sums[f] ?? 0)}`);
   return parts.length ? parts.join(",") : "0";
 }
 
@@ -610,7 +615,7 @@ export async function runAnalyticsOutboxCheck(args: {
       continue;
     }
     posthogChecked[source] = true;
-    checks[source].posthog = res;
+    checks[source]!.posthog = res;
   }
 
   // R2: the second store's side, folded per source by the caller (null = not checked).
@@ -618,13 +623,13 @@ export async function runAnalyticsOutboxCheck(args: {
     let folded: Record<string, { count: number; sums: Record<string, number> }> | null = null;
     try {
       const ledgerSide: Record<string, { count: number; sums: Record<string, number> }> = {};
-      for (const source of sources) ledgerSide[source] = checks[source].ledger;
+      for (const source of sources) ledgerSide[source] = checks[source]!.ledger;
       folded = await args.r2Side(ledgerSide);
     } catch (error) {
       console.error("analytics outbox check: R2 read failed", error instanceof Error ? error.name : "error");
       folded = null;
     }
-    if (folded) for (const source of sources) checks[source].r2 = folded[source] ?? { count: 0, sums: {} };
+    if (folded) for (const source of sources) checks[source]!.r2 = folded[source] ?? { count: 0, sums: {} };
   }
 
   // Only sources with ledger rows are checked: an event that never reached the ledger is not
@@ -633,7 +638,7 @@ export async function runAnalyticsOutboxCheck(args: {
   // a mismatch (never silently ok).
   const bad: typeof sources[number][] = [];
   for (const source of sources) {
-    const v = checks[source];
+    const v = checks[source]!;
     if (v.ledger.count === 0) continue;
     if (!posthogChecked[source]) {
       bad.push(source);
@@ -650,7 +655,7 @@ export async function runAnalyticsOutboxCheck(args: {
   }
   if (bad.length === 0) return { posted: false, checks };
   const lines = bad.map((source) => {
-    const v = checks[source];
+    const v = checks[source]!;
     const ph = posthogChecked[source] ? `${v.posthog.count}` : "not checked";
     
     const r2v = v.r2 === null ? "not checked" : `${v.r2.count}`;
@@ -669,7 +674,7 @@ export async function runAnalyticsOutboxCheck(args: {
  * or the project's (see posthogQueryEndpoint). Returns null when nothing is configured or the
  * query fails (the check then reports that source as not checked, never as ok).
  */
-export function posthogSourceQuery(env: { POSTHOG_API_KEY?: string; POSTHOG_PROJECT_ID?: string; POSTHOG_QUERY_URL?: string }, fetcher: Fetch) {
+export function posthogSourceQuery(env: { POSTHOG_API_KEY?: string; POSTHOG_PROJECT_ID?: string; POSTHOG_QUERY_URL?: string }, fetcher: AnalyticsFetch) {
   const key = env.POSTHOG_API_KEY;
   const project = env.POSTHOG_PROJECT_ID;
   if (!key || !project) return null;
@@ -717,13 +722,13 @@ export function posthogSourceQuery(env: { POSTHOG_API_KEY?: string; POSTHOG_PROJ
  */
 export async function analyticsOutboxCronFor(
   env: Pick<Env, "DIRECTORY" | "POSTHOG_API_KEY" | "POSTHOG_PROJECT_ID" | "POSTHOG_HOST">,
-  fetcher: Fetch,
+  fetcher: AnalyticsFetch,
   post: (text: string) => Promise<boolean>,
   at: number,
 ): Promise<void> {
   if (!env.DIRECTORY) return;
   const stub = env.DIRECTORY.getByName("directory") as unknown as {
-    analyticsOutboxCron?: (fetcher: Fetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: Fetch }, at?: number) => Promise<void>;
+    analyticsOutboxCron?: (fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at?: number) => Promise<void>;
   };
   if (typeof stub.analyticsOutboxCron !== "function") return;
   await stub.analyticsOutboxCron(fetcher, post, { key: env.POSTHOG_API_KEY, project: env.POSTHOG_PROJECT_ID ?? "857154", host: env.POSTHOG_HOST }, at);

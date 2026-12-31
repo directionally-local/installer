@@ -263,6 +263,8 @@ export interface Service {
   setStatusProbe(handler: OpenRouterHandler): void;
   /** Answers any other outbound fetch (Cloudflare Access certs and GraphQL, directionallylocal.com). */
   setExternalFetch(handler: (url: string, init: RequestInit) => Response | Promise<Response>): void;
+  /** ENG-1226: the same fake fetch, for a DO method that takes a fetcher as an argument (the outbox cron). */
+  handlerFetcher: (input: string, init?: RequestInit) => Promise<Response>;
   /** `origin`: the request's own scheme and host (default https://free.test), e.g. https://api.dl.new. */
   request(method: string, path: string, options?: { body?: unknown; token?: string; headers?: Record<string, string>; form?: Record<string, string>; ip?: string; origin?: string; cf?: Record<string, unknown> }): Promise<Response>;
   signIn(user: GitHubUserFixture, options?: { invite?: string; deviceId?: string }): Promise<Tokens>;
@@ -705,6 +707,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     env: envRef.env,
     clock,
     background,
+    handlerFetcher: fetcher,
     settle: async () => {
       while (background.length > 0) await Promise.allSettled(background.splice(0));
     },
@@ -774,8 +777,6 @@ export async function createService(vars: Record<string, string> = {}, options: 
     namespaces: namespaces as never,
   };
   requestsOf.set(request, service);
-  // ENG-1226: the same fake for the outbox cron drain (a DO method takes the fetcher as an argument).
-  (service as unknown as { handlerFetcher?: unknown }).handlerFetcher = fetcher;
   return service;
 }
 

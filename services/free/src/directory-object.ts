@@ -1,5 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type CheckRange } from "./analytics-outbox.js";
+import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
@@ -10279,9 +10279,9 @@ export class DirectoryObject extends DurableObject {
   async drainAnalyticsOutbox(): Promise<void> {
     const store = sqlOutboxStore(this.ctx.storage.sql);
     try {
-      const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket; ANALYTICS_FETCH?: Fetch };
+      const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket; ANALYTICS_FETCH?: AnalyticsFetch };
       // Workers' global fetch on the platform; the harness injects its fake through ANALYTICS_FETCH.
-      const fetcher: Fetch = env.ANALYTICS_FETCH ?? ((input, init) => fetch(input, init));
+      const fetcher: AnalyticsFetch = env.ANALYTICS_FETCH ?? ((input, init) => fetch(input, init));
       await analyticsOutboxDrain({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => Date.now() });
     } catch (error) {
       console.error("analytics outbox: drain failed", error instanceof Error ? error.name : "error");
@@ -10300,7 +10300,7 @@ export class DirectoryObject extends DurableObject {
    * (ledger vs PostHog vs R2) and posts to #product-eng only on a mismatch. `post` is the
    * #product-eng webhook post (the cron owns the webhook URL).
    */
-  async analyticsOutboxCron(fetcher: Fetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: Fetch }, at: number = Date.now()): Promise<void> {
+  async analyticsOutboxCron(fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at: number = Date.now()): Promise<void> {
     const store = sqlOutboxStore(this.ctx.storage.sql);
     const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket };
     try {
@@ -10316,7 +10316,7 @@ export class DirectoryObject extends DurableObject {
     if (!this.#markAlert(`analytics-outbox-check:${range.fromIso}`, at)) return;
     // The PostHog read (HogQL) goes through plain fetch: the cron's own fetcher is the harness's
     // for the drain; the query uses the env's fetch (the platform's global fetch on Workers).
-    const queryFetch: Fetch = posthog.queryFetch ?? ((input, init) => fetch(input, init));
+    const queryFetch: AnalyticsFetch = posthog.queryFetch ?? ((input, init) => fetch(input, init));
     const query = posthogSourceQuery({ POSTHOG_API_KEY: posthog.key, POSTHOG_PROJECT_ID: posthog.project, POSTHOG_QUERY_URL: posthog.host } as never, queryFetch);
     try {
       const result = await runAnalyticsOutboxCheck({ store, posthog: query, r2Side: env.ANALYTICS_R2 ? () => readR2SideForCheck(env.ANALYTICS_R2, range as CheckRange) : undefined, range: range as CheckRange, post });
