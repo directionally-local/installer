@@ -113,6 +113,29 @@ export function distinctId(row: DistinctSource): string | undefined {
   return undefined;
 }
 
+/**
+ * ENG-1231 (Ash review): a path may carry bearer material (claim, invite and try links put a code in
+ * the path). Keep only the pathname — no scheme/host, no query string, no fragment — and replace
+ * any segment that looks like an id or token with `:id`: 16+ chars of [A-Za-z0-9_-], or a hex run
+ * of 8+ (codes, hashes, uuids). Everything else stays readable for the funnel's page views.
+ */
+export function safePath(raw: string): string {
+  let pathname = raw.trim().split(/[?#]/, 1)[0] ?? "";
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(pathname)) {
+    try { pathname = new URL(pathname).pathname; } catch { pathname = "/"; }
+  }
+  if (!pathname.startsWith("/")) pathname = `/${pathname}`;
+  return pathname
+    .split("/")
+    .map((segment) => {
+      if (segment === "") return segment;
+      if (segment.length >= 16 && /^[A-Za-z0-9_-]+$/.test(segment)) return ":id";
+      if (/^[0-9a-fA-F-]{8,}$/.test(segment) && /[0-9]/.test(segment) && (/[a-fA-F]/.test(segment) || segment.includes("-"))) return ":id";
+      return segment;
+    })
+    .join("/");
+}
+
 /** Only the allowlisted, non-PII props (shared/analytics-events.md); referrer becomes referrer_host. */
 export function sanitizeFunnelProps(props: Record<string, unknown> | null | undefined): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -130,6 +153,11 @@ export function sanitizeFunnelProps(props: Record<string, unknown> | null | unde
     if (PROP_DROP.has(key)) continue;
     const mapped = PROP_ALLOW[key];
     if (mapped === undefined) continue;
+    if (mapped === "path" && typeof value === "string") {
+      const clean = safePath(value);
+      if (clean) out.path = clean;
+      continue;
+    }
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") out[mapped] = value;
   }
   return out;

@@ -11065,6 +11065,8 @@ const HEAVY_ADMIN_REPORT_PREFIXES = ["funnel", "queries", "campaigns"];
 
 /** ENG-1180: the heavy admin report reads that must not touch the Directory DO while adminReportsOff is on. */
 export function isHeavyAdminReportRead(rest: string): boolean {
+  // ENG-1231: the backfill's cursor page (funnel/rows) stays under the "funnel" prefix on purpose:
+  // while adminReportsOff is on it answers 503 admin_reports_off and the backfill script stops.
   return HEAVY_ADMIN_REPORT_READS.has(rest) || HEAVY_ADMIN_REPORT_PREFIXES.some((prefix) => rest === prefix || rest.startsWith(`${prefix}/`));
 }
 
