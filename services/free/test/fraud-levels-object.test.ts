@@ -252,8 +252,8 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
     const row = ledgerDb(service).prepare("SELECT id, at FROM fraud_level_changes WHERE account_id = ?").get("acct_out1") as { id: number; at: number };
     assert.equal(res.event?.uuid, `fraud:${row.id}`);
     assert.equal(res.event?.timestamp, row.at);
-    const enq = calls.find((x) => x.recordId === `fraud:${row.id}`);
-    assert.ok(enq, "analyticsEnqueue was called with the fraud uuid");
+    const enq = calls.find((x) => x.recordId === String(row.id));
+    assert.ok(enq, "analyticsEnqueue was called with the change id as recordId (outbox hashes v5 fraud:<id>)");
     assert.equal(enq!.source, "fraud");
     assert.equal(enq!.event, "fraud_level_changed");
     assert.equal(enq!.distinctId, "acct_out1");

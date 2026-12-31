@@ -67,8 +67,8 @@ export interface ClassifiedResult {
 
 /**
  * ENG-1230: enqueue the fraud_level_changed row into Mateo's analytics outbox (ENG-1226) as
- * the Directory DO's `analyticsEnqueue` (one INSERT OR IGNORE, uuid `fraud:<change id>`,
- * timestamp = when the change happened). Best effort and bounded: while ENG-1226's PR is not
+ * the Directory DO's `analyticsEnqueue` (one INSERT OR IGNORE; recordId = the change id so the
+ * outbox hashes UUIDv5("fraud:<change id>"), the schema's uuid; timestamp = when the change happened). Best effort and bounded: while ENG-1226's PR is not
  * merged the method is absent and this is a no-op; the ledger row stays the source of truth
  * and the daily count check reconciles.
  */
@@ -76,7 +76,9 @@ async function enqueueFraudEvent(c: Ctx, event: { event: "fraud_level_changed"; 
   try {
     const dir = directory(c) as unknown as { analyticsEnqueue?: (input: { source: "fraud"; event: string; distinctId: string; tsMs: number; props: Record<string, unknown>; recordId: string }) => Promise<unknown> };
     if (typeof dir.analyticsEnqueue !== "function") return false;
-    await Promise.race([dir.analyticsEnqueue({ source: "fraud", event: event.event, distinctId: event.distinctId, tsMs: event.timestamp, props: event.properties, recordId: event.uuid }), new Promise((resolve) => setTimeout(resolve, FRAUD_LEVEL_CALL_TIMEOUT_MS))]);
+    // recordId is the change id only: the outbox hashes UUIDv5("fraud:<change id>") = the schema's uuid.
+    const changeId = event.uuid.startsWith("fraud:") ? event.uuid.slice("fraud:".length) : event.uuid;
+    await Promise.race([dir.analyticsEnqueue({ source: "fraud", event: event.event, distinctId: event.distinctId, tsMs: event.timestamp, props: event.properties, recordId: changeId }), new Promise((resolve) => setTimeout(resolve, FRAUD_LEVEL_CALL_TIMEOUT_MS))]);
     return true;
   } catch (error) {
     console.error("fraud outbox enqueue failed", error instanceof Error ? error.name : "error");
