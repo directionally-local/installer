@@ -452,7 +452,7 @@ export interface Env {
   SLACK_ALERT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #product-eng (ENG-514 stop-loss notices). Never logged. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
-  /** A secret: PostHog project 857154's write-only ingestion token for the analytics outbox (ENG-1226). Unset: the drain is a no-op. Never logged. */
+  /** A secret: PostHog project 857154's write-only ingestion token for the analytics outbox (ENG-1226) and the funnel mirror (ENG-1231). Unset: both are no-ops. Never logged. */
   POSTHOG_TOKEN?: string;
   /** Read-only PostHog key for the daily outbox count+sum check (HogQL query API). Never logged. */
   POSTHOG_API_KEY?: string;
@@ -467,8 +467,6 @@ export interface Env {
   HEARTBEAT?: DurableObjectNamespace<HeartbeatObject>;
   /** ENG-1131: the light usage rollup's state, its own DO (vitals-object.ts), off the Directory. */
   VITALS?: DurableObjectNamespace<VitalsObject>;
-  /** ENG-1231: the PostHog project ingestion token (Worker secret). Unset = funnel events are not mirrored. Never logged. */
-  POSTHOG_TOKEN?: string;
   /** ENG-1204: the secret the dl-test heartbeat presents as a bearer to POST /admin/heartbeat. */
   HEARTBEAT_KEY?: string;
   /** ENG-1210: read-only key for GET /v1/health/dl-test (the uptime dashboard's freshness monitor). Never logged. */
@@ -12876,14 +12874,15 @@ async function adminFunnelTrace(c: Ctx): Promise<Response> {
 }
 
 /**
- * GET /admin/funnel/rows?afterAt=<ms>&afterId=<id>&limit=500 (ENG-1231): one page of raw funnel
- * rows after the (at, id) cursor, oldest first, for the one-off PostHog backfill script
- * (services/free/scripts/funnel-posthog-backfill.mjs). Admin only, read-only; throttled by the
- * caller, not by the route. No PII is in these rows (allowlisted props).
+ * GET /admin/funnel/rows?afterAt=<ms>&afterRowid=<n>&limit=500 (ENG-1231): one page of raw funnel
+ * rows after the (at, rowid) cursor, oldest first, for the one-off PostHog backfill script
+ * (services/free/scripts/funnel-posthog-backfill.mjs). Each row carries its `rowid`, which the
+ * caller passes back as `afterRowid` with the last row's `at` as `afterAt`. Admin only,
+ * read-only; throttled by the caller, not by the route. No PII is in these rows (allowlisted props).
  */
 async function adminFunnelRows(c: Ctx): Promise<Response> {
   const afterAtRaw = c.url.searchParams.get("afterAt");
-  const afterId = c.url.searchParams.get("afterId") ?? undefined;
+  const afterRowidRaw = c.url.searchParams.get("afterRowid");
   const limitRaw = c.url.searchParams.get("limit");
   const limit = limitRaw === null ? 500 : Number(limitRaw);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return apiError(400, "invalid_request", "limit must be a whole number from 1 to 1000.");
@@ -12892,8 +12891,13 @@ async function adminFunnelRows(c: Ctx): Promise<Response> {
     afterAt = Number(afterAtRaw);
     if (!Number.isSafeInteger(afterAt) || afterAt < 0) return apiError(400, "invalid_request", "afterAt must be a Unix time in ms (a whole number >= 0).");
   }
-  if (afterAt === undefined && afterId !== undefined) return apiError(400, "invalid_request", "afterId needs afterAt.");
-  const rows = await directory(c).funnelRowsForBackfill({ ...(afterAt !== undefined ? { afterAt } : {}), ...(afterId !== undefined ? { afterId } : {}) }, limit);
+  let afterRowid: number | undefined;
+  if (afterRowidRaw !== null) {
+    afterRowid = Number(afterRowidRaw);
+    if (!Number.isSafeInteger(afterRowid) || afterRowid < 0) return apiError(400, "invalid_request", "afterRowid must be a whole number >= 0.");
+  }
+  if (afterAt === undefined && afterRowid !== undefined) return apiError(400, "invalid_request", "afterRowid needs afterAt.");
+  const rows = await directory(c).funnelRowsForBackfill({ ...(afterAt !== undefined ? { afterAt } : {}), ...(afterRowid !== undefined ? { afterRowid } : {}) }, limit);
   return json({ rows });
 }
 
