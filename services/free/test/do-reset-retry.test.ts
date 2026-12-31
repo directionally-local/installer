@@ -262,6 +262,66 @@ describe("ENG-1240 deploy reset: POST /v1/chat/completions", () => {
     assert.equal(service.calls.openRouter.length, 1, "one provider call, no duplicate upstream send");
   });
 
+  it("stop-loss hold is a money write: the request is marked past its retry point before admitUncapped takes the hold", async () => {
+    const { admitUncapped } = await import("../src/app.js");
+    const order: string[] = [];
+    const c = {
+      env: {
+        STOPLOSS: {
+          getByName: () => ({
+            admit: async () => {
+              order.push("admit");
+              throw new Error(RESET);
+            },
+          }),
+        },
+      },
+      now: () => 0,
+      onReserve: () => {
+        order.push("reserve");
+      },
+    };
+    const verdict = await admitUncapped(c as never, { account: 100, plan: "plus", estimateUsd: 0.01 });
+    // A reset from the stop-loss DO is swallowed by stopLossCall (served capped); and the marker
+    // was set before the hold was attempted, so chatCompletions will not run the request again.
+    assert.deepEqual(order, ["reserve", "admit"], "onReserve runs before the stop-loss admit call");
+    assert.deepEqual(verdict, { ok: false, reason: "unavailable" });
+  });
+
+  it("a reset from the stop-loss step is not retried: the hold is attempted once and the request is served once", async () => {
+    const service = await createService({
+      DO_OVERLOAD_RETRY_MS: "1,1",
+      OPEN_ADMISSION: "true",
+      DL_ONLY: "false",
+      PAID_PLANS: "true",
+      OPENAI_API_KEY: "sk_test_dummy",
+      LUMINAL_API_KEY: "sk_test_dummy",
+      OPENRELAY_API_KEY: "sk_test_dummy",
+      OPENRELAY_STATUS: "on",
+      DEEPSEEK_UNCAPPED_TEST: "true",
+    });
+    await service.activateStopLoss();
+    const token = (await service.signIn({ id: 100, login: "alice" })).access_token;
+    await service.account(100).applySubscription({ subscriptionId: "sub_100", state: "active", periodEnd: service.clock.now + 60 * 86_400_000, eventAt: 1 });
+    await service.account(100).setPlanTier("plus");
+    const sl = service.stopLoss() as { admit: (...a: unknown[]) => Promise<unknown> };
+    const realAdmit = sl.admit.bind(sl);
+    let admits = 0;
+    sl.admit = async (...args: unknown[]) => {
+      admits++;
+      throw new Error(RESET);
+    };
+    try {
+      const response = await chat(service, token);
+      assert.equal(response.status, 200, "a reset at the stop-loss hold serves the request capped, it is not re-run");
+      await response.text();
+      assert.equal(admits, 1, "the stop-loss hold was attempted once, never a second time");
+      assert.equal(service.calls.luminal.length + service.calls.openRouter.length + service.calls.openai.length, 1, "one upstream call");
+    } finally {
+      sl.admit = realAdmit;
+    }
+  });
+
   it("non-idempotent POSTs are not retried: a reset on a write endpoint surfaces as an error, not a second attempt", async () => {
     const { service, token, directory } = await member();
     // POST /v1/events is a write (recordEvents). A reset thrown by that write is not retried: the

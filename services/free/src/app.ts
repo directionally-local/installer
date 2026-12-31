@@ -1839,7 +1839,10 @@ async function stopLossCall<T>(c: Ctx, action: (object: StopLossObject) => Promi
 }
 
 /** Reserves an uncapped attempt at the global stop-loss before the account reservation is made. */
-function admitUncapped(c: Ctx, input: { account: number; plan: string; estimateUsd: number }): Promise<AdmitResult> {
+export function admitUncapped(c: Ctx, input: { account: number; plan: string; estimateUsd: number }): Promise<AdmitResult> {
+  // ENG-1240: the stop-loss hold is a money write: mark the request as past its retriable point
+  // before the hold is attempted (and again before the account reservation in reserveFor).
+  c.onReserve?.();
   return stopLossCall(c, (object) => object.admit({ ...input, now: c.now() }), { ok: false, reason: "unavailable" });
 }
 
@@ -8491,6 +8494,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // the account reservation is made; refused, the account is served capped on its shadow meter.
     let stopLossReservation: { id: string; estimateUsd: number } | undefined;
     if (allowTest && meter?.test !== undefined && serves.model.id === DEEPSEEK_MODEL && paidPlan) {
+      // ENG-1240: admitUncapped marks the request past its retry point before the stop-loss hold.
       const estimateUsd = estimateCostUsd(promptEstimate, Math.min(requestedMax ?? serves.model.maxOutputTokens, DEEPSEEK_MAX_OUTPUT_TOKENS), attemptListPrices(serves.model, serves.provider));
       const verdict = await admitUncapped(c, { account: identity.githubId, plan: paidPlan, estimateUsd });
       if (!verdict.ok) {
