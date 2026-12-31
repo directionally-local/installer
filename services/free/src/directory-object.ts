@@ -2261,8 +2261,9 @@ export class DirectoryObject extends DurableObject {
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_install ON funnel_events (install)");
       // ENG-988: the visitor id's indexes on old and new databases alike.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
-      // ENG-1231: the PostHog backfill pages funnel rows by (at, id).
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_at ON funnel_events (at, id)");
+      // ENG-1231: the PostHog backfill pages funnel rows by (at, id). Its own name: funnel_events_at
+      // already exists on (at) alone (funnel-events.ts), so "IF NOT EXISTS" would skip this one.
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_at_id ON funnel_events (at, id)");
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
       // ENG-1138: the column was just added to older databases above, so its index is made here.
       this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_github_verified_email ON people (github_verified_email_norm)");

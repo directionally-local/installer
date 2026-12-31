@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseArgs, PAGE_SIZE, MIN_INTERVAL_MS, readAdminBearer, runBackfill } from "../scripts/funnel-posthog-backfill.mjs";
+import { isOffPeak, parseArgs, PAGE_SIZE, MIN_INTERVAL_MS, readAdminBearer, runBackfill } from "../scripts/funnel-posthog-backfill.mjs";
 
 /**
  * ENG-1231 backfill script (services/free/scripts/funnel-posthog-backfill.mjs): flag parsing, the
@@ -62,6 +62,60 @@ describe("funnel-posthog-backfill: flags and auth", () => {
     assert.equal(readAdminBearer(file, 1000 * 1000), "tok-abc");
     assert.throws(() => readAdminBearer(file, 1999 * 1000 + 500_000), /expired/);
     assert.throws(() => readAdminBearer(join(dir, "nope.json"), 1000), /no cached admin session/);
+  });
+});
+
+describe("funnel-posthog-backfill: guards (Ash review)", () => {
+  it("stops on the first 5xx (503 gets its own reason), reports the cursor it reached, and sends nothing for that page", async () => {
+    let calls = 0;
+    const posts: any[] = [];
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/admin/funnel/rows")) {
+        calls += 1;
+        if (calls === 2) return new Response(JSON.stringify({ error: { code: "admin_reports_off" } }), { status: 503 });
+        return Response.json({ rows: ROWS.slice(0, 2) });
+      }
+      posts.push(JSON.parse(String(init?.body)));
+      return Response.json({ status: "Ok" });
+    };
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: fetchImpl as any, sleepMs: async () => {}, now: () => 0, pageSize: 2 });
+    assert.equal(stats.stopped, "admin_reports_off");
+    assert.equal(stats.pages, 1);
+    assert.equal(stats.sent, 3, "first page only: web_visit, account_created and its $identify");
+    assert.deepEqual(stats.cursor, { afterAt: 2000, afterId: "b" }, "resume point is the last stored row");
+    assert.equal(posts.length, 1);
+    const w = fakeWorld({ pageSize: 2 });
+    const world502 = { ...w, fetchImpl: async (url: string, init?: RequestInit) => (String(url).includes("/admin/funnel/rows") && String(url).includes("afterAt") ? new Response("bad gateway", { status: 502 }) : w.fetchImpl(url, init)) };
+    const s2 = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "phc_secret", fetchImpl: world502.fetchImpl as any, sleepMs: async () => {}, pageSize: 2 });
+    assert.equal(s2.stopped, "http_502");
+    assert.equal(s2.pages, 1);
+    assert.deepEqual(s2.cursor, { afterAt: 2000, afterId: "b" });
+  });
+
+  it("clamps page size to 500 and refuses the window outside 00:00-06:00 UTC", async () => {
+    const a = parseArgs(["--page-size=1000"]);
+    assert.equal(a.pageSize, 500);
+    assert.throws(() => parseArgs(["--page-size=0"]));
+    assert.equal(isOffPeak(new Date("2027-01-01T03:30:00Z")), true);
+    assert.equal(isOffPeak(new Date("2027-01-01T00:00:00Z")), true);
+    assert.equal(isOffPeak(new Date("2027-01-01T05:59:59Z")), true);
+    assert.equal(isOffPeak(new Date("2027-01-01T06:00:00Z")), false);
+    assert.equal(isOffPeak(new Date("2027-01-01T12:00:00Z")), false);
+    const w = fakeWorld({ pageSize: 10 });
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "", fetchImpl: w.fetchImpl as any, sleepMs: async () => {}, offPeakCheck: () => false });
+    assert.equal(stats.stopped, "off_peak");
+    assert.equal(stats.pages, 0);
+  });
+
+  it("stops if the off-peak window closes mid-run", async () => {
+    // The window is open for the first page (rows a, b of 3 with page size 2) and closed when the
+    // loop comes back for page 2: stop after page 1.
+    let checks = 0;
+    const w = fakeWorld({ pageSize: 2 });
+    const stats = await runBackfill({ apiBase: "https://free.test", bearer: "adm", token: "", fetchImpl: w.fetchImpl as any, sleepMs: async () => {}, pageSize: 2, offPeakCheck: () => checks++ < 1 });
+    assert.equal(stats.stopped, "off_peak");
+    assert.equal(stats.pages, 1);
+    assert.deepEqual(stats.cursor, { afterAt: 2000, afterId: "b" });
   });
 });
 

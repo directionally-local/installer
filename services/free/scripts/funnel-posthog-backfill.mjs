@@ -22,7 +22,18 @@ import { readFileSync } from "node:fs";
 import { capturesForRow, forwardFunnelRows } from "../src/funnel-posthog.ts";
 
 export const PAGE_SIZE = 500;
+/** Ash review: page size stays at or under 500; a larger --page-size is clamped. */
+export const MAX_PAGE_SIZE = 500;
 export const MIN_INTERVAL_MS = 1100;
+/** Off-peak window (UTC hours): the backfill refuses to start outside 00:00-06:00 UTC. */
+export const OFF_PEAK_FIRST_UTC_HOUR = 0;
+export const OFF_PEAK_LAST_UTC_HOUR = 6;
+
+/** True inside the off-peak window [00:00, 06:00) UTC. */
+export function isOffPeak(date = new Date()) {
+  const hour = date.getUTCHours();
+  return hour >= OFF_PEAK_FIRST_UTC_HOUR && hour < OFF_PEAK_LAST_UTC_HOUR;
+}
 
 /** Parse the flags; unknown flags are fatal (a typo must not silently change the pass). */
 export function parseArgs(argv) {
@@ -36,10 +47,14 @@ export function parseArgs(argv) {
     else if (flag === "--start-after-at") out.startAfterAt = Number(value());
     else if (flag === "--start-after-id") out.startAfterId = value();
     else if (flag === "--dry-run") out.dryRun = true;
+    else if (flag === "--page-size") out.pageSize = Number(value());
+    else if (flag === "--force-now") out.forceNow = true;
     else throw new Error(`unknown argument ${flag}`);
   }
   if (out.startAfterId !== undefined && out.startAfterAt === undefined) throw new Error("--start-after-id needs --start-after-at");
   if (out.startAfterAt !== undefined && !Number.isSafeInteger(out.startAfterAt)) throw new Error("--start-after-at must be a Unix time in ms");
+  if (out.pageSize !== undefined && (!Number.isSafeInteger(out.pageSize) || out.pageSize < 1)) throw new Error("--page-size must be a whole number from 1 to 500");
+  if (out.pageSize !== undefined && out.pageSize > MAX_PAGE_SIZE) out.pageSize = MAX_PAGE_SIZE;
   return out;
 }
 
@@ -62,8 +77,9 @@ export function readAdminBearer(file, now = Date.now()) {
 }
 
 /** The backfill loop over an injected fetch/clock, so tests can run it without the network. */
-export async function runBackfill({ apiBase, bearer, token, fetchImpl = fetch, now = Date.now, sleepMs = sleep, startAfterAt, startAfterId, pageSize = PAGE_SIZE, minIntervalMs = MIN_INTERVAL_MS, onProgress = () => {} }) {
-  const stats = { pages: 0, rows: 0, events: 0, identified: 0, skippedNoId: 0, sent: 0, failedBatches: 0, cursor: { afterAt: startAfterAt, afterId: startAfterId } };
+export async function runBackfill({ apiBase, bearer, token, fetchImpl = fetch, now = Date.now, sleepMs = sleep, startAfterAt, startAfterId, pageSize = PAGE_SIZE, minIntervalMs = MIN_INTERVAL_MS, onProgress = () => {}, offPeakCheck = null }) {
+  const stats = { pages: 0, rows: 0, events: 0, identified: 0, skippedNoId: 0, sent: 0, failedBatches: 0, stopped: undefined, cursor: { afterAt: startAfterAt, afterId: startAfterId } };
+  const limit = Math.max(1, Math.min(MAX_PAGE_SIZE, Math.floor(pageSize)));
   let lastRequest = -Infinity;
   // A call stamp: real time is now(); the fake clock in tests advances through sleepMs, so the
   // wait is computed from the clock the fetch sees.
@@ -72,10 +88,26 @@ export async function runBackfill({ apiBase, bearer, token, fetchImpl = fetch, n
   let afterAt = startAfterAt;
   let afterId = startAfterId;
   for (;;) {
-    const query = new URLSearchParams({ limit: String(pageSize) });
+    if (offPeakCheck && !offPeakCheck()) { stats.stopped = "off_peak"; break; }
+    const query = new URLSearchParams({ limit: String(limit) });
     if (afterAt !== undefined) { query.set("afterAt", String(afterAt)); if (afterId !== undefined) query.set("afterId", afterId); }
     await pace();
-    const response = await fetchImpl(`${apiBase}/admin/funnel/rows?${query}`, { headers: { authorization: `Bearer ${bearer}`, "user-agent": "dl-admin/1" } });
+    let response;
+    try {
+      response = await fetchImpl(`${apiBase}/admin/funnel/rows?${query}`, { headers: { authorization: `Bearer ${bearer}`, "user-agent": "dl-admin/1" } });
+    } catch {
+      // A network failure at the edge (525/1101 or worse): stop rather than hammer the Worker.
+      stats.stopped = "edge_error";
+      break;
+    }
+    if (response.status === 503) {
+      // adminReportsOff (or the Worker protecting itself): stop and resume later; the cursor is kept.
+      let code;
+      try { code = (await response.json())?.error?.code; } catch { code = undefined; }
+      stats.stopped = code === "admin_reports_off" ? "admin_reports_off" : "http_503";
+      break;
+    }
+    if (response.status >= 500) { stats.stopped = `http_${response.status}`; break; }
     if (!response.ok) throw new Error(`GET /admin/funnel/rows answered ${response.status}`);
     const body = await response.json();
     const rows = Array.isArray(body?.rows) ? body.rows : [];
@@ -109,7 +141,7 @@ export async function runBackfill({ apiBase, bearer, token, fetchImpl = fetch, n
     afterAt = last.at;
     afterId = last.id;
     stats.cursor = { afterAt, afterId };
-    if (rows.length < pageSize) break;
+    if (rows.length < limit) break;
   }
   return stats;
 }
@@ -119,7 +151,10 @@ if (invokedPath.endsWith("funnel-posthog-backfill.mjs")) {
   const args = parseArgs(process.argv.slice(2));
   const token = process.env.POSTHOG_TOKEN ?? "";
   if (!token && !args.dryRun) { console.error("POSTHOG_TOKEN is not set; pass it in this shell's environment (never written to disk) or use --dry-run."); process.exit(2); }
+  if (!args.forceNow && !isOffPeak()) { console.error("outside the off-peak window (00:00-06:00 UTC); run it then, or pass --force-now to override (not recommended)."); process.exit(3); }
   const bearer = readAdminBearer(args.tokenFile);
-  const stats = await runBackfill({ apiBase: args.apiBase, bearer, token: args.dryRun ? "" : token, startAfterAt: args.startAfterAt, startAfterId: args.startAfterId, onProgress: (line) => console.log(line) });
-  console.log(`done: pages ${stats.pages}, rows ${stats.rows}, events ${stats.events}, sent ${stats.sent}, identify ${stats.identified}, skipped-no-id ${stats.skippedNoId}, failed-batches ${stats.failedBatches}, resume afterAt=${stats.cursor.afterAt} afterId=${stats.cursor.afterId}`);
+  const stats = await runBackfill({ apiBase: args.apiBase, bearer, token: args.dryRun ? "" : token, startAfterAt: args.startAfterAt, startAfterId: args.startAfterId, pageSize: args.pageSize ?? PAGE_SIZE, offPeakCheck: args.forceNow ? null : () => isOffPeak(), onProgress: (line) => console.log(line) });
+  const how = stats.stopped ? `STOPPED (${stats.stopped})` : "done";
+  console.log(`${how}: pages ${stats.pages}, rows ${stats.rows}, events ${stats.events}, sent ${stats.sent}, identify ${stats.identified}, skipped-no-id ${stats.skippedNoId}, failed-batches ${stats.failedBatches}, resume afterAt=${stats.cursor.afterAt} afterId=${stats.cursor.afterId}`);
+  if (stats.stopped) process.exit(4);
 }

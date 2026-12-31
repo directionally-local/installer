@@ -5,7 +5,7 @@ import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_BODY, TEST_PKCE_Q
 import { adminCookie } from "./admin-web.js";
 import { backfillRows } from "../src/funnel-events.js";
 import { accountIdOf, parseAccountId } from "../src/accounts.js";
-import { buildCapture, buildIdentify, capturesForRow, distinctId, forwardFunnelRows, POSTHOG_BATCH_URL, sanitizeFunnelProps, sha1, uuidV5, FUNNEL_UUID_NAMESPACE, type FunnelRow } from "../src/funnel-posthog.js";
+import { buildCapture, buildIdentify, capturesForRow, distinctId, forwardFunnelRows, POSTHOG_BATCH_URL, safePath, sanitizeFunnelProps, sha1, uuidV5, FUNNEL_UUID_NAMESPACE, type FunnelRow } from "../src/funnel-posthog.js";
 
 /**
  * ENG-1231: the server-side funnel → PostHog mirror. Unit tests for the deterministic ids, the
@@ -72,6 +72,21 @@ describe("funnel-posthog: deterministic ids and payload", () => {
     assert.deepEqual(sanitizeFunnelProps({ referrer: "not a url" }), { referrer_host: "not a url" });
     assert.deepEqual(sanitizeFunnelProps(null), {});
     assert.deepEqual(sanitizeFunnelProps({ plan: null, status: 200, amountCents: 2000 }), { status: 200, amountCents: 2000 });
+  });
+
+  it("safePath keeps the pathname only and masks token-like segments (claim, invite and try links)", () => {
+    assert.equal(safePath("/claim/9f3ae2c1d4b84a6e9f0c1d2e3f4a5b6c"), "/claim/:id");
+    assert.equal(safePath("/claim/9f3ae2c1d4b84a6e9f0c1d2e3f4a5b6c?x=1#y"), "/claim/:id");
+    assert.equal(safePath("https://dl.new/invite/AB12cd34ef56gh78?ref=x"), "/invite/:id");
+    assert.equal(safePath("/i/7f3e9a2b-1c4d-4e5f-8a9b-0c1d2e3f4a5b"), "/i/:id");
+    assert.equal(safePath("/try/k_12345678abcdefgh"), "/try/:id");
+    assert.equal(safePath("/pricing"), "/pricing");
+    assert.equal(safePath("/docs/claude-code"), "/docs/claude-code");
+    assert.equal(safePath("/blog/2027"), "/blog/2027");
+    assert.equal(safePath("pricing?utm_source=x"), "/pricing");
+    // Through the prop allowlist: the path arrives masked, nothing token-like remains.
+    const out = sanitizeFunnelProps({ path: "/claim/9f3ae2c1d4b84a6e9f0c1d2e3f4a5b6c?code=abc", utm_source: "x" });
+    assert.equal(out.path, "/claim/:id");
   });
 
   it("buildCapture: one funnel_<event> per row, uuid from the row id, timestamp from the row's at, never PII", () => {
@@ -240,6 +255,32 @@ describe("funnel-posthog: Worker path", () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+
+  it("the (at, id) cursor index exists under its own name (funnel_events_at already means (at)) and survives the constructor", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS }, { userEmail: true, email: true });
+    service.clock.now = NOW;
+    await adminCookie(service);
+    (service.namespaces.DIRECTORY as any).getByName("directory"); // the DO is created on its first call
+    const sql = (service.namespaces.DIRECTORY as any).instances.get("directory").state.db as { prepare(sql: string): { all(...a: unknown[]): any[] } };
+    const names = sql.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'funnel_events'").all().map((r: any) => r.name);
+    assert.ok(names.includes("funnel_events_at_id"), JSON.stringify(names));
+    const cols = sql.prepare("PRAGMA index_info('funnel_events_at_id')").all().map((r: any) => r.name);
+    assert.deepEqual(cols, ["at", "id"]);
+  });
+
+  it("GET /admin/funnel/rows is gated by adminReportsOff like the other funnel reads (503 admin_reports_off)", async () => {
+    const service = await createService({ ...PAID_VARS, ...KEYS, PAID_PLANS: "true" }, { userEmail: true, email: true });
+    service.clock.now = NOW;
+    const cookie = await adminCookie(service);
+    const on = await service.request("POST", "/admin/config", { headers: { cookie }, body: { adminReportsOff: true } });
+    assert.equal(on.status, 200, await on.clone().text());
+    const blocked = await service.request("GET", "/admin/funnel/rows?limit=10", { headers: { cookie } });
+    assert.equal(blocked.status, 503, await blocked.clone().text());
+    assert.equal(((await blocked.json()) as any).error.code, "admin_reports_off");
+    const off = await service.request("POST", "/admin/config", { headers: { cookie }, body: { adminReportsOff: false } });
+    assert.equal(off.status, 200);
+    assert.equal((await service.request("GET", "/admin/funnel/rows?limit=10", { headers: { cookie } })).status, 200);
   });
 
   it("GET /admin/funnel/rows pages by (at, id) and backfillRows reads raw rows including visitor and install", async () => {
