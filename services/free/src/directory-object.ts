@@ -123,6 +123,8 @@ import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProj
 import { classOfKind, EMAIL_BUDGET_SCHEMA, emailCounts, emailRoom, takeEmailBudget, type EmailBudget, type EmailClass, type EmailCounts } from "./email-budget.js";
 import { EMAIL_LOG_SCHEMA, normaliseAddress, parseEmailLogEntry, type EmailLogCheck, type EmailLogFilter, type EmailLogRow } from "./email-log.js";
 import { PAID_ACCOUNT_BASE } from "./accounts.js";
+import { ANALYTICS_DRAIN_DELAY_MS, ANALYTICS_DRAIN_MAX_DELAY_MS, ANALYTICS_KEEP_DAYS, analyticsOutboxUuid, type AnalyticsEnqueueInput, type AnalyticsOutboxRow } from "./analytics-outbox.js";
+import { drainAnalyticsOutbox, type AnalyticsDrainEnv, type Fetcher } from "./analytics-drain.js";
 import { PERSONAL_NOTICE_SCHEMA, currentNotice, currentNoticeFor, deleteNotice, listNotices, noticeClaimed, noticeClicked, noticeSeen, saveNotice, type ContactKind, type NoticeInput, type NoticeRow } from "./personal-notice.js";
 import { FREE_PLAN_POOL_ALERT_THRESHOLDS, FREE_PLAN_SCHEMA, freePlanBurn24h, freePlanDailySpend, freePlanPoolAlertPrefix, freePlanPoolView, freePlanWeek, insertFreePlan, noteFreePlanSpend, type FreePlanDailySpend, type FreePlanPool } from "./free-plan.js";
 import { C1_MIN_REQUESTS, C1_MIN_WINDOW_REQUESTS, type LowCacheModelUsage, type LowCacheWindow } from "./c1.js";
@@ -1440,6 +1442,24 @@ const SCHEMA = [
      kind TEXT NOT NULL,
      at   INTEGER NOT NULL
    )`,
+  // ENG-1226 analytics outbox: durable money + usage events, written in the same transaction as the
+  // product row; an alarm-driven drain batches unacked rows to PostHog and an R2 copy (analytics-outbox.ts).
+  `CREATE TABLE IF NOT EXISTS analytics_outbox (
+     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+     uuid        TEXT NOT NULL UNIQUE,
+     source      TEXT NOT NULL,
+     event       TEXT NOT NULL,
+     distinct_id TEXT NOT NULL,
+     ts_ms       INTEGER NOT NULL,
+     props       TEXT NOT NULL,
+     created_ms  INTEGER NOT NULL,
+     acked_ms    INTEGER,
+     r2_ms       INTEGER,
+     attempts    INTEGER NOT NULL DEFAULT 0,
+     next_try_ms INTEGER NOT NULL DEFAULT 0,
+     historical_migration INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS analytics_outbox_due ON analytics_outbox (acked_ms, next_try_ms)`,
   // Stripe events the owner was emailed about (owner-payment-alerts.ts): one email per event id.
   `CREATE TABLE IF NOT EXISTS owner_payment_alerts (
      event_id TEXT PRIMARY KEY,
@@ -7742,6 +7762,136 @@ export class DirectoryObject extends DurableObject {
 
   async billingEventSeen(id: string): Promise<boolean> {
     return this.ctx.storage.sql.exec("SELECT 1 FROM billing_events WHERE id = ?", id).toArray().length > 0;
+  }
+
+  /**
+   * ENG-1227 usage_day rows: once per UTC day at 00:10 UTC, for yesterday only, one indexed read of
+   * that day's person_daily rows (primary key day first), enqueued through the outbox with uuid
+   * day:<acct>:<date>. Idempotent: a second pass the same day inserts nothing new.
+   */
+  analyticsUsageDay(day: number, now: number = Date.now()): number {
+    const rows = this.ctx.storage.sql.exec<{ github_id: number; is_admin: number; requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; charged_tokens: number; cost_usd: number }>(
+      "SELECT github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd FROM person_daily WHERE day = ? AND requests > 0 ORDER BY github_id",
+      day,
+    ).toArray();
+    const date = new Date(day * 86_400_000).toISOString().slice(0, 10);
+    let n = 0;
+    for (const r of rows) {
+      const distinctId = `acct_${r.github_id}`;
+      this.analyticsEnqueue({
+        source: "day",
+        event: "usage_day",
+        distinctId,
+        tsMs: now,
+        recordId: `${distinctId}:${date}`,
+        props: {
+          date,
+          requests: r.requests,
+          tokens_real: r.prompt_tokens + r.completion_tokens,
+          // charged_tokens is the meter's COUNTED unit (cached at 2%): reverse it to real tokens
+          tokens_counted: Math.round(r.charged_tokens / 0.02),
+          cost_list_nano: Math.round(r.cost_usd * 1e9),
+          account_type: r.is_admin ? "internal" : "real",
+        },
+      }, now);
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * DirectoryObject alarm. Today the analytics outbox drain is the only alarm user on this object;
+   * re-book itself while rows are pending (analytics-drain.ts).
+   */
+  async alarm(): Promise<void> {
+    await this.analyticsOutboxDrainPass();
+  }
+
+  /**
+   * ENG-1226: writes one analytics event to `analytics_outbox`. Call it with the same sql handle
+   * as the product write, inside the same transaction. No network. `INSERT OR IGNORE` on the
+   * deterministic uuid: a retry or a second enqueue never creates a second row. Returns the uuid.
+   */
+  analyticsEnqueue(input: AnalyticsEnqueueInput, now: number = Date.now()): string {
+    const uuid = analyticsOutboxUuid(input);
+    const tsMs = Number.isFinite(input.tsMs) ? Math.round(input.tsMs) : now;
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO analytics_outbox (uuid, source, event, distinct_id, ts_ms, props, created_ms, historical_migration) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      uuid, input.source, input.event, input.distinctId, tsMs, JSON.stringify(input.props ?? {}), now, input.historicalMigration ? 1 : 0,
+    );
+    // The drain is alarm-driven; make sure one is booked soon (cheap no-op when already earlier).
+    void this.ctx.storage.getAlarm().then((cur) => (cur === null || cur > now + ANALYTICS_DRAIN_MAX_DELAY_MS) ? this.ctx.storage.setAlarm(now + ANALYTICS_DRAIN_DELAY_MS) : undefined).catch(() => undefined);
+    return uuid;
+  }
+
+  /** Unacked rows that are due, oldest first. */
+  analyticsOutboxDue(now: number, limit = 200): AnalyticsOutboxRow[] {
+    return this.ctx.storage.sql.exec<{ seq: number; uuid: string; source: string; event: string; distinct_id: string; ts_ms: number; props: string; created_ms: number; historical_migration: number; attempts: number }>(
+      "SELECT seq, uuid, source, event, distinct_id, ts_ms, props, created_ms, historical_migration, attempts FROM analytics_outbox WHERE acked_ms IS NULL AND next_try_ms <= ? ORDER BY seq LIMIT ?",
+      now, limit,
+    ).toArray().map((r) => ({ seq: r.seq, uuid: r.uuid, source: r.source, event: r.event, distinctId: r.distinct_id, tsMs: r.ts_ms, props: r.props, createdMs: r.created_ms, historicalMigration: r.historical_migration, attempts: r.attempts }));
+  }
+
+  /** Marks rows acked by PostHog (and the R2 copy when r2Ok). */
+  analyticsOutboxAck(uuids: readonly string[], now: number, r2Ok: boolean): void {
+    for (const uuid of uuids) {
+      if (r2Ok) this.ctx.storage.sql.exec("UPDATE analytics_outbox SET acked_ms = ?, r2_ms = ?, attempts = attempts + 1 WHERE uuid = ? AND acked_ms IS NULL", now, now, uuid);
+      else this.ctx.storage.sql.exec("UPDATE analytics_outbox SET acked_ms = ?, attempts = attempts + 1 WHERE uuid = ? AND acked_ms IS NULL", now, uuid);
+    }
+  }
+
+  /** Rows PostHog has acked but the R2 copy has not been confirmed for (drain retries the copy alone). */
+  analyticsOutboxNeedsR2(limit = 200): AnalyticsOutboxRow[] {
+    return this.ctx.storage.sql.exec<{ seq: number; uuid: string; source: string; event: string; distinct_id: string; ts_ms: number; props: string; created_ms: number; historical_migration: number; attempts: number }>(
+      "SELECT seq, uuid, source, event, distinct_id, ts_ms, props, created_ms, historical_migration, attempts FROM analytics_outbox WHERE acked_ms IS NOT NULL AND r2_ms IS NULL ORDER BY seq LIMIT ?",
+      limit,
+    ).toArray().map((r) => ({ seq: r.seq, uuid: r.uuid, source: r.source, event: r.event, distinctId: r.distinct_id, tsMs: r.ts_ms, props: r.props, createdMs: r.created_ms, historicalMigration: r.historical_migration, attempts: r.attempts }));
+  }
+
+  analyticsOutboxMarkR2(uuids: readonly string[], now: number): void {
+    for (const uuid of uuids) this.ctx.storage.sql.exec("UPDATE analytics_outbox SET r2_ms = ? WHERE uuid = ? AND r2_ms IS NULL", now, uuid);
+  }
+
+  /** Backoff after a failed delivery: bumps attempts and sets next_try_ms = now + delay. */
+  analyticsOutboxFail(uuids: readonly string[], now: number, delayMs: number): void {
+    for (const uuid of uuids) this.ctx.storage.sql.exec("UPDATE analytics_outbox SET attempts = attempts + 1, next_try_ms = ? WHERE uuid = ? AND acked_ms IS NULL", now + delayMs, uuid);
+  }
+
+  /** True when any row is still unacked or waiting for its R2 copy. */
+  analyticsOutboxHasPending(): boolean {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM analytics_outbox WHERE acked_ms IS NULL OR r2_ms IS NULL LIMIT 1").toArray().length > 0;
+  }
+
+  /**
+   * One alarm-driven drain pass (analytics-drain.ts): batches due rows to PostHog /batch, then
+   * writes the R2 copy, acks, backs off on failure, prunes old rows. Returns what to wake for:
+   * true = book another alarm soon (pending rows or backoff).
+   */
+  async analyticsOutboxDrainPass(now: number = Date.now(), fetchFn?: Fetcher): Promise<{ sent: number; failed: number; pending: boolean }> {
+    const res = await drainAnalyticsOutbox(this, this.env as AnalyticsDrainEnv, now, fetchFn);
+    if (res.pending) {
+      // Next wake: the earliest due time among pending rows (or soon, for R2 copies).
+      const next = this.ctx.storage.sql.exec<{ t: number | null }>("SELECT MIN(CASE WHEN acked_ms IS NULL THEN next_try_ms ELSE 0 END) AS t FROM analytics_outbox WHERE acked_ms IS NULL OR r2_ms IS NULL").toArray()[0]?.t;
+      const at = Math.max(now + ANALYTICS_DRAIN_DELAY_MS, Math.min(next ?? now + ANALYTICS_DRAIN_DELAY_MS, now + ANALYTICS_DRAIN_MAX_DELAY_MS));
+      const cur = await this.ctx.storage.getAlarm();
+      if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    }
+    return { sent: res.sent, failed: res.failed, pending: res.pending };
+  }
+
+  /** Deletes rows acked (and R2-copied) more than keepDays ago. Returns rows removed. */
+  analyticsOutboxPrune(now: number, keepDays = ANALYTICS_KEEP_DAYS): number {
+    const cutoff = now - Math.max(keepDays, ANALYTICS_KEEP_DAYS) * 86_400_000;
+    const before = this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox WHERE acked_ms IS NOT NULL AND r2_ms IS NOT NULL AND acked_ms < ?", cutoff).toArray()[0]?.n ?? 0;
+    this.ctx.storage.sql.exec("DELETE FROM analytics_outbox WHERE acked_ms IS NOT NULL AND r2_ms IS NOT NULL AND acked_ms < ?", cutoff);
+    return Number(before);
+  }
+
+  /** Count per source and the max seq, for the daily count check (ledger vs PostHog vs R2) and the drain cursor. */
+  analyticsOutboxCounts(): Array<{ source: string; rows: number; maxSeq: number }> {
+    return this.ctx.storage.sql.exec<{ source: string; rows: number; max_seq: number }>(
+      "SELECT source, COUNT(*) AS rows, MAX(seq) AS max_seq FROM analytics_outbox GROUP BY source",
+    ).toArray().map((r) => ({ source: r.source, rows: Number(r.rows), maxSeq: Number(r.max_seq) }));
   }
 
   /** Marks an event handled; false when another delivery got there first. */

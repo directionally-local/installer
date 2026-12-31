@@ -1,4 +1,5 @@
 import type { DurableObjectNamespace } from "cloudflare:workers";
+import { runAnalyticsCountCheck, type AnalyticsCountCheckEnv } from "./analytics-check.js";
 import { paidOffListAlert, weeklyBudgets, type ModelAvailability } from "./internal-alerts.js";
 import { isProxyRouter, PROXY_ROUTER_MESSAGE } from "./abuse.js";
 import { clientReply } from "./client-reply.js";
@@ -451,6 +452,10 @@ export interface Env {
   SLACK_ALERT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #product-eng (ENG-514 stop-loss notices). Never logged. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
+  /** ENG-1226: PostHog project 857154 write-only ingestion token. Never logged. Unset = outbox rows queue. */
+  POSTHOG_TOKEN?: string;
+  /** ENG-1226: R2 copy of the analytics outbox batches. Unset = rows ack without the copy (count check flags it). */
+  ANALYTICS_R2?: { put(key: string, value: string): Promise<unknown>; list(opts: { prefix: string; cursor?: string }): Promise<{ objects: Array<{ key: string; lines?: number }>; truncated: boolean; cursor?: string }> };
   /** ENG-514: the global stop-loss coordinator for the uncapped-DeepSeek test (stop-loss-object.ts). */
   STOPLOSS?: DurableObjectNamespace<StopLossObject>;
   /** ENG-1204: the dl-test heartbeat's state, its own DO (heartbeat-object.ts), off the Directory. */
@@ -1027,6 +1032,12 @@ export function createHandler(options: HandlerOptions = {}): {
         await scheduledUserEmails(env, config, fetcher, now(), emailGapMs);
       } catch (error) {
         console.error("user emails (daily): run failed", error instanceof Error ? error.name : "error");
+      }
+      // ENG-1226: the daily analytics outbox count check (ledger vs PostHog vs R2); posts only on mismatch.
+      try {
+        await runAnalyticsCountCheck(env as unknown as AnalyticsCountCheckEnv, fetcher, at);
+      } catch (error) {
+        console.error("analytics count check: run failed", error instanceof Error ? error.name : "error");
       }
       // ENG-1180: the low-cache warning no longer runs here. It was the heavy call in this
       // 01:00 UTC digest (lowCacheCandidates 32.5 s CPU, DO reset, overloaded callers 01:01 UTC on
