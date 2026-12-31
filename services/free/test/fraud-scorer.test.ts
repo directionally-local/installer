@@ -116,6 +116,15 @@ describe("ENG-1230 fraud scorer: alerts", () => {
 });
 
 describe("ENG-1230 fraud scorer: rules and event shape", () => {
+  it("parseFraudRules accepts a JSON string (a Worker secret) and applies its thresholds", () => {
+    const fromString = parseFraudRules(JSON.stringify({ suspectedAt: 30, confirmedAt: 80, weights: { cvc_fail: 45 } }));
+    assert.equal(fromString.suspectedAt, 30);
+    assert.equal(fromString.confirmedAt, 80);
+    assert.equal(scoreFraud({ signals: { cvcCheck: "fail" }, rules: fromString }).level, "suspected");
+    assert.notEqual(scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...fromString, weights: { cvc_fail: 1000 } } }).level, "confirmed");
+    assert.equal(parseFraudRules("{not json").confirmedAt, Number.POSITIVE_INFINITY);
+  });
+
   it("parseFraudRules falls back to the inert default (no thresholds in the repo) and never confirms on CVC alone", () => {
     const broken = parseFraudRules(null);
     assert.equal(broken.confirmedAt, Number.POSITIVE_INFINITY);
