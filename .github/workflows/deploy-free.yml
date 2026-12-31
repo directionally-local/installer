@@ -192,6 +192,8 @@ jobs:
       - name: Check the dl-test seed timer is fresh (stagingSeededAt under 15 min old)
         env:
           STAGING_ADMIN_REFRESH_TOKEN: ${{ secrets.STAGING_ADMIN_REFRESH_TOKEN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: node services/free/scripts/seed-staging-config.mjs --check --staging-url=https://api-staging.dl.new --max-age-seconds=900
       - name: Smoke staging (test-mode Checkout only; refuses prod hosts)
         env:
@@ -201,6 +203,8 @@ jobs:
           SMOKE_ADMIN_REFRESH_TOKEN: ${{ secrets.SMOKE_ADMIN_REFRESH_TOKEN }}
           SMOKE_STATUS_READ_KEY: ${{ secrets.SMOKE_STATUS_READ_KEY }}
           SMOKE_STRIPE_TEST_KEY: ${{ secrets.SMOKE_STRIPE_TEST_KEY }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: node services/free/scripts/smoke.mjs --staging --api-base=https://api-staging.dl.new --site-url=https://staging.dl.new --wait-probes=420
       # ENG-803 review: a cancelled or failed staging job must not leave a split behind.
       # ENG-999: a failed plain staging deploy is rolled back to the version recorded before it.

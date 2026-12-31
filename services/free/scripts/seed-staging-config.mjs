@@ -213,7 +213,15 @@ export function guardErrors({ prodUrl, stagingUrl }) {
   return errors;
 }
 
+/** ENG-1067: Cloudflare Access service-token headers for gated hosts (staging), when set in CI. */
+function accessHeaders(env = process.env) {
+  const id = String(env.CF_ACCESS_CLIENT_ID ?? "").trim();
+  const sec = String(env.CF_ACCESS_CLIENT_SECRET ?? "").trim();
+  return id && sec ? { "CF-Access-Client-Id": id, "CF-Access-Client-Secret": sec } : {};
+}
+
 async function fetchJson(fetchImpl, url, init = {}) {
+  init = { ...init, headers: { ...(init?.headers || {}), ...accessHeaders() } };
   const response = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(30_000) });
   const text = await response.text();
   let body;
