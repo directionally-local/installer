@@ -150,8 +150,11 @@ describe("ENG-1230 EFW and dispute", () => {
   });
 });
 
+// Tuned rules for the alert tests (the repo default is inert: no thresholds in the repo).
+const TUNED_ALERT_RULES = { alert: { failedPaymentSpike: 5, cvcFailSpike: 5, smallChargeBurst: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, suspectedJump: 5, windowMin: 5 }, cardAcrossAccounts: 3 };
+
 describe("ENG-1230 fraud alerts: 5-minute tick", () => {
-  it("records signals and raises one alert per kind per window bucket to #product-eng", async () => {
+  it("records signals and raises one alert per kind per 5-minute bucket to #product-eng", async () => {
     const { service } = await world();
     const ledger = service.fraudLevels();
     await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
@@ -161,19 +164,38 @@ describe("ENG-1230 fraud alerts: 5-minute tick", () => {
     await ledger.recordSignal({ kind: "cvc_fail", ids: ["acct_1"], at: t0 });
     const posts: string[] = [];
     const fetchIt = (async (url: string, init?: RequestInit) => {
+      assert.equal(url, "https://hooks.slack.com/services/T000/B000/product-eng");
       posts.push(String(JSON.parse(String(init?.body ?? "{}")).text ?? ""));
       return new Response("ok");
     }) as never;
-    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, SLACK_ALERT_WEBHOOK_URL: SLACK }, now: t0 + 1000, fetch: fetchIt });
+    const env = { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/product-eng", FRAUD_RULES: TUNED_ALERT_RULES };
+    const posted = await runFraudAlertTick({ env, now: t0 + 1000, fetch: fetchIt });
     assert.equal(posted.length, 1);
     assert.equal(posted[0]!.kind, "failed_payment_spike");
     assert.equal(posts.length, 1);
     assert.ok(posts[0]!.includes("FRAUD ALERT") && posts[0]!.includes("failed_payment_spike"));
     assert.ok(posts[0]!.includes("nothing was blocked"));
-    // same window again: the key is claimed, nothing posts twice
-    const again = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, SLACK_ALERT_WEBHOOK_URL: SLACK }, now: t0 + 1000, fetch: fetchIt });
+    // same tick: the key is claimed, nothing posts twice
+    const again = await runFraudAlertTick({ env, now: t0 + 1000, fetch: fetchIt });
     assert.equal(again.length, 0);
     assert.equal(posts.length, 1);
+    // the next tick 5 minutes later: the signals are now outside the 5-minute window, so nothing re-posts
+    const nextTick = await runFraudAlertTick({ env, now: t0 + 1000 + 5 * 60_000, fetch: fetchIt });
+    assert.equal(nextTick.length, 0);
+    assert.equal(posts.length, 1);
+  });
+
+  it("never posts to the ops SLACK_ALERT_WEBHOOK_URL, and posts nothing when PRODUCT_ENG_WEBHOOK_URL is unset", async () => {
+    const { service } = await world();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const { runFraudAlertTick } = await import("../src/fraud-signals.js");
+    for (let i = 0; i < 5; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: NOW });
+    let called = 0;
+    const fetchIt = (async () => { called += 1; return new Response("ok"); }) as never;
+    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: undefined, FRAUD_RULES: TUNED_ALERT_RULES }, now: NOW + 1000, fetch: fetchIt });
+    assert.deepEqual(posted, []);
+    assert.equal(called, 0, "no webhook called with PRODUCT_ENG unset (the ops webhook is never a fallback)");
   });
 
   it("a clean window posts nothing", async () => {
@@ -181,8 +203,87 @@ describe("ENG-1230 fraud alerts: 5-minute tick", () => {
     const { runFraudAlertTick } = await import("../src/fraud-signals.js");
     let called = 0;
     const fetchIt = (async () => { called += 1; return new Response("ok"); }) as never;
-    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, SLACK_ALERT_WEBHOOK_URL: SLACK }, now: NOW, fetch: fetchIt });
+    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/product-eng", FRAUD_RULES: TUNED_ALERT_RULES }, now: NOW, fetch: fetchIt });
     assert.deepEqual(posted, []);
     assert.equal(called, 0);
+  });
+});
+
+describe("ENG-1230 card reuse across accounts", () => {
+  it("three accounts on one card fingerprint hash note card_across_accounts with the account ids", async () => {
+    const { service } = await world();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const { noteCardFingerprint, hashCardFingerprint } = await import("../src/fraud-signals.js");
+    const fp = "cardfp_test_abc123";
+    const hash = await hashCardFingerprint(fp);
+    assert.notEqual(hash, fp, "the raw fingerprint never reaches the ledger");
+    const rules = parseFraudRules({ cardAcrossAccounts: 3 });
+    const c = { env: service.namespaces, now: () => NOW, fetch: (service as any).fetch as never } as never;
+    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_1", rules }), 1);
+    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_2", rules }), 2);
+    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_3", rules }), 3);
+    const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
+    assert.equal(counts.cardAcrossAccounts, 1);
+    assert.ok(counts.ids.includes("acct_1") && counts.ids.includes("acct_3"));
+    const rows = ledgerDb(service).prepare("SELECT fp_hash, account_id FROM fraud_card_fingerprints").all() as Array<Record<string, any>>;
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0]!.fp_hash, hash);
+  });
+});
+
+describe("ENG-1230 outbox and failed-checkout signals", () => {
+  it("a classification enqueues fraud_level_changed into the outbox (fraud:<change id>, timestamp = row at) when the Directory has analyticsEnqueue", async () => {
+    const { service } = await world();
+    const dir = service.directory();
+    const calls: Array<Record<string, unknown>> = [];
+    (dir as any).analyticsEnqueue = async (input: Record<string, unknown>) => {
+      calls.push(input);
+      return input.recordId;
+    };
+    
+    const { classifyAccount } = await import("../src/fraud-signals.js");
+    // classifyAccount needs env.FRAUD_LEVELS + env.DIRECTORY (the harness exposes both as namespaces)
+    const runtimeEnv = { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS, DIRECTORY: service.namespaces.DIRECTORY };
+    const res = await classifyAccount({ env: runtimeEnv, now: () => NOW, fetch: (service as any).fetch as never } as never, { accountId: "acct_out1", signals: { efw: true } });
+    assert.equal(res.result.changed, true);
+    assert.equal(res.event?.event, "fraud_level_changed");
+    assert.equal(res.event?.uuid, `fraud:${res.event?.uuid?.replace("fraud:", "")}`);
+    const row = ledgerDb(service).prepare("SELECT id, at FROM fraud_level_changes WHERE account_id = ?").get("acct_out1") as { id: number; at: number };
+    assert.equal(res.event?.uuid, `fraud:${row.id}`);
+    assert.equal(res.event?.timestamp, row.at);
+    const enq = calls.find((x) => x.recordId === `fraud:${row.id}`);
+    assert.ok(enq, "analyticsEnqueue was called with the fraud uuid");
+    assert.equal(enq!.source, "fraud");
+    assert.equal(enq!.event, "fraud_level_changed");
+    assert.equal(enq!.distinctId, "acct_out1");
+    assert.equal(enq!.tsMs, row.at);
+    const props = enq!.props as Record<string, unknown>;
+    assert.equal(props.level, "confirmed");
+    assert.deepEqual(Object.keys(props).sort(), ["account_type", "level", "prev_level", "reasons", "set_by"]);
+  });
+
+  it("without analyticsEnqueue on the Directory (before ENG-1226 merges) the classification still lands and nothing throws", async () => {
+    const { service } = await world();
+    const { classifyAccount } = await import("../src/fraud-signals.js");
+    const runtimeEnv = { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS, DIRECTORY: service.namespaces.DIRECTORY };
+    const res = await classifyAccount({ env: runtimeEnv, now: () => NOW, fetch: (service as any).fetch as never } as never, { accountId: "acct_out2", signals: { efw: true } });
+    assert.equal(res.result.changed, true);
+    assert.equal(res.event?.uuid, "fraud:1");
+  });
+
+  it("a failed Checkout attempt with an incorrect_cvc decline records failed_payment and cvc_fail signals (stripe:<cus> ids), and no block is added", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "victim@example.com");
+    const pi = stripe.decline(session.id);
+    (pi as any).last_payment_error = { code: "card_declined", decline_code: "incorrect_cvc", message: "Your card's security code is incorrect." };
+    const res = await webhook(service, "payment_intent.payment_failed", pi);
+    assert.equal(res.status, 200);
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
+    assert.equal(counts.failedPayments, 1);
+    assert.equal(counts.cvcFails, 1);
+    assert.ok(counts.ids.some((id: string) => id.startsWith("stripe:cus_")));
   });
 });

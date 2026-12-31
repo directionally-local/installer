@@ -107,26 +107,29 @@ export interface FraudRules {
 }
 
 /**
- * The safe fallback when the private rules file cannot be read: it never confirms anything and
- * only ever reaches suspected from hard single signals. Every threshold here is a floor, not a
- * tuned value; the tuned values live in the private file.
+ * The inert default when no private rules are configured: NO numbers live in the repo. Every
+ * weight is 0 and every threshold is Infinity, so nothing reaches suspected/ambiguous or fires
+ * an alert until the owner sets the private `fraudRules` (runtime config) with the tuned
+ * values. The only classifications that happen on the default are the hard single confirms
+ * (EFW, lost dispute, reviewer block), which come from Stripe/the reviewer, not thresholds.
+ * A failed CVC alone can never confirm under any rules (see scoreFraud).
  */
 export const FALLBACK_RULES: FraudRules = {
-  weights: { cvc_fail: 40, country_mismatch: 20, efw: 100, dispute: 60, dispute_lost: 100, reviewer_block: 100, card_across_accounts: 30, small_first_charge_burst: 30, failed_payment_spike: 30, signup_burst_network: 25, github_account_age: 20 },
-  suspectedAt: 60,
-  confirmedAt: 100,
+  weights: {},
+  suspectedAt: Number.POSITIVE_INFINITY,
+  confirmedAt: Number.POSITIVE_INFINITY,
   confirmReasons: ["efw", "dispute_lost", "reviewer_block"],
-  smallFirstChargeUsd: 8,
-  smallFirstChargeBurst: 5,
-  failedPaymentSpike: 5,
-  failedPaymentWindowMin: 60,
-  cardAcrossAccounts: 3,
-  signupBurstNetwork: 10,
-  signupBurstWindowMin: 60,
-  githubAgeBurstDays: 7,
+  smallFirstChargeUsd: 0,
+  smallFirstChargeBurst: Number.POSITIVE_INFINITY,
+  failedPaymentSpike: Number.POSITIVE_INFINITY,
+  failedPaymentWindowMin: 0,
+  cardAcrossAccounts: Number.POSITIVE_INFINITY,
+  signupBurstNetwork: Number.POSITIVE_INFINITY,
+  signupBurstWindowMin: 0,
+  githubAgeBurstDays: 0,
   listedCardCountries: [],
   listedBillingCountries: [],
-  alert: { failedPaymentSpike: 5, cvcFailSpike: 5, smallChargeBurst: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, suspectedJump: 5, windowMin: 10 },
+  alert: { failedPaymentSpike: Number.POSITIVE_INFINITY, cvcFailSpike: Number.POSITIVE_INFINITY, smallChargeBurst: Number.POSITIVE_INFINITY, cardAcrossAccounts: Number.POSITIVE_INFINITY, signupBurstNetwork: Number.POSITIVE_INFINITY, suspectedJump: Number.POSITIVE_INFINITY, windowMin: 0 },
 };
 
 /** Where the private rules live on dl-test; never committed, never printed. */
@@ -273,8 +276,20 @@ export interface FraudWindowCounts {
  * Decide which alerts a window raises. One alert per kind per window bucket; the caller stores
  * `key` so a second evaluation of the same window does not post twice.
  */
+export const FRAUD_ALERT_BUCKET_MS = 5 * 60_000;
+
+/** The alert bucket of an instant: floor(at / 5 min), so one alert per kind per 5-minute slot. */
+export function fraudAlertBucket(at: number): number {
+  return Math.floor(at / FRAUD_ALERT_BUCKET_MS);
+}
+
+/**
+ * Decide which alerts a window raises. One alert per kind per 5-minute bucket (`kind:<floor(at/5min)>`),
+ * so the 5-minute tick over a 5-minute window posts once per burst and never re-posts a signal the
+ * next tick still sees at the window edge.
+ */
 export function evaluateFraudAlerts(counts: FraudWindowCounts, rules: FraudRules = FALLBACK_RULES): FraudAlert[] {
-  const bucket = `${counts.windowStart}-${counts.windowEnd}`;
+  const bucket = fraudAlertBucket(counts.windowEnd);
   const alerts: FraudAlert[] = [];
   const push = (kind: FraudAlertKind, n: number, threshold: number): void => {
     if (n >= threshold) alerts.push({ kind, ids: counts.ids ?? [], count: n, windowStart: counts.windowStart, windowEnd: counts.windowEnd, key: `${kind}:${bucket}` });
