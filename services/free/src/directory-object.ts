@@ -37,9 +37,13 @@ import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, P
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierMeasureAboveFloor, tierOrder, tierStateKey, tierTtftQualifies, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
-import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, upstreamsOf, type Family } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, attemptListPrices, familyOf, FREE_MODELS, isFirstChoice, modelById, onUpstream, upstreamsOf, type Family, type Provider } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, supplierCostDailyUpstreamRows, type SupplierCostDailyUpstreamRow } from "./supplier-cost-daily.js";
+import { requestAnalyticsEvent, usageDayAnalyticsEvent, utcDayString, type AccountType } from "./usage-analytics.js";
+import { costAtPrices } from "./quota.js";
+import { analyticsEnqueue, analyticsOutboxAvailable, type AnalyticsOutboxRow } from "./analytics-outbox.js";
+import { usageDayDueDay } from "./usage-analytics.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -116,7 +120,7 @@ import {
   CHECKOUT_BLOCKLIST_SCHEMA,
 } from "./checkout-blocklist-store.js";
 import { bindPaymentReviewAccount, listPaymentReview, paymentReviewRow, putPaymentReview, releasePaymentReview, reviewHeld, PAYMENT_REVIEW_SCHEMA, type PaymentReviewRow } from "./payment-review-store.js";
-import { paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
+import { accountIdOf, paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
 import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName, syntheticAccounts, type SyntheticAccountRow } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
@@ -2406,6 +2410,9 @@ export class DirectoryObject extends DurableObject {
 
   /** ENG-807: whether a failed 1017 → 1214 merge still has to be retried on this call. */
   #modelIdMigrationDue = false;
+
+  /** ENG-1227: request analytics rows held until the ENG-1226 outbox table exists (drained next call). */
+  #analyticsDeferred: AnalyticsOutboxRow[] = [];
 
   /** Retries the merge after a constructor failure, once per call (never throws). */
   #retryModelIdMigration(): void {
@@ -7937,6 +7944,187 @@ export class DirectoryObject extends DurableObject {
     return liveCacheStats(this.ctx.storage.sql, input);
   }
 
+  /**
+   * ENG-1227 (Ash, 30 Dec): usage_day for ONE UTC day, as one indexed read of that day's
+   * person_daily rows (`WHERE day = ?`; day is the primary key's first column). Called by the
+   * 00:10 UTC tick for yesterday only, claimed once per day (claim() in the same transaction so
+   * two ticks can never double-enqueue; duplicate enqueue is a no-op on the uuid anyway).
+   * Admins (is_admin) are internal; internal_accounts and synthetic-new-user-* logins are marked
+   * internal/test. Returns the number of accounts enqueued, or -1 when not due / already run.
+   */
+  usageDayEnqueue(dayNumber: number, claim = true): number {
+    const sql = this.ctx.storage.sql;
+    const claimKey = "usage_day_run";
+    if (claim) {
+      const current = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", claimKey).toArray()[0];
+      if (current && Number(current.value) === dayNumber) return -1;
+    }
+    if (!analyticsOutboxAvailable(sql)) return -1;
+    const date = utcDayString(dayNumber);
+    const msOfDay = dayNumber * DAY_MS;
+    // Per-account day cost (the person_daily USD columns are 0 today): one day of request_finance
+    // (indexed by at): the supplier figure = OpenRouter cash, else the recorded credit.
+    const costByAccount = new Map<string, { billedUsd: number; listUsd: number }>();
+    for (const r of sql
+      .exec<{ account_id: number; is_admin: number; model: string; prompt_tokens: number; completion_tokens: number; charged_usd: number; cash_usd: number | null; credit_usd: number | null }>(
+        `SELECT account_id, is_admin, model, prompt_tokens, completion_tokens, charged_usd, supplier_cash_usd AS cash_usd, supplier_credit_usd AS credit_usd
+         FROM request_finance WHERE at >= ? AND at < ?`,
+        msOfDay,
+        msOfDay + DAY_MS,
+      )
+      .toArray()) {
+      const key = `${r.account_id}:${r.is_admin}`;
+      const entry = costByAccount.get(key) ?? { billedUsd: 0, listUsd: 0 };
+      const supplier = r.cash_usd !== null ? r.cash_usd : (r.credit_usd ?? 0);
+      entry.billedUsd += supplier;
+      entry.listUsd += r.charged_usd ?? 0;
+      costByAccount.set(key, entry);
+    }
+    const rows = sql
+      .exec<{ github_id: number; is_admin: number; requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; charged_tokens: number; cost_usd: number; errors: number }>(
+        `SELECT github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, errors
+         FROM person_daily WHERE day = ?`,
+        dayNumber,
+      )
+      .toArray();
+    let enqueued = 0;
+    for (const row of rows) {
+      if ((row.requests ?? 0) <= 0 && (row.charged_tokens ?? 0) <= 0) continue;
+      const accountId = accountIdOf(row.github_id);
+      let accountType: AccountType = row.is_admin !== 0 ? "internal" : "real";
+      if (accountType === "real") {
+        try {
+          const person = sql
+            .exec<{ login: string; internal_name: string | null }>(
+              "SELECT p.login AS login, i.name AS internal_name FROM people p LEFT JOIN internal_accounts i ON i.account = p.github_id WHERE p.github_id = ?",
+              row.github_id,
+            )
+            .toArray()[0];
+          if (person && person.internal_name !== null) accountType = "internal";
+          else if (person && person.login.startsWith("synthetic-new-user-")) accountType = "test";
+        } catch {
+          // people/internal_accounts missing: keep real
+        }
+      }
+      const costs = costByAccount.get(`${row.github_id}:${row.is_admin}`) ?? { billedUsd: 0, listUsd: 0 };
+      const eventName = usageDayAnalyticsEvent({
+        uuid: "",
+        accountId,
+        accountType,
+        day: date,
+        requests: row.requests,
+        errors: row.errors,
+        promptTokens: row.prompt_tokens,
+        cachedTokens: row.cached_tokens,
+        completionTokens: row.completion_tokens,
+        countedTokens: row.charged_tokens,
+        costBilledUsd: costs.billedUsd,
+        costListUsd: costs.listUsd,
+        costCreditUsd: row.cost_usd,
+        planTier: null,
+        byModel: [],
+      });
+      analyticsEnqueue(sql, { source: "day", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: `day:${accountId}:${date}` });
+      enqueued++;
+    }
+    if (claim) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", claimKey, String(dayNumber));
+    return enqueued;
+  }
+
+  /** ENG-1227: writes any request analytics rows deferred because the outbox table was missing. */
+  #drainDeferredAnalytics(): void {
+    if (this.#analyticsDeferred.length === 0) return;
+    try {
+      const sql = this.ctx.storage.sql;
+      if (!analyticsOutboxAvailable(sql)) return;
+      const pending = this.#analyticsDeferred;
+      this.#analyticsDeferred = [];
+      for (const row of pending) analyticsEnqueue(sql, row);
+    } catch {
+      // keep any remaining rows for the next call
+    }
+  }
+
+  /**
+   * ENG-1227: the `request` analytics event for one request row, enqueued in the caller's
+   * transaction. account_type: internal service accounts (the ADMIN flag here, or
+   * internal_accounts), test accounts (people.login 'synthetic-new-user-*'), else real.
+   * credit_funded: the request drew on prepaid provider credit/top-up, not a plan allowance.
+   * error_code: null on ok; the upstream HTTP status on another provider's refusal
+   * (upstream_<status>), else the status (stream_error, abandoned, upstream_error).
+   * Never throws: analytics must not fail a settle.
+   */
+  #enqueueRequestAnalytics(requestId: number, record: RequestRecord, financeProvider: string, financeCredit: number | null): void {
+    try {
+      const sql = this.ctx.storage.sql;
+      const accountId = accountIdOf(record.githubId);
+      let accountType: AccountType = record.isAdmin === true ? "internal" : "real";
+      if (accountType === "real") {
+        try {
+          const person = sql
+            .exec<{ login: string; internal_name: string | null }>(
+              "SELECT p.login AS login, i.name AS internal_name FROM people p LEFT JOIN internal_accounts i ON i.account = p.github_id WHERE p.github_id = ?",
+              record.githubId,
+            )
+            .toArray()[0];
+          if (person && person.internal_name !== null) accountType = "internal";
+          else if (person && person.login.startsWith("synthetic-new-user-")) accountType = "test";
+        } catch {
+          // tables missing in this context: keep real.
+        }
+      }
+      const status = typeof record.upstreamStatus === "number" ? record.upstreamStatus : null;
+      const errorCode =
+        record.status === "ok"
+          ? null
+          : record.status === "upstream_error"
+            ? status !== null
+              ? `upstream_${status}`
+              : "upstream_error"
+            : record.status;
+      const model = modelById(record.model);
+      const prompt = Math.max(0, Math.floor(record.promptTokens));
+      const cached = Math.max(0, Math.min(Math.floor(record.cachedTokens), prompt));
+      const completion = Math.max(0, Math.floor(record.completionTokens));
+      const listUsd = model
+        ? costAtPrices(
+            { promptTokens: prompt, cachedTokens: cached, completionTokens: completion, costUsd: undefined },
+            attemptListPrices(onUpstream(model, financeProvider as Provider), financeProvider as Provider),
+          )
+        : 0;
+      const eventName = requestAnalyticsEvent({
+        uuid: "",
+        at: record.at,
+        accountId,
+        accountType,
+        model: record.model,
+        provider: financeProvider,
+        planTier: record.planTier ?? (record.paid === true ? "paid" : "free"),
+        speedTier: record.speedTier ?? (record.isAdmin === true ? "internal" : record.paid === true ? "paid" : "free"),
+        agent: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"),
+        status: record.status,
+        errorCode,
+        promptTokens: prompt,
+        cachedTokens: cached,
+        completionTokens: completion,
+        countedTokens: record.chargedTokens,
+        supplierUsd: financeProvider === "openrouter" ? record.costUsd : (financeCredit ?? 0),
+        listUsd,
+        upstreamStatus: status,
+        creditFunded: record.paid !== true && financeCredit !== null && financeCredit > 0,
+        latencyMs: record.latencyMs,
+        ttftMs: record.ttftMs ?? null,
+      });
+      if (analyticsOutboxAvailable(sql)) {
+        analyticsEnqueue(sql, { source: "req", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: `req:${requestId}` });
+      } else {
+        this.#analyticsDeferred.push({ source: "req", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: `req:${requestId}` });
+      }
+    } catch {
+      // analytics must never fail a settle.
+    }
+  }
+
   /** ENG-737: earliest timestamp on record across funnel events and admitted people, or null. */
   async liveEarliest(): Promise<number | null> {
     let earliest: number | null = null;
@@ -7989,6 +8177,8 @@ export class DirectoryObject extends DurableObject {
   async recordRequest(record: RequestRecord, policy?: Policy, serving?: ServingContext): Promise<Alert[]> {
     const alerts: Alert[] = [];
     const outcome: UpstreamOutcome = record.upstreamOutcome ?? (record.upstreamError ? "error" : "ok");
+    // ENG-1227: flush analytics rows deferred while the outbox table did not exist yet (INSERT OR IGNORE on uuid).
+    this.#drainDeferredAnalytics();
     this.ctx.storage.transactionSync(() => {
       // A repeated settlement (account.settle logs the record on every path) must not double-count
       // the request: the second call carries no charge and no provider attempt, and the first call
@@ -8057,7 +8247,7 @@ export class DirectoryObject extends DurableObject {
         record.cacheSignal ?? null,
         record.keyId ?? null,
         record.planTier ?? null,
-      ).one().id;
+      ).toArray()[0]?.id as number;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
       // ENG-902: content-free financial detail, kept beyond the raw log's pruning. INSERT OR IGNORE
@@ -8087,6 +8277,9 @@ export class DirectoryObject extends DurableObject {
         financeProvenance,
         1,
       );
+      // ENG-1227: the analytics `request` event, one outbox row per request, written in the same
+      // transaction as the request row (ENG-1226 outbox). No network here; the outbox drain ships it.
+      this.#enqueueRequestAnalytics(requestId, record, financeProvider, financeCredit);
       // ENG-514: one row per provider attempt, in the same transaction as its request record.
       if (record.providerAttempt) recordProviderAttempt(this.ctx.storage.sql, record.providerAttempt);
       // ENG-1148: per-account supplier cost per UTC day, kept SUPPLIER_COST_KEEP_DAYS days past the
