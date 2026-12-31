@@ -225,7 +225,7 @@ export interface RouterDeps {
 }
 
 /** `dl -c`: what continuing means for each CLI (its own latest session in this folder). */
-const CONTINUE_ARGS: Record<LaunchCommand, string[]> = { claude: ["--continue"], opencode: ["--continue"], pi: ["--continue"], codex: ["resume", "--last"], grok: [], t3: [] };
+const CONTINUE_ARGS: Record<LaunchCommand, string[]> = { claude: ["--continue"], opencode: ["--continue"], pi: ["--continue"], codex: ["resume", "--last"], grok: [], cline: [], t3: [] };
 
 /** Bare `dl` (and `dl -c`): sign in if needed, then the picker (or the nothing-found screen), then the agent. */
 export async function routerHome(deps: RouterDeps, options: { continue?: boolean; skipCheck?: boolean } = {}): Promise<number> {

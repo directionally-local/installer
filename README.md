@@ -32,7 +32,7 @@ Whichever way you install, the command is `dl`: `npm install -g directionallyloc
 3. **It opens on your plan.** Claude Code, OpenCode, Pi, Codex CLI and T3 Code open straight on your key, with your plan's models: DeepSeek V4.1 Flash on Free and Starter, plus Kimi K3.1 on Plus and Max (in OpenCode, Pi and Codex both are under the `dl` provider). For any other agent (Cursor, Cline, Zed, Roo Code, Kilo Code, Continue, Aider…), dl prints the exact setup: your key and the base URLs `https://api.dl.new/v1` (OpenAI-style) and `https://api.dl.new/anthropic` (Anthropic-style).
 4. **It remembers.** The last agent you used is on top next time ("Back to Claude Code"), so Enter opens it in a new session. `dl -c` continues that agent's latest session.
 
-Open one directly with `dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl grok` or `dl t3`. `dl api-key` prints your key and both base URLs again. No agent installed? dl offers Autopilot first, or asks which one you use.
+Open one directly with `dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl grok`, `dl cline` or `dl t3`. `dl api-key` prints your key and both base URLs again. No agent installed? dl offers Autopilot first, or asks which one you use.
 
 **Autopilot is optional.** It's dl's own open-source agent, listed first as the recommendation. dl downloads it the first time you pick it (or run `dl autopilot`) into `~/.directionallylocal/autopilot`, and `dl update` keeps it on the version dl pins. Background tasks, servers and GPU boxes still use Autopilot; see [install and setup](docs/install.md#background-tasks) and [your own GPUs](docs/gpus.md).
 
@@ -46,14 +46,14 @@ irm https://dl.new/install.ps1 | iex
 
 If Node.js 22 or newer is missing, the script offers to install it with winget, and if Windows blocks PowerShell scripts it sets the RemoteSigned policy for the current user (no admin).
 
-Then `dl claude` (or `dl opencode`, `dl codex`, `dl pi`, `dl grok`, `dl t3`). It needs Node 22+. Claude Code, OpenCode and Codex all run natively on Windows, and Git for Windows is optional (it only adds the Bash tool). See [Install and setup](docs/install.md#windows) for what the script does, [background tasks](docs/install.md#background-tasks) for servers, and [your own GPUs](docs/gpus.md).
+Then `dl claude` (or `dl opencode`, `dl codex`, `dl pi`, `dl grok`, `dl cline`, `dl t3`). It needs Node 22+. Claude Code, OpenCode and Codex all run natively on Windows, and Git for Windows is optional (it only adds the Bash tool). See [Install and setup](docs/install.md#windows) for what the script does, [background tasks](docs/install.md#background-tasks) for servers, and [your own GPUs](docs/gpus.md).
 
 ## Common commands
 
 | Command | What it does |
 | --- | --- |
 | `dl` | Open the coding agent you pick on your dl plan (the last one used is on top). On a server: its session. |
-| `dl claude` / `dl opencode` / `dl codex` / `dl pi` / `dl grok` / `dl t3` | Start that agent on your dl plan, with your own settings untouched. |
+| `dl claude` / `dl opencode` / `dl codex` / `dl pi` / `dl grok` / `dl cline` / `dl t3` | Start that agent on your dl plan, with your own settings untouched. |
 | `dl api-key [NAME]` | Your dl key and base URLs (`https://api.dl.new/v1`, `https://api.dl.new/anthropic`) for any other tool: Cursor, Cline, Zed, Aider… |
 | `dl run "TASK"` | Run a background task in a sandbox; it ends in a pull request. |
 | `dl status` | Where agents run, their provider, model and versions, what they're doing. |

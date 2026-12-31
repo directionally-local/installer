@@ -214,8 +214,8 @@ describe("Open Relay: what the endpoints say", () => {
         website: "https://openrelay.inc/",
         logo: "/logos/openrelay.svg",
         models: [
-          [KIMI, "Kimi K3.1", "kimi", "pro", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
-          [GLM_FLASH, "GLM 5.3 Flash", "glm", "plan", "on", ["autopilot", "opencode", "pi", "codex", "grok"]],
+          [KIMI, "Kimi K3.1", "kimi", "pro", "on", ["autopilot", "opencode", "pi", "codex", "grok", "cline"]],
+          [GLM_FLASH, "GLM 5.3 Flash", "glm", "plan", "on", ["autopilot", "opencode", "pi", "codex", "grok", "cline"]],
         ],
       },
     );

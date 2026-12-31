@@ -22,7 +22,7 @@ import { delimiter, join } from "node:path";
  *    them; it says so, and tells the service which agent it was.
  */
 
-export type LaunchCommand = "claude" | "opencode" | "pi" | "codex" | "grok" | "t3";
+export type LaunchCommand = "claude" | "opencode" | "pi" | "codex" | "grok" | "cline" | "t3";
 
 export interface AgentSpec {
   id: string;
@@ -76,7 +76,7 @@ export const AGENT_CATALOG: readonly AgentSpec[] = [
   { id: "pi", name: "Pi", bins: ["pi"], dl: "pi" },
   { id: "t3", name: "T3 Code", bins: ["t3", "t3code"], macApps: ["T3 Code"], desktop: /^t3[-_.]?code/, dl: "t3" },
   { id: "cursor", name: "Cursor", bins: ["cursor", "cursor-agent"], homeBins: [".local/bin/cursor-agent"], macApps: ["Cursor"], desktop: /^(cursor|co\.anysphere\.cursor)/ },
-  { id: "cline", name: "Cline", bins: ["cline"], extensions: ["saoudrizwan.claude-dev"] },
+  { id: "cline", name: "Cline", bins: ["cline"], extensions: ["saoudrizwan.claude-dev"], dl: "cline" },
   { id: "zed", name: "Zed", bins: ["zed", "zeditor", "zedit"], macApps: ["Zed"], desktop: /^(zed|dev\.zed\.zed)/ },
   { id: "codex", name: "Codex CLI", bins: ["codex"], extensions: ["openai.chatgpt"], dl: "codex" },
   { id: "grok", name: "Grok Build", bins: ["grok"], homeBins: [".grok/bin/grok"], dl: "grok" },

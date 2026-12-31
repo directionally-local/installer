@@ -82,7 +82,7 @@ const LIBRARY_TOOLS = new Set(["ai-sdk", "litellm", "langchain", "openai-sdk", "
  * it on every request). One list, here, so this file and agent-picks.ts (router tracking) name
  * them the same way.
  */
-export const HARNESS_HINTS: ReadonlySet<string> = new Set(["autopilot", "claude-code", "opencode", "pi", "codex", "grok", "t3", "crush"]);
+export const HARNESS_HINTS: ReadonlySet<string> = new Set(["autopilot", "claude-code", "opencode", "pi", "codex", "grok", "cline", "t3", "crush"]);
 
 /** dl's `x-dl-harness` hint, lowercased, when it names a known dl agent; anything else is ignored. */
 export function harnessHint(headers: Headers): string | undefined {

@@ -23,6 +23,7 @@ import { clineHookCommand, codexHookCommand, cursorHookCommand, grokHookCommand 
 import { piCommand } from "./laptop/pi.js";
 import { codexCommand } from "./laptop/codex.js";
 import { grokCommand } from "./laptop/grok.js";
+import { clineCommand } from "./laptop/cline.js";
 import { conductorCommand, proxyCommand } from "./laptop/proxy.js";
 import { t3OpenCommand, t3RemoveCommand, t3SetupCommand } from "./laptop/t3-setup.js";
 import { acpCommand, zedCommand } from "./laptop/zed.js";
@@ -130,6 +131,10 @@ On your laptop:
   dl codex [ARGS]         your own Codex CLI on your dl plan, with your dl sign-in; ARGS go to
                           codex as they are. Needs codex installed (npm i -g @openai/codex).
                           Set for this run only (codex -c): ~/.codex/config.toml isn't touched
+  dl cline [ARGS]         your own Cline CLI (npm package cline) on your dl plan, with your dl
+                          sign-in; ARGS go to cline as they are. Needs cline installed. dl's
+                          provider settings in ~/.cline/data/settings/providers.json are written
+                          for this run and removed on exit; your other providers aren't touched
   dl grok [ARGS]          your own Grok Build (xAI's grok CLI) on your dl plan, with your dl
                           sign-in; ARGS go to grok as they are. Needs grok installed. dl's model
                           tables in ~/.grok/config.toml are written for this run and removed on
@@ -338,6 +343,8 @@ export interface MainOptions {
   codex?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** `dl grok`; the real one unless replaced. */
   grok?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
+  /** `dl cline`; the real one unless replaced. */
+  cline?: (args: string[], io: { out: (text: string) => void; err: (text: string) => void }) => Promise<number>;
   /** Saved-key verification transport; the real fetch unless replaced (tests). */
   keyFetch?: LaunchAuthDeps["fetch"];
   /** `dl api-key`; the real one unless replaced. */
@@ -405,7 +412,7 @@ export interface MainOptions {
 }
 
 /** The commands that start an agent: a newer dl is installed before one of these runs. */
-export const AGENT_COMMANDS: ReadonlySet<string> = new Set(["autopilot", "claude", "opencode", "pi", "codex", "t3", "grok", "zed", "cursor"]);
+export const AGENT_COMMANDS: ReadonlySet<string> = new Set(["autopilot", "claude", "opencode", "pi", "codex", "t3", "grok", "cline", "zed", "cursor"]);
 
 /**
  * The daily auto-update before an agent starts (self-update.ts autoUpdate): skipped when nobody
@@ -591,6 +598,8 @@ export async function main(
   if (argv[0] === "codex") return (await used("codex"), await (options.codex ?? ((args, commandIO) => codexCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl grok ARGS`: the same for Grok Build.
   if (argv[0] === "grok") return (await used("grok"), await (options.grok ?? ((args, commandIO) => grokCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
+  // `dl cline ARGS`: the same for the Cline CLI.
+  if (argv[0] === "cline") return (await used("cline"), await (options.cline ?? ((args, commandIO) => clineCommand(args, commandIO, launchDeps)))(argv.slice(1), io));
   // `dl autopilot ARGS`: dl's own agent, downloaded the first time; ARGS go to autopilot.
   if (argv[0] === "autopilot") {
     await used(AUTOPILOT_ID);
@@ -1343,6 +1352,7 @@ function routerDeps(options: MainOptions, io: { out: (text: string) => void; err
     pi: options.pi ?? piCommand,
     codex: options.codex ?? codexCommand,
     grok: options.grok ?? grokCommand,
+    cline: options.cline ?? clineCommand,
     t3: t3OpenCommand,
   };
   const prompter = options.prompter ?? new TtyPrompter({ color: io.color === true });

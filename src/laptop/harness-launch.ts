@@ -43,7 +43,7 @@ import { markFreeSpeedShown } from "./router.js";
  */
 
 /** The coding agents dl launches on free tokens: the service's `HARNESSES`. */
-export type Harness = "claude-code" | "opencode" | "pi" | "codex" | "grok";
+export type Harness = "claude-code" | "opencode" | "pi" | "codex" | "grok" | "cline";
 
 type Env = Record<string, string | undefined>;
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;

@@ -30,6 +30,7 @@ import { clineHookIsOurs, clineHookPath, codexHookSetup, codexHooksPath, cursorH
 import { removeSavedRemotes, type RemoteServer } from "./config.js";
 import { autopilotConfigFile, FREE_TIER_DEFAULT_URL, FREE_TIER_PROVIDER } from "./free-tier.js";
 import { GROK_TABLES_BACKUP_SUFFIX, grokConfigPath, removeGrokSetupQuietly, withoutDlModels } from "./grok.js";
+import { clineHasDlPieces, clineSettingsPath, removeClineSetupQuietly } from "./cline.js";
 import { DL_CLAUDE_INSTANCE, isDlClaudeInstance, isV1Instance, removeT3SetupQuietly, t3SetupSettingsPath, t3SetupStatePath, V1_INSTANCE } from "./t3-setup.js";
 
 type Env = Record<string, string | undefined>;
@@ -88,6 +89,9 @@ export interface LaptopUninstallPlan {
   grokConfig: string;
   /** dl's tables, dl's backup, or the run registry are there. */
   grokSetup: boolean;
+  clineSettings: string;
+  /** dl's provider entry, dl's backup, or the run registry are there. */
+  clineSetup: boolean;
   /** The OpenCode 2 limit-switch plugin dl wrote (opencode-hook.ts). */
   opencodePlugin: string;
   /** The plugin file is there. */
@@ -300,6 +304,7 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
   const t3Settings = t3SetupSettingsPath(resolvedEnv);
   const t3State = t3SetupStatePath(resolvedEnv);
   const grokConfig = grokConfigPath(resolvedEnv);
+  const clineSettings = clineSettingsPath(resolvedEnv);
   const opencodePlugin = opencodePluginPath(resolvedEnv, home);
   const piExtension = piExtensionPath(resolvedEnv, home);
   const codexHooks = codexHooksPath(resolvedEnv, home);
@@ -326,6 +331,8 @@ export function laptopUninstallPlan(options: Pick<LaptopUninstallOptions, "env" 
     t3Setup: exists(t3State) || t3HasDlClaude(t3Settings),
     grokConfig,
     grokSetup: grokHasDlPieces(grokConfig),
+    clineSettings,
+    clineSetup: clineHasDlPieces(clineSettings),
     opencodePlugin,
     opencodeSetup: opencodePluginIsOurs(opencodePlugin),
     piExtension,
@@ -433,6 +440,7 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
     ...(plan.localAgents ? [`agents set up on this computer  ${c.dim("dl local")}`] : []),
     ...(plan.t3Setup ? [`dl claude in T3 Code  ${c.dim(show(plan.t3Settings))}`] : []),
     ...(plan.grokSetup ? [`dl's Grok Build model tables  ${c.dim(show(plan.grokConfig))}`] : []),
+    ...(plan.clineSetup ? [`dl's Cline provider settings  ${c.dim(show(plan.clineSettings))}`] : []),
     ...(plan.opencodeSetup ? [`dl's OpenCode plugin  ${c.dim(show(plan.opencodePlugin))}`] : []),
     ...(plan.piSetup ? [`dl's Pi extension  ${c.dim(show(plan.piExtension))}`] : []),
     ...(plan.codexHookSetup ? [`dl's Codex hook  ${c.dim(show(plan.codexHooks))}`] : []),
@@ -525,6 +533,25 @@ export async function laptopUninstall(options: LaptopUninstallOptions): Promise<
       }
     } catch (error) {
       problems.push(`couldn't restore Grok Build's config (${(error as Error).message})`);
+    }
+  }
+
+  if (plan.clineSetup) {
+    try {
+      const result = await removeClineSetupQuietly({ clineSettings: plan.clineSettings });
+      if (result.problem) {
+        problems.push(`couldn't restore Cline's settings (${result.problem})`);
+      } else if (result.removed || result.fileRemoved || result.backupRemoved || result.registryRemoved) {
+        const what = [
+          result.removed ? "removed dl's provider settings" : undefined,
+          result.fileRemoved ? "removed the file dl created" : undefined,
+          result.backupRemoved ? "removed its backup" : undefined,
+          result.registryRemoved ? "removed its run registry" : undefined,
+        ].filter(Boolean).join(", ");
+        done.push(`${what} in ${show(plan.clineSettings)}`);
+      }
+    } catch (error) {
+      problems.push(`couldn't restore Cline's settings (${(error as Error).message})`);
     }
   }
 
