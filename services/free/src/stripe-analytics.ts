@@ -1,47 +1,40 @@
+import { accountIdOf, parseAccountId } from "./accounts.js";
 import { isPlanId, PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
 import { invoiceAmount, invoiceChargedPrices, invoiceSubscription, type StripeEvent } from "./stripe.js";
 
 /**
  * ENG-1228: Stripe events for analytics (shared/analytics-events.md, the `stripe_*` rows).
  * Ids and amounts only: no email, name, address, login, GitHub id or card data beyond the card
- * brand, country and cvc_check. There is NO direct send: the de-duplicated webhook handler writes
- * these as outbox rows once ENG-1226 lands (same canary), and the outbox sender ships them to
- * PostHog and our R2 copy. Until then nothing is emitted from the webhook.
+ * brand, country and cvc_check. The de-duplicated webhook handler enqueues one outbox row per
+ * live event (same handle as the billing_events write, never the network); the outbox alarm
+ * sends them to PostHog and our R2 copy. There is no direct send.
  */
 
 /** A fixed namespace for the stripe_* event uuids (any constant works; never change it). */
 const STRIPE_NAMESPACE = "6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14";
 
 /**
- * The uuid of a stripe_* event: UUIDv5 of `stripe:<Stripe object id>:<event name>` (Ash, 30 Dec).
- * Derived from the object, not the Stripe event id, so the live webhook and the one-off history
- * backfill (which rebuilds events from objects) produce the same uuid for the same event; the
- * backfill stops at the outbox-live cutover, so the shared uuid is only a backstop.
+ * The uuid of a live stripe_* event: UUIDv5 of `stripe:<Stripe event id>` (Ash, 1 Jan: keyed on
+ * the event, not the object, so each subscription.updated / dispute.closed / refund stays its own
+ * row and a retried delivery of the same event collapses to one). The one-off backfill builds
+ * its rows from objects (no event ids exist before the cutover) and keys those on the object id;
+ * live and backfill rows therefore do NOT collide in PostHog, and the cutover instant (event time)
+ * is the only guard that they never overlap.
  */
+export function stripeAnalyticsEventUuid(stripeEventId: string): Promise<string> {
+  return uuidV5(STRIPE_NAMESPACE, `stripe:${stripeEventId}`);
+}
+
+/** The uuid of a backfilled row rebuilt from an object: UUIDv5 of `stripe:<object id>:<event name>`. */
 export function stripeAnalyticsUuid(objectId: string, eventName: string): Promise<string> {
   return uuidV5(STRIPE_NAMESPACE, `stripe:${objectId}:${eventName}`);
 }
-
-/** The Stripe object id a stripe_* event is about (disputes/EFWs: their own id; refunds: the refund id when given). */
-export function stripeAnalyticsObjectId(event: StripeEvent, eventName: string): string {
-  const object = (event.data?.object ?? {}) as Record<string, any>;
-  if (eventName === "stripe_refund" && event.type === "charge.refunded") {
-    const refundId = str(object.refunds?.data?.[0]?.id);
-    if (refundId) return refundId;
-  }
-  // charge.refunded carries the charge (object.id) plus refunds.data[0].id; a /v1/refunds object IS the refund.
-  if (event.type === "charge.refunded") return str(object.refunds?.data?.[0]?.id) ?? str(object.charge) ?? str(object.id) ?? event.id;
-  return str(object.id) ?? str(object.charge) ?? str(object.invoice?.id) ?? str(object.payment_intent) ?? event.id;
-}
-
-export type AccountType = "real" | "internal" | "test";
 
 export interface StripeAnalyticsIds {
   /** Configured Stripe price id per plan (c.config.stripe.prices). */
   prices: Partial<Record<PlanId, string>>;
   /** `acct_…` of the account, when the event names one. */
   accountId?: string;
-  accountType?: AccountType;
 }
 
 export interface AnalyticsEvent {
@@ -116,7 +109,6 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
     plan: plan ?? null,
     interval: intervalOf(object),
     currency: typeof object.currency === "string" ? object.currency.toLowerCase() : "usd",
-    ...(ids.accountType ? { account_type: ids.accountType } : {}),
     ...extra,
   });
 
@@ -197,14 +189,17 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
       } else {
         return undefined;
       }
-      const uuid = await stripeAnalyticsUuid(stripeAnalyticsObjectId(event, name), name);
+      const uuid = await stripeAnalyticsEventUuid(event.id);
       return finish(name, uuid, ids, event, common(plan, subscriptionId, extra), object);
     }
     case "charge.refunded": {
       name = "stripe_refund";
+      // charge.refunded carries the charge with refunds.data (this refund's own object: its own
+      // amount, not the cumulative charge.amount_refunded). Older payloads without it: amount_refunded.
+      const refund = object.refunds?.data?.[0];
       subscriptionId = idOf(object.subscription ?? object.invoice?.subscription);
       plan = planOf(ids, object.invoice ?? {});
-      extra = { amount_cents: cents(object.amount_refunded), reason: str(object.refunds?.data?.[0]?.reason) ?? str(object.refund_reason) ?? null };
+      extra = { amount_cents: cents(refund?.amount ?? object.amount_refunded), reason: str(refund?.reason) ?? str(object.refund_reason) ?? null };
       break;
     }
     case "charge.dispute.created":
@@ -212,14 +207,7 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
       name = "stripe_dispute";
       const charge = object.charge ?? {};
       subscriptionId = idOf(charge.subscription ?? charge.invoice?.subscription);
-      extra = { status: str(object.status) ?? null, amount_cents: cents(object.amount) };
-      break;
-    }
-    case "charge.refund.updated": {
-      // A refund's status moving (pending -> succeeded/failed/canceled): reported as a refund with its reason.
-      name = "stripe_refund";
-      subscriptionId = idOf(object.subscription ?? object.invoice?.subscription ?? object.charge?.subscription);
-      extra = { amount_cents: cents(object.amount), reason: str(object.reason) ?? null, status: str(object.status) ?? null };
+      extra = { status: str(object.status) ?? null, amount_cents: cents(object.amount), dispute_event: event.type === "charge.dispute.closed" ? "closed" : "created" };
       break;
     }
     case "radar.early_fraud_warning.created": {
@@ -232,7 +220,7 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
     default:
       return undefined;
   }
-  const uuid = await stripeAnalyticsUuid(stripeAnalyticsObjectId(event, name), name);
+  const uuid = await stripeAnalyticsEventUuid(event.id);
   return finish(name, uuid, ids, event, common(plan, subscriptionId, extra), object);
 }
 
@@ -248,30 +236,20 @@ function distinct_idOf(ids: StripeAnalyticsIds, properties: Record<string, unkno
   return `stripe:${String(properties.stripe_customer ?? "unknown")}`;
 }
 
-/** The account id an event names (checkout/invoice/subscription metadata account_id), when any. */
-function accountIdFromMetadata(event: StripeEvent): string | undefined {
-  const object = (event.data?.object ?? {}) as Record<string, any>;
-  const candidates = [object.metadata?.account_id, object.subscription_details?.metadata?.account_id, object.parent?.subscription_details?.metadata?.account_id, object.subscription_details?.metadata?.account_github_id];
-  return candidates.find((v): v is string => typeof v === "string" && /^acct_[a-z0-9]+$/.test(v));
-}
-
-/** `internal` (service accounts, admins) or `test` (@synthetic.dl.new); else `real`. */
-
 /**
- * ENG-1228: the outbox row for a Stripe webhook event (Ash, 30 Dec: no direct send, outbox only).
- * Same `sql` handle as the billing_events write, same transaction, no network. The precomputed
- * `uuid` is passed as `uuid` (the outbox uses it verbatim, never rehashes it), so the row keeps
- * exactly the uuid the builder pinned. Returns undefined for events that map to no stripe_* row;
- * a throw from `enqueue` (a malformed call) bubbles up so the caller's transaction rolls back.
+ * ENG-1228: the outbox row for a Stripe webhook event. Returns undefined for events that map to
+ * no stripe_* row. The precomputed `uuid` is passed as `uuid` (the outbox uses it verbatim, never
+ * rehashes it). A throw from `enqueue` bubbles up; the webhook call site catches, logs and
+ * continues, so an analytics failure never rolls back the billing write.
  */
 export async function enqueueStripeAnalytics(
-  enqueue: (args: { source: "stripe"; uuid: string; event: string; distinctId: string; tsMs: number; props: Record<string, unknown> }) => { uuid: string; inserted: boolean },
+  enqueue: (args: { source: "stripe"; uuid: string; event: string; distinctId: string; tsMs: number; props: Record<string, unknown> }) => { uuid: string; inserted: boolean } | Promise<{ uuid: string; inserted: boolean }>,
   ids: StripeAnalyticsIds,
   event: StripeEvent,
 ): Promise<{ uuid: string; inserted: boolean } | undefined> {
   const built = await stripeEvent(ids, event);
   if (!built) return undefined;
-  return enqueue({
+  return await enqueue({
     source: "stripe",
     uuid: built.uuid,
     event: built.event,
@@ -279,4 +257,24 @@ export async function enqueueStripeAnalytics(
     tsMs: Date.parse(built.timestamp),
     props: built.properties,
   });
+}
+
+/**
+ * The `acct_…` a Stripe event names, from the id-only fields our payloads carry (never an email
+ * or login): account_id metadata on a checkout / subscription / invoice, else the customer id (the
+ * caller resolves it through the Directory's customer→account mapping; undefined when unmapped).
+ */
+export function analyticsAccountOf(event: StripeEvent, customerOwner?: (customerId: string) => number | undefined): string | undefined {
+  const object = (event.data?.object ?? {}) as Record<string, any>;
+  const metas = [object.metadata, object.subscription_details?.metadata, object.parent?.subscription_details?.metadata];
+  for (const meta of metas) {
+    const fromMeta = parseAccountId(meta?.account_id);
+    if (fromMeta !== undefined) return accountIdOf(fromMeta);
+  }
+  const customerId = typeof object.customer === "string" ? object.customer : typeof object.customer?.id === "string" ? object.customer.id : undefined;
+  // charge / dispute payloads name the charge or invoice instead of a customer.
+  const chargeCustomer = typeof object.charge === "object" && object.charge ? (object.charge.customer as unknown) : undefined;
+  const fallbackCustomer = customerId ?? (typeof object.charge === "string" ? undefined : typeof chargeCustomer === "string" ? chargeCustomer : undefined);
+  const owner = fallbackCustomer && customerOwner ? customerOwner(fallbackCustomer) : undefined;
+  return owner !== undefined ? accountIdOf(owner) : undefined;
 }

@@ -22,6 +22,7 @@ import { accountIdOf, accountObjectName, API_KEY_PREFIX, AUTOPILOT_KEY_PREFIX, M
 import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYNTHETIC_ACCOUNT_RETENTION_DAYS, internalAccountName } from "./internal-accounts.js";
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
+import { analyticsAccountOf, enqueueStripeAnalytics } from "./stripe-analytics.js";
 import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
@@ -6376,6 +6377,26 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // payment we may not have granted.
   await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
+  // ENG-1228: one outbox row per live stripe_* event (ids and amounts only). Catch, log and
+  // continue: an analytics failure never fails the webhook or rolls back the billing write.
+  try {
+    const dir = directory(c);
+    // Resolve the customer once through the existing Directory mapping (one indexed row, no scan);
+    // events whose payload has no account_id are the only ones that need it.
+    const object = event.data?.object as Record<string, any> | undefined;
+    const chargeCustomer = typeof object?.charge === "object" && object?.charge && typeof object.charge.customer === "string" ? object.charge.customer : undefined;
+    const customerId = typeof object?.customer === "string" ? object.customer : chargeCustomer;
+    let owner: number | undefined;
+    if (customerId && !analyticsAccountOf(event)) owner = await dir.customerOwner(customerId);
+    const accountId = analyticsAccountOf(event, () => owner);
+    await enqueueStripeAnalytics(
+      (args) => dir.analyticsEnqueue(args),
+      { prices: c.config.stripe.prices ?? {}, ...(accountId ? { accountId } : {}) },
+      event,
+    );
+  } catch (error) {
+    console.error("stripe analytics enqueue failed", error instanceof Error ? error.message : "error");
+  }
   return json({ received: true, outcome });
 }
 

@@ -73,7 +73,7 @@ describe("stripe backfill (ENG-1228)", () => {
 
   it("subscriptions: started before cutover complete; scheduled cancel partial; ended before cutover; created after cutover excluded", async () => {
     const started = sub({ id: "sub_a", created: before });
-    const scheduled = sub({ id: "sub_b", created: before, cancel_at_period_end: true, cancel_at: before + 100 });
+    const scheduled = sub({ id: "sub_b", created: before, cancel_at_period_end: true, cancel_at: before + 100, canceled_at: before - 10 });
     const ended = sub({ id: "sub_c", created: before, status: "canceled", canceled_at: before });
     const later = sub({ id: "sub_d", created: after });
     const rows = await buildBackfill(
@@ -131,7 +131,7 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.equal(legacyRow?.properties.fidelity, "partial");
     const chg = rows.find((r) => r.event === "stripe_subscription_changed");
     assert.ok(chg, "no plan-change row");
-    assert.equal(chg?.uuid, await stripeAnalyticsUuid("sub_1", "stripe_subscription_changed"));
+    assert.equal(chg?.uuid, await stripeAnalyticsUuid("in_chg", "stripe_subscription_changed"));
     assert.equal(chg?.properties.from_plan, "plus");
     assert.equal(chg?.properties.to_plan, "max");
     assert.equal(chg?.properties.proration_cents, 4000);
@@ -147,13 +147,16 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.ok(!JSON.stringify(unresolved).includes("stripe_customer:"));
   });
 
-  it("live webhook event and the backfill row for the same invoice share one outbox uuid", async () => {
+  it("live rows are keyed on the Stripe event id and backfill rows on the object: they never collide; the cutover is the guard", async () => {
     const ids = { prices: PRICES as Record<string, string>, accountId: "acct_abc" };
     const live = await enqueueStripeAnalytics((args) => ({ uuid: String(args.uuid), inserted: true }), ids, ev("invoice.paid", "evt_live_1", inv()));
     const rows = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv()], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
     const backfill = rows.find((r) => r.event === "stripe_invoice_paid");
-    assert.equal(live?.uuid, backfill?.uuid);
-    assert.equal(live?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+    assert.equal(backfill?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+    assert.notEqual(live?.uuid, backfill?.uuid);
+    // Event time before the cutover -> backfill; at or after -> left to live.
+    const after2 = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv({ id: "in_late", status_transitions: { paid_at: Math.floor(CUTOVER / 1000) } })], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
+    assert.equal(after2.length, 0);
   });
 
   it("no PII in a backfilled payload", async () => {

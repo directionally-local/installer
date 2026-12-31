@@ -5,12 +5,12 @@ import { PAID_VARS, PRICES, WEBHOOK_SECRET } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the module reaches app.ts, which needs its cloudflare: stubs.
-const { stripeEvent, uuidV5, stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
+const { stripeEvent, uuidV5, stripeAnalyticsEventUuid, stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
 
 /** ENG-1228: stripe_* analytics events, ids only. No email, name, address or card data. */
 
 const TOKEN = "phc_test_ingestion_token";
-const IDS = { prices: PRICES as Record<string, string>, accountId: "acct_abc", accountType: "real" as const };
+const IDS = { prices: PRICES as Record<string, string>, accountId: "acct_abc" };
 
 function ev(type: string, id: string, object: Record<string, unknown>, previous?: Record<string, unknown>): StripeEvent {
   return { id, type, created: 1796544000, data: { object, ...(previous ? { previous_attributes: previous } : {}) } } as StripeEvent;
@@ -51,7 +51,7 @@ describe("stripeEvent builder", () => {
     assert.equal(a.properties.list_cents, 2000);
     assert.equal(a.properties.coupon, "dlnew-first-month-50");
     assert.equal(a.properties.billing_reason, "subscription_cycle");
-    assert.equal(a.properties.account_type, "real");
+    assert.equal(a.properties.account_type, undefined);
   });
 
   it("never carries PII: email, name, address or card fields other than brand/country/cvc_check", async () => {
@@ -112,19 +112,36 @@ describe("stripeEvent builder", () => {
     assert.equal(await stripeEvent(IDS, ev("payment_intent.created", "evt_x", {})), undefined);
   });
 
-  it("uuid comes from the object id and event name, not the Stripe event id (backfill and live share it)", async () => {
-    // The same invoice delivered as two different Stripe events (e.g. a replayed or a rebuilt one)
-    // gets one uuid: a backfill-built stripe_invoice_paid and the live webhook event collide as one row.
-    const live = await stripeEvent(IDS, ev("invoice.paid", "evt_live", invoice()));
-    const backfill = await stripeEvent(IDS, ev("invoice.paid", "evt_backfill_rebuilt", invoice()));
-    assert.equal(live?.uuid, backfill?.uuid);
-    assert.equal(live?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
-    // Different events about the same object stay distinct (a started and an ended subscription).
+  it("live uuid comes from the Stripe event id: two distinct events on the same object are two rows; a retry is one", async () => {
+    // Ash, 1 Jan: a later plan change / cancel-schedule / dispute.closed is its own event row, so
+    // the uuid is keyed on the Stripe event id (the same delivery retried collapses to one).
+    const first = await stripeEvent(IDS, ev("invoice.paid", "evt_live_1", invoice()));
+    const retry = await stripeEvent(IDS, ev("invoice.paid", "evt_live_1", invoice()));
+    const other = await stripeEvent(IDS, ev("invoice.paid", "evt_live_2", invoice({ id: "in_2" })));
+    assert.equal(first?.uuid, retry?.uuid);
+    assert.equal(first?.uuid, await stripeAnalyticsEventUuid("evt_live_1"));
+    assert.notEqual(first?.uuid, other?.uuid);
+    // Two updates on one subscription (a plan change, then a scheduled cancel) stay distinct.
     const sub = { id: "sub_9", customer: "cus_1", currency: "usd", items: { data: [{ price: { id: PRICES.plus } }] } };
-    const started = await stripeEvent(IDS, ev("customer.subscription.created", "evt_a", sub));
-    const ended = await stripeEvent(IDS, ev("customer.subscription.deleted", "evt_b", sub));
-    assert.notEqual(started?.uuid, ended?.uuid);
-    assert.equal(started?.uuid, await stripeAnalyticsUuid("sub_9", "stripe_subscription_started"));
+    const changed = await stripeEvent(IDS, ev("customer.subscription.updated", "evt_a", { ...sub, items: { data: [{ price: { id: PRICES.max } }] } }, { items: { data: [{ price: { id: PRICES.plus } }] } }));
+    const scheduled = await stripeEvent(IDS, ev("customer.subscription.updated", "evt_b", { ...sub, cancel_at_period_end: true, cancel_at: 1799136000 }, { cancel_at_period_end: false }));
+    assert.equal(changed?.event, "stripe_subscription_changed");
+    assert.equal(scheduled?.event, "stripe_subscription_cancel_scheduled");
+    assert.notEqual(changed?.uuid, scheduled?.uuid);
+    // Dispute created and closed are distinct rows too (event id + the dispute_event property).
+    const created = await stripeEvent(IDS, ev("charge.dispute.created", "evt_d1", { id: "dp_1", charge: "ch_1", amount: 2000, status: "needs_response" }));
+    const closed = await stripeEvent(IDS, ev("charge.dispute.closed", "evt_d2", { id: "dp_1", charge: "ch_1", amount: 2000, status: "lost" }));
+    assert.notEqual(created?.uuid, closed?.uuid);
+    assert.equal(closed?.properties.dispute_event, "closed");
+    // The backfill's object-keyed uuid is a different namespace: it never collides with live rows.
+    assert.notEqual(first?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+  });
+
+  it("refund uses the refund object (its own amount), not the cumulative amount_refunded", async () => {
+    const refund = await stripeEvent(IDS, ev("charge.refunded", "evt_r1", { id: "ch_1", customer: "cus_1", currency: "usd", amount_refunded: 5000, refunds: { data: [{ id: "re_1", amount: 2000, reason: "requested_by_customer" }] } }));
+    assert.equal(refund?.event, "stripe_refund");
+    assert.equal(refund?.properties.amount_cents, 2000);
+    assert.equal(refund?.properties.reason, "requested_by_customer");
   });
 
   it("no account id: distinct_id stripe:<cus> and account_unresolved=true, the row still written", async () => {
@@ -145,7 +162,7 @@ describe("stripeEvent builder", () => {
     const out = await enqueueStripeAnalytics(enqueue as never, IDS, ev("invoice.paid", "evt_q", invoice()));
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.source, "stripe");
-    assert.equal(calls[0]!.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+    assert.equal(calls[0]!.uuid, await stripeAnalyticsEventUuid("evt_q"));
     assert.equal(out?.uuid, calls[0]!.uuid);
     assert.equal(calls[0]!.event, "stripe_invoice_paid");
     assert.equal(calls[0]!.distinctId, "acct_abc");
@@ -177,5 +194,51 @@ describe("webhook makes no direct analytics send (Ash, 30 Dec: outbox only)", ()
     assert.equal(response.status, 200);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(called, 0);
+  });
+});
+
+describe("webhook writes one outbox row per live stripe_* event (ENG-1228)", () => {
+  it("an invoice.paid lands one analytics_outbox row with the event-id uuid and the account from the mapping; a retry adds none", async () => {
+    const service = await createService({ ...PAID_VARS });
+    const dir = service.directory();
+    await dir.mapCustomer("cus_1", 42);
+    const { signatureHeader } = await import("../src/stripe.js");
+    const created = Math.floor(service.clock.now / 1000);
+    const body = JSON.stringify({ id: "evt_out_1", object: "event", type: "invoice.paid", created, data: { object: invoice({ parent: { subscription_details: { subscription: "sub_1", metadata: {} } } }) } });
+    const headers = { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) };
+    const first = await service.request("POST", "/v1/billing/webhook", { body, headers });
+    assert.equal(first.status, 200);
+    const rows = dir.ctx.storage.sql.exec("SELECT uuid, source, event, distinct_id, ts_ms, props FROM analytics_outbox WHERE source = 'stripe'").toArray() as Array<{ uuid: string; event: string; distinct_id: string; ts_ms: number; props: string }>;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.event, "stripe_invoice_paid");
+    assert.equal(rows[0]!.uuid, await stripeAnalyticsEventUuid("evt_out_1"));
+    assert.equal(rows[0]!.distinct_id, "acct_16");
+    assert.equal(rows[0]!.ts_ms, created * 1000);
+    const props = JSON.parse(rows[0]!.props) as Record<string, unknown>;
+    assert.equal(props.amount_cents, 2000);
+    assert.equal(props.account_unresolved, undefined);
+    // Retried delivery: duplicate, no second row.
+    const again = await service.request("POST", "/v1/billing/webhook", { body, headers });
+    assert.equal((await again.json() as Record<string, unknown>).duplicate, true);
+    const after = dir.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM analytics_outbox WHERE source = 'stripe'").toArray() as Array<{ n: number }>;
+    assert.equal(after[0]!.n, 1);
+  });
+
+  it("a throwing enqueue never fails the webhook: 2xx and the billing rows are still written", async () => {
+    const service = await createService({ ...PAID_VARS });
+    const dir = service.directory();
+    const original = dir.analyticsEnqueue.bind(dir);
+    dir.analyticsEnqueue = () => {
+      throw new Error("outbox down");
+    };
+    const { signatureHeader } = await import("../src/stripe.js");
+    const created = Math.floor(service.clock.now / 1000);
+    const body = JSON.stringify({ id: "evt_out_throw", object: "event", type: "invoice.paid", created, data: { object: invoice() } });
+    const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) } });
+    assert.equal(response.status, 200);
+    dir.analyticsEnqueue = original;
+    assert.equal(await dir.billingEventSeen("evt_out_throw"), true, "billing event not marked");
+    const outbox = dir.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM analytics_outbox WHERE source = 'stripe'").toArray() as Array<{ n: number }>;
+    assert.equal(outbox[0]!.n, 0);
   });
 });

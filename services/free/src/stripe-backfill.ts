@@ -2,27 +2,24 @@
  * ENG-1228: one-off history backfill of the `stripe_*` analytics events from the Stripe API.
  *
  * Stripe's `/v1/events` only reaches back 30 days and history starts at the first charge, so the
- * events are rebuilt from the objects themselves: subscriptions, invoices, refunds, disputes and
- * early fraud warnings. The uuid uses the same rule as the live webhook
- * (`stripeAnalyticsUuid(objectId, eventName)` = v5 of `stripe:<object id>:<event name>`), so a
- * boundary object in both the backfill and the live webhook collapses to one row in PostHog. The
- * sets are disjoint by construction: only objects whose event time (Ash, 30 Dec: invoices paid_at,
- * subscriptions created/canceled_at, refunds/disputes/EFW created) is before the cutover (the
- * moment the outbox went live) are included.
+ * events are rebuilt from the objects themselves: subscriptions, invoices, refunds, disputes,
+ * early fraud warnings (a plan checkout's money is its first invoice, so checkouts are not
+ * rebuilt). Backfill rows use object-derived uuids
+ * (`stripeAnalyticsUuid(objectId, eventName)` = v5 of `stripe:<object id>:<event name>`); live
+ * rows use the Stripe event id, so the two sets do NOT collapse in PostHog. The cutover instant
+ * is the only guard: only objects whose event time (Ash, 30 Dec: invoices paid_at, subscriptions
+ * created/canceled_at, refunds/disputes/EFW created) is strictly before it are included, and live
+ * events own everything at or after it.
  *
- * Every row carries `backfill: true` and `fidelity: "complete" | "partial"` and is sent with
- * `historical_migration: true` from the CLI below. Ids and amounts only, built by the same
- * `stripeEvent` builder the webhook uses.
+ * Every row carries `backfill: true`, `fidelity: "complete" | "partial"` and
+ * `historical_migration: true` (the outbox drain lifts it to the event top level). Ids and
+ * amounts only, built by the same `stripeEvent` builder the webhook uses.
  *
- * Usage (dl-test, read-only Stripe key from the env, never printed):
- *   node services/free/src/stripe-backfill.ts --prices=<prices.json> --posthog=$POSTHOG_TOKEN  *     --cutover=2027-01-01T02:30:00Z --state=<state.json> --dry-run
- *   same without --dry-run: sends one batch per 100 events (≤1 req/s), records the state.
- * A re-run with the same --state sends 0 new events.
+ * CLI (Node-only): services/free/scripts/stripe-backfill.mjs.
  */
-import { PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
-import { stripeAnalyticsObjectId, stripeAnalyticsUuid, stripeEvent, type AnalyticsEvent, type StripeAnalyticsIds } from "./stripe-analytics.js";
-import { invoiceSubscription } from "./stripe.js";
-import { STRIPE_API, type StripeEvent } from "./stripe.js";
+import { planOfPrice, type PlanId } from "./plan-prices.js";
+import { stripeAnalyticsUuid, stripeEvent, type AnalyticsEvent, type StripeAnalyticsIds } from "./stripe-analytics.js";
+import { invoiceSubscription, STRIPE_API, type StripeEvent } from "./stripe.js";
 
 export const BACKFILL_BATCH_MAX = 100;
 
@@ -53,9 +50,13 @@ export function beforeCutover(atSec: number | undefined, cutoverMs: number): boo
   return typeof atSec === "number" && atSec * 1000 < cutoverMs;
 }
 
-/** Wrap one Stripe object as the event shape `stripeEvent` takes (same builder as the webhook). */
-function asEvent(type: string, object: Record<string, any>, created: number): StripeEvent {
-  return { id: `${type}:${String(object.id ?? "")}`, type, created, data: { object } } as StripeEvent;
+/**
+ * Wrap one Stripe object as the event shape `stripeEvent` takes (same builder as the webhook).
+ * The object id is passed explicitly so the row's uuid is the object-keyed backfill uuid
+ * (`stripeAnalyticsUuid(objectId, eventName)`), not the live event-id rule.
+ */
+function asEvent(type: string, object: Record<string, any>, created: number, objectId?: string): StripeEvent {
+  return { id: `${type}:${String(objectId ?? object.id ?? "")}`, type, created, data: { object } } as StripeEvent;
 }
 
 export interface BackfillRow {
@@ -105,7 +106,7 @@ async function changedPlanRows(input: { invoice: Record<string, any>; ids: Strip
   return [
     {
       event: "stripe_subscription_changed",
-      uuid: await stripeAnalyticsUuid(String(subscriptionId), "stripe_subscription_changed"),
+      uuid: await stripeAnalyticsUuid(input.objectId, "stripe_subscription_changed"),
       distinctId: ids.accountId ?? `stripe:${typeof invoice.customer === "string" ? invoice.customer : "unknown"}`,
       timestamp: new Date(at! * 1000).toISOString(),
       properties: {
@@ -148,19 +149,24 @@ export async function buildBackfill(
     const accountId = metadataAccountId(object) ?? accountOf(customerId);
     return { prices: input.prices, ...(accountId ? { accountId } : {}) };
   };
-  const push = (e: AnalyticsEvent | undefined, objectId: string, fidelity: "complete" | "partial") => {
-    if (e) out.push(label(e, objectId, fidelity));
+  // Every backfill row's uuid is the object-keyed rule (`stripe:<object id>:<event name>`), not the
+  // live event-id rule; the builder is shared, only the uuid namespace differs.
+  const push = async (e: AnalyticsEvent | undefined, objectId: string, fidelity: "complete" | "partial") => {
+    if (e) out.push(label({ ...e, uuid: await stripeAnalyticsUuid(objectId, e.event) }, objectId, fidelity));
   };
 
   for (const sub of input.subscriptions) {
     const times = subscriptionBackfillTime(sub);
     const ids = idsFor(sub);
-    if (beforeCutover(times.started, input.cutoverMs)) push(await stripeEvent(ids, asEvent("customer.subscription.created", sub, times.started!)), String(sub.id), "complete");
-    if (sub.cancel_at_period_end === true || (typeof sub.cancel_at === "number" && sub.cancel_at > 0 && sub.status !== "canceled")) {
-      const at = typeof sub.cancel_at === "number" ? sub.cancel_at : times.started;
-      if (beforeCutover(at, input.cutoverMs)) push(await stripeEvent(ids, asEvent("customer.subscription.updated", { ...sub }, at!)), String(sub.id), "partial");
+    if (beforeCutover(times.started, input.cutoverMs)) await push(await stripeEvent(ids, asEvent("customer.subscription.created", sub, times.started!)), String(sub.id), "complete");
+    // A scheduled cancel: the object has cancel_at (a future date) and canceled_at (when it was
+    // scheduled). Use the scheduled time, not the future cancel_at (Ash, 1 Jan).
+    const scheduledAt = typeof sub.canceled_at === "number" && sub.canceled_at > 0 ? sub.canceled_at : undefined;
+    const cancelScheduled = sub.status !== "canceled" && scheduledAt !== undefined && (sub.cancel_at_period_end === true || (typeof sub.cancel_at === "number" && sub.cancel_at > 0));
+    if (cancelScheduled && beforeCutover(scheduledAt, input.cutoverMs)) {
+      await push(await stripeEvent(ids, asEvent("customer.subscription.updated", { ...sub }, scheduledAt!)), String(sub.id), "partial");
     }
-    if (beforeCutover(times.ended, input.cutoverMs)) push(await stripeEvent(ids, asEvent("customer.subscription.deleted", sub, times.ended!)), String(sub.id), "complete");
+    if (beforeCutover(times.ended, input.cutoverMs)) await push(await stripeEvent(ids, asEvent("customer.subscription.deleted", sub, times.ended!)), String(sub.id), "complete");
   }
   for (const invoice of input.invoices) {
     const paidAt = invoiceBackfillTime(invoice);
@@ -168,36 +174,35 @@ export async function buildBackfill(
     // paid_at falling back to created (older API shapes) is partial fidelity.
     const paidTimeIsCreated = typeof invoice.status_transitions?.paid_at !== "number" && typeof invoice.paid_at === "number";
     if (beforeCutover(paidAt, input.cutoverMs)) {
-      push(await stripeEvent(ids, asEvent("invoice.paid", invoice, paidAt!)), String(invoice.id), paidTimeIsCreated ? "partial" : "complete");
-    } else if (invoice.status === "open" || invoice.status === "uncollectible") {
+      await push(await stripeEvent(ids, asEvent("invoice.paid", invoice, paidAt!)), String(invoice.id), paidTimeIsCreated ? "partial" : "complete");
+    } else if ((invoice.status === "open" || invoice.status === "uncollectible") && (invoice.attempt_count ?? 0) > 0) {
       const at = objectBackfillTime(invoice);
-      if (beforeCutover(at, input.cutoverMs)) push(await stripeEvent(ids, asEvent("invoice.payment_failed", invoice, at!)), String(invoice.id), "complete");
+      if (beforeCutover(at, input.cutoverMs)) await push(await stripeEvent(ids, asEvent("invoice.payment_failed", invoice, at!)), String(invoice.id), "complete");
     }
     // Plan changes rebuilt from the invoice's proration lines (partial: the object has no history).
     for (const row of await changedPlanRows({ invoice, ids, cutoverMs: input.cutoverMs, objectId: String(invoice.id) })) out.push(row);
   }
+  // Refunds: /v1/refunds objects (expanded charge), each with its own amount and reason.
   for (const refund of input.refunds) {
     const at = objectBackfillTime(refund);
     const charge = typeof refund.charge === "object" && refund.charge ? refund.charge : { id: refund.charge };
-    const customerId = typeof refund.customer === "string" ? refund.customer : undefined;
-    // buildBackfill's resolver is synchronous: a /v1/refunds object expands its customer.
-    const refundCustomer = customerId ?? (typeof refund.charge === "object" && refund.charge ? (refund.charge.customer as string | undefined) : undefined);
+    const refundCustomer = typeof refund.customer === "string" ? refund.customer : typeof charge.customer === "string" ? charge.customer : undefined;
     const accountId = refundCustomer ? accountOf(refundCustomer) : undefined;
     const ids: StripeAnalyticsIds = { prices: input.prices, ...(accountId ? { accountId } : {}) };
     if (beforeCutover(at, input.cutoverMs)) {
-      const e = await stripeEvent(ids, asEvent("charge.refunded", { id: refund.charge, customer: refundCustomer, currency: refund.currency, amount_refunded: refund.amount, refunds: { data: [{ id: refund.id, reason: refund.reason }] }, ...(charge.id ? {} : {}) }, at!) as StripeEvent);
-      if (e) out.push(label(e, String(refund.id), "complete"));
+      const e = await stripeEvent(ids, asEvent("charge.refunded", { id: charge.id ?? refund.charge, customer: refundCustomer, currency: refund.currency, refunds: { data: [{ id: refund.id, amount: refund.amount, reason: refund.reason }] } }, at!));
+      if (e) out.push(label({ ...e, uuid: await stripeAnalyticsUuid(String(refund.id), e.event) }, String(refund.id), "complete"));
     }
   }
   for (const dispute of input.disputes) {
     const at = objectBackfillTime(dispute);
     const ids = idsFor(dispute);
-    if (beforeCutover(at, input.cutoverMs)) push(await stripeEvent(ids, asEvent("charge.dispute.created", dispute, at!)), String(dispute.id), "complete");
+    if (beforeCutover(at, input.cutoverMs)) await push(await stripeEvent(ids, asEvent("charge.dispute.created", dispute, at!)), String(dispute.id), "complete");
   }
   for (const efw of input.earlyFraudWarnings) {
     const at = objectBackfillTime(efw);
     const ids = idsFor(efw);
-    if (beforeCutover(at, input.cutoverMs)) push(await stripeEvent(ids, asEvent("radar.early_fraud_warning.created", efw, at!)), String(efw.id), "complete");
+    if (beforeCutover(at, input.cutoverMs)) await push(await stripeEvent(ids, asEvent("radar.early_fraud_warning.created", efw, at!)), String(efw.id), "complete");
   }
   return out;
 }
@@ -255,11 +260,13 @@ export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "ke
     if (wait > 0) await sleep(wait);
     last = now();
   };
-  const subscriptions = await listAll(deps.fetcher, deps.key, "/v1/subscriptions", { status: "all", expand: "data.customer" }, pace);
-  const invoices = await listAll(deps.fetcher, deps.key, "/v1/invoices", { expand: "data.customer,data.charge,data.subscription" }, pace);
-  const refunds = await listAll(deps.fetcher, deps.key, "/v1/refunds", { expand: "data.charge,data.customer" }, pace);
-  const disputes = await listAll(deps.fetcher, deps.key, "/v1/disputes", { expand: "data.customer" }, pace);
-  const earlyFraudWarnings = await listAll(deps.fetcher, deps.key, "/v1/radar/early_fraud_warnings", { expand: "data.charge,data.charge.customer" }, pace);
+  // Refunds and disputes have no `customer` field (live Stripe 400s on that expand). Refunds'
+  // charge is expanded because that is where the customer lives; EFWs carry charge.expandable.
+  const subscriptions = await listAll(deps.fetcher, deps.key, "/v1/subscriptions", { status: "all" }, pace);
+  const invoices = await listAll(deps.fetcher, deps.key, "/v1/invoices", {}, pace);
+  const refunds = await listAll(deps.fetcher, deps.key, "/v1/refunds", { expand: "data.charge" }, pace);
+  const disputes = await listAll(deps.fetcher, deps.key, "/v1/disputes", {}, pace);
+  const earlyFraudWarnings = await listAll(deps.fetcher, deps.key, "/v1/radar/early_fraud_warnings", { expand: "data.charge" }, pace);
   return { subscriptions, invoices, refunds, disputes, earlyFraudWarnings };
 }
 
@@ -286,17 +293,11 @@ export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<R
   if (input.dryRun) return { rows: fresh, sentNow: 0, skipped: rows.length - fresh.length };
   let sentNow = 0;
   for (let i = 0; i < fresh.length; i += BACKFILL_BATCH_MAX) {
+    // Ash, 1 Jan: at most one PostHog batch per second too, not just the Stripe reads.
+    if (i > 0) await (deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(1000);
     const chunk = fresh.slice(i, i + BACKFILL_BATCH_MAX);
     await deps.postBatch(chunk.map((row) => ({ event: row.event, uuid: row.uuid, distinct_id: row.distinctId, timestamp: row.timestamp, properties: row.properties })), true);
     sentNow += chunk.length;
   }
   return { rows: fresh, sentNow, skipped: rows.length - fresh.length };
 }
-
-/** The plan a row is for: the webhook maps price → plan from c.config.stripe.prices; the backfill must too. */
-export function backfillPlanFor(prices: Partial<Record<PlanId, string>>, invoiceOrSub: Record<string, any>): PlanId | undefined {
-  const priceId = invoiceOrSub.items?.data?.[0]?.price?.id ?? invoiceOrSub.lines?.data?.[0]?.price?.id;
-  return planOfPrice(prices, priceId);
-}
-export const BACKFILL_PLAN_PRICES = PLANS;
-export { stripeAnalyticsObjectId, stripeAnalyticsUuid };
