@@ -19,7 +19,7 @@ import { palette } from "../ui.js";
 const KEY: DlKey = { key: "dl_sk_0123456789abcdef", plan: "starter", baseUrl: "https://api.dl.new", anthropicBaseUrl: "https://api.dl.new/anthropic", savedAt: "" };
 const CLAUDE: DetectedAgent = { id: "claude-code", name: "Claude Code", how: ["claude"], path: "/bin/claude", dl: "claude" };
 const OPENCODE: DetectedAgent = { id: "opencode", name: "OpenCode", how: ["opencode"], path: "/bin/opencode", dl: "opencode" };
-const CURSOR: DetectedAgent = { id: "cursor", name: "Cursor", how: ["app"] };
+const CURSOR: DetectedAgent = { id: "cursor", name: "Grok Build (formerly Cursor)", how: ["app"] };
 const WINDSURF: DetectedAgent = { id: "windsurf", name: "Windsurf", how: ["app"], noCustomModels: true };
 
 /** Records the options each question showed, and answers from a script. */
@@ -78,7 +78,7 @@ describe("bare dl: the router", () => {
       [OUR_AGENT, AUTOPILOT_ROW, `${AUTOPILOT_PITCH} · default`, "(downloads when picked)"],
       [ALSO_FOUND, "Claude Code", "", "claude"],
       ["", "OpenCode", "", "opencode"],
-      ["", "Cursor", "", "app · set up by hand"],
+      ["", "Grok Build (formerly Cursor)", "", "app · set up by hand"],
     ]);
     assert.equal(OUR_AGENT, "Use our coding agent");
     assert.equal(ALSO_FOUND, "I also found these on your computer");
@@ -102,7 +102,7 @@ describe("bare dl: the router", () => {
     await routerHome(w.deps);
     const again = w.prompter.shown[1]!;
     assert.match(again.question, /Which coding agent\?/);
-    assert.deepEqual(again.options.map((o) => [o.heading ?? "", o.label]), [["", "Back to OpenCode"], [OUR_AGENT, AUTOPILOT_ROW], [ALSO_FOUND, "Claude Code"], ["", "Cursor"]]);
+    assert.deepEqual(again.options.map((o) => [o.heading ?? "", o.label]), [["", "Back to OpenCode"], [OUR_AGENT, AUTOPILOT_ROW], [ALSO_FOUND, "Claude Code"], ["", "Grok Build (formerly Cursor)"]]);
     assert.equal(again.initial, 0);
     assert.deepEqual(w.launched, [["opencode", []], ["opencode", []]]);
   });
@@ -125,7 +125,7 @@ describe("bare dl: the router", () => {
     const history = { lastUsed: "autopilot", used: { cursor: "2026-11-20T00:00:00Z", autopilot: "2026-11-25T00:00:00Z" } };
     assert.deepEqual(orderAgents([CLAUDE, OPENCODE, CURSOR], history).map((a) => a.id), ["cursor", "claude-code", "opencode"]);
     const options = pickerOptions([CLAUDE, CURSOR], history, true);
-    assert.deepEqual(options.map((o) => [o.value, o.label, o.heading ?? ""]), [["autopilot", "Back to Autopilot", ""], ["cursor", "Cursor", ALSO_FOUND], ["claude-code", "Claude Code", ""]]);
+    assert.deepEqual(options.map((o) => [o.value, o.label, o.heading ?? ""]), [["autopilot", "Back to Autopilot", ""], ["cursor", "Grok Build (formerly Cursor)", ALSO_FOUND], ["claude-code", "Claude Code", ""]]);
     assert.equal(options[0]!.detail, NEW_SESSION, "installed: nothing to download");
     assert.equal(options[0]!.accent, "— default", "the Back to row is what Enter picks");
     assert.equal(pickerOptions([CLAUDE], history, false)[0]!.detail, "downloads when picked");
@@ -145,9 +145,9 @@ describe("bare dl: the router", () => {
   });
 
   it("an app dl can't start: the exact steps, the key and both base URLs", async () => {
-    const w = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" });
+    const w = await world([CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" });
     assert.equal(await routerHome(w.deps), 0);
-    assert.match(w.text(), /Set up Cursor with dl/);
+    assert.match(w.text(), /Set up Grok Build \(formerly Cursor\) with dl/);
     assert.match(w.text(), /Override OpenAI Base URL and enter https:\/\/api\.dl\.new\/v1/);
     assert.match(w.text(), /dl_sk_0123456789abcdef/);
     assert.match(w.text(), /https:\/\/api\.dl\.new\/anthropic/);
@@ -156,15 +156,15 @@ describe("bare dl: the router", () => {
   });
 
   it("by hand on Plus or Max: both models in the steps and the key card, and which to switch to", async () => {
-    const w = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" });
+    const w = await world([CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" });
     w.deps.models = async () => ["moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-1214"];
     await routerHome(w.deps);
     const text = w.text();
     assert.match(text, /Add custom models named deepseek\/deepseek-v4\.1-flash-1214 and moonshotai\/kimi-k3\.1-pro and pick one in the chat/);
     assert.match(text, /Models {11}deepseek\/deepseek-v4\.1-flash-1214 {3}\(DeepSeek V4\.1 Flash 1214, the default\)\n {21}moonshotai\/kimi-k3\.1-pro {12}\(Kimi K3\.1\)\n/);
-    assert.match(text, /\n {2}Models on your plan: DeepSeek V4\.1 Flash 1214, Kimi K3\.1 — switch in Cursor's model picker\n/);
+    assert.match(text, /\n {2}Models on your plan: DeepSeek V4\.1 Flash 1214, Kimi K3\.1 — switch in Grok Build \(formerly Cursor\)'s model picker\n/);
 
-    const free = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" });
+    const free = await world([CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" });
     free.deps.models = async () => { throw new Error("offline"); };
     await routerHome(free.deps);
     assert.match(free.text(), /Add a custom model named deepseek\/deepseek-v4\.1-flash-1214 and pick it in the chat/);
@@ -233,12 +233,12 @@ describe("the first run's touches", () => {
     w.deps.sleep = async (ms) => void pauses.push(ms);
     await routerHome(w.deps);
     const text = w.text();
-    assert.match(text, /\n {2}Looking on your computer… ✓ Claude Code {2}✓ OpenCode {2}✓ Cursor {2}✓ Windsurf {2}✓ Aider {2}You've got a collection\.\n/);
+    assert.match(text, /\n {2}Looking on your computer… ✓ Claude Code {2}✓ OpenCode {2}✓ Grok Build \(formerly Cursor\) {2}✓ Windsurf {2}✓ Aider {2}You've got a collection\.\n/);
     assert.deepEqual(pauses, [80, 80, 80, 80], "≤ 80 ms apart, ≤ 400 ms in all");
 
-    const two = await world([CLAUDE, CURSOR], { [FIRST_QUESTION]: "Cursor" });
+    const two = await world([CLAUDE, CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" });
     await routerHome(two.deps);
-    assert.match(two.text(), /Looking on your computer… ✓ Claude Code {2}✓ Cursor\n/);
+    assert.match(two.text(), /Looking on your computer… ✓ Claude Code {2}✓ Grok Build \(formerly Cursor\)\n/);
     assert.doesNotMatch(two.text(), /collection/);
   });
 
@@ -357,7 +357,7 @@ describe("router tracking: each pick is sent", () => {
     const autopilot = await world([CLAUDE], { [FIRST_QUESTION]: AUTOPILOT_ROW });
     await routerHome(autopilot.deps);
     assert.deepEqual(autopilot.picks.map((p) => [p.agent, p.firstRun]), [["autopilot", true]]);
-    const cursor = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" });
+    const cursor = await world([CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" });
     await routerHome(cursor.deps);
     assert.deepEqual(cursor.picks.map((p) => p.agent), ["cursor"]);
     const windsurf = await world([WINDSURF], { [FIRST_QUESTION]: "Windsurf" });
@@ -425,12 +425,12 @@ describe("bare dl: the Claude Code limit note, offered before the picker", () =>
   it("is offered after the sign-in and before the picker, told whether Claude Code is here", async () => {
     const order: string[] = [];
     const seen: boolean[] = [];
-    const w = await world([CLAUDE, CURSOR], { [FIRST_QUESTION]: "Cursor" }, { claudeCodeLimitNote: async (installed) => { seen.push(installed); order.push(`offer, picker shown ${w.prompter.shown.length}`); } });
+    const w = await world([CLAUDE, CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" }, { claudeCodeLimitNote: async (installed) => { seen.push(installed); order.push(`offer, picker shown ${w.prompter.shown.length}`); } });
     assert.equal(await routerHome(w.deps), 0);
     assert.deepEqual(seen, [true]);
     assert.deepEqual(order, ["offer, picker shown 0"]);
     assert.equal(w.prompter.shown.length, 1, "then the picker");
-    const without = await world([CURSOR], { [FIRST_QUESTION]: "Cursor" }, { claudeCodeLimitNote: async (installed) => void seen.push(installed) });
+    const without = await world([CURSOR], { [FIRST_QUESTION]: "Grok Build (formerly Cursor)" }, { claudeCodeLimitNote: async (installed) => void seen.push(installed) });
     await routerHome(without.deps);
     assert.deepEqual(seen, [true, false]);
   });

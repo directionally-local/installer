@@ -13,7 +13,7 @@ import { readHookInput, terminalSequence } from "./claude-code-hook.js";
 export const NOTE_LINES = {
   codex: "Codex hit its limit. Continue in dl: dl codex",
   grok: "Grok hit its limit. Continue in dl: dl grok",
-  cursor: "Cursor hit its limit. Continue in dl: dl api-key cursor",
+  cursor: "Grok Build hit its limit. Continue in dl: dl api-key cursor",
   cline: "Cline hit its limit. Continue in dl: dl conductor",
 } as const;
 

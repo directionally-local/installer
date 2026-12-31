@@ -228,7 +228,7 @@ describe("cli", () => {
     assert.match(out, /dl provider +the provider and GitHub token on each place \(dl keys is the same\)/);
     assert.match(out, /--autopilot-version <x\.y\.z> +default: the version this dl ships with \(\d+\.\d+\.\d+\)/);
     assert.match(out, /dl use \[NAME\] +where tasks and bare dl go without --server/);
-    assert.match(out, /dl api-key +your dl key and base URLs for any other tool \(Cursor, Cline/);
+    assert.match(out, /dl api-key +your dl key and base URLs for any other tool \(Grok Build, Cline/);
     assert.match(out, /dl autopilot \[ARGS\] +Autopilot here, downloaded the first time/);
     assert.match(out, /dl -c, --continue +this computer: the last agent's latest session in this folder; a server:\n +reopen the latest session/);
     assert.match(out, /-m\/--model MODEL/);
