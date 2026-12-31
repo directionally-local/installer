@@ -406,7 +406,7 @@ describe("dl uninstall on a laptop", () => {
     const before = `${JSON.stringify({ version: 1, lastUsedProvider: "anthropic", modes: {}, providers: { anthropic: { settings: { provider: "anthropic", apiKey: "sk-ant", model: "claude-sonnet-5.5" }, updatedAt: "2026-01-01T00:00:00.000Z", tokenSource: "manual" } } }, null, 2)}\n`;
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, before);
-    const run = await setClineProvider(path, { origin: "https://free.test", key: "dl_sk_test", models: [{ id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1000, maxOutputTokens: 100, vision: false }], plan: null }, { runId: "42" });
+    const run = await setClineProvider(path, { origin: "https://free.directionallylocal.com", key: "dl_sk_test", models: [{ id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextWindow: 1000, maxOutputTokens: 100, vision: false }], plan: null }, { runId: "42" });
     assert.ok(!("error" in run));
     assert.equal(laptopUninstallPlan({ env, home }).clineSetup, true);
     // A backup of the changed file exists; uninstall removes dl's entry and the backup.
@@ -419,6 +419,23 @@ describe("dl uninstall on a laptop", () => {
     assert.equal(after.providers.anthropic.settings.apiKey, "sk-ant", "the person's provider is untouched");
     assert.equal(existsSync(path + ".dl-backup"), false);
     assert.equal(laptopUninstallPlan({ env, home }).clineSetup, false);
+  });
+
+  it("undo plan leaves someone's own openai-compatible entry (OpenRouter) alone", async () => {
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    const env = { HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const path = clineSettingsPath({ HOME: home });
+    // What cline auth writes for the person's own provider: same shape and tokenSource as dl's.
+    const own = `${JSON.stringify({ version: 1, lastUsedProvider: "openai-compatible", modes: {}, providers: { "openai-compatible": { settings: { provider: "openai-compatible", apiKey: "sk-or-v1-abc123", model: "deepseek/deepseek-v4.1-flash-1214", baseUrl: "https://openrouter.ai/api/v1" }, updatedAt: "2026-12-30T00:00:00.000Z", tokenSource: "manual" } } }, null, 2)}\n`;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, own);
+    assert.equal(laptopUninstallPlan({ env, home }).clineSetup, false, "dl doesn't list Cline's settings as its own");
+    const { removeClineSetupQuietly } = await import("./cline.js");
+    const removed = await removeClineSetupQuietly({ clineSettings: path });
+    assert.equal(removed.removed, false);
+    assert.equal(removed.fileRemoved, false);
+    assert.equal(readFileSync(path, "utf8"), own, "the person's OpenRouter entry is still there, byte for byte");
   });
 
   it("keeps t3-setup.json and dl installed (and warns) when T3 Code is running and the undo can't run", async () => {

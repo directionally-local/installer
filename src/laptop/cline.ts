@@ -3,6 +3,8 @@ import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { DL_API_URL } from "./dl-key.js";
+import { FREE_TIER_DEFAULT_URL } from "./free-tier.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { canonicalModelId, DEEPSEEK_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
@@ -29,6 +31,10 @@ import { deepseekOnly } from "./try-key.js";
  * are untouched; the first change of an existing file keeps `providers.json.dl-backup`. A run
  * registry under `.dl-cline/runs/<pid>/` keeps overlapping runs from restoring the file while
  * another live run still needs dl's entry.
+ *
+ * `dl uninstall` takes dl's entry back out only when it is dl's: baseUrl on a dl origin
+ * (api.dl.new or free.directionallylocal.com) and a key dl's service issued (`dl_…`). Someone's
+ * own openai-compatible entry (OpenRouter, a local gateway) has the same shape and is left alone.
  */
 
 /** The harness id in dl's session events and the service's HARNESSES. */
@@ -333,25 +339,64 @@ export interface ClineSetupRemoval {
   backupRemoved: boolean;
   /** The .dl-cline run registry was removed. */
   registryRemoved: boolean;
-  /** A message when a file it read couldn't be written. */
+  /** A message when a file it read couldn't be written, or a warning (a backup dl left in place). */
   problem?: string;
 }
 
-/** Whether an openai-compatible entry in providers.json looks like dl's (baseUrl on a /v1 origin). */
+/** The origins dl's service is served from: api.dl.new (dl keys, the hosted API) and free.directionallylocal.com (free tier). */
+const DL_ORIGINS = new Set([new URL(DL_API_URL).origin, new URL(FREE_TIER_DEFAULT_URL).origin]);
+
+/** The key prefixes dl's service issues: dl keys, harness keys, try keys, Autopilot keys, old tool keys, management keys. */
+const DL_KEY_PREFIXES = ["dl_sk_", "dlh_", "dl_try_", "dl_ak_", "dlk_", "dl_mk_"];
+
+/** Whether a URL is on one of dl's own origins (exact scheme + host, no port, http or https). */
+function isDlOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && DL_ORIGINS.has(url.origin);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether an openai-compatible entry in providers.json is dl's: `cline auth --provider
+ * openai-compatible` also writes `tokenSource: "manual"` for someone's own OpenRouter or local
+ * gateway, so an entry is dl's only when its baseUrl is a dl origin (api.dl.new or
+ * free.directionallylocal.com) and its key is one dl's service issued (`dl_…`). Anything else is
+ * the person's own and dl never touches it.
+ */
 function dlOwnedProvider(entry: unknown): boolean {
   if (!isObject(entry) || !isObject(entry.settings)) return false;
   const s = entry.settings;
-  return s.provider === PROVIDER_ID && typeof s.baseUrl === "string" && s.apiKey !== undefined && entry.tokenSource === "manual";
+  if (s.provider !== PROVIDER_ID || typeof s.baseUrl !== "string" || typeof s.apiKey !== "string") return false;
+  return isDlOrigin(s.baseUrl) && DL_KEY_PREFIXES.some((prefix) => s.apiKey.startsWith(prefix));
+}
+
+/**
+ * The person's providers.json with dl's `openai-compatible` entry taken out, or undefined when
+ * the file holds no dl-owned entry (then dl leaves the file alone). Object key order is kept; the
+ * text ends in a newline, formatted as cline auth writes it (2-space JSON).
+ */
+function withoutDlProvider(text: string): { text: string; fileRemoved: boolean } | undefined {
+  const parsed = parseSettings(text);
+  if (parsed === undefined || !isObject(parsed.providers) || !dlOwnedProvider(parsed.providers[PROVIDER_ID])) return undefined;
+  const providers = { ...parsed.providers };
+  delete providers[PROVIDER_ID];
+  if (Object.keys(providers).length === 0 && parsed.lastUsedProvider === PROVIDER_ID) return { text: "", fileRemoved: true };
+  const next = { ...parsed, providers, ...(parsed.lastUsedProvider === PROVIDER_ID ? { lastUsedProvider: Object.keys(providers)[0]! } : {}) };
+  return { text: `${JSON.stringify(next, null, 2)}\n`, fileRemoved: false };
 }
 
 /**
  * Whether Cline's providers.json, dl's backup of it, or the run registry show dl was there
- * (`dl uninstall` reads this to list what it will take out).
+ * (`dl uninstall` reads this to list what it will take out). An openai-compatible entry is
+ * dl's only when `dlOwnedProvider` says so, so someone's own OpenRouter or local entry in the
+ * same file does not count.
  */
 export function clineHasDlPieces(path: string): boolean {
   try {
-    const parsed = parseSettings(readFileSync(path, "utf8"));
-    if (parsed !== undefined && isObject(parsed.providers) && dlOwnedProvider(parsed.providers[PROVIDER_ID])) return true;
+    if (withoutDlProvider(readFileSync(path, "utf8")) !== undefined) return true;
   } catch {
     // no file
   }
@@ -360,9 +405,11 @@ export function clineHasDlPieces(path: string): boolean {
 
 /**
  * Takes dl out of Cline's own settings (`dl uninstall`): removes only the `openai-compatible`
- * provider entry when it is dl's (dlOwnedProvider), leaves the person's other providers as they
- * were and deletes the file when nothing else is in it. Removes the run registry and dl's
- * first-change backup. Never throws.
+ * provider entry when it is dl's (dlOwnedProvider: a dl origin and a dl key), leaves the person's
+ * other providers and their own openai-compatible entry as they were, and deletes the file only
+ * when nothing else is in it. Removes the run registry and the first-change backup only when
+ * there was a dl-owned entry taken out (otherwise a backup left by an interrupted run is left
+ * in place and reported). Never throws.
  */
 export async function removeClineSetupQuietly(deps: { env?: Env; clineSettings?: string } = {}): Promise<ClineSetupRemoval> {
   const env = deps.env ?? process.env;
@@ -379,11 +426,9 @@ export async function removeClineSetupQuietly(deps: { env?: Env; clineSettings?:
   let fileRemoved = false;
   let problem: string | undefined;
   if (existing !== undefined) {
-    const parsed = parseSettings(existing);
-    if (parsed !== undefined && isObject(parsed.providers) && dlOwnedProvider(parsed.providers[PROVIDER_ID])) {
-      const providers = { ...parsed.providers };
-      delete providers[PROVIDER_ID];
-      if (Object.keys(providers).length === 0 && parsed.lastUsedProvider === PROVIDER_ID) {
+    const stripped = withoutDlProvider(existing);
+    if (stripped !== undefined) {
+      if (stripped.fileRemoved) {
         try {
           await rm(path, { force: true });
           fileRemoved = true;
@@ -392,15 +437,22 @@ export async function removeClineSetupQuietly(deps: { env?: Env; clineSettings?:
           problem = `couldn't remove ${path}: ${(error as Error).message}`;
         }
       } else {
-        const next = { ...parsed, providers, ...(parsed.lastUsedProvider === PROVIDER_ID ? { lastUsedProvider: Object.keys(providers)[0]! } : {}) };
-        const writeProblem = await writeSettings(path, `${JSON.stringify(next, null, 2)}\n`, { backup: false, existed: true });
+        const writeProblem = await writeSettings(path, stripped.text, { backup: false, existed: true });
         if (writeProblem) problem = writeProblem;
         else removed = true;
       }
     }
   }
-  const registryRemoved = await rm(join(dirname(path), ".dl-cline"), { recursive: true, force: true }).then(() => true, () => false);
-  const backupRemoved = await rm(backupPath, { force: true }).then(() => true, () => false);
+  const registry = join(dirname(path), ".dl-cline");
+  if (!removed) {
+    // Nothing of dl's taken out: a backup or registry still there is the person's only copy of a
+    // file dl didn't change (or a stale copy an interrupted run left), so dl leaves it and says so.
+    const leftover = [existsSync(backupPath) ? backupPath : undefined, existsSync(registry) ? ".dl-cline run registry" : undefined].filter((piece): piece is string => piece !== undefined);
+    if (leftover.length > 0) problem = `${path} has no dl content; left ${leftover.join(" and ")} in place.`;
+    return { ...none, problem };
+  }
+  const registryRemoved = existsSync(registry) && (await rm(registry, { recursive: true, force: true }).then(() => true, () => false));
+  const backupRemoved = existsSync(backupPath) && (await rm(backupPath, { force: true }).then(() => true, () => false));
   return { removed, fileRemoved, backupRemoved, registryRemoved, ...(problem ? { problem } : {}) };
 }
 

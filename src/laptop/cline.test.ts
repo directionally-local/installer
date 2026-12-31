@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +12,12 @@ import {
   PROVIDER_ID,
   clineArgs,
   clineCommand,
+  clineHasDlPieces,
   clineSettingsPath,
+  dlClineProviderEntry,
   dlClineProviderSettings,
   mainModel,
+  removeClineSetupQuietly,
   setClineProvider,
   withDlProvider,
   type ClineDeps,
@@ -188,5 +191,108 @@ describe("dl cline", () => {
       updatedAt: "2026-12-31T00:00:00.000Z",
       tokenSource: "manual",
     });
+  });
+});
+
+describe("dl uninstall only takes out dl's own entry", () => {
+  // What `cline auth --provider openai-compatible --apikey … --baseurl …` writes for someone's
+  // own gateway: the same shape dl writes, so only the origin and key prefix tell them apart.
+  const personEntry = (settings: Record<string, unknown>) => ({
+    settings: { provider: PROVIDER_ID, model: DEEPSEEK, ...settings },
+    updatedAt: "2026-12-30T00:00:00.000Z",
+    tokenSource: "manual",
+  });
+  async function testSettings(t: { after: (fn: () => Promise<void>) => void }, providers: Record<string, unknown>, lastUsedProvider = PROVIDER_ID): Promise<string> {
+    const { dir, path } = await tempSettings();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(path, `${JSON.stringify({ version: 1, lastUsedProvider, modes: {}, providers }, null, 2)}\n`);
+    return path;
+  }
+
+  it("keeps the person's own OpenRouter entry after removeClineSetupQuietly", async (t) => {
+    const openrouter = personEntry({ apiKey: "sk-or-v1-abc123", baseUrl: "https://openrouter.ai/api/v1" });
+    const anthropic = { settings: { provider: "anthropic", apiKey: "sk-ant", model: "claude-sonnet-5.5" }, updatedAt: "2026-01-01T00:00:00.000Z", tokenSource: "manual" };
+    const path = await testSettings(t, { anthropic, [PROVIDER_ID]: openrouter });
+    const before = await readFile(path, "utf8");
+    const result = await removeClineSetupQuietly({ clineSettings: path });
+    assert.equal(result.removed, false);
+    assert.equal(result.fileRemoved, false);
+    assert.equal(result.problem, undefined);
+    assert.equal(await readFile(path, "utf8"), before, "the person's file is byte for byte as it was");
+  });
+
+  it("keeps a local gateway entry, and a dl origin with a non-dl key, and a dl key on another origin", async (t) => {
+    const cases: Array<Record<string, unknown>> = [
+      personEntry({ apiKey: "ollama", baseUrl: "http://localhost:11434/v1" }),
+      personEntry({ apiKey: "dl_sk_looks_like_dl", baseUrl: "https://openrouter.ai/api/v1" }),
+      personEntry({ apiKey: KEY, baseUrl: "https://gateway.example.com/v1" }),
+      // A look-alike host: exact origin only, not a suffix or subdomain match.
+      personEntry({ apiKey: KEY, baseUrl: "https://api.dl.new.evil.example/v1" }),
+    ];
+    for (const entry of cases) {
+      const path = await testSettings(t, { [PROVIDER_ID]: entry });
+      const before = await readFile(path, "utf8");
+      const result = await removeClineSetupQuietly({ clineSettings: path });
+      assert.equal(result.removed, false, JSON.stringify(entry.settings));
+      assert.equal(await readFile(path, "utf8"), before);
+    }
+  });
+
+  it("takes out dl's entry for a dl key on api.dl.new, a dl key on free.directionallylocal.com and a harness key, leaving the person's own entry in place", async (t) => {
+    for (const [baseUrl, apiKey] of [
+      ["https://api.dl.new/v1", `dl_sk_${"k".repeat(40)}`],
+      ["https://free.directionallylocal.com/v1", `dl_sk_${"k".repeat(40)}`],
+      ["https://free.directionallylocal.com/v1", KEY],
+      ["https://api.dl.new/v1", `dlh_100_abcdefabcdef_${"s".repeat(43)}`],
+    ] as const) {
+      // A run that left dl's entry behind (a crashed dl cline), beside the person's own entry
+      // under another provider id, and dl's first-change backup of the file.
+      const person = personEntry({ apiKey: "sk-or-v1-abc123", baseUrl: "https://openrouter.ai/api/v1" });
+      const path = await testSettings(t, { openrouter: person, [PROVIDER_ID]: dlClineProviderEntry({ origin: baseUrl.replace(/\/v1$/, ""), key: apiKey, models: [FREE_TIER_MODELS[0]!], plan: null }, "2026-12-31T00:00:00.000Z") });
+      await writeFile(`${path}.dl-backup`, "person's older bytes\n");
+      assert.equal(clineHasDlPieces(path), true);
+      const result = await removeClineSetupQuietly({ clineSettings: path });
+      assert.equal(result.removed, true, baseUrl);
+      assert.equal(result.problem, undefined);
+      assert.equal(result.backupRemoved, true);
+      const after = JSON.parse(await readFile(path, "utf8"));
+      assert.equal(after.providers[PROVIDER_ID], undefined, "dl's entry is gone");
+      assert.deepEqual(after.providers.openrouter, person, "the person's own openrouter entry is untouched");
+      assert.equal(existsSync(`${path}.dl-backup`), false);
+    }
+  });
+
+  it("leaves an interrupted run's backup and registry alone when the file holds no dl entry", async (t) => {
+    const path = await testSettings(t, { [PROVIDER_ID]: personEntry({ apiKey: "sk-or-v1-abc123", baseUrl: "https://openrouter.ai/api/v1" }) });
+    await writeFile(`${path}.dl-backup`, "person's older bytes\n");
+    await mkdir(join(path, "..", ".dl-cline", "runs", "999999"), { recursive: true });
+    const result = await removeClineSetupQuietly({ clineSettings: path });
+    assert.equal(result.removed, false);
+    assert.equal(result.backupRemoved, false);
+    assert.equal(result.registryRemoved, false);
+    assert.match(result.problem ?? "", /left .*dl-backup.* and \.dl-cline run registry in place/);
+    assert.equal(readFileSync(`${path}.dl-backup`, "utf8"), "person's older bytes\n");
+  });
+
+  it("dl uninstall on a machine with only someone's own OpenRouter entry removes nothing of Cline's", async (t) => {
+    const { dir } = await tempSettings();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, ".cline", "data", "settings", "providers.json");
+    const own = `${JSON.stringify({ version: 1, lastUsedProvider: PROVIDER_ID, modes: {}, providers: { [PROVIDER_ID]: personEntry({ apiKey: "sk-or-v1-abc123", baseUrl: "https://openrouter.ai/api/v1" }) } }, null, 2)}\n`;
+    await writeFile(path, own);
+    assert.equal(clineHasDlPieces(path), false, "uninstall does not list Cline's settings as dl's");
+    const result = await removeClineSetupQuietly({ clineSettings: path });
+    assert.equal(result.removed, false);
+    assert.equal(await readFile(path, "utf8"), own);
+    assert.equal(result.problem, undefined, "no backup or registry exists, so nothing to warn about");
+  });
+
+  it("deletes the file when it holds only dl's entry", async (t) => {
+    const path = await testSettings(t, { [PROVIDER_ID]: personEntry({ apiKey: `dl_sk_${"k".repeat(40)}`, baseUrl: "https://api.dl.new/v1" }) });
+    assert.equal(clineHasDlPieces(path), true);
+    const result = await removeClineSetupQuietly({ clineSettings: path });
+    assert.equal(result.removed, true);
+    assert.equal(result.fileRemoved, true);
+    assert.equal(existsSync(path), false, "only dl's entry was in the file, so the file goes");
   });
 });
