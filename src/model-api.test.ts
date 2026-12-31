@@ -82,7 +82,7 @@ describe("dl model endpoint", () => {
     assert.ok(!text.includes(saved.keys[0]!.key), "masked");
     assert.ok(text.includes(maskKey(saved.keys[0]!.key)));
     assert.match(text, /Reach {6}this machine only/);
-    for (const tool of ["Any OpenAI-compatible tool", "export OPENAI_BASE_URL=http://127.0.0.1:8800/v1", "Autopilot", "OpenCode", "Cursor", "Claude Code"]) assert.ok(text.includes(tool), tool);
+    for (const tool of ["Any OpenAI-compatible tool", "export OPENAI_BASE_URL=http://127.0.0.1:8800/v1", "Autopilot", "OpenCode", "Grok Build (formerly Cursor)", "Claude Code"]) assert.ok(text.includes(tool), tool);
   });
 
   it("--show-key prints it in full; a second run keeps the key and the running proxy", async () => {
@@ -221,7 +221,7 @@ test("the endpoint follows the model: up/update/down rewrite upstream.json; stat
 test("snippets: Claude Code only where dl already runs it on this model (Messages API, 32k context)", () => {
   const model: LocalModel = { name: "default", model: "Qwen/Qwen3-Coder-30B", baseUrl: "http://127.0.0.1:8000/v1", context: 65536, output: 16384, engine: "vllm", image: "vllm/vllm-openai:v0.33.0" };
   const titles = (m: LocalModel) => endpointSnippets("https://x.example/v1", m).map((snippet) => snippet.title);
-  assert.deepEqual(titles(model), ["Any OpenAI-compatible tool", "Autopilot", "OpenCode (opencode.json)", "Cursor", "Claude Code"]);
+  assert.deepEqual(titles(model), ["Any OpenAI-compatible tool", "Autopilot", "OpenCode (opencode.json)", "Grok Build (formerly Cursor)", "Claude Code"]);
   assert.ok(!titles({ ...model, context: 16384 }).includes("Claude Code"));
   assert.ok(!titles({ ...model, image: "vllm/vllm-openai:v0.10.0" }).includes("Claude Code"));
   const claude = endpointSnippets("https://x.example/v1", model).at(-1)!.lines.join("\n");

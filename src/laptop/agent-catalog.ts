@@ -75,7 +75,10 @@ export const AGENT_CATALOG: readonly AgentSpec[] = [
   { id: "opencode", name: "OpenCode", bins: ["opencode"], homeBins: [".opencode/bin/opencode"], macApps: ["OpenCode"], desktop: /^(opencode|ai\.opencode\.desktop)/, dl: "opencode" },
   { id: "pi", name: "Pi", bins: ["pi"], dl: "pi" },
   { id: "t3", name: "T3 Code", bins: ["t3", "t3code"], macApps: ["T3 Code"], desktop: /^t3[-_.]?code/, dl: "t3" },
-  { id: "cursor", name: "Cursor", bins: ["cursor", "cursor-agent"], homeBins: [".local/bin/cursor-agent"], macApps: ["Cursor"], desktop: /^(cursor|co\.anysphere\.cursor)/ },
+  // The Cursor desktop app was renamed Grok Build (30 Nov 2026). The id stays "cursor": it is
+  // the tool id the service, the docs and the keys use, and `cursor-agent` still exists. Its
+  // machine identifier ("grok-build") is xAI's Grok CLI, which is a separate catalog entry.
+  { id: "cursor", name: "Grok Build (formerly Cursor)", bins: ["cursor", "cursor-agent"], homeBins: [".local/bin/cursor-agent"], macApps: ["Cursor", "Grok Build"], desktop: /^(cursor|co\.anysphere\.cursor|grok[-_.]?build)/ },
   { id: "cline", name: "Cline", bins: ["cline"], extensions: ["saoudrizwan.claude-dev"], dl: "cline" },
   { id: "zed", name: "Zed", bins: ["zed", "zeditor", "zedit"], macApps: ["Zed"], desktop: /^(zed|dev\.zed\.zed)/ },
   { id: "codex", name: "Codex CLI", bins: ["codex"], extensions: ["openai.chatgpt"], dl: "codex" },

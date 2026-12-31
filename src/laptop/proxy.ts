@@ -997,8 +997,9 @@ ${nudge ? `  ${color.dim(nudge)}\n` : ""}
       API key   the token above
       model     ${PROXY_MODEL}
     Apps that speak Anthropic's API: base URL ${url}, API key the token above.
-    Cursor won't work: it sends requests for a custom OpenAI base URL from its own
-    servers, which can't reach 127.0.0.1 on your computer. Use dl api-key for Cursor:
+    Grok Build (formerly Cursor) won't work: it sends requests for a custom OpenAI base
+    URL from its own servers, which can't reach 127.0.0.1 on your computer. Use dl api-key
+    for Grok Build:
     an API key for any tool, with nothing running here.
     Browsers and web pages can't use the proxy, by design.
 

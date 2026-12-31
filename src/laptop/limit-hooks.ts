@@ -490,8 +490,8 @@ export async function installCursorHook(deps: LimitHookDeps): Promise<number> {
   }
   const snippet = JSON.stringify({ version: 1, hooks: { stop: [cursorHookEntry()], sessionEnd: [cursorHookEntry()] } }, null, 2);
   io.out(
-    `  When Cursor stops on an error whose message says the provider hit a usage or rate limit, this hook shows:\n    ${NOTE_LINES.cursor}\n` +
-      `  ${c.dim("(as a terminal or desktop notification: Cursor doesn't show hook output)")}\n\n` +
+    `  When Grok Build (formerly Cursor) stops on an error whose message says the provider hit a usage or rate limit, this hook shows:\n    ${NOTE_LINES.cursor}\n` +
+      `  ${c.dim("(as a terminal or desktop notification: the app doesn't show hook output)")}\n\n` +
       `  It adds this to ${shown}${current.exists ? ", after backing it up" : ""}:\n\n${indent(snippet)}\n\n`,
   );
   if (!deps.confirm) {
@@ -560,7 +560,7 @@ export async function removeCursorHookQuietly(file: string = cursorHooksPath(), 
   return { backup };
 }
 
-const CURSOR_USAGE = `  Usage: dl cursor hook install   add hooks that show how to continue in dl when Cursor stops on a limit
+const CURSOR_USAGE = `  Usage: dl cursor hook install   add hooks that show how to continue in dl when Grok Build (formerly Cursor) stops on a limit
          dl cursor hook remove    take them out again
 `;
 

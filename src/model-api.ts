@@ -552,8 +552,8 @@ export function endpointSnippets(baseUrl: string, model: LocalModel): Array<{ ti
     { title: "Any OpenAI-compatible tool", lines: [`export OPENAI_BASE_URL=${baseUrl}`, `export OPENAI_API_KEY=$${KEY_ENV}`] },
     { title: "Autopilot", lines: [`AUTOPILOT_BASE_URL=${baseUrl} AUTOPILOT_API_KEY=$${KEY_ENV} autopilot -m ${model.model}`] },
     { title: "OpenCode (opencode.json)", lines: JSON.stringify(opencode, null, 2).split("\n") },
-    { title: "Cursor", lines: [`Settings > Models: OpenAI API Key = your key, Override OpenAI Base URL = ${baseUrl}, add model ${model.model}`,
-      ...(baseUrl.includes(".trycloudflare.com") ? [] : ["(Cursor calls the URL from its own servers: it needs a public URL, dl model share --public.)"])] },
+    { title: "Grok Build (formerly Cursor)", lines: [`Settings > Models: OpenAI API Key = your key, Override OpenAI Base URL = ${baseUrl}, add model ${model.model}`,
+      ...(baseUrl.includes(".trycloudflare.com") ? [] : ["(Grok Build calls the URL from its own servers: it needs a public URL, dl model share --public.)"])] },
   ];
   // Claude Code only where dl already runs it on this model: the engine's own Messages API (/v1/messages).
   if (agentSupport("claude-code", model).ok) {

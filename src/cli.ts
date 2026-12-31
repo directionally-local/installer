@@ -96,7 +96,8 @@ On your laptop:
                           coding agents found on this computer to pick from. After that, the same
                           list with the last one you used on top: Enter opens it. A CLI dl knows
                           (Claude Code, OpenCode, Pi, T3 Code) opens on your plan; for an app
-                          (Cursor, Zed, Cline…) dl shows where to put your key and base URLs.
+                          (Grok Build (formerly Cursor), Zed, Cline…) dl shows where to put your
+                          key and base URLs.
                           Autopilot, dl's own agent, is optional: downloaded when you pick it
   dl -c, --continue       this computer: the last agent's latest session in this folder; a server:
                           reopen the latest session started from this folder there
@@ -143,9 +144,10 @@ On your laptop:
                           dl proxy and prints the settings to paste into the app
   dl proxy start|stop|status   a local proxy on 127.0.0.1:4789 that desktop apps use for the free
                           tier, with a local token as their API key (dl proxy install: at login)
-  dl api-key              your dl key and base URLs for any other tool (Cursor, Cline, Roo, Kilo,
-                          Continue, Zed, Aider, OpenCode…): OpenAI-style https://api.dl.new/v1,
-                          Anthropic-style https://api.dl.new/anthropic. More keys: dl.new/keys
+  dl api-key              your dl key and base URLs for any other tool (Grok Build (formerly
+                          Cursor), Cline, Roo, Kilo, Continue, Zed, Aider, OpenCode…):
+                          OpenAI-style https://api.dl.new/v1, Anthropic-style
+                          https://api.dl.new/anthropic. More keys: dl.new/keys
   dl t3                   the T3 Code desktop app (macOS) on dl: adds "dl claude" the first time
                           (signs in, nothing to paste), opens it, new threads on DeepSeek. Without
                           the app it says so and how to install it; running it again brings an
@@ -171,8 +173,9 @@ On your laptop:
   dl grok hook install          when Grok Build hits a rate limit, show how to continue in dl
                           (writes ~/.grok/hooks/dl-limit-note.json after asking)
   dl grok hook remove           take that hook out again
-  dl cursor hook install        when Cursor stops on a limit error, show how to continue in dl
-                          (adds hooks to ~/.cursor/hooks.json after asking; backs it up)
+  dl cursor hook install        when Grok Build (formerly Cursor) stops on a limit error, show how
+                          to continue in dl (adds hooks to ~/.cursor/hooks.json after asking; backs
+                          it up)
   dl cursor hook remove         take those hooks out again
   dl cline hook install         when a Cline task fails on a limit, show how to continue in dl
                           (writes ~/.cline/hooks/TaskError.sh after asking)
@@ -218,7 +221,8 @@ On your laptop:
   dl model down           stop and remove the model (and its sandbox; DIR is kept)
   dl model endpoint       your GPU as an OpenAI-compatible API: base URL, model, API key (masked;
                           --show-key) and setup for OpenAI-compatible tools, Autopilot, OpenCode,
-                          Cursor and Claude Code. First run: turns it on, this machine only
+                          Grok Build (formerly Cursor) and Claude Code. First run: turns it on, this
+                          machine only
                           (127.0.0.1:8800, --port PORT), a key required. --off stops it
   dl model share --lan|--tailscale|--public   who can reach it: your network, your tailnet (HTTPS),
                           or the internet (Cloudflare quick tunnel; testing only). Always a key.

@@ -8,8 +8,8 @@ import { browserSignIn, DL_DEFAULT_MODEL, forgetDlKey, keyUrls, planName, readDl
 import { PROXY_MODEL } from "./proxy.js";
 
 /**
- * `dl api-key`: dl's free tokens in any OpenAI- or Anthropic-compatible tool (Cursor, Cline, Roo,
- * Kilo, Continue, Zed, Aider, OpenCode…), with no dl running. It makes an API key for the free
+ * `dl api-key`: dl's free tokens in any OpenAI- or Anthropic-compatible tool (Grok Build (formerly
+ * Cursor), Cline, Roo, Kilo, Continue, Zed, Aider, OpenCode…), with no dl running. It makes an API key for the free
  * tier sign-in's account (POST /v1/keys {name, kind: "tool"}, services/free/src/tool-keys.ts)
  * and prints it once, with the base URLs to paste into the tool. The key draws from the same
  * weekly allowance as Autopilot and every other agent; GPT-6 is available in Autopilot for now.
@@ -52,8 +52,9 @@ const NAME_RE = /^[\x20-\x7e]{1,64}$/;
 
 export const API_KEY_USAGE = `  Usage: dl api-key [NAME] | dl api-key list | dl api-key revoke ID | dl api-key revoke-all
 
-  dl api-key [NAME]       make an API key for another tool (Cursor, Cline, Zed, Aider…) and
-                          print it once, with the base URLs to use (NAME: e.g. cursor)
+  dl api-key [NAME]       make an API key for another tool (Grok Build (formerly Cursor), Cline,
+                          Zed, Aider…) and print it once, with the base URLs to use
+                          (NAME: e.g. cursor)
   dl api-key list         your API keys (never their secrets)
   dl api-key revoke ID    delete one; it stops working at once
   dl api-key revoke-all   revoke every key on the account, including this computer's
@@ -83,7 +84,7 @@ export function apiKeyText(input: { origin: string; key: string; name: string; m
 
   ${color.dim("Shown once: copy it now. It works in any tool until you revoke it (dl api-key revoke).")}
 
-  ${color.bold("OpenAI-compatible tools")} (Cursor, Cline, Roo Code, Kilo Code, Continue, Zed, Aider, OpenCode…)
+  ${color.bold("OpenAI-compatible tools")} (Grok Build (formerly Cursor), Cline, Roo Code, Kilo Code, Continue, Zed, Aider, OpenCode…)
     base URL  ${urls.openai}
     API key   the key above
     model     ${PROXY_MODEL}   (GET ${urls.openai}/models lists the others)
@@ -160,7 +161,7 @@ export function dlKeyText(key: DlKey, color: ReturnType<typeof palette>): string
 
     ${key.key}
 
-  ${color.bold("OpenAI-compatible tools")} (Cursor, Cline, Roo Code, Kilo Code, Continue, Zed, Aider, OpenCode…)
+  ${color.bold("OpenAI-compatible tools")} (Grok Build (formerly Cursor), Cline, Roo Code, Kilo Code, Continue, Zed, Aider, OpenCode…)
     base URL  ${urls.openai}
     API key   the key above
     model     ${DL_DEFAULT_MODEL}   (GET ${urls.openai}/models lists the others)
