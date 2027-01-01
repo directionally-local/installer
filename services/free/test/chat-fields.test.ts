@@ -208,12 +208,17 @@ describe("ENG-440: upstream payloads drop unsupported client fields", () => {
     assert.equal(body.stream, false);
   });
 
-  it("autoloops is parked: never called even when enabled", async () => {
-    const { service, token } = await member({ AUTOLOOPS_API_KEY: KEY, AUTOLOOPS_STATUS: "on", AUTOLOOPS_MODELS: MODEL, AUTOLOOPS_CREDIT_USD: "1000", AUTOLOOPS_WEEKLY_CREDIT_USD: "1000", AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" });
+  it("autoloops", async () => {
+    // ENG-1152: an ordinary hidden first-choice upstream now, reached by its share like the rest.
+    const { service, token, admin } = await member({ AUTOLOOPS_API_KEY: KEY, AUTOLOOPS_STATUS: "on", AUTOLOOPS_MODELS: MODEL, AUTOLOOPS_CREDIT_USD: "1000", AUTOLOOPS_WEEKLY_CREDIT_USD: "1000" });
+    await forceShares(service, admin, { "firstChoicePercent.autoloops.deepseek-v4.1-flash-1214": 100 });
     const response = await chat(service, token, MODEL, CLIENT_BODY);
     assert.equal(response.status, 200);
-    assert.equal(service.calls.autoloops.length, 0);
-    assert.equal(service.calls.luminal.length, 1);
-    assertForwarded(service.calls.luminal[0]!.body, "luminal-fallback");
+    assert.equal(service.calls.autoloops.length, 1);
+    const body = service.calls.autoloops[0]!.body;
+    assertForwarded(body, "autoloops");
+    assert.equal(body.model, "deepseek-v4.1-flash");
+    assert.equal(typeof body.max_tokens, "number");
+    assert.equal(body.stream, false);
   });
 });

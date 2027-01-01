@@ -270,6 +270,10 @@ describe("DeepSeek alias: runtime config compatibility", () => {
       ["percent.force.openrelay.deepseek-v4.1-flash-1017", true, "percent.force.openrelay.deepseek-v4.1-flash-1214", true],
       ["percent.force.deepinfra.deepseek-v4.1-flash-1017", true, "percent.force.deepinfra.deepseek-v4.1-flash-1214", true],
       ["luminalShortPromptPercent.deepseek-v4.1-flash-1017", 25, "luminalShortPromptPercent.deepseek-v4.1-flash-1214", 25],
+      // ENG-1152: Autoloops is an ordinary first-choice upstream now, so its old 1017-named share
+      // and force keys apply to the 1214 settings the routing reads.
+      ["firstChoicePercent.autoloops.deepseek-v4.1-flash-1017", 25, "firstChoicePercent.autoloops.deepseek-v4.1-flash-1214", 25],
+      ["percent.force.autoloops.deepseek-v4.1-flash-1017", true, "percent.force.autoloops.deepseek-v4.1-flash-1214", true],
     ];
     for (const [oldKey, value, newKey, expected] of cases) {
       assert.deepEqual(parseSettingsUpdate({ [oldKey]: value }), { changes: [{ key: newKey, value: expected }] }, oldKey);

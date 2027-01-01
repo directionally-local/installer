@@ -224,9 +224,10 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // Relace's invoice bills $0.10 / $0.002 / $0.40 per Mtok (input / cached / output) since
       // 23 Dec 2026 (1.33x the earlier 0.075 / 0.0015 / 0.30; tokens match the invoice on 28 Dec).
       { provider: "relace", upstreamModel: "deepseek-ai/DeepSeek-V4.1-Flash-1214", creditPrices: { input: 0.10, cached: 0.002, output: 0.40 } },
-      // ENG-1089: Autoloops is an internal-only per-person pilot of Standard DeepSeek (providers.ts
-      // allowlistedOnly, only the account numbers in `providerAllowlist.autoloops` reach it, never a
-      // default, first choice or backup for anyone else, and never in a public provider list). Its one
+      // ENG-1152: Autoloops is a hidden first-choice upstream of Standard DeepSeek now (it was the
+      // internal-only pilot of ENG-1089). It serves whoever its `firstChoicePercent.autoloops.<model>`
+      // share and the tiered `tierPriority` lists put on it, like the other first-choice upstreams,
+      // and is never in a public provider list. Its one
       // wire id is `deepseek-v4.1-flash` (https://api.autoloops.ai/v1/models, 2026-12-24); prices are
       // the ones its usage cost reports (0.141 / 0.00282 / 0.564 per 1M input / cached / output).
       { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },

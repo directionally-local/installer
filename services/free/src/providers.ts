@@ -157,10 +157,12 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     apiStyle: "openai-chat",
     keyEnv: "AUTOLOOPS_API_KEY",
     kind: "registry",
-    allowlistedOnly: true,
     hidden: true,
-    // ENG-1089: internal-only per-person pilot (Standard DeepSeek); only `providerAllowlist.autoloops`
-    // reaches it, never a default, first choice or backup for anyone else and never named publicly.
+    // ENG-1152: an ordinary hidden first-choice upstream now (was the internal-only pilot of
+    // ENG-1089): Open Relay, DeepInfra, Relace, Inferact and Autoloops are all reached the same
+    // way, through their `firstChoicePercent` share and the tiered `tierPriority` lists. Never
+    // named in a public provider list (`hidden`), and never a default or backup on its own: the
+    // live share and tier priority decide who it serves.
     capsEveryone: true,
   },
   { id: "openrouter", name: "OpenRouter", website: "https://openrouter.ai/", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "openai-chat", keyEnv: "OPENROUTER_API_KEY", kind: "registry" },
@@ -380,6 +382,11 @@ export type RegistrySettingsConfig = {
    * upstreams with no error.
    */
   "providerAllowlist.fireworks": readonly number[];
+  /**
+   * ENG-1152: Autoloops is an ordinary first-choice upstream now, so its allowlist no longer gates
+   * it (empty or not); kept only so saved config keeps validating. Its `firstChoicePercent` share
+   * and the tiered `tierPriority` lists decide who it serves.
+   */
   "providerAllowlist.autoloops": readonly number[];
   "providerStatus.autoloops": ProviderStatus;
   "providerCredit.autoloops": number;
@@ -394,12 +401,11 @@ export type RegistrySettingsConfig = {
    */
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": number | undefined;
   /**
-   * ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot).
-   * The share of people, 0 to 100, served DeepSeek by Autoloops first (after Fireworks, Open
-   * Relay and DeepInfra, before Luminal). Sticky like the others. 0 (the default): nobody goes to
-   * Autoloops first.
+   * ENG-1152: the share of people, 0 to 100, served DeepSeek by Autoloops first (after Fireworks,
+   * Open Relay and DeepInfra, before Luminal; its position is the `firstChoice` order). Sticky
+   * like the others. 0 (the default): nobody goes to Autoloops first.
    */
-  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": number;
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1214": number;
   /**
    * ENG-385: the canary cap's explicit force, per first-choice upstream and model. `true` lets a
    * `firstChoicePercent` above FIRST_CHOICE_CANARY_PERCENT route as written; null (the default)
@@ -409,7 +415,11 @@ export type RegistrySettingsConfig = {
   "percent.force.deepinfra.deepseek-v4.1-flash-1214": boolean | null;
   "percent.force.deepinfra.kimi-k3.1-pro": boolean | null;
   /** ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot). */
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": number;
+  /** ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot). */
   "percent.force.autoloops.deepseek-v4.1-flash-1017": boolean | null;
+  /** ENG-1152: ENG-385: force Autoloops' DeepSeek share above the 10% canary cap (true), or clear the force (null). */
+  "percent.force.autoloops.deepseek-v4.1-flash-1214": boolean | null;
 };
 
 /**
@@ -565,13 +575,17 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerAllowlist.autoloops": [],
   // ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot).
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": undefined,
-  // Nobody is sent to Autoloops first until a share is set.
-  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
+  // ENG-1152: nobody is sent to Autoloops first until a share is set.
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1214": 0,
   // ENG-385: no first-choice share above the canary cap is forced until the owner says so.
   "percent.force.openrelay.deepseek-v4.1-flash-1214": null,
   "percent.force.deepinfra.deepseek-v4.1-flash-1214": null,
   "percent.force.deepinfra.kimi-k3.1-pro": null,
+  // ENG-1089: kept so saved config keeps validating.
+  "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
   "percent.force.autoloops.deepseek-v4.1-flash-1017": null,
+  // ENG-1152: ENG-385: no first-choice share above the canary cap is forced until the owner says so.
+  "percent.force.autoloops.deepseek-v4.1-flash-1214": null,
 };
 
 /** The config fields provider settings read. */
@@ -762,7 +776,8 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
 /**
  * The account numbers (personId) a provider serves, when it is an `allowlistedOnly` pilot:
  * `providerAllowlist.<id>` (empty: nobody). [] for every other provider, which its allowlist (if
- * any) doesn't gate.
+ * any) doesn't gate — an ordinary first-choice upstream such as Autoloops (ENG-1152) is gated
+ * only by its `firstChoicePercent` share and `tierPriority`, not by an allowlist.
  */
 export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: ProviderId): readonly number[] {
   if (providerSpec(id).allowlistedOnly !== true) return [];

@@ -110,11 +110,13 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   `RELACE_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH` and
   `RELACE_FIRST_BYTE_TIMEOUT_SECONDS`. Its credit is charged at its list prices
   (0.075 / 0.0015 / 0.30 per Mtok).
-- **Autoloops** is an internal-only per-person pilot (ENG-1089), not a public route: it serves
-  Standard DeepSeek 1214 (wire id `deepseek-v4.1-flash`) first, before Inferact, for just the
-  account numbers in `providerAllowlist.autoloops` (env `AUTOLOOPS_ALLOWLIST`), and nobody else —
-  never a default, first choice or backup for anyone off the list, and never in a public provider
-  list. It is OpenAI-compatible (`https://api.autoloops.ai/v1`), ships paused with no models on
+- **Autoloops** is a hidden first-choice upstream of Standard DeepSeek 1214 (ENG-1152; it was the
+  internal-only pilot of ENG-1089). It serves the model on its wire id `deepseek-v4.1-flash`, and
+  whoever it serves is decided the same way as the other first-choice upstreams: its
+  `firstChoicePercent.autoloops.<model>` share and the tiered `tierPriority` lists. Its
+  `providerAllowlist.autoloops` key is still accepted but no longer gates it. It is
+  never named in a public provider list (`hidden`). It is OpenAI-compatible
+  (`https://api.autoloops.ai/v1`), ships paused with no models on
   by default, and its model is on once `providerModels.autoloops` lists
   `deepseek/deepseek-v4.1-flash-1214`. The secret is `AUTOLOOPS_API_KEY`; the env names are
   `AUTOLOOPS_STATUS`, `AUTOLOOPS_CREDIT_USD`, `AUTOLOOPS_WEEKLY_CREDIT_USD`,
