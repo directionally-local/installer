@@ -427,7 +427,7 @@ export function servedRecently(service: Service, upstream: string, model: string
   dropGateMemo(dir);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }, { VitalsObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown; progressHeartbeatMs?: number } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }, { VitalsObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/accounts.js"),
     import("../src/auth-object.js"),
@@ -659,8 +659,8 @@ export async function createService(vars: Record<string, string> = {}, options: 
   // As on Workers (`executionContext`): no background option, so background work is handed to the
   // request's execution context (its waitUntil), which collects it the same way.
   const handler = options.executionContext
-    ? createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, ...(options.runtimeCache ? { runtimeCache: options.runtimeCache as never } : {}) })
-    : createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, background: (task) => void background.push(task), ...(options.runtimeCache ? { runtimeCache: options.runtimeCache as never } : {}) });
+    ? createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, ...(options.runtimeCache ? { runtimeCache: options.runtimeCache as never } : {}), ...(options.progressHeartbeatMs !== undefined ? { progressHeartbeatMs: options.progressHeartbeatMs } : {}) })
+    : createHandler({ now: () => clock.now, fetch: fetcher as never, emailGapMs: 0, background: (task) => void background.push(task), ...(options.runtimeCache ? { runtimeCache: options.runtimeCache as never } : {}), ...(options.progressHeartbeatMs !== undefined ? { progressHeartbeatMs: options.progressHeartbeatMs } : {}) });
   const execution = options.executionContext ? { waitUntil: (task: Promise<unknown>) => void background.push(task) } : undefined;
 
   const request: Service["request"] = async (method, path, options = {}) => {

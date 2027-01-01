@@ -137,6 +137,7 @@ import { HOSTS_OBJECT, hostOf, isNoHostError, providerPreferences } from "./rout
 import { applyOverrides, parseSettingsUpdate, settingsView, type RuntimeKey } from "./runtime-config.js";
 import { autopilotOnlyMessage, AUTOPILOT_ONLY_REASON, heldFromClient, modelClients, type ModelClient } from "./gpt6-clients.js";
 import { collectChatStream, meterStream, outputChars, outputText } from "./sse.js";
+import { PROGRESS_HEARTBEAT_MS, trackAttemptProgress, type DisconnectStage } from "./attempt-progress.js";
 import { parseInferactUsage } from "./inferact-usage.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate, logStreamTimeout } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute, RegistrySettingsConfig } from "./providers.js";
@@ -585,6 +586,8 @@ export interface HandlerOptions {
    * tests that assert the cache is reused, busted or cold. Left out in production.
    */
   runtimeCache?: RuntimeCache;
+  /** ENG-1164: how often an in-flight attempt reports progress to the AccountObject (tests set a short interval). */
+  progressHeartbeatMs?: number;
 }
 
 /**
@@ -635,6 +638,8 @@ export interface Ctx {
   runtimeCache?: RuntimeCache;
   /** The pause between emails to users (HandlerOptions.emailGapMs). */
   emailGapMs: number;
+  /** ENG-1164: how often an in-flight attempt reports progress (HandlerOptions.progressHeartbeatMs). */
+  progressHeartbeatMs: number;
   /** HandlerOptions.background. */
   background?: (task: Promise<unknown>) => void;
   /**
@@ -1033,7 +1038,7 @@ export function createHandler(options: HandlerOptions = {}): {
           const at = now();
           const url = new URL(DEFAULT_PUBLIC_URL);
           const config = readFreeConfig(env as unknown as Record<string, unknown>);
-          await sendDueClaimEmails({ request: new Request(url), url, env, config, now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs });
+          await sendDueClaimEmails({ request: new Request(url), url, env, config, now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs, progressHeartbeatMs: PROGRESS_HEARTBEAT_MS });
         } catch (error) {
           console.error("paid: claim email backfill: run failed", error instanceof Error ? error.name : "error");
         }
@@ -1041,7 +1046,7 @@ export function createHandler(options: HandlerOptions = {}): {
         try {
           const at = now();
           const url = new URL(DEFAULT_PUBLIC_URL);
-          await expireUnclaimedCheckouts({ request: new Request(url), url, env, config: readFreeConfig(env as unknown as Record<string, unknown>), now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs });
+          await expireUnclaimedCheckouts({ request: new Request(url), url, env, config: readFreeConfig(env as unknown as Record<string, unknown>), now: () => at, fetch: fetcher, ip: "127.0.0.1", ipNet: "127.0.0.1", base: DEFAULT_PUBLIC_URL, statusCache: { value: undefined, at: 0 }, providersCache: { value: undefined, at: 0 }, emailGapMs, progressHeartbeatMs: PROGRESS_HEARTBEAT_MS });
         } catch (error) {
           console.error("paid: unclaimed checkout expiry: run failed", error instanceof Error ? error.name : "error");
         }
@@ -1148,7 +1153,7 @@ export function createHandler(options: HandlerOptions = {}): {
         }
       }
       const base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
-      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, runtimeCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
+      const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, runtimeCache, emailGapMs, progressHeartbeatMs: options.progressHeartbeatMs ?? PROGRESS_HEARTBEAT_MS, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
       let response: Response;
       try {
         response = await route(ctx);
@@ -9121,7 +9126,24 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
     // ENG-1101: so do the standard providers' on the free and internal tiers.
     const secFor = (provider: Upstream) => firstByteTimeoutMsFor(provider, model, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) }) / 1000;
     const timing: AttemptTiming = { index: ++attemptCount };
-    const settleFor: Settle = (usage, status, options) => settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
+    const progress = trackAttemptProgress({
+      timing,
+      now: c.now,
+      heartbeatMs: c.progressHeartbeatMs,
+      report: (report) => {
+        try {
+          void person.noteProgress({ reservationId: res.reservationId, ...report }).catch(() => undefined);
+        } catch {
+          // An AccountObject still on an older version during a deploy: never fail the request.
+        }
+      },
+    });
+    timing.onStage = progress.stage;
+    timing.onContent = progress.content;
+    const settleFor: Settle = (usage, status, options) => {
+      progress.stop();
+      return settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
+    };
     const retry = retryOn(then);
     const warmRetry = provider === "inferact" && !noWarm && !warmRetried
       ? async (): Promise<Response | undefined> => {
@@ -9860,6 +9882,7 @@ async function openRouterChat(
   let response: Response;
   let errorText: string | undefined;
   if (input.attempt) input.attempt.startMs = c.now();
+  input.attempt?.onStage?.("upstream");
   try {
     response = await send(payload);
     if (!response.ok) {
@@ -9877,6 +9900,7 @@ async function openRouterChat(
   const headersAt = c.now();
   const ttfbMs = headersAt - started;
   if (input.attempt) input.attempt.headersMs = headersAt;
+  input.attempt?.onStage?.("headers");
   const upstreamId = upstreamRequestId("openrouter", response);
   const httpStatus = response.status;
 
@@ -9903,6 +9927,8 @@ async function openRouterChat(
 
   const contentType = response.headers.get("content-type") ?? "";
   if (clientStream && response.body && contentType.includes("text/event-stream")) {
+    input.attempt?.onStage?.("streaming");
+    const onContent = (first: number, last: number) => input.attempt?.onContent?.(first, last);
     const metered = meterStream(
       response.body,
       async ({ usage, errored, upstreamFailed, cancelled, host, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
@@ -9927,6 +9953,8 @@ async function openRouterChat(
         });
       },
       c.now,
+      undefined,
+      onContent,
     );
     return new Response(metered, {
       status: 200,
@@ -9934,6 +9962,7 @@ async function openRouterChat(
     });
   }
 
+  input.attempt?.onStage?.("buffering");
   let received: string;
   let buffered = false;
   let collectedUsage: Usage | undefined;
@@ -10070,6 +10099,10 @@ export interface AttemptTiming {
   lastContentMs?: number;
   /** When the attempt ended: stream end, body read, or settle time. */
   endMs?: number;
+  /** ENG-1164: stage-change hook set per attempt by chat() (progress report to the AccountObject). */
+  onStage?: (stage: DisconnectStage) => void;
+  /** ENG-1164: content hook set per attempt by chat(); meterStream calls it as content passes. */
+  onContent?: (firstContentAt: number, lastContentAt: number) => void;
 }
 
 type Settle = (
@@ -10369,6 +10402,7 @@ async function compatibleChat(
 
   let response: Response | "timeout";
   if (input.attempt) input.attempt.startMs = c.now();
+  input.attempt?.onStage?.("upstream");
   try {
     response = await fetchWithTimeout(
       c.fetch,
@@ -10402,6 +10436,7 @@ async function compatibleChat(
   const headersAt = c.now();
   const ttfbMs = headersAt - started;
   if (input.attempt) input.attempt.headersMs = headersAt;
+  input.attempt?.onStage?.("headers");
   const httpStatus = response.status;
   const upstreamId = upstreamRequestId(target.upstream, response);
 
@@ -10538,6 +10573,8 @@ async function compatibleChat(
       );
     }
     const head = guarded.stream;
+    input.attempt?.onStage?.("streaming");
+    const onContent = (first: number, last: number) => input.attempt?.onContent?.(first, last);
     const metered = meterStream(
       target.toolNames ? restoreToolNamesInStream(head, target.toolNames) : head,
       async ({ usage, errored, upstreamFailed, cancelled, firstContentAt, lastContentAt, endedAt, chargeUsd, outputTokens }) => {
@@ -10596,6 +10633,7 @@ async function compatibleChat(
       },
       c.now,
       target.usageParser,
+      onContent,
     );
     return new Response(metered, {
       status: 200,
@@ -10603,6 +10641,7 @@ async function compatibleChat(
     });
   }
 
+  input.attempt?.onStage?.("buffering");
   let received: string;
   let buffered = false;
   let collectedUsage: Usage | undefined;
@@ -10785,6 +10824,7 @@ async function openaiChat(
 
   let response: Response | "timeout";
   if (input.attempt) input.attempt.startMs = c.now();
+  input.attempt?.onStage?.("upstream");
   try {
     response = await fetchWithTimeout(
       c.fetch,
@@ -10803,6 +10843,7 @@ async function openaiChat(
   const headersAt = c.now();
   const ttfbMs = headersAt - started;
   if (input.attempt) input.attempt.headersMs = headersAt;
+  input.attempt?.onStage?.("headers");
   const upstreamId = upstreamRequestId("openai", response);
   const httpStatus = response.status;
 
@@ -10831,6 +10872,8 @@ async function openaiChat(
 
   const contentType = response.headers.get("content-type") ?? "";
   if (clientStream && response.body && contentType.includes("text/event-stream")) {
+    input.attempt?.onStage?.("streaming");
+    const onContent = (first: number, last: number) => input.attempt?.onContent?.(first, last);
     const metered = meterStream(
       toChatStream(response.body),
       async ({ usage, errored, upstreamFailed, cancelled, firstContentAt, lastContentAt, endedAt, outputTokens }) => {
@@ -10853,6 +10896,8 @@ async function openaiChat(
         });
       },
       c.now,
+      undefined,
+      onContent,
     );
     return new Response(metered, {
       status: 200,
@@ -10860,6 +10905,7 @@ async function openaiChat(
     });
   }
 
+  input.attempt?.onStage?.("buffering");
   let upstreamText: string;
   let buffered = false;
   let collectedUsage: Usage | undefined;

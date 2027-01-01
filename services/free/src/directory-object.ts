@@ -517,6 +517,10 @@ export interface RequestRecord {
   firstContentMs?: number | null;
   lastContentMs?: number | null;
   attemptEndMs?: number | null;
+  /** ENG-1164: only on an abandoned row (the handler stopped before settling): the stage the request was in at its last progress report ("reserved" | "upstream" | "headers" | "streaming" | "buffering"). NULL/absent when unobserved. */
+  disconnectStage?: string | null;
+  /** ENG-1164: milliseconds from `at` (the reservation's created_at) to the last progress report before the handler stopped; NULL/absent when unobserved. */
+  disconnectElapsedMs?: number | null;
 }
 
 /**
@@ -1118,6 +1122,8 @@ export interface RequestLogRow {
   firstContentMs: number | null;
   lastContentMs: number | null;
   attemptEndMs: number | null;
+  disconnectStage: string | null;
+  disconnectElapsedMs: number | null;
 }
 
 /**
@@ -1920,6 +1926,9 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["requests", "first_content_ms", "INTEGER"],
   ["requests", "last_content_ms", "INTEGER"],
   ["requests", "attempt_end_ms", "INTEGER"],
+  // ENG-1164: abandoned rows only, NULL when unobserved.
+  ["requests", "disconnect_stage", "TEXT"],
+  ["requests", "disconnect_elapsed_ms", "INTEGER"],
   // ENG-914 caller speed tier at request time ("internal" | "paid" | "free"); NULL for older rows.
   ["requests", "speed_tier", "TEXT"],
   // ENG-986: the API key that made the request (server_keys.id, never the secret), for the
@@ -6609,9 +6618,9 @@ export class DirectoryObject extends DurableObject {
       values.push(input.cursor.at, input.cursor.at, input.cursor.id);
     }
     const rows = this.ctx.storage.sql
-      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; ttft_ms: number | null; latency_ms: number | null; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null; received_at_ms: number | null; settle_at_ms: number | null; stream_end_at_ms: number | null; attempt_index: number | null; attempt_start_ms: number | null; headers_ms: number | null; first_content_ms: number | null; last_content_ms: number | null; attempt_end_ms: number | null }>(
+      .exec<{ id: number; at: number; model: string; asked_model: string | null; upstream: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; ttft_ms: number | null; latency_ms: number | null; failover: number; status: string; harness: string | null; session_key: string | null; upstream_id: string | null; upstream_status: number | null; received_at_ms: number | null; settle_at_ms: number | null; stream_end_at_ms: number | null; attempt_index: number | null; attempt_start_ms: number | null; headers_ms: number | null; first_content_ms: number | null; last_content_ms: number | null; attempt_end_ms: number | null; disconnect_stage: string | null; disconnect_elapsed_ms: number | null }>(
         `SELECT id, at, model, asked_model, upstream, prompt_tokens, cached_tokens, completion_tokens, ttft_ms, latency_ms, failover, status, harness, session_key, upstream_id, upstream_status,
-                received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms
+                received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, disconnect_stage, disconnect_elapsed_ms
            FROM requests
           WHERE ${conditions.join(" AND ")}
           ORDER BY at DESC, id DESC
@@ -6649,6 +6658,8 @@ export class DirectoryObject extends DurableObject {
         firstContentMs: row.first_content_ms,
         lastContentMs: row.last_content_ms,
         attemptEndMs: row.attempt_end_ms,
+        disconnectStage: row.disconnect_stage,
+        disconnectElapsedMs: row.disconnect_elapsed_ms,
       })),
       nextCursor: hasMore && last !== undefined ? `${last.at}:${last.id}` : null,
     };
@@ -8282,8 +8293,8 @@ export class DirectoryObject extends DurableObject {
       const requestId = this.ctx.storage.sql.exec(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
-                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id, plan_tier)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id, plan_tier, disconnect_stage, disconnect_elapsed_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
         record.githubId,
         record.isAdmin ? 1 : 0,
@@ -8323,6 +8334,8 @@ export class DirectoryObject extends DurableObject {
         record.cacheSignal ?? null,
         record.keyId ?? null,
         record.planTier ?? null,
+        record.disconnectStage ?? null,
+        record.disconnectElapsedMs ?? null,
       ).toArray()[0]?.id as number;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);

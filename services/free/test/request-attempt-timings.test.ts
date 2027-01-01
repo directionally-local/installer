@@ -317,7 +317,7 @@ describe("ENG-862: per-attempt timings", () => {
     const body = (await response.json()) as { requests: Array<Record<string, any>> };
     assert.equal(body.requests.length, 1);
     const row = body.requests[0]!;
-    for (const key of ["receivedAtMs", "settleAtMs", "streamEndAtMs", "attemptIndex", "attemptStartMs", "headersMs", "firstContentMs", "lastContentMs", "attemptEndMs"]) {
+    for (const key of ["receivedAtMs", "settleAtMs", "streamEndAtMs", "attemptIndex", "attemptStartMs", "headersMs", "firstContentMs", "lastContentMs", "attemptEndMs", "disconnectStage", "disconnectElapsedMs"]) {
       assert.equal(row[key], null, key);
     }
   });

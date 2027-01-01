@@ -34,6 +34,8 @@ interface RequestRow {
   firstContentMs: number | null;
   lastContentMs: number | null;
   attemptEndMs: number | null;
+  disconnectStage: string | null;
+  disconnectElapsedMs: number | null;
 }
 
 interface RequestsLog {
@@ -106,8 +108,8 @@ describe("GET /admin/requests", () => {
     assert.equal(body.since, iso(NOW - 3_600_000));
     assert.equal(body.until, iso(NOW));
     assert.deepEqual(body.requests, [
-      { at: iso(at + 1_000), model: MODEL, askedModel: "moonshotai/kimi-k3.1-pro", upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, ttftMs: null, latencyMs: null, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null, receivedAtMs: null, settleAtMs: null, streamEndAtMs: null, attemptIndex: null, attemptStartMs: null, headersMs: null, firstContentMs: null, lastContentMs: null, attemptEndMs: null },
-      { at: iso(at), model: MODEL, askedModel: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, ttftMs: null, latencyMs: null, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null, receivedAtMs: null, settleAtMs: null, streamEndAtMs: null, attemptIndex: null, attemptStartMs: null, headersMs: null, firstContentMs: null, lastContentMs: null, attemptEndMs: null },
+      { at: iso(at + 1_000), model: MODEL, askedModel: "moonshotai/kimi-k3.1-pro", upstream: "openrelay", promptTokens: 500, cachedTokens: 400, completionTokens: 42, ttftMs: null, latencyMs: null, failover: true, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null, receivedAtMs: null, settleAtMs: null, streamEndAtMs: null, attemptIndex: null, attemptStartMs: null, headersMs: null, firstContentMs: null, lastContentMs: null, attemptEndMs: null, disconnectStage: null, disconnectElapsedMs: null },
+      { at: iso(at), model: MODEL, askedModel: MODEL, upstream: "luminal", promptTokens: 124_379, cachedTokens: 0, completionTokens: 5_706, ttftMs: null, latencyMs: null, failover: false, status: "ok", harness: "opencode", sessionKey: "ses_1", upstreamId: null, upstreamStatus: null, receivedAtMs: null, settleAtMs: null, streamEndAtMs: null, attemptIndex: null, attemptStartMs: null, headersMs: null, firstContentMs: null, lastContentMs: null, attemptEndMs: null, disconnectStage: null, disconnectElapsedMs: null },
     ]);
   });
 

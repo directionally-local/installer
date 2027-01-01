@@ -102,7 +102,7 @@ export function outputText(parsed: unknown): string {
 
 const MAX_LINE_BUFFER = 4 * 1024 * 1024;
 
-export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: StreamOutcome) => Promise<void>, now: () => number = () => Date.now(), usageParser: typeof parseUsage = parseUsage): ReadableStream<Uint8Array> {
+export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: StreamOutcome) => Promise<void>, now: () => number = () => Date.now(), usageParser: typeof parseUsage = parseUsage, onContent?: (firstContentAt: number, lastContentAt: number) => void): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -141,6 +141,7 @@ export function meterStream(body: ReadableStream<Uint8Array>, onEnd: (outcome: S
           lastContentAt = t;
           chunks += 1;
           chars += outputChars(parsed);
+          onContent?.(firstContentAt!, lastContentAt!);
         }
         if (parsed.error) {
           errored = true;
