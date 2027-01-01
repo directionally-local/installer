@@ -3272,6 +3272,7 @@ export class DirectoryObject extends DurableObject {
     return internalAmong(this.ctx.storage.sql, [githubId]).length > 0;
   }
 
+
   /**
    * ENG-695: who invited `referred` (the `ok` outcome only: not a self-referral, an unknown code
    * or the same network) and whether that inviter is internal. Undefined without such a pair.

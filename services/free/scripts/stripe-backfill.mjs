@@ -1,0 +1,60 @@
+#!/usr/bin/env node
+/**
+ * ENG-1228: CLI for the one-off `stripe_*` history backfill (logic in ../src/stripe-backfill.ts).
+ * Node-only, never bundled in the Worker, not run by CI or deploys.
+ *
+ *   STRIPE_SECRET_KEY=... POSTHOG_TOKEN=... npx tsx services/free/scripts/stripe-backfill.mjs \
+ *     --prices=/root/work/secrets/stripe-plan-prices.json \
+ *     --cutover=2027-01-01T02:30:00Z --state=/root/work/secrets/stripe-backfill-state.json [--dry-run]
+ *
+ * `--cutover` is the moment the outbox went live; only objects whose event time is before it are
+ * included. `--state` records what was sent so a re-run posts 0 new events. Never prints the keys.
+ */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { runBackfill } from "../src/stripe-backfill.ts";
+
+const arg = (name) => {
+  const prefix = `--${name}=`;
+  const hit = process.argv.find((a) => a.startsWith(prefix));
+  return hit ? hit.slice(prefix.length) : undefined;
+};
+const dryRun = process.argv.includes("--dry-run");
+const cutover = Date.parse(arg("cutover") ?? "");
+const pricesFile = arg("prices");
+const stateFile = arg("state");
+const key = process.env.STRIPE_SECRET_KEY ?? "";
+const posthogKey = process.env.POSTHOG_TOKEN ?? "";
+if (!Number.isFinite(cutover)) throw new Error("--cutover=<ISO time the outbox went live> is required");
+if (!pricesFile) throw new Error("--prices=<stripe-plan-prices.json> is required");
+if (!key) throw new Error("STRIPE_SECRET_KEY must be set");
+if (!dryRun && !posthogKey) throw new Error("POSTHOG_TOKEN must be set (or pass --dry-run)");
+const prices = JSON.parse(readFileSync(pricesFile, "utf8"));
+const state = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : undefined;
+if (state && state.cutoverMs !== cutover) throw new Error("state file cutover differs from --cutover; refusing to mix runs");
+let posts = 0;
+const result = await runBackfill(
+  {
+    fetcher: fetch,
+    key,
+    postBatch: async (batch, historical) => {
+      const response = await fetch("https://us.i.posthog.com/batch/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ api_key: posthogKey, historical_migration: historical, batch }),
+      });
+      if (!response.ok) throw new Error(`PostHog answered ${response.status}`);
+      posts++;
+    },
+    // dl-test has no Directory handle for the backfill: rows whose metadata names no account fall
+    // back to `stripe_customer:<cus>` (account_unresolved) and the live webhook resolves the rest.
+    accountOf: () => undefined,
+  },
+  { prices, cutoverMs: cutover, ...(state ? { state } : {}), dryRun },
+);
+if (!dryRun && stateFile) {
+  const merged = { cutoverMs: cutover, sent: { uuids: [...new Set([...(state?.sent.uuids ?? []), ...result.rows.map((r) => r.uuid)])] } };
+  writeFileSync(stateFile, JSON.stringify(merged), { mode: 0o600 });
+}
+const byEvent = {};
+for (const row of result.rows) byEvent[row.event] = (byEvent[row.event] ?? 0) + 1;
+console.log(JSON.stringify({ cutover: new Date(cutover).toISOString(), dryRun, rows: result.rows.length, skippedFromState: result.skipped, sentNow: result.sentNow, posts, byEvent: Object.fromEntries(Object.entries(byEvent).sort()) }, null, 2));
