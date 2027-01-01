@@ -50,7 +50,8 @@ class FakeSql {
     const bound = bindings.map((value) => (value === undefined ? null : value)) as never[];
     // A plain INSERT/UPDATE/DELETE returns no rows: run it and report the rowid like Workers' sql
     // does. RETURNING and WITH queries still return rows through all().
-    if (!/^\s*(select|with)\b/i.test(query) && !/\breturning\b/i.test(query)) {
+    const head = query.replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*/, "");
+    if (!/^(select|with|explain|pragma)\b/i.test(head) && !/\breturning\b/i.test(query)) {
       const info = statement.run(...bound) as { lastInsertRowid?: number | bigint; changes?: number | bigint };
       const rows: T[] = [];
       return {
