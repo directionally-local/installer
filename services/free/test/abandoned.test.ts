@@ -129,6 +129,32 @@ describe("a reservation the request never settled", () => {
     }
   });
 
+  it("serves and settles normally while the AccountObject is still on the old version (no noteProgress)", async () => {
+    // A deploy switch: the Worker is on the new version, an AccountObject instance still runs the
+    // old one. RPC to a missing method fails (sync TypeError here; a rejected RPC in Workers) and
+    // every progress report must be swallowed, never failing or changing the request.
+    const service = await createService({ OPEN_ADMISSION: "true", PRIMARY_UPSTREAM: "luminal", LUMINAL_API_KEY: "lum-test" });
+    const person = await service.signIn({ id: 100, login: "alice" });
+    service.setLuminal(() => Response.json({ id: "gen-1", object: "chat.completion", model: MODEL, choices: [{ index: 0, message: { role: "assistant", content: "hi" } }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }));
+    const account = service.account(100);
+    const missing = () => Promise.reject(new Error("The Durable Object class AccountObject does not implement method noteProgress"));
+    account.noteProgress = missing;
+    const first = await service.request("POST", "/v1/chat/completions", { token: person.access_token, body: { model: MODEL, messages: [{ role: "user", content: "hello" }] } });
+    assert.equal(first.status, 200);
+    await first.text();
+    // The other way a missing RPC can surface: the method property is undefined and the call throws synchronously.
+    account.noteProgress = undefined;
+    const second = await service.request("POST", "/v1/chat/completions", { token: person.access_token, body: { model: MODEL, messages: [{ role: "user", content: "hello again" }] } });
+    assert.equal(second.status, 200);
+    await second.text();
+    const rows = db(service).prepare("SELECT status, disconnect_stage, disconnect_elapsed_ms FROM requests ORDER BY id").all() as Array<Record<string, unknown>>;
+    assert.deepEqual(rows.map((row) => row.status), ["ok", "ok"]);
+    assert.equal(rows[0]!.disconnect_stage, null);
+    assert.equal(rows[1]!.disconnect_elapsed_ms, null);
+    const left = account.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM reservations").toArray()[0] as { n: number };
+    assert.equal(left.n, 0, "both reservations settled normally");
+  });
+
   it("reports the upstream stage and heartbeat elapsed time for a request that hangs up", async () => {
     const service = await createService({ OPEN_ADMISSION: "true", PRIMARY_UPSTREAM: "luminal", LUMINAL_API_KEY: "lum-test" }, { progressHeartbeatMs: 10 });
     const person = await service.signIn({ id: 100, login: "alice" });
