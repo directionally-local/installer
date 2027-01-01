@@ -38,6 +38,8 @@ export interface AutoReviewEvidence {
   fraud?: boolean;
   blocked?: boolean;
   failedIntents?: number;
+  /** Distinct card fingerprints among this customer's failed payment_intents in the rolling 24h. */
+  failedFingerprints?: number;
   cvc?: string | null;
   riskScore?: number | null;
   /** All other release preconditions (live subscription, paid/unrefunded charge, supported signals). */
@@ -51,8 +53,12 @@ export function autoReviewDecision(e: AutoReviewEvidence): AutoReviewDecision {
   const hold = (rule: Rule, reason: string): AutoReviewDecision => ({ action: "hold", rule, reason });
   if (e.fraud === true) return hold(1, "early fraud warning or dispute on charge/customer");
   if (e.fraud !== false || e.failure?.rule === 1) return hold(1, e.failure?.reason ?? "fraud history incomplete");
-  if (e.blocked === true || (typeof e.failedIntents === "number" && e.failedIntents >= 2)) return hold(2, "checkout blocklist or repeated failed payment_intents in rolling 24h");
-  if (e.blocked !== false || !Number.isSafeInteger(e.failedIntents) || e.failedIntents! < 0 || e.failure?.rule === 2) return hold(2, e.failure?.reason ?? "blocklist/payment_intent history incomplete");
+  if (e.blocked === true || (typeof e.failedIntents === "number" && e.failedIntents >= 2) || (typeof e.failedFingerprints === "number" && e.failedFingerprints >= 2)) {
+    return hold(2, "checkout blocklist, repeated failed payment_intents or 2+ distinct failed card fingerprints for the customer in rolling 24h");
+  }
+  if (e.blocked !== false || !Number.isSafeInteger(e.failedIntents) || e.failedIntents! < 0 || !Number.isSafeInteger(e.failedFingerprints) || e.failedFingerprints! < 0 || e.failure?.rule === 2) {
+    return hold(2, e.failure?.reason ?? "blocklist/payment_intent/fingerprint history incomplete");
+  }
   if (e.cvc !== "pass") return hold(3, "CVC is not pass (including missing CVC)");
   if (typeof e.riskScore !== "number" || !Number.isFinite(e.riskScore) || e.riskScore < 0 || e.riskScore > 100) return hold(4, "Stripe risk_score missing or invalid (expected 0..100)");
   if (e.riskScore >= 75) return hold(4, "Stripe risk_score >=75");
@@ -150,12 +156,15 @@ export async function evaluatePaymentReview(c: Ctx, row: PaymentReviewRow): Prom
     operation = "rolling 24h payment_intent history";
     const since = Math.floor((c.now() - DAY_MS) / 1000);
     const until = Math.floor(c.now() / 1000);
-    // Rule 2 counts distinct failed intents for THIS CUSTOMER or THIS CARD FINGERPRINT (ticket).
+    // Rule 2 counts distinct failed intents for THIS CUSTOMER or THIS CARD FINGERPRINT, and
+    // distinct failed card fingerprints for THIS CUSTOMER (card cycling on one PaymentIntent
+    // emits several failures with the same PI id but different cards).
     // Nothing is fetched per event: a failure snapshot carries its PaymentMethod expanded, so one
     // list page is one read however busy a card-testing wave. Unrelated events (another card, no
     // customer, a non-card method) are skipped; this customer's unreadable failure fails closed.
     const fingerprintFailures = new Set<string>();
     const customerFailures = new Set<string>();
+    const customerFingerprints = new Set<string>();
     // Deliberately UNFILTERED by customer: the same fingerprint can be tried across customers.
     // Only failures attributable to THIS customer's identity are judged; everything else (other
     // customers, other cards, non-card methods) is skipped, never fetched, never fatal.
@@ -202,10 +211,12 @@ export async function evaluatePaymentReview(c: Ctx, row: PaymentReviewRow): Prom
         continue;
       }
       if (thisCustomer) customerFailures.add(pi.id);
+      if (thisCustomer) customerFingerprints.add(fp);
       if (fp === fingerprint) fingerprintFailures.add(pi.id);
     }
     e.failedIntents = Math.max(customerFailures.size, fingerprintFailures.size);
-    if (e.failedIntents >= 2) return autoReviewDecision(e);
+    e.failedFingerprints = customerFingerprints.size;
+    if (e.failedIntents >= 2 || e.failedFingerprints >= 2) return autoReviewDecision(e);
     e.cvc = charge.payment_method_details?.card?.checks?.cvc_check ?? null;
     e.riskScore = charge.outcome?.risk_score ?? null;
     if (e.cvc !== "pass" || typeof e.riskScore !== "number" || !Number.isFinite(e.riskScore) || e.riskScore < 0 || e.riskScore >= 75) return autoReviewDecision(e);

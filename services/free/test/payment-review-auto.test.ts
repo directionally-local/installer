@@ -11,7 +11,7 @@ import { PROBE_CRON } from "../src/probes.js";
 const { autoReviewDecision, evaluatePaymentReview, runPaymentReviewAuto, runPaymentReviewAutoCron, REVIEW_AUTO_MAX_ROWS, REVIEW_AUTO_WINDOW_MS } = await import("../src/payment-review-auto.js");
 
 const SLACK = "https://hooks.slack.com/services/T000/B000/eng1256-test";
-const clean = { fraud: false, blocked: false, failedIntents: 0, cvc: "pass", riskScore: 68, releaseEligible: true };
+const clean = { fraud: false, blocked: false, failedIntents: 0, failedFingerprints: 0, cvc: "pass", riskScore: 68, releaseEligible: true };
 // Source attributes only: ENG-1256's two 31 Dec cases (MX Visa, same fingerprint,
 // CVC pass, score 68, country mismatch, clean history). Entirely synthetic IDs/data;
 // these are NOT raw customer exports. See ticket for source attributes, never copy exports here.
@@ -75,6 +75,7 @@ describe("ENG-1256 pure ordered tree", () => {
       [{ ...clean, fraud: true, blocked: true, cvc: "fail", riskScore: 99 }, 1, "hold"],
       [{ ...clean, blocked: true, cvc: "fail", riskScore: 99 }, 2, "hold"],
       [{ ...clean, failedIntents: 2, cvc: "fail" }, 2, "hold"],
+      [{ ...clean, failedFingerprints: 2, cvc: "fail" }, 2, "hold"],
       [{ ...clean, cvc: "fail", riskScore: 99 }, 3, "hold"],
       [{ ...clean, riskScore: 75 }, 4, "hold"],
       [clean, 5, "release"],
@@ -94,6 +95,10 @@ describe("ENG-1256 pure ordered tree", () => {
     assert.equal(autoReviewDecision({ ...clean, releaseEligible: undefined }).action, "hold");
     assert.equal(autoReviewDecision({ ...clean, fraud: undefined }).rule, 1);
     assert.equal(autoReviewDecision({ ...clean, failedIntents: undefined }).rule, 2);
+    assert.equal(autoReviewDecision({ ...clean, failedFingerprints: undefined }).rule, 2);
+    assert.equal(autoReviewDecision({ ...clean, failedFingerprints: 1 }).action, "release", "one distinct failed fingerprint is not two");
+    assert.equal(autoReviewDecision({ ...clean, failedFingerprints: 2 }).rule, 2);
+    assert.equal(autoReviewDecision({ ...clean, failedFingerprints: 2 }).action, "hold");
   });
   it("config defaults, env validation, runtime enum validation and override", async () => {
     const { service } = await world();
@@ -199,6 +204,32 @@ describe("ENG-1256 evidence", () => {
     assert.equal((await evaluatePaymentReview(c, row)).action, "release");
     stripe.failureEvents.push(failed("pi_distinct", session.customer!, "fp_other", stripe.now));
     assert.equal((await evaluatePaymentReview(c, row)).rule, 2);
+  });
+  it("card cycling on a single PaymentIntent: 2+ distinct failed card fingerprints for the customer is rule 2", async () => {
+    const { service, stripe, c } = await world();
+    const { session, charge, intent } = await payment(service, stripe);
+    const row = await record(service, session, charge.id);
+    // Three cards on ONE PaymentIntent within 48s: two declined (different cards), the third
+    // succeeded (the held charge). Distinct PI count stays 1, distinct failed cards are 2.
+    const declined1 = failed(intent.id, session.customer!, "fp_cycling_1", stripe.now - 48);
+    const pm1 = { id: "pm_cycling_1", object: "payment_method" as const, type: "card" as const, card: { fingerprint: "fp_cycling_1" } };
+    declined1.data.object.last_payment_error!.payment_method = pm1;
+    const declined2 = failed(intent.id, session.customer!, "fp_cycling_2", stripe.now - 1);
+    declined2.id = "evt_pi_cycling_retry";
+    const pm2 = { id: "pm_cycling_2", object: "payment_method" as const, type: "card" as const, card: { fingerprint: "fp_cycling_2" } };
+    // One decline arrives as an unexpanded PaymentMethod reference: the customer-scoped lookup
+    // resolves it and its fingerprint still counts.
+    stripe.paymentMethods.set(pm2.id, pm2);
+    declined2.data.object.last_payment_error!.payment_method = pm2.id;
+    stripe.failureEvents.push(declined1, declined2);
+    const decision = await evaluatePaymentReview(c, row);
+    assert.equal(decision.action, "hold");
+    assert.equal(decision.rule, 2);
+    assert.match(decision.reason, /fingerprint/);
+    assert.ok(service.calls.stripe.some((call) => call.method === "GET" && call.path === "/v1/payment_methods/pm_cycling_2"), "unexpanded this-customer PaymentMethod was resolved");
+    // The same card declined twice on that one PI is a single failed fingerprint: releases.
+    declined2.data.object.last_payment_error!.payment_method = pm1;
+    assert.equal((await evaluatePaymentReview(c, row)).action, "release");
   });
   it("failure snapshots count even when the PI later succeeded and cleared its error", async () => {
     const { service, stripe, c } = await world();
