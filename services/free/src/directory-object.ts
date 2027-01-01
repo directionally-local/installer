@@ -2218,6 +2218,8 @@ export class DirectoryObject extends DurableObject {
   #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
   /** Bumped on every write to the overrides store; a memo overrides entry of an older gen never hits. */
   #overridesGen = 0;
+  /** ENG-1226: last in-memory check that armed the outbox drain alarm (at most one storage read per 30s from the request path). */
+  #analyticsAlarmCheckAt = 0;
   /** Per-minute gate memo tally (hit = gate() call served entirely from the memo) for the canary logs. */
   #gateMemoMinute?: number;
   #gateMemoHits = 0;
@@ -8124,7 +8126,27 @@ export class DirectoryObject extends DurableObject {
       enqueued++;
     }
     if (claim) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", claimKey, String(dayNumber));
+    if (enqueued > 0) this.#armAnalyticsAlarm();
     return enqueued;
+  }
+
+  /**
+   * ENG-1226: arms the outbox drain alarm from the hot request/usage_day path. The DO RPC
+   * analyticsEnqueue does this for stripe/fraud; rows inserted with the pure enqueue function
+   * (recordRequest, usageDayEnqueue) did not arm it, so after a drain emptied the queue the alarm
+   * stopped and rows waited for the 10-minute cron. In-memory throttle: one getAlarm() per 30s
+   * per isolate, never awaited (the alarm only ever drains; a missed arm costs one cron tick).
+   */
+  #armAnalyticsAlarm(): void {
+    const now = Date.now();
+    if (now - this.#analyticsAlarmCheckAt < ANALYTICS_ALARM_MS) return;
+    this.#analyticsAlarmCheckAt = now;
+    // Deferred to a microtask: recordRequest calls this inside its transactionSync callback, and
+    // storage calls must not run while that synchronous transaction is open.
+    void Promise.resolve()
+      .then(() => this.ctx.storage.getAlarm())
+      .then((alarm) => (alarm === null ? this.ctx.storage.setAlarm(now + ANALYTICS_ALARM_MS) : undefined))
+      .catch(() => undefined);
   }
 
   /**
@@ -8197,7 +8219,9 @@ export class DirectoryObject extends DurableObject {
         ttftMs: record.ttftMs ?? null,
       });
       // recordId is the bare request row id: the outbox hashes UUIDv5("req:<request id>") (ENG-1226).
-      enqueueAnalyticsOutbox(sql, { source: "req", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: requestAnalyticsRecordId(requestId) });
+      const enqueued = enqueueAnalyticsOutbox(sql, { source: "req", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: requestAnalyticsRecordId(requestId) });
+      // Arm the drain alarm: without it a drained queue leaves new rows waiting for the 10-min cron.
+      if (enqueued.inserted) this.#armAnalyticsAlarm();
     } catch {
       // analytics must never fail a settle.
     }
@@ -10579,6 +10603,9 @@ export class DirectoryObject extends DurableObject {
     } catch (error) {
       console.error("analytics outbox: cron drain failed", error instanceof Error ? error.name : "error");
     }
+    // Backstop: if rows are still unacked (a burst bigger than one batch, or a lost alarm), arm
+    // the 30s alarm so the next batches do not wait for the next 10-minute tick.
+    if (store.hasUnacked()) await this.ctx.storage.setAlarm(Math.max(at, Date.now()) + ANALYTICS_ALARM_MS);
     // The daily check runs on the first tick after 00:10 UTC (yesterday is closed and the
     // usage_day rows are in), once per UTC day whatever the tick's wall time.
     const utcDayStart = Math.floor(at / 86_400_000) * 86_400_000;
