@@ -240,7 +240,9 @@ export async function setUpOnThisComputer(input: SetupInput): Promise<LocalSetup
     if (answers.provider) await system.writeFile(paths.asterConfig, asterConfigWithProvider(existingAster, providerConfig(answers.provider), localAsterDefaults(paths)), { mode: 0o600 });
     else if (!existingAster) await system.writeFile(paths.asterConfig, localAsterConfig(paths), { mode: 0o600 });
     await ensureWorkspace(system, paths);
-    await system.writeFile(paths.autopilotEnv, localAutopilotEnv({ paths, hotcellApiKey: apiKey, image, ports, net }), { mode: 0o600, secret: true });
+    // ENG-422: Autopilot's local (legacy) API needs a password; made once and kept across runs.
+    const serverPassword = previousAutopilot.AUTOPILOT_SERVER_PASSWORD || randomBytes(24).toString("hex");
+    await system.writeFile(paths.autopilotEnv, localAutopilotEnv({ paths, hotcellApiKey: apiKey, image, ports, net, serverPassword }), { mode: 0o600, secret: true });
 
     const specs = serviceSpecs({ paths, node, path: servicePath(facts), dockerHost: docker.host, ports });
     for (const spec of Object.values(specs)) await rotateLog(system, spec.log);

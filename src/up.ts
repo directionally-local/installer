@@ -220,7 +220,9 @@ export async function up(system: System, options: UpOptions): Promise<UpResult> 
       await system.run("tailscale", ["serve", "--https=443", `http://127.0.0.1:${AUTOPILOT_PORT}`, "off"], { allowFailure: true });
     }
     const address = access === "tailscale" ? await serveOverTailscale(system) : `http://127.0.0.1:${AUTOPILOT_PORT}`;
-    await system.writeFile(PATHS.autopilotEnv, autopilotEnv({ hotcellApiKey, image, bridgeIp, publicUrl: address }), { mode: 0o640, owner: `root:${USERS.autopilot}`, secret: true });
+    // ENG-422: Autopilot's local (legacy) API needs a password; made once and kept across runs.
+    const serverPassword = parseEnvFile(await system.readFile(PATHS.autopilotEnv)).AUTOPILOT_SERVER_PASSWORD || randomBytes(24).toString("hex");
+    await system.writeFile(PATHS.autopilotEnv, autopilotEnv({ hotcellApiKey, image, bridgeIp, publicUrl: address, serverPassword }), { mode: 0o640, owner: `root:${USERS.autopilot}`, secret: true });
     await system.run("systemctl", ["enable", SERVICES.autopilot]);
     await system.run("systemctl", ["restart", SERVICES.autopilot]);
     // Without a token the Aster API answers 401: the server is up and refusing strangers.

@@ -106,6 +106,9 @@ describe("directionallylocal up", () => {
     assert.equal(autopilotEnv.OPENROUTER_API_KEY, undefined, "Autopilot never holds the model key");
     assert.equal(autopilotEnv.AUTOPILOT_HOTCELL_API_KEY, parseEnvFile(system.files.get(PATHS.hotcellEnv)?.content).HOTCELL_API_KEY);
     assert.equal(autopilotEnv.AUTOPILOT_ASTER_GITHUB_PROXY_LISTEN, "172.17.0.1:4760");
+    // ENG-422: the server's local (legacy) API needs a random password, kept in the 0640 env file.
+    assert.match(autopilotEnv.AUTOPILOT_SERVER_PASSWORD ?? "", /^[0-9a-f]{48}$/);
+    assert.deepEqual(system.files.get(PATHS.autopilotEnv)?.mode, 0o640);
 
     // The key is stored before Hotcell (re)starts, so the daemon loads it.
     const keyIndex = system.commands.indexOf(keysAdd);
@@ -197,6 +200,7 @@ describe("directionallylocal up", () => {
     const system = new FakeSystem();
     await up(system, { prompter: answers(), fetchImpl: fetchOk, sleep: noSleep });
     const apiKey = parseEnvFile(system.files.get(PATHS.hotcellEnv)?.content).HOTCELL_API_KEY;
+    const serverPassword = parseEnvFile(system.files.get(PATHS.autopilotEnv)?.content).AUTOPILOT_SERVER_PASSWORD;
     const firstRunCommands = system.commands.length;
 
     const again = new ScriptedPrompter({});
@@ -205,6 +209,7 @@ describe("directionallylocal up", () => {
     const rerun = system.ran.slice(firstRunCommands);
     assert.ok(!rerun.some((command) => command.includes("download.docker.com") || command.startsWith("npm install") || command.startsWith("docker build") || command.startsWith("tailscale up")));
     assert.equal(parseEnvFile(system.files.get(PATHS.hotcellEnv)?.content).HOTCELL_API_KEY, apiKey);
+    assert.equal(parseEnvFile(system.files.get(PATHS.autopilotEnv)?.content).AUTOPILOT_SERVER_PASSWORD, serverPassword, "the password is kept across runs");
   });
 
   it("takes unattended answers from the environment and opens UFW for the sandboxes", async () => {
