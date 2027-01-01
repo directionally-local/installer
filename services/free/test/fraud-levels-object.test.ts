@@ -484,6 +484,33 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
     assert.ok(counts.idsByKind.failed_payment_spike.some((id: string) => id.startsWith("stripe:cus_")));
     assert.ok(counts.idsByKind.cvc_fail_spike.some((id: string) => id.startsWith("stripe:cus_")));
   });
+
+  for (const customer of ["null", "omitted"] as const) {
+    it(`a failed Checkout attempt with ${customer} customer is acknowledged without fraud signals or ledger rows`, async () => {
+      const { service, stripe } = await world();
+      const session = await buy(service, stripe, "plus", "victim@example.com");
+      const pi = stripe.decline(session.id);
+      if (customer === "null") pi.customer = null;
+      else delete pi.customer;
+      pi.last_payment_error = {
+        code: "card_declined",
+        decline_code: "incorrect_cvc",
+        message: "Your card's security code is incorrect.",
+        payment_method: { card: { fingerprint: "cardfp_test_missing_customer" } },
+      };
+      const res = await webhook(service, "payment_intent.payment_failed", pi);
+      assert.equal(res.status, 200);
+      await service.settle();
+      const ledger = service.fraudLevels();
+      await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+      const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
+      assert.equal(counts.failedPayments, 0);
+      assert.equal(counts.cvcFails, 0);
+      const db = ledgerDb(service);
+      assert.deepEqual(db.prepare("SELECT * FROM fraud_card_fingerprints").all(), []);
+      assert.deepEqual(db.prepare("SELECT * FROM fraud_level_changes").all(), []);
+    });
+  }
 });
 
 describe("ENG-1230 small first charge signal", () => {
