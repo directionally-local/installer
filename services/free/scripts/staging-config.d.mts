@@ -5,6 +5,7 @@ export const STAGING_SIGNIN_EMAIL_CAPTURE: string;
 /** ENG-1204: staging's dl-test heartbeat watcher stays off (its 2-minute cron never posts real alerts). */
 export const STAGING_HEARTBEAT_WATCH: string;
 export const STAGING_TEST_EMAIL_ALLOWLIST: string;
+export const STAGING_ANALYTICS_R2_BUCKET: string;
 export const STAGING_ROUTES: ReadonlyArray<{ pattern: string; zone_name: string }>;
 export const DEFAULT_PROD_CONFIG: string;
 export const DEFAULT_OUT: string;

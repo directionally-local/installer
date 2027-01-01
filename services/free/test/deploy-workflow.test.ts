@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROD_OPTIONAL_CI_VARS, REQUIRED_CI_VARS, REQUIRED_WORKER_SECRETS, ciPreflightErrors, ciPreflightWarnings, parseArgs as parsePreflightArgs, workerSecretErrors } from "../scripts/preflight.mjs";
-import { STAGING_HEARTBEAT_WATCH, STAGING_NAME, STAGING_ROUTES, STAGING_SIGNIN_EMAIL_CAPTURE, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, STAGING_TEST_EMAIL_ALLOWLIST, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
+import { STAGING_ANALYTICS_R2_BUCKET, STAGING_HEARTBEAT_WATCH, STAGING_NAME, STAGING_ROUTES, STAGING_SIGNIN_EMAIL_CAPTURE, STAGING_SITE_URL, STAGING_STATUS_PROBE_ORIGIN, STAGING_TEST_EMAIL_ALLOWLIST, parseArgs as parseStagingArgs, stagingConfig, stagingConfigErrors } from "../scripts/staging-config.mjs";
 
 /**
  * ENG-405 step 2: the deploy preflight (CI secrets + Worker secrets), the staging config derived
@@ -148,6 +148,10 @@ describe("staging config derived from prod", () => {
     assert.equal(staging.vars.E2E_ALLOWLIST, STAGING_TEST_EMAIL_ALLOWLIST);
     assert.equal(staging.vars.E2E_ALLOWLIST, "@staging.dl.new");
     assert.equal(staging.workers_dev, false);
+    // ENG-1259: staging inherits prod's r2_buckets binding but writes to its own bucket.
+    assert.deepEqual(prod.r2_buckets, [{ binding: "ANALYTICS_R2", bucket_name: "dl-analytics-raw" }]);
+    assert.deepEqual(staging.r2_buckets, [{ binding: "ANALYTICS_R2", bucket_name: STAGING_ANALYTICS_R2_BUCKET }]);
+    assert.equal(staging.r2_buckets[0]?.bucket_name, "dl-analytics-raw-staging");
     for (const key of ["main", "compatibility_date", "send_email", "triggers", "durable_objects", "migrations", "observability"]) {
       assert.deepEqual(staging[key], prod[key], key);
     }
@@ -201,6 +205,16 @@ describe("staging config derived from prod", () => {
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, PILOT_EMAILS: "@example.com" } }).join("; "), /PILOT_EMAILS/);
     assert.match(stagingConfigErrors({ ...good, vars: { ...good.vars, E2E_ALLOWLIST: "@example.com" } }).join("; "), /E2E_ALLOWLIST/);
     assert.match(stagingConfigErrors({ ...good, workers_dev: true }).join("; "), /workers_dev/);
+  });
+
+  it("stagingConfigErrors catches a missing ANALYTICS_R2 binding or the prod bucket name (ENG-1259)", () => {
+    const good = stagingConfig(prod);
+    assert.match(stagingConfigErrors({ ...good, r2_buckets: [] }).join("; "), /r2_buckets has no ANALYTICS_R2 binding/);
+    assert.match(stagingConfigErrors({ ...good, r2_buckets: [{ binding: "OTHER", bucket_name: "x" }] }).join("; "), /r2_buckets has no ANALYTICS_R2 binding/);
+    assert.match(
+      stagingConfigErrors({ ...good, r2_buckets: [{ binding: "ANALYTICS_R2", bucket_name: "dl-analytics-raw" }] }).join("; "),
+      /ANALYTICS_R2 bucket is "dl-analytics-raw", expected "dl-analytics-raw-staging"/,
+    );
   });
 
   it("parses CLI flags", () => {

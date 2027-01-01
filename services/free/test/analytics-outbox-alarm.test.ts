@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, MODEL } from "./harness.js";
 import { ANALYTICS_ALARM_MS } from "../src/analytics-outbox.js";
+import { fakeBucket } from "./r2-fake.js";
 
 /**
  * ENG-1226 follow-up: the outbox drain alarm must be armed by the hot request path too. Before
@@ -13,11 +14,12 @@ import { ANALYTICS_ALARM_MS } from "../src/analytics-outbox.js";
 interface DirectoryFacade {
   recordRequest(record: Record<string, unknown>): Promise<unknown>;
   alarm(): Promise<void>;
-  analyticsOutboxCron(fetcher: unknown, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string }, at?: number): Promise<void>;
+  analyticsOutboxCron(fetcher: unknown, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string }, at?: number, funnelPaceMs?: number): Promise<void>;
 }
 
 async function world(vars: Record<string, string> = {}) {
   const service = await createService({ POSTHOG_TOKEN: "phc_test", ...vars });
+  service.env.ANALYTICS_R2 = fakeBucket();
   const orig = Date.now;
   Date.now = () => service.clock.now;
   const directory = service.directory() as unknown as DirectoryFacade;
@@ -86,7 +88,7 @@ describe("ENG-1226 outbox alarm from the request path", () => {
       }
       const posts: string[] = [];
       const post = async (text: string) => (posts.push(text), true);
-      await directory.analyticsOutboxCron(service.handlerFetcher, post, {}, service.clock.now + 600_000);
+      await directory.analyticsOutboxCron(service.handlerFetcher, post, {}, service.clock.now + 600_000, 0);
       assert.equal(service.calls.posthog.length, 1, "one batch drained");
       const left = (state.db.prepare("SELECT COUNT(*) AS n FROM analytics_outbox WHERE acked_ms IS NULL").all()[0] as { n: number }).n;
       assert.equal(left, 50, "250 rows - one 200-row batch");
