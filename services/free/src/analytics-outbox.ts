@@ -360,12 +360,16 @@ export function posthogEventFor(row: Pick<OutboxRow, "uuid" | "event" | "distinc
   // the top level of the capture-v1 event (and the property is not duplicated into properties).
   const backfill = properties.historical_migration === true;
   const { historical_migration: _hm, ...rest } = properties;
+  // GeoIP only: `$geoip_disable` stops PostHog adding a server-side IP lookup and its geo fields
+  // (Ash, 1 Jan: no IP on any event); `$ip` is left out so PostHog never sees our address even
+  // before the project's "Discard client IP data" setting is turned on.
+  const { $ip: _ip, ...withoutIp } = rest;
   return {
     event: row.event,
     uuid: row.uuid,
     distinct_id: row.distinct_id,
     timestamp: new Date(row.ts_ms).toISOString(),
-    properties: { ...rest, $lib: "dl-analytics-outbox" },
+    properties: { ...withoutIp, $lib: "dl-analytics-outbox", $geoip_disable: true },
     ...(backfill ? { historical_migration: true } : {}),
   };
 }

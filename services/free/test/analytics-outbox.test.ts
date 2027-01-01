@@ -360,6 +360,14 @@ describe("analyticsOutboxDrain", () => {
     assert.deepEqual({ amount_cents: props.amount_cents, plan: props.plan, lib: props.$lib }, { amount_cents: 700, plan: "plus", lib: "dl-analytics-outbox" });
     const live = posthogEventFor({ uuid: uuidv5("req:1"), event: "request", distinct_id: "acct_a", ts_ms: 1, props: "{}" });
     assert.equal((live as { historical_migration?: boolean }).historical_migration, undefined);
+    // GeoIP off on every event; no client IP ever sent.
+    assert.equal(props.$geoip_disable, true);
+    assert.equal((live.properties as Record<string, unknown>).$geoip_disable, true);
+    const withIp = posthogEventFor({ uuid: uuidv5("req:2"), event: "request", distinct_id: "acct_a", ts_ms: 1, props: JSON.stringify({ $ip: "203.0.113.9", $geoip_city_name: "X", model: "m" }) });
+    const p2 = withIp.properties as Record<string, unknown>;
+    assert.equal(p2.$ip, undefined, "a caller-supplied $ip is dropped");
+    assert.equal(p2.$geoip_disable, true);
+    assert.equal(p2.model, "m");
   });
 });
 
