@@ -13,6 +13,7 @@ import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
+import { cleanCountry } from "./funnel-posthog.js";
 import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_MANAGEMENT_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
@@ -13860,7 +13861,10 @@ async function countCampaignStep(c: Ctx, campaign: Campaign, step: CampaignStep)
  */
 async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
   try {
-    await directory(c).funnelEvent(input);
+    // ENG-1231 follow-up: a coarse country on every funnel row (Cloudflare's request.cf.country,
+    // two letters) for growth and fraud scoring; the row's own country prop, when it has one, wins.
+    const country = input.props?.country === undefined ? cleanCountry((c.request as Request & { cf?: RequestCf }).cf?.country) : undefined;
+    await directory(c).funnelEvent(country === undefined ? input : { ...input, props: { ...(input.props ?? {}), country } });
   } catch (error) {
     console.error("funnel: write failed", error instanceof Error ? error.name : "error");
   }

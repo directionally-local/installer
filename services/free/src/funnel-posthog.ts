@@ -20,10 +20,19 @@ export const POSTHOG_BATCH_URL = "https://us.i.posthog.com/batch/";
 export const FUNNEL_UUID_NAMESPACE = "6f1e3a58-6a4c-5d38-9e2b-0c5d7a1f4b10";
 
 /** Props copied from the funnel row's props to the event; everything else is dropped. */
-const PROP_ALLOW: Readonly<Record<string, string>> = { utm_source: "utm_source", utm_medium: "utm_medium", utm_campaign: "utm_campaign", utm_content: "utm_content", campaign: "campaign", path: "path", agent: "agent", via: "via", level: "level", limit: "limit", plan: "plan", surface: "surface", result: "result", step: "step", status: "status", amountCents: "amountCents" };
+const PROP_ALLOW: Readonly<Record<string, string>> = { utm_source: "utm_source", utm_medium: "utm_medium", utm_campaign: "utm_campaign", utm_content: "utm_content", campaign: "campaign", path: "path", agent: "agent", via: "via", level: "level", limit: "limit", plan: "plan", surface: "surface", result: "result", step: "step", status: "status", amountCents: "amountCents", country: "country" };
 
 /** Props that are never sent, even if a future funnel row adds them (PII or noise). */
 const PROP_DROP = new Set(["ua", "signedIn", "session", "cacheShare", "budgetUsedPct", "arm", "variant", "w1", "w2", "index", "referrer", "email", "login", "ip"]);
+
+/** A coarse Cloudflare country code: a 2-letter ISO code, upper-case; Cloudflare's non-ISO markers (T1, T2, XK, XX) and anything malformed are dropped. */
+export function cleanCountry(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const code = raw.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return undefined;
+  if (code === "T1" || code === "T2" || code === "XK" || code === "XX") return undefined;
+  return code;
+}
 
 export interface FunnelRow {
   id: string;
@@ -154,6 +163,12 @@ export function sanitizeFunnelProps(props: Record<string, unknown> | null | unde
     if (PROP_DROP.has(key)) continue;
     const mapped = PROP_ALLOW[key];
     if (mapped === undefined) continue;
+    if (mapped === "country" && typeof value === "string") {
+      // ENG-1231 follow-up: Cloudflare's request.cf.country (2 letters, coarse); anything else is dropped.
+      const cc = cleanCountry(value);
+      if (cc) out.country = cc;
+      continue;
+    }
     if (mapped === "path" && typeof value === "string") {
       // Ash review: a path already through the telemetry allowlist (VISIT_PATH: marketing pages,
       // /blog/<slug>, /vs/<slug>) is attribution we want and has no token or query — forwarded as-is.
@@ -183,7 +198,7 @@ export interface CaptureEvent {
 export function buildCapture(row: FunnelRow, opts: { historical?: boolean } = {}): CaptureEvent | undefined {
   const distinct = distinctId(row);
   if (distinct === undefined) return undefined;
-  const properties: Record<string, unknown> = { ...sanitizeFunnelProps(row.props), $lib: "dl-server" };
+  const properties: Record<string, unknown> = { ...sanitizeFunnelProps(row.props), $lib: "dl-server", $geoip_disable: true };
   if (row.install) properties.install = row.install;
   if (row.visitor) properties.visitor = row.visitor;
   if (opts.historical) properties.historical_migration = true;
@@ -207,6 +222,8 @@ export function buildIdentify(row: FunnelRow, opts: { historical?: boolean } = {
     $anon_distinct_id: `v:${row.visitor}`,
     $set: { signup_at: new Date(row.at).toISOString() },
     $lib: "dl-server",
+    // ENG-1231 follow-up: never let PostHog geolocate by the Worker's own address.
+    $geoip_disable: true,
   };
   const props = row.props ?? {};
   if (typeof props.utm_source === "string" && props.utm_source) properties.$set_once = { first_touch_channel: props.utm_source };
