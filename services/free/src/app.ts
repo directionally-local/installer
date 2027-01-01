@@ -13,6 +13,7 @@ import { hmacKey, signJwt, verifyJwt } from "../../shared/src/jwt.js";
 import { hmacHex, subkey } from "../../shared/src/keys.js";
 import type { Limit } from "../../shared/src/rate-limit.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
+import { cleanCountry } from "./funnel-posthog.js";
 import { r1Arm } from "./experiments.js";
 import { AUTOPILOT_KEY_TTL_MS, MAX_AUTOPILOT_KEYS, HARNESSES, HARNESS_KEY_TTL_MS, MAX_HARNESS_KEYS, MAX_MANAGEMENT_KEYS, MAX_SERVER_KEYS, parseHarnessKey, parseServerKey, type AccountObject, type Harness, type KeyKind, type Allowance, type Limits, type Plan, type ServerKeyView, type SettleRecord } from "./account-object.js";
 import { TOOL_KEYS_OFF_MESSAGE, TOOL_KEYS_UNAVAILABLE_MESSAGE, TOOL_KEY_NOT_HERE_MESSAGE, forTool, toolClient, toolLabel, toolLimitMessage, toolName } from "./tool-keys.js";
@@ -13904,7 +13905,12 @@ async function countCampaignStep(c: Ctx, campaign: Campaign, step: CampaignStep)
  */
 async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
   try {
-    await directory(c).funnelEvent(input);
+    // ENG-1231 follow-up (Ash review): country comes from Cloudflare's request.cf.country ONLY, never
+    // from a prop (props can come from public request bodies; fraud scoring needs an unfakeable value).
+    // Any country the caller put in props is overwritten.
+    const country = cleanCountry((c.request as Request & { cf?: RequestCf }).cf?.country);
+    const props = country === undefined ? input.props : { ...(input.props ?? {}), country };
+    await directory(c).funnelEvent(props === input.props ? input : { ...input, props });
   } catch (error) {
     console.error("funnel: write failed", error instanceof Error ? error.name : "error");
   }
