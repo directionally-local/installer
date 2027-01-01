@@ -20,10 +20,10 @@ export const POSTHOG_BATCH_URL = "https://us.i.posthog.com/batch/";
 export const FUNNEL_UUID_NAMESPACE = "6f1e3a58-6a4c-5d38-9e2b-0c5d7a1f4b10";
 
 /** Props copied from the funnel row's props to the event; everything else is dropped. */
-const PROP_ALLOW: Readonly<Record<string, string>> = { utm_source: "utm_source", utm_medium: "utm_medium", utm_campaign: "utm_campaign", utm_content: "utm_content", campaign: "campaign", path: "path", agent: "agent", via: "via", level: "level", limit: "limit", plan: "plan", surface: "surface", result: "result", step: "step", status: "status", amountCents: "amountCents", country: "country" };
+const PROP_ALLOW: Readonly<Record<string, string>> = { utm_source: "utm_source", utm_medium: "utm_medium", utm_campaign: "utm_campaign", utm_content: "utm_content", campaign: "campaign", path: "path", landing_path: "landing_path", agent: "agent", via: "via", level: "level", limit: "limit", plan: "plan", surface: "surface", result: "result", step: "step", status: "status", amountCents: "amountCents", country: "country", hero_variant: "hero_variant", method: "method" };
 
 /** Props that are never sent, even if a future funnel row adds them (PII or noise). */
-const PROP_DROP = new Set(["ua", "signedIn", "session", "cacheShare", "budgetUsedPct", "arm", "variant", "w1", "w2", "index", "referrer", "email", "login", "ip"]);
+const PROP_DROP = new Set(["ua", "signedIn", "session", "cacheShare", "budgetUsedPct", "arm", "w1", "w2", "index", "referrer", "email", "login", "ip"]);
 
 /**
  * A coarse Cloudflare country code: a 2-letter code, upper-case. Cloudflare's markers T1 (Tor),
@@ -172,12 +172,12 @@ export function sanitizeFunnelProps(props: Record<string, unknown> | null | unde
       if (cc) out.country = cc;
       continue;
     }
-    if (mapped === "path" && typeof value === "string") {
+    if ((mapped === "path" || mapped === "landing_path") && typeof value === "string") {
       // Ash review: a path already through the telemetry allowlist (VISIT_PATH: marketing pages,
       // /blog/<slug>, /vs/<slug>) is attribution we want and has no token or query — forwarded as-is.
-      if (VISIT_PATH.test(value)) { out.path = value; continue; }
+      if (VISIT_PATH.test(value)) { out[mapped] = value; continue; }
       const clean = safePath(value);
-      if (clean) out.path = clean;
+      if (clean) out[mapped] = clean;
       continue;
     }
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") out[mapped] = value;
