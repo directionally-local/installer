@@ -46,7 +46,7 @@ function db(service: Service): DatabaseSync {
   return (service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync }).db;
 }
 const lastRow = (service: Service) =>
-  db(service).prepare("SELECT model, upstream, status, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id DESC LIMIT 1").get() as Record<string, any>;
+  db(service).prepare("SELECT model, upstream, status, upstream_error, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id DESC LIMIT 1").get() as Record<string, any>;
 const allRows = (service: Service) => db(service).prepare("SELECT model, upstream, status, charged_tokens, cost_usd, credit_usd FROM requests ORDER BY id").all() as Array<Record<string, any>>;
 
 const chunk = (content: string) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content } }] })}\n\n`;
@@ -166,6 +166,38 @@ describe("requests that end without usage", () => {
     service.clock.now += 31 * 60_000;
     assert.equal(await service.account(100).sweep(service.clock.now), 0);
     assert.equal((await week(service, token)).tokens, 266);
+  });
+
+  it("ENG-1164: a client close after the usage chunk arrived is recorded as ok, not stream_error", async () => {
+    const { service, token } = await member();
+    // DeepInfra-style final chunk: finish_reason and usage together, then the stream hangs before [DONE].
+    const contentChunk = chunk("hi");
+    const finalChunk = `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: usage(1000, 50, 800, 0.0001) })}\n\n`;
+    service.setLuminal(() => upstream([contentChunk, finalChunk], "hang"));
+    const response = await chat(service, token, agentBody());
+    const reader = response.body!.getReader();
+    assert.equal((await reader.read()).done, false);
+    assert.equal((await reader.read()).done, false);
+    await reader.cancel();
+    const row = lastRow(service);
+    assert.equal(row.status, "ok", "the client got the complete answer; closing before [DONE] is not a stream_error");
+    assert.equal(row.upstream_error, 0);
+    assert.equal(row.charged_tokens, chargedTokens({ promptTokens: 1000, completionTokens: 50, cachedTokens: 800, costUsd: 0.0001 }, WEIGHT));
+    // No second attempt: the request was served once, not retried on stream_error.
+    assert.equal(allRows(service).length, 1);
+  });
+
+  it("ENG-1164: an upstream error chunk after usage still records stream_error with upstream_error = 1", async () => {
+    const { service, token } = await member();
+    const contentChunk = chunk("hi");
+    const finalChunk = `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: usage(1000, 50, 800, 0.0001) })}\n\n`;
+    const errorChunk = `data: ${JSON.stringify({ error: { message: "overloaded" } })}\n\n`;
+    service.setLuminal(() => upstream([contentChunk, finalChunk, errorChunk], "done"));
+    const response = await chat(service, token, agentBody());
+    await response.text();
+    const row = lastRow(service);
+    assert.equal(row.status, "stream_error");
+    assert.equal(row.upstream_error, 1);
   });
 
   it("charges nothing when the upstream fails before any output", async () => {
