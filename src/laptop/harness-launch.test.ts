@@ -540,6 +540,8 @@ describe("launchHarness: ENG-1090 (the key never has to change in a running agen
         stdoutIsTerminal: false,
       },
     );
+    // The refused lines come from the refresh promises' then-callbacks: wait for them to settle.
+    for (let i = 0; i < 100 && !err.includes("session key was refused"); i++) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(code, 0);
     assert.equal(n, 1);
     const lines = err.split("\n").filter((line) => /session key was refused/.test(line));
