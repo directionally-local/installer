@@ -2619,8 +2619,8 @@ function routeServingCore(
     const chosen = ready.filter((provider) => firstChoiceServing(config, requested, provider, personId, fast, recentlyOk));
     // ENG-1198: a ready allowlisted pilot provider (Fireworks) ranks ahead of the firstChoicePercent
     // split, so a 100% share on another upstream (Open Relay, the status-probe target) never pulls
-    // a pilot-listed account off its pilot; everyone else keeps the split order. (Autoloops was the
-    // pilot this was written for; since ENG-1152 it is an ordinary first-choice upstream.)
+    // a pilot-listed account off its pilot; everyone else keeps the split order. Autoloops' separate
+    // nonempty-list rollout gate is applied by firstChoiceUpstreams, before any ranking.
     const ordered = [
       ...chosen.filter((provider) => providerSpec(provider).allowlistedOnly === true),
       ...chosen.filter((provider) => providerSpec(provider).allowlistedOnly !== true),
