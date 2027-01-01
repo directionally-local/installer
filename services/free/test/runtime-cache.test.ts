@@ -237,9 +237,9 @@ describe("ENG-1180 gate overload retry schedule (default env, fake timers)", () 
       let done = false;
       const pending = fn().finally(() => { done = true; });
       pending.catch(() => {});
-      // 4000 x 25 ms = 100 s of fake time: enough for the long 30 s gate schedule run twice
-      // (once per route attempt of the ENG-1240 top-level retry) plus the retry wait.
-      for (let i = 0; i < 4000 && !done; i++) {
+      // 2000 x 25 ms = 50 s of fake time: enough for the long 30 s gate schedule on the first
+      // attempt, the short ~9 s schedule on the ENG-1240 top-level retry, plus the retry wait.
+      for (let i = 0; i < 2000 && !done; i++) {
         // Let the promise chain run to its next await of a timer, then advance fake time.
         for (let j = 0; j < 4; j++) await new Promise((resolve) => setImmediate(resolve));
         if (done) break;
@@ -286,13 +286,14 @@ describe("ENG-1180 gate overload retry schedule (default env, fake timers)", () 
       attempts++;
       throw new Error(OVERLOAD);
     };
-    // Cold isolate: nothing cached, so no fallback: the long schedule (10 retries, 11 attempts).
-    // GET /v1/plans is an idempotent read, so the ENG-1240 top-level retry asks the route once
-    // more after the overload: the long schedule runs twice (11 + 11 = 22 attempts).
+    // Cold isolate: nothing cached, so no fallback: the first attempt uses the long schedule
+    // (10 retries, 11 attempts). GET /v1/plans is an idempotent read, so the ENG-1240 top-level
+    // retry asks the route once more after the overload with the short ~9 s schedule (6 retries,
+    // 7 attempts): 11 + 7 = 18 attempts.
     await assert.rejects(
       runWithFakeTimers(() => service.request("GET", "/v1/plans")),
       /overloaded|Directory/i,
     );
-    assert.equal(attempts, 22, "the cold gate read retried on the long 30 s schedule once per route attempt");
+    assert.equal(attempts, 18, "the first attempt used the long 30 s schedule and the top-level retry the short ~9 s schedule");
   });
 });

@@ -606,6 +606,11 @@ export interface Ctx {
   /** This request's runtime view, read once (see `runtime`). */
   runtimeState?: Promise<Runtime>;
   /**
+   * ENG-1240: true on a retry attempt (the top-level idempotent-read retry or chatWithRetry's
+   * second attempt), so the gate read uses the short ~9 s schedule even with no cached fallback.
+   */
+  shortGateRetry?: boolean;
+  /**
    * ENG-1171: whether the request's host is one of `customApiHosts` (decided before routing,
    * for non-first-party hosts with the admin override applied): only /v1/* and /anthropic/*;
    * everything else is 404.
@@ -1154,7 +1159,7 @@ export function createHandler(options: HandlerOptions = {}): {
         const delay = Math.min(Math.round(resetRetryDelayMsFor(env) * (0.75 + 0.5 * Math.random())), IDEMPOTENT_READ_RETRY_MAX_WAIT_MS);
         console.warn(`fetch: Directory DO overload on idempotent read; retrying once in ${delay}ms`);
         await new Promise<void>((resolve) => setTimeout(resolve, delay));
-        response = await route({ ...ctx, runtimeState: undefined });
+        response = await route({ ...ctx, runtimeState: undefined, shortGateRetry: true });
       }
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
@@ -1996,7 +2001,7 @@ async function gateFor(c: Ctx): Promise<Gate> {
   // ENG-1180 step 4: the gate read retries the DO overload error longer when this request has no
   // usable cached fallback (a deploy-switch cold start), and with the default ~9 s schedule when
   // a fallback can serve it, so the fallback is reached quickly (see gateRetryPlan).
-  const read = async (hasFallback: boolean) => await directoryGate<Gate>(c, [now, policy, c.callerId], hasFallback);
+  const read = async (hasFallback: boolean) => await directoryGate<Gate>(c, [now, policy, c.callerId], hasFallback || c.shortGateRetry === true);
   if (!cache) return read(false);
   if (c.callerId === undefined) {
     const hit = cache.gate;
@@ -7579,7 +7584,7 @@ export function chatRetryAllowed(state: { sent: boolean; reserved: boolean }, er
  */
 async function chatWithRetry(c: Ctx, identity: Caller, input: { body?: Record<string, unknown>; bodyBytes?: number; sessionHint?: string } = {}): Promise<Response> {
   const state = { sent: false, reserved: false };
-  const attemptChat = () => {
+  const attemptChat = (shortGateRetry = false) => {
     const attemptCtx: Ctx = {
       ...c,
       fetch: (input, init) => {
@@ -7590,6 +7595,7 @@ async function chatWithRetry(c: Ctx, identity: Caller, input: { body?: Record<st
         state.reserved = true;
       },
       runtimeState: undefined,
+      ...(shortGateRetry ? { shortGateRetry: true } : {}),
     };
     return chat(attemptCtx, { identity, ...input });
   };
@@ -7601,7 +7607,7 @@ async function chatWithRetry(c: Ctx, identity: Caller, input: { body?: Record<st
     const delay = Math.min(Math.round(resetRetryDelayMsFor(c.env) * (0.75 + 0.5 * Math.random())), CHAT_RESET_RETRY_MAX_WAIT_MS);
     console.warn(`chat: Directory DO ${isDoResetError(error) ? "reset" : "overload"} before any upstream send; retrying once in ${delay}ms`);
     await new Promise<void>((resolve) => setTimeout(resolve, delay));
-    answer = await attemptChat();
+    answer = await attemptChat(true);
   }
   return answer;
 }

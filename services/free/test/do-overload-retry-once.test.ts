@@ -23,6 +23,12 @@ async function member(vars: Record<string, string> = {}): Promise<{ service: Ser
   return { service, token, directory, cache };
 }
 
+async function usageOf(service: Service, token: string): Promise<{ models: Array<{ model: string; countedUsed: number; requests: number }> }> {
+  const response = await service.request("GET", "/v1/usage", { token });
+  assert.equal(response.status, 200, await response.clone().text());
+  return (await response.json()) as { models: Array<{ model: string; countedUsed: number; requests: number }> };
+}
+
 async function harnessKey(service: Service, token: string): Promise<string> {
   const response = await service.request("POST", "/v1/harness-keys", { token, body: { harness: "claude-code" } });
   assert.equal(response.status, 201, await response.clone().text());
@@ -90,6 +96,12 @@ describe("ENG-1240 Directory DO overload retry once", () => {
       assert.equal(response.status, 200, await response.clone().text());
       assert.equal(gateCalls, 3, "two gate reads in the first run, one in the chat-level retry");
       assert.equal(service.calls.openRouter.length, 1, "the upstream was reached once");
+      await service.settle();
+      const usage = await usageOf(service, token);
+      const row = usage.models.find((entry) => entry.model === MODEL);
+      assert.ok(row, "the model has a usage row");
+      assert.equal(row.countedUsed, 110, "the account was charged once (100 prompt + 10 completion)");
+      assert.equal(row.requests, 1, "one request recorded");
     } finally {
       directory.gate = realGate;
     }
@@ -134,6 +146,12 @@ describe("ENG-1240 Directory DO overload retry once", () => {
       assert.equal(response.status, 200, await response.clone().text());
       assert.equal(gateCalls, 3, "two gate reads in the first run, one in the chat-level retry");
       assert.equal(service.calls.openRouter.length, 1, "the upstream was reached once");
+      await service.settle();
+      const usage = await usageOf(service, token);
+      const row = usage.models.find((entry) => entry.model === MODEL);
+      assert.ok(row, "the model has a usage row");
+      assert.equal(row.countedUsed, 110, "the account was charged once (100 prompt + 10 completion)");
+      assert.equal(row.requests, 1, "one request recorded");
     } finally {
       directory.gate = realGate;
     }
