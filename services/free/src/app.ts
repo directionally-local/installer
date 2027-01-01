@@ -607,6 +607,11 @@ export interface Ctx {
   /** This request's runtime view, read once (see `runtime`). */
   runtimeState?: Promise<Runtime>;
   /**
+   * ENG-1240: true on a retry attempt (the top-level idempotent-read retry or chatWithRetry's
+   * second attempt), so the gate read uses the short ~9 s schedule even with no cached fallback.
+   */
+  shortGateRetry?: boolean;
+  /**
    * ENG-1171: whether the request's host is one of `customApiHosts` (decided before routing,
    * for non-first-party hosts with the admin override applied): only /v1/* and /anthropic/*;
    * everything else is 404.
@@ -1144,7 +1149,19 @@ export function createHandler(options: HandlerOptions = {}): {
       }
       const base = baseForRequest(url.origin, config.publicUrl, config.webApiUrl, customApiHost);
       const ctx: Ctx = { request, url, env, config, now, receivedAt, fetch: fetcher, ip, ipNet: rateLimitNetwork(ip), base, statusCache, providersCache, runtimeCache, emailGapMs, ...(customApiHost ? { customApiHost: true } : {}), ...(background ? { background } : {}) };
-      const response = await route(ctx);
+      let response: Response;
+      try {
+        response = await route(ctx);
+      } catch (error) {
+        // ENG-1240: a deploy switch can exhaust the gate's overload retry budget or hit a
+        // secondary read. An idempotent GET read is asked once more from the top; any other
+        // method or path (and every other error) propagates as before.
+        if (!isDoOverloadError(error) || !isIdempotentReadRoute(request.method, url.pathname)) throw error;
+        const delay = Math.min(Math.round(resetRetryDelayMsFor(env) * (0.75 + 0.5 * Math.random())), IDEMPOTENT_READ_RETRY_MAX_WAIT_MS);
+        console.warn(`fetch: Directory DO overload on idempotent read; retrying once in ${delay}ms`);
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        response = await route({ ...ctx, runtimeState: undefined, shortGateRetry: true });
+      }
       // ENG-1076: every response carries HSTS unless the route set its own.
       const headers = new Headers(response.headers);
       if (!headers.has("strict-transport-security")) headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
@@ -1254,6 +1271,35 @@ async function route(c: Ctx): Promise<Response> {
   if (adminPath.startsWith("/admin/")) return admin(c, adminPath.slice("/admin/".length), method);
 
   return apiError(404, "not_found", `${method} ${c.url.pathname} isn't a route.`);
+}
+
+/** ENG-1240: cap on the single top-level retry's wait after a DO overload on an idempotent read (ms). */
+const IDEMPOTENT_READ_RETRY_MAX_WAIT_MS = 1000;
+
+/** ENG-1240: pure-read GET routes that may be asked again once after a DO overload. */
+const IDEMPOTENT_READ_PATHS: ReadonlySet<string> = new Set([
+  "/v1/models",
+  "/v1/me",
+  "/v1/usage",
+  "/v1/plans",
+  "/v1/providers",
+  "/v1/speed",
+  "/v1/status",
+  "/web/plans",
+  "/web/account",
+  "/web/billing",
+  "/web/usage",
+  "/web/usage/live",
+  "/web/settings",
+  "/web/api-keys",
+  "/web/management-keys",
+]);
+
+/** ENG-1240: whether a request is an idempotent GET read eligible for the top-level overload retry. */
+function isIdempotentReadRoute(method: string, pathname: string): boolean {
+  if (method !== "GET") return false;
+  const path = pathname.replace(/\/+$/, "") || "/";
+  return IDEMPOTENT_READ_PATHS.has(path) || path.startsWith("/v1/referrals/");
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -1771,6 +1817,7 @@ import {
   directoryFor,
   directoryGate,
   gateRetryPlan,
+  isDoOverloadError,
   isDoResetError,
   retryDoOverload,
 } from "./directory-rpc.js";
@@ -1955,7 +2002,7 @@ async function gateFor(c: Ctx): Promise<Gate> {
   // ENG-1180 step 4: the gate read retries the DO overload error longer when this request has no
   // usable cached fallback (a deploy-switch cold start), and with the default ~9 s schedule when
   // a fallback can serve it, so the fallback is reached quickly (see gateRetryPlan).
-  const read = async (hasFallback: boolean) => await directoryGate<Gate>(c, [now, policy, c.callerId], hasFallback);
+  const read = async (hasFallback: boolean) => await directoryGate<Gate>(c, [now, policy, c.callerId], hasFallback || c.shortGateRetry === true);
   if (!cache) return read(false);
   if (c.callerId === undefined) {
     const hit = cache.gate;
@@ -7076,7 +7123,7 @@ async function anthropic(c: Ctx, path: string, method: string): Promise<Response
   const translated = toChatRequest(request, { model: model.id, vision: model.vision });
   if (!translated.ok) return anthropicErrorResponse(400, translated.message, "invalid_request");
   const hint = anthropicSessionHint(request);
-  const answer = await countedChat(c, identity, await clientReply(await chat(c, { identity, body: translated.body, bodyBytes, ...(hint ? { sessionHint: hint } : {}) })));
+  const answer = await countedChat(c, identity, await clientReply(await chatWithRetry(c, identity, { body: translated.body, bodyBytes, ...(hint ? { sessionHint: hint } : {}) })));
   if (answer.status !== 200) return toAnthropicErrorResponse(answer, tool);
   // The model that answered, not the claude-* name asked for: reported as the message's `model`
   // and in `x-dl-served-model`, so logs, evals and cost attribution name what produced the output.
@@ -7145,7 +7192,7 @@ async function responses(c: Ctx, path: string, method: string): Promise<Response
   if (!translated.ok) return responsesErrorResponse(400, translated.message, "invalid_request", {}, {}, translated.param ?? null);
   // Codex's conversation id: its session-id header, else the prompt cache key it sets to the same id.
   const hint = c.request.headers.get("session-id") ?? c.request.headers.get("session_id") ?? translated.sessionHint;
-  const answer = await countedChat(c, identity, await chat(c, { identity, body: translated.body, bodyBytes, ...(hint ? { sessionHint: hint } : {}) }));
+  const answer = await countedChat(c, identity, await chatWithRetry(c, identity, { body: translated.body, bodyBytes, ...(hint ? { sessionHint: hint } : {}) }));
   const asked = typeof request.model === "string" ? canonicalModelId(request.model) : "";
   const served = answer.headers.get("x-dl-fallback") ?? asked;
   const options = { model: served, tools: translated.tools, echo: translated.echo, createdAt, id: responseId() };
@@ -7524,11 +7571,46 @@ interface TranslatedChat {
 }
 
 /**
- * ENG-1240: whether a POST /v1/chat/completions may be run again from the top after `error`:
- * only a Directory DO reset, and only when nothing was reserved and no upstream byte was sent.
+ * ENG-1240: whether a chat request may be run again from the top after `error`: a Directory DO
+ * reset or overload, and only when nothing was reserved and no upstream byte was sent.
  */
-export function chatResetRetryAllowed(state: { sent: boolean; reserved: boolean }, error: unknown): boolean {
-  return !state.sent && !state.reserved && isDoResetError(error);
+export function chatRetryAllowed(state: { sent: boolean; reserved: boolean }, error: unknown): boolean {
+  return !state.sent && !state.reserved && (isDoResetError(error) || isDoOverloadError(error));
+}
+
+/**
+ * ENG-1240: runs `chat` for a request, retrying once from the top after a Directory DO reset or
+ * overload when nothing was reserved and no upstream byte was sent. Shared by chat completions,
+ * Anthropic messages and Responses.
+ */
+async function chatWithRetry(c: Ctx, identity: Caller, input: { body?: Record<string, unknown>; bodyBytes?: number; sessionHint?: string } = {}): Promise<Response> {
+  const state = { sent: false, reserved: false };
+  const attemptChat = (shortGateRetry = false) => {
+    const attemptCtx: Ctx = {
+      ...c,
+      fetch: (input, init) => {
+        state.sent = true;
+        return c.fetch(input, init);
+      },
+      onReserve: () => {
+        state.reserved = true;
+      },
+      runtimeState: undefined,
+      ...(shortGateRetry ? { shortGateRetry: true } : {}),
+    };
+    return chat(attemptCtx, { identity, ...input });
+  };
+  let answer: Response;
+  try {
+    answer = await attemptChat();
+  } catch (error) {
+    if (!chatRetryAllowed(state, error)) throw error;
+    const delay = Math.min(Math.round(resetRetryDelayMsFor(c.env) * (0.75 + 0.5 * Math.random())), CHAT_RESET_RETRY_MAX_WAIT_MS);
+    console.warn(`chat: Directory DO ${isDoResetError(error) ? "reset" : "overload"} before any upstream send; retrying once in ${delay}ms`);
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    answer = await attemptChat(true);
+  }
+  return answer;
 }
 
 /**
@@ -7542,36 +7624,12 @@ async function chatCompletions(c: Ctx): Promise<Response> {
     identity.headers.set("x-dl-quota-resets-at", new Date(weekEnd(c.now())).toISOString());
     return identity;
   }
-  // ENG-1240: a deploy's Directory DO reset ("Durable Object reset because its code was updated")
-  // can hit a read before the request reaches an upstream. Then nothing was reserved or sent
-  // upstream, and the request is asked again once after the same short jittered delay as the
-  // overload retry. Once an account reservation is made or an upstream send has started, it is
-  // never asked again: the money write or the provider call may have run.
-  const state = { sent: false, reserved: false };
-  const attemptChat = () => {
-    const attemptCtx: Ctx = {
-      ...c,
-      fetch: (input, init) => {
-        state.sent = true;
-        return c.fetch(input, init);
-      },
-      onReserve: () => {
-        state.reserved = true;
-      },
-      runtimeState: undefined,
-    };
-    return chat(attemptCtx, { identity });
-  };
-  let answer: Response;
-  try {
-    answer = await attemptChat();
-  } catch (error) {
-    if (!chatResetRetryAllowed(state, error)) throw error;
-    const delay = Math.min(Math.round(resetRetryDelayMsFor(c.env) * (0.75 + 0.5 * Math.random())), CHAT_RESET_RETRY_MAX_WAIT_MS);
-    console.warn(`chat: Directory DO reset before any upstream send; retrying once in ${delay}ms`);
-    await new Promise<void>((resolve) => setTimeout(resolve, delay));
-    answer = await attemptChat();
-  }
+  // ENG-1240: a deploy's Directory DO reset or overload can hit a read before the request
+  // reaches an upstream. Then nothing was reserved or sent upstream, and the request is asked
+  // again once after the same short jittered delay. Once an account reservation is made or an
+  // upstream send has started, it is never asked again: the money write or the provider call
+  // may have run.
+  const answer = await chatWithRetry(c, identity);
   // The upstream's cost, price and host stay in our records, never in the answer (client-reply.ts).
   const replied = await countedChat(c, identity, await clientReply(answer));
   return identity.harness ? rewordedForHarness(replied, identity.harness) : identity.keyKind === "tool" ? reworded(replied, forTool) : replied;

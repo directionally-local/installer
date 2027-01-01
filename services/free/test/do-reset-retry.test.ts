@@ -242,15 +242,17 @@ describe("ENG-1240 deploy reset: POST /v1/chat/completions", () => {
   });
 
   it("does NOT retry once an upstream byte has been sent or an account reservation was made", async () => {
-    const { chatResetRetryAllowed } = await import("../src/app.js");
-    // The decision chatCompletions makes on a reset error: retry only before any reservation and
-    // any upstream send (state.sent = the chat's fetch wrapper started a provider call).
-    assert.equal(chatResetRetryAllowed({ sent: false, reserved: false }, new Error(RESET)), true, "pre-upstream reset: retried once");
-    assert.equal(chatResetRetryAllowed({ sent: true, reserved: false }, new Error(RESET)), false, "after an upstream byte: never re-sent upstream");
-    assert.equal(chatResetRetryAllowed({ sent: false, reserved: true }, new Error(RESET)), false, "after the account reservation: never run again");
-    assert.equal(chatResetRetryAllowed({ sent: true, reserved: true }, new Error(RESET)), false);
-    assert.equal(chatResetRetryAllowed({ sent: false, reserved: false }, new Error(OVERLOAD)), false, "only a reset error: overload keeps its own per-call schedule");
-    assert.equal(chatResetRetryAllowed({ sent: false, reserved: false }, new Error("boom")), false);
+    const { chatRetryAllowed } = await import("../src/app.js");
+    // The decision chatWithRetry makes on a reset or overload error: retry only before any
+    // reservation and any upstream send (state.sent = the chat's fetch wrapper started a provider call).
+    assert.equal(chatRetryAllowed({ sent: false, reserved: false }, new Error(RESET)), true, "pre-upstream reset: retried once");
+    assert.equal(chatRetryAllowed({ sent: true, reserved: false }, new Error(RESET)), false, "after an upstream byte: never re-sent upstream");
+    assert.equal(chatRetryAllowed({ sent: false, reserved: true }, new Error(RESET)), false, "after the account reservation: never run again");
+    assert.equal(chatRetryAllowed({ sent: true, reserved: true }, new Error(RESET)), false);
+    assert.equal(chatRetryAllowed({ sent: false, reserved: false }, new Error(OVERLOAD)), true, "pre-upstream overload: retried once");
+    assert.equal(chatRetryAllowed({ sent: true, reserved: false }, new Error(OVERLOAD)), false, "after an upstream byte: never re-sent upstream");
+    assert.equal(chatRetryAllowed({ sent: false, reserved: true }, new Error(OVERLOAD)), false, "after the account reservation: never run again");
+    assert.equal(chatRetryAllowed({ sent: false, reserved: false }, new Error("boom")), false);
   });
 
   it("an answer from the upstream is sent once and not re-sent when the request succeeded after a stream", async () => {
