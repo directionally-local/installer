@@ -66,6 +66,16 @@
 //      repeat until every probe passes or the grace window ends, and failures inside that window
 //      are not counted. After a split promote it runs the same warm-up once before the smoke suite
 //      so smoke does not race the DO reset.
+//   9. ENG-1275: pending migrations and truthful rollbacks. Before moving traffic the canary
+//      compares the target wrangler config's DO `migrations` with those of the LIVE deployment's
+//      source code (versions API + `git show <sha>:services/free/wrangler.cloudflare.jsonc`; a
+//      secret-change version resolves through the previous deployment). Any migration the live
+//      code does not have makes the run FORWARD-FIX ONLY: it takes the full path and never
+//      attempts `versions deploy <old>@100%` (Cloudflare refuses to deploy a version that predates
+//      an applied migration). After EVERY rollback attempt (or skip) the live deployment is read
+//      back and the Slack post states what is actually live: ROLLED BACK only when the previous
+//      version is verified the only one at 100%, ROLLBACK FAILED with the live version otherwise,
+//      and FORWARD-FIX ONLY when the rollback was not possible.
 //
 // Credentials (never printed):
 //   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   wrangler + Workers analytics (GraphQL)
@@ -698,6 +708,171 @@ export function parseCanaryUploadMessage(message) {
   return parseCanaryUploadProvenance(message)?.sha ?? null;
 }
 
+// ---------------------------------------------------------------------------------------------
+// ENG-1275: pending Durable Object migrations and truthful rollbacks.
+//
+// A deploy that applies a new Durable Object migration (`migrations` entries added in the target
+// wrangler config) cannot be rolled back: once `wrangler deploy` has applied the migration,
+// Cloudflare refuses `versions deploy <previous>@100%` with "Invalid deployment: The version ...
+// cannot be deployed because it has a resour[ce] ...". On 1 Jan 2027 (run 53100088610, migration
+// v6 FraudLevelObject) the smoke failed, the rollback was refused, and the canary still posted
+// ROLLED BACK. So before deploying, the canary compares the target config's migrations with the
+// migrations in the wrangler config at the LIVE deployment's source sha (read from the Cloudflare
+// versions API; a secret change copies the previous deployment's code). Any pending migration
+// marks the run forward-fix only: no rollback is attempted. After every rollback (attempted or
+// skipped) the live deployment is read back and the Slack post states what is actually live.
+// ---------------------------------------------------------------------------------------------
+
+/** The committed wrangler config read at a version's source sha (staging's derived config has the same migrations). */
+export const WRANGLER_CONFIG_COMMITTED_PATH = "services/free/wrangler.cloudflare.jsonc";
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  return JSON.stringify(value ?? null);
+}
+
+/** Migration entries in `targetMigrations` that `liveMigrations` does not already contain. */
+export function pendingMigrations(liveMigrations, targetMigrations) {
+  const live = Array.isArray(liveMigrations) ? liveMigrations : [];
+  const target = Array.isArray(targetMigrations) ? targetMigrations : [];
+  const liveKeys = new Set(live.map((entry) => canonicalJson(entry)));
+  return target.filter((entry) => !liveKeys.has(canonicalJson(entry)));
+}
+
+async function cloudflareApiGet(config, path, fetchImpl) {
+  let response;
+  try {
+    response = await fetchImpl(`${CLOUDFLARE_API_BASE}${path}`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${config.apiToken}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    return { ok: false, error: `Cloudflare API request failed: ${firstLine(error?.message || String(error), 120)}` };
+  }
+  const text = await response.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  if (!response.ok || !body || body.success === false) {
+    const message = body?.errors?.[0]?.message ? firstLine(body.errors[0].message, 140) : firstLine(text, 120);
+    return { ok: false, error: `Cloudflare API ${response.status}${message ? `: ${message}` : ""}` };
+  }
+  return { ok: true, body };
+}
+
+const SCRIPT_PATH = (config) => `/accounts/${encodeURIComponent(config.accountId)}/workers/scripts/${encodeURIComponent(config.scriptName)}`;
+
+async function versionAnnotations(config, versionId, fetchImpl) {
+  const detail = await cloudflareApiGet(config, `${SCRIPT_PATH(config)}/versions/${encodeURIComponent(versionId)}`, fetchImpl);
+  if (!detail.ok) return { ok: false, error: detail.error };
+  const annotations = detail.body?.result?.annotations && typeof detail.body.result.annotations === "object" ? detail.body.result.annotations : {};
+  const message = typeof annotations["workers/message"] === "string" ? annotations["workers/message"] : "";
+  const triggeredBy = typeof annotations["workers/triggered_by"] === "string" ? annotations["workers/triggered_by"] : "";
+  return { ok: true, sha: parseCanaryUploadMessage(message), triggeredBy, message };
+}
+
+/**
+ * The source sha of the code the live version runs. Normally the version message carries it
+ * (`canary <sha> ...`). A secret change (`wrangler secret put`) uploads a new version with the
+ * SAME code and no message, so walk the deployment history back and take the version that
+ * carried the previous deployment's traffic (highest percentage).
+ */
+async function liveCodeVersion(config, currentVersionId, fetchImpl) {
+  const direct = await versionAnnotations(config, currentVersionId, fetchImpl);
+  if (!direct.ok) return { ok: false, error: direct.error };
+  if (direct.sha) return { ok: true, sha: direct.sha, versionId: currentVersionId };
+  const list = await cloudflareApiGet(config, `${SCRIPT_PATH(config)}/deployments?per_page=10`, fetchImpl);
+  if (!list.ok) {
+    return { ok: false, error: `version ${currentVersionId} has no source sha (${direct.triggeredBy || "no trigger"}) and reading the deployments failed: ${list.error}` };
+  }
+  const deployments = Array.isArray(list.body?.result?.deployments) ? list.body.result.deployments : [];
+  const currentIndex = deployments.findIndex((entry) => Array.isArray(entry?.versions) && entry.versions.some((v) => v?.version_id === currentVersionId));
+  if (currentIndex < 0) return { ok: false, error: `version ${currentVersionId} has no source sha and is not among the newest deployments` };
+  for (let i = currentIndex + 1; i < deployments.length && i <= currentIndex + 5; i++) {
+    const versions = Array.isArray(deployments[i]?.versions) ? deployments[i].versions : [];
+    const top = [...versions].sort((a, b) => Number(b?.percentage ?? 0) - Number(a?.percentage ?? 0))[0];
+    if (!top?.version_id) continue;
+    const older = await versionAnnotations(config, top.version_id, fetchImpl);
+    if (older.ok && older.sha) return { ok: true, sha: older.sha, versionId: top.version_id, via: `the deployment before ${currentVersionId} (${top.version_id})` };
+  }
+  return { ok: false, error: `version ${currentVersionId} has no source sha and no earlier deployed version carries one` };
+}
+
+function defaultGitShow(rev, path, deps) {
+  try {
+    const result = spawnSync("git", ["show", `${rev}:${path}`], { cwd: deps.cwd ?? process.cwd(), encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    if (result.status !== 0 || typeof result.stdout !== "string" || !result.stdout.trim()) return null;
+    return result.stdout;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ENG-1275: does this deploy apply a Durable Object migration the live deployment's code does
+ * not have? Returns { known, blocked, tags, liveCodeSha, ... }. Never throws: when unknown it
+ * returns known:false, blocked:false (a normal rollback is still attempted and then verified by
+ * reading the live deployment back).
+ */
+export async function resolvePendingMigrations({ config, currentVersionId, deps = {}, log = () => {} } = {}) {
+  if (!present(currentVersionId)) return { known: false, blocked: false, tags: [], reason: "no current deployment" };
+  if (!present(config.accountId) || !present(config.apiToken)) {
+    return { known: false, blocked: false, tags: [], reason: "CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN not set" };
+  }
+  let wranglerConfig = config.wranglerConfig;
+  try {
+    if (!wranglerConfig && present(config.config)) wranglerConfig = JSON.parse(readFileSync(config.config, "utf8"));
+  } catch (error) {
+    return { known: false, blocked: false, tags: [], reason: `could not read ${config.config}: ${firstLine(error?.message || String(error), 120)}` };
+  }
+  const effective = { ...config, scriptName: config.scriptName ?? wranglerConfig?.name };
+  if (!present(effective.scriptName)) return { known: false, blocked: false, tags: [], reason: "no Worker name in the wrangler config" };
+  try {
+    const fetchImpl = deps.fetchImpl ?? fetch;
+    const live = await liveCodeVersion(effective, currentVersionId, fetchImpl);
+    if (!live.ok) return { known: false, blocked: false, tags: [], reason: live.error };
+    const gitShow = typeof deps.gitShow === "function" ? deps.gitShow : (rev, path) => defaultGitShow(rev, path, deps);
+    let raw = null;
+    try {
+      raw = gitShow(live.sha, WRANGLER_CONFIG_COMMITTED_PATH);
+    } catch {
+      raw = null;
+    }
+    if (typeof raw !== "string" || !raw.trim()) {
+      return { known: false, blocked: false, tags: [], liveCodeSha: live.sha, reason: `the wrangler config at live source sha ${live.sha} is not in the local git history (checkout needs full history)` };
+    }
+    let liveConfig;
+    try {
+      liveConfig = JSON.parse(raw);
+    } catch {
+      return { known: false, blocked: false, tags: [], liveCodeSha: live.sha, reason: `the wrangler config at live source sha ${live.sha} is not valid JSON` };
+    }
+    const liveMigrations = Array.isArray(liveConfig?.migrations) ? liveConfig.migrations : [];
+    const targetMigrations = Array.isArray(wranglerConfig?.migrations) ? wranglerConfig.migrations : [];
+    const pending = pendingMigrations(liveMigrations, targetMigrations);
+    const tags = pending.map((entry) => (entry && typeof entry.tag === "string" && entry.tag ? entry.tag : "(untagged)"));
+    log(
+      `canary: migrations: live version ${currentVersionId} (source ${live.sha}${live.via ? `, via ${live.via}` : ""}) has ${liveMigrations.length} migration(s); target has ${targetMigrations.length}${pending.length > 0 ? `; NEW pending: ${tags.join(", ")}` : "; none pending"}`,
+    );
+    return {
+      known: true,
+      blocked: pending.length > 0,
+      tags,
+      liveCodeSha: live.sha,
+      liveVersionId: currentVersionId,
+      liveMigrationCount: liveMigrations.length,
+      targetMigrationCount: targetMigrations.length,
+    };
+  } catch (error) {
+    return { known: false, blocked: false, tags: [], reason: firstLine(error?.message || String(error), 200) };
+  }
+}
+
 /**
  * True when a deploy-free.yml run's head_sha matches and its execution window covers createdOn.
  * The window starts at run_started_at, not created_at: created_at includes queue time, so a later
@@ -926,7 +1101,9 @@ export function buildSlackText(info) {
     const gate = info.mode === "split" ? `after a clean ${Math.round(info.gateSeconds / 60)}-minute 5% gate` : `after a clean ${Math.round(info.gateSeconds / 60)}-minute forced-probe gate (full deploy)`;
     const routeWarnings = Array.isArray(info.routeWarnings) ? info.routeWarnings.filter((line) => present(line)) : [];
     const routeNote = routeWarnings.length > 0 ? ` Route sync: ${routeWarnings.join("; ")}.` : "";
-    return `services/free canary promoted (${envLabel}): \`${newId}\` is at 100% ${gate}. Previous version \`${currentId}\`. ${counts}.${routeNote}${info.runUrl ? ` Run: ${info.runUrl}` : ""}`;
+    const smokeWarnings = Array.isArray(info.smokeWarnings) ? info.smokeWarnings.filter((line) => present(line)) : [];
+    const smokeNote = smokeWarnings.length > 0 ? ` Smoke warnings: ${smokeWarnings.join("; ")}.` : "";
+    return `services/free canary promoted (${envLabel}): \`${newId}\` is at 100% ${gate}. Previous version \`${currentId}\`. ${counts}.${routeNote}${smokeNote}${info.runUrl ? ` Run: ${info.runUrl}` : ""}`;
   }
   if (info.outcome === "upload_failed") {
     const lines = [`${ASH_MENTION} services/free canary FAILED TO UPLOAD (${envLabel}): no traffic moved; the Worker stays on \`${currentId}\`@100%.`];
@@ -935,20 +1112,36 @@ export function buildSlackText(info) {
     if (info.runUrl) lines.push(`Run: ${info.runUrl}`);
     return lines.join("\n");
   }
-  if (info.outcome === "cancelled") {
-    const lines = [`${ASH_MENTION} services/free canary CANCELLED (${envLabel}): the job was stopped mid-canary; traffic is back on \`${currentId}\`@100%.`];
-    if (info.newVersionId) lines.push(`New version \`${newId}\` was not promoted.`);
-    if (info.summary) lines.push(info.summary);
-    for (const failure of info.failures ?? []) lines.push(`- ${failure.check}: ${failure.detail}`);
-    if (info.rollback) lines.push(`Rollback: \`${info.rollback}\``);
-    if (info.runUrl) lines.push(`Run: ${info.runUrl}`);
-    return lines.join("\n");
+  // ENG-1275: the failure post states what is ACTUALLY live (read back from Cloudflare), never an
+  // assumed rollback. rollbackOutcome: "verified" | "failed" | "forward_fix_only"; when absent a
+  // caller that does not pass it keeps the historical wording.
+  const kind = info.rollbackOutcome === "forward_fix_only" || info.forwardFixOnly === true ? "forward_fix_only" : info.rollbackOutcome === "failed" ? "failed" : "verified";
+  const liveText = present(info.liveSummary) ? info.liveSummary : null;
+  const tags = Array.isArray(info.migrationTags) ? info.migrationTags.filter((tag) => present(tag)) : [];
+  const cancelled = info.outcome === "cancelled";
+  let headline;
+  if (kind === "forward_fix_only") {
+    const action = cancelled ? "CANCELLED" : "FAILED";
+    const migrationText = tags.length > 0 ? tags.map((tag) => `\`${tag}\``).join(", ") : "a migration the live code does not have";
+    const liveIsPrevious = liveText === `${currentId}@100%`;
+    const liveTail = liveIsPrevious
+      ? `Live is \`${liveText}\` (the previous version, unchanged); no rollback was needed.`
+      : `Live is \`${liveText ?? "unknown"}\`; roll forward with a fix.`;
+    headline = `${ASH_MENTION} services/free canary ${action} (${envLabel}) — FORWARD-FIX ONLY: \`${newId}\` applies migration(s) ${migrationText}${info.liveCodeSha ? ` (live code \`${String(info.liveCodeSha).slice(0, 12)}\`)` : ""}; Cloudflare cannot deploy \`${currentId}@100%\` across them, so no rollback was attempted. ${liveTail}`;
+  } else if (kind === "failed") {
+    const action = cancelled ? "CANCELLED" : "ROLLBACK FAILED";
+    headline = `${ASH_MENTION} services/free canary ${action} (${envLabel}): \`${newId}\` failed and the rollback to \`${currentId}@100%\` did not take effect. Live is \`${liveText ?? "unknown"}\`${info.liveReadOk === false ? " (the live deployment could not be read back)" : ""}; forward fix required.`;
+  } else if (cancelled) {
+    headline = `${ASH_MENTION} services/free canary CANCELLED (${envLabel}): the job was stopped mid-canary; traffic is back on \`${currentId}@100%\`.${liveText ? ` (live verified: \`${liveText}\`)` : ""}`;
+  } else {
+    headline = `${ASH_MENTION} services/free canary ROLLED BACK (${envLabel}): \`${newId}\` failed and traffic is back on \`${currentId}@100%\`.${liveText ? ` (live verified: \`${liveText}\`)` : ""}`;
   }
-  const lines = [`${ASH_MENTION} services/free canary ROLLED BACK (${envLabel}): \`${newId}\` failed and traffic is back on \`${currentId}\`@100%.`];
+  const lines = [headline];
+  if (cancelled && info.newVersionId) lines.push(`New version \`${newId}\` was not promoted.`);
   if (info.summary) lines.push(info.summary);
   for (const failure of info.failures ?? []) lines.push(`- ${failure.check}: ${failure.detail}`);
-  lines.push(counts);
-  if (info.rollback) lines.push(`Rollback: \`${info.rollback}\``);
+  if (!cancelled) lines.push(counts);
+  if (info.rollback) lines.push(`${kind === "forward_fix_only" ? "Rollback command (not run)" : "Rollback"}: \`${info.rollback}\``);
   if (info.runUrl) lines.push(`Run: ${info.runUrl}`);
   return lines.join("\n");
 }
@@ -1454,7 +1647,18 @@ function runSmokeStep(config, deps, log) {
   const result = spawnSync(process.execPath, args, { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 });
   const output = `${result.stdout || ""}${result.stderr || ""}`;
   if (output.trim()) log(output.trimEnd());
-  return { ok: result.status === 0, detail: result.status === 0 ? "smoke passed" : `smoke exited ${result.status ?? "signal"}` };
+  // ENG-1275: smoke prints `WARN <name>: WARNING: ...` for provider-side signals (a model that
+  // fell back to another model via x-dl-fallback). Surface them in the promoted Slack post.
+  const warnings = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^WARN\s/.test(line))
+    .map((line) => line.replace(/^WARN\s+/, ""));
+  return {
+    ok: result.status === 0,
+    detail: result.status === 0 ? "smoke passed" : `smoke exited ${result.status ?? "signal"}`,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 /**
@@ -1886,6 +2090,8 @@ export async function runCanary(config, deps = {}) {
     runSmoke: deps.runSmoke,
     sha: deps.sha,
     env: deps.env ?? process.env,
+    gitShow: deps.gitShow,
+    cwd: deps.cwd,
   };
   const runUrl = runUrlFromEnv(d.env);
   const state = { currentVersionId: null, newVersionId: null, phase: "starting", updatedAt: new Date(now()).toISOString() };
@@ -1912,18 +2118,100 @@ export async function runCanary(config, deps = {}) {
     }
   }
 
+  // ENG-1275: a deploy that applies a migration the live version's code does not have cannot roll
+  // back (Cloudflare refuses `versions deploy <previous>@100%` across it). Detect it BEFORE moving
+  // traffic so a failed gate or smoke never attempts an impossible rollback.
+  const migrationCheck = currentVersionId
+    ? await resolvePendingMigrations({ config, currentVersionId, deps: d, log })
+    : { known: false, blocked: false, tags: [], reason: "no current deployment" };
+  const forwardFixOnly = migrationCheck.blocked === true;
+  if (currentVersionId) {
+    if (migrationCheck.known) {
+      if (forwardFixOnly) {
+        log(`canary: FORWARD-FIX ONLY: the target adds migration(s) ${migrationCheck.tags.join(", ")} the live code (${migrationCheck.liveCodeSha}) does not have; Cloudflare refuses to deploy ${currentVersionId}@100% after the migration is applied, so this run will not attempt a rollback. If the deploy fails, the new version stays live and needs a forward fix.`);
+      }
+    } else {
+      log(`canary: pending-migration check unknown (${migrationCheck.reason}); any rollback will be verified by reading the live deployment back`);
+    }
+    saveState({
+      migrationCheck: {
+        known: migrationCheck.known,
+        blocked: forwardFixOnly,
+        tags: migrationCheck.tags ?? [],
+        liveCodeSha: migrationCheck.liveCodeSha,
+        reason: migrationCheck.reason,
+      },
+      forwardFixOnly,
+    });
+  }
+
   let newVersionId = null;
-  let mode = config.migrationsChanged || !currentVersionId ? "full" : "split";
+  let mode = config.migrationsChanged || forwardFixOnly || !currentVersionId ? "full" : "split";
+  if (forwardFixOnly && !config.migrationsChanged) log(`canary: pending migration(s) ${migrationCheck.tags.join(", ")} force the full deploy path (no split)`);
   let gateSeconds = mode === "split" ? config.gateSeconds : config.fullGateSeconds;
 
-  const notifySlack = async (outcome, { summary, failures = [], newTraffic, currentTraffic, rollback, probeRequestsOk, routeWarnings } = {}) => {
+  const notifySlack = async (outcome, { summary, failures = [], newTraffic, currentTraffic, rollback, rollbackOutcome, liveSummary, liveReadOk, probeRequestsOk, routeWarnings, smokeWarnings } = {}) => {
     if (config.noSlack) return;
-    const text = buildSlackText({ outcome, environment: config.environment, mode, gateSeconds, currentVersionId, newVersionId, failures, summary, newTraffic, currentTraffic, rollback, runUrl, probeRequestsOk, routeWarnings });
+    const text = buildSlackText({
+      outcome,
+      environment: config.environment,
+      mode,
+      gateSeconds,
+      currentVersionId,
+      newVersionId,
+      failures,
+      summary,
+      newTraffic,
+      currentTraffic,
+      rollback,
+      rollbackOutcome,
+      liveSummary,
+      liveReadOk,
+      migrationTags: migrationCheck.tags ?? [],
+      liveCodeSha: migrationCheck.liveCodeSha,
+      runUrl,
+      probeRequestsOk,
+      routeWarnings,
+      smokeWarnings,
+    });
     const posted = await postSlack(config.slackWebhook, text, fetchImpl);
     if (!posted.posted) log(`canary: Slack post failed: ${posted.error}`);
     else log(`canary: Slack ${outcome} post sent to #product-eng`);
   };
   const notifyRollback = (info = {}) => notifySlack("rolled_back", info);
+
+  /** Flattens a doRollback result into the fields buildSlackText reads. */
+  const rollbackFields = (rollback) => {
+    if (!rollback || typeof rollback !== "object") return rollback ? { rollback } : {};
+    return {
+      rollback: rollback.command ?? null,
+      rollbackOutcome: rollback.forwardFixOnly ? "forward_fix_only" : rollback.verified ? "verified" : "failed",
+      liveSummary: rollback.liveSummary,
+      liveReadOk: rollback.liveReadOk,
+    };
+  };
+
+  /** Reads `wrangler deployments status --json` back so every post states what is actually live. */
+  const readLiveBack = async () => {
+    const status = await readDeploymentStatus(config, d);
+    if (!status.ok) {
+      log(`canary: could not read the live deployment back (${status.error})`);
+      return { readOk: false, summary: "unknown", versions: [] };
+    }
+    const live = parseDeploymentVersions(status.raw).filter((v) => v.percentage > 0);
+    const versions = [...new Map(live.map((v) => [v.versionId, v])).values()];
+    const summary = versions.length > 0 ? versions.map((v) => `${v.versionId}@${v.percentage}%`).join(", ") : "none";
+    log(`canary: live deployment read back: ${summary}`);
+    return { readOk: true, summary, versions };
+  };
+
+  /** A one-line summary suffix that matches the rollback result (never claims a rollback that did not happen). */
+  const rollbackNote = (base, fields) =>
+    fields.rollbackOutcome === "forward_fix_only"
+      ? `${base} Rollback was not attempted: the deploy applies a pending migration (forward-fix only).`
+      : fields.rollbackOutcome === "failed"
+        ? `${base} The automatic rollback did not take effect.`
+        : `${base} The deploy was rolled back automatically.`;
 
   const doRollback = async (reason) => {
     if (!currentVersionId) {
@@ -1931,24 +2219,54 @@ export async function runCanary(config, deps = {}) {
       return null;
     }
     const command = rollbackCommand(config, currentVersionId);
+    if (forwardFixOnly) {
+      log(`canary: NOT attempting rollback (${reason}): forward-fix only — the target applies migration(s) ${migrationCheck.tags.join(", ")} the live code ${migrationCheck.liveCodeSha} does not have, so Cloudflare would refuse ${currentVersionId}@100%`);
+      const live = await readLiveBack();
+      saveState({ phase: "forward_fix_only", liveSummary: live.summary });
+      return { attempted: false, forwardFixOnly: true, command, verified: false, liveSummary: live.summary, liveReadOk: live.readOk };
+    }
     saveState({ phase: "rolling_back" });
     log(`canary: rolling back to ${currentVersionId}@100%: ${command}`);
+    let commandOk = false;
+    let commandError = "";
     try {
       const result = await d.exec(wranglerArgs(config, ["versions", "deploy", `${currentVersionId}@100%`, "-y", "--message", `canary rollback: ${reason}`.slice(0, 120)]));
-      if (result.code !== 0) {
-        saveState({ phase: "rollback_failed" });
-        log(`canary: ROLLBACK COMMAND FAILED (exit ${result.code}): ${firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 300)}`);
+      if (result.code === 0) commandOk = true;
+      else {
+        commandError = firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 300);
+        log(`canary: ROLLBACK COMMAND FAILED (exit ${result.code}): ${commandError}`);
         log(`canary: run it by hand: ${command}`);
-        return command;
       }
-      log(`canary: rolled back to ${currentVersionId}@100%`);
-      saveState({ phase: "rolled_back" });
     } catch (error) {
-      saveState({ phase: "rollback_failed" });
-      log(`canary: ROLLBACK COMMAND FAILED: ${error?.message || String(error)}`);
+      commandError = firstLine(error?.message || String(error), 300);
+      log(`canary: ROLLBACK COMMAND FAILED: ${commandError}`);
       log(`canary: run it by hand: ${command}`);
     }
-    return command;
+    // ENG-1275: never assume the rollback took effect — read the live deployment back.
+    const live = await readLiveBack();
+    const liveOldOnly = live.readOk && live.versions.length === 1 && live.versions[0].versionId === currentVersionId && live.versions[0].percentage >= 100;
+    if (commandOk && liveOldOnly) {
+      log(`canary: rolled back to ${currentVersionId}@100% (live verified: ${live.summary})`);
+      saveState({ phase: "rolled_back", liveSummary: live.summary });
+    } else if (!commandOk && liveOldOnly) {
+      log(`canary: the rollback command failed, but the live deployment reads back as ${live.summary} (previous version is live)`);
+      saveState({ phase: "rolled_back", liveSummary: live.summary });
+    } else if (commandOk) {
+      log(`canary: ROLLBACK NOT CONFIRMED: the rollback command succeeded but the live deployment reads back as ${live.summary}, expected ${currentVersionId}@100%`);
+      saveState({ phase: "rollback_unverified", liveSummary: live.summary });
+    } else {
+      saveState({ phase: "rollback_failed", liveSummary: live.summary });
+    }
+    return {
+      attempted: true,
+      forwardFixOnly: false,
+      command,
+      commandOk,
+      commandError,
+      verified: liveOldOnly,
+      liveSummary: live.summary,
+      liveReadOk: live.readOk,
+    };
   };
 
   // ENG-803 review: a cancelled or timed-out job (SIGTERM/SIGINT) must not leave the split live.
@@ -1958,13 +2276,18 @@ export async function runCanary(config, deps = {}) {
     cancel.requested = true;
     cancel.signal = String(signalName || "signal");
     cancel.promise = (async () => {
-      log(`canary: received ${cancel.signal}; rolling back to ${currentVersionId ?? "(none)"}@100%`);
-      let rollback = null;
-      if (currentVersionId) rollback = await doRollback(`cancelled (${cancel.signal})`);
+      log(`canary: received ${cancel.signal}; ${forwardFixOnly ? "not rolling back (forward-fix only)" : `rolling back to ${currentVersionId ?? "(none)"}@100%`}`);
+      const rollback = currentVersionId ? await doRollback(`cancelled (${cancel.signal})`) : null;
+      const fields = rollbackFields(rollback);
+      const base = `The job was cancelled (${cancel.signal}) during the canary.`;
       await notifySlack("cancelled", {
-        summary: `The job was cancelled (${cancel.signal}) during the canary; the previous version was put back.`,
+        summary: fields.rollbackOutcome === "forward_fix_only"
+          ? `${base} Rollback was not attempted: the deploy applies a pending migration (forward-fix only).`
+          : fields.rollbackOutcome === "failed"
+            ? `${base} The automatic rollback did not take effect.`
+            : `${base} The previous version was put back.`,
         failures: [{ check: "cancelled", detail: `received ${cancel.signal}` }],
-        rollback,
+        ...fields,
       });
     })();
     return cancel.promise;
@@ -2072,7 +2395,12 @@ export async function runCanary(config, deps = {}) {
       return { ok: false, stage: "cancelled", currentVersionId, newVersionId };
     }
     const rollback = await doRollback("deploy command failed");
-    await notifyRollback({ summary: `The ${mode === "split" ? "split" : "full"} deploy command failed before the gate started.`, failures: [{ check: "deploy", detail: firstLine(error?.message || String(error), 300) }], rollback });
+    const fields = rollbackFields(rollback);
+    await notifyRollback({
+      summary: rollbackNote(`The ${mode === "split" ? "split" : "full"} deploy command failed before the gate started.`, fields),
+      failures: [{ check: "deploy", detail: firstLine(error?.message || String(error), 300) }],
+      ...fields,
+    });
     return { ok: false, stage: "deploy", currentVersionId, newVersionId };
   }
   if (cancel.requested) {
@@ -2088,7 +2416,15 @@ export async function runCanary(config, deps = {}) {
   if (!gate.ok) {
     log(`canary: GATE FAILED after ${Math.round(gate.elapsedMs / 1000)}s: ${gate.failures.map((f) => `${f.check}: ${f.detail}`).join("; ")}`);
     const rollback = await doRollback("canary gate failed");
-    await notifyRollback({ summary: `The ${mode === "split" ? `${Math.round(config.gateSeconds / 60)}-minute 5% gate` : `${Math.round(config.fullGateSeconds / 60)}-minute forced-probe gate (full deploy)`} failed; the deploy was rolled back automatically.`, failures: gate.failures, newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
+    const fields = rollbackFields(rollback);
+    await notifyRollback({
+      summary: rollbackNote(`The ${mode === "split" ? `${Math.round(config.gateSeconds / 60)}-minute 5% gate` : `${Math.round(config.fullGateSeconds / 60)}-minute forced-probe gate (full deploy)`} failed.`, fields),
+      failures: gate.failures,
+      newTraffic: gate.newTraffic,
+      currentTraffic: gate.currentTraffic,
+      ...fields,
+      probeRequestsOk: gate.probeOkRequests,
+    });
     return { ok: false, stage: "gate", failures: gate.failures, currentVersionId, newVersionId, gate };
   }
   log(`canary: gate passed after ${Math.round(gate.elapsedMs / 1000)}s (${gate.probeRounds} probe rounds, ${gate.trafficPolls} traffic checks, ${gate.probeOkRequests} healthy probe requests excluded from the new version's count)`);
@@ -2110,7 +2446,15 @@ export async function runCanary(config, deps = {}) {
     } catch (error) {
       log(`canary: promote failed: ${error?.message || String(error)}`);
       const rollback = await doRollback("promote failed");
-      await notifyRollback({ summary: "The gate passed but the promote to 100% failed.", failures: [{ check: "promote", detail: firstLine(error?.message || String(error), 300) }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
+      const fields = rollbackFields(rollback);
+      await notifyRollback({
+        summary: rollbackNote("The gate passed but the promote to 100% failed.", fields),
+        failures: [{ check: "promote", detail: firstLine(error?.message || String(error), 300) }],
+        newTraffic: gate.newTraffic,
+        currentTraffic: gate.currentTraffic,
+        ...fields,
+        probeRequestsOk: gate.probeOkRequests,
+      });
       return { ok: false, stage: "promote", currentVersionId, newVersionId, gate };
     }
     await warmDirectory("post-promote warm");
@@ -2148,12 +2492,13 @@ export async function runCanary(config, deps = {}) {
   if (!routes.ok) {
     log(`canary: ROUTE SYNC FAILED: ${routes.error}`);
     const rollback = await doRollback("route sync failed after promotion");
+    const fields = rollbackFields(rollback);
     await notifyRollback({
-      summary: `The canary passed and \`${newVersionId}\` was promoted to 100%, then syncing the Workers routes from the wrangler config failed (${routes.error}); the deploy was rolled back automatically.`,
+      summary: rollbackNote(`The canary passed and \`${newVersionId}\` was promoted to 100%, then syncing the Workers routes from the wrangler config failed (${routes.error}).`, fields),
       failures: [{ check: "routes", detail: firstLine(routes.error, 300) }],
       newTraffic: gate.newTraffic,
       currentTraffic: gate.currentTraffic,
-      rollback,
+      ...fields,
       probeRequestsOk: gate.probeOkRequests,
     });
     return { ok: false, stage: "routes", currentVersionId, newVersionId, gate };
@@ -2163,6 +2508,7 @@ export async function runCanary(config, deps = {}) {
     return { ok: false, stage: "cancelled", currentVersionId, newVersionId, gate };
   }
 
+  let smokeWarnings = [];
   if (!config.skipSmoke) {
     log("canary: running the post-deploy smoke suite");
     const smoke = runSmokeStep(config, d, log);
@@ -2173,13 +2519,23 @@ export async function runCanary(config, deps = {}) {
     if (!smoke.ok) {
       log(`canary: SMOKE FAILED: ${smoke.detail}`);
       const rollback = await doRollback("smoke failed after promotion");
-      await notifyRollback({ summary: `The canary passed and \`${newVersionId}\` was promoted to 100%, then the post-deploy smoke suite failed (${smoke.detail}); the deploy was rolled back automatically.`, failures: [{ check: "smoke", detail: smoke.detail }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
+      const fields = rollbackFields(rollback);
+      await notifyRollback({
+        summary: rollbackNote(`The canary passed and \`${newVersionId}\` was promoted to 100%, then the post-deploy smoke suite failed (${smoke.detail}).`, fields),
+        failures: [{ check: "smoke", detail: smoke.detail }],
+        newTraffic: gate.newTraffic,
+        currentTraffic: gate.currentTraffic,
+        ...fields,
+        probeRequestsOk: gate.probeOkRequests,
+      });
       return { ok: false, stage: "smoke", currentVersionId, newVersionId, gate };
     }
-    log("canary: smoke passed");
+    smokeWarnings = Array.isArray(smoke.warnings) ? smoke.warnings : [];
+    if (smokeWarnings.length > 0) log(`canary: smoke passed with ${smokeWarnings.length} warning(s) (provider-side, not a deploy failure): ${smokeWarnings.join("; ")}`);
+    else log("canary: smoke passed");
   }
 
-  await notifySlack("promoted", { newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, probeRequestsOk: gate.probeOkRequests, routeWarnings: routes.warnings });
+  await notifySlack("promoted", { newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, probeRequestsOk: gate.probeOkRequests, routeWarnings: routes.warnings, smokeWarnings });
   saveState({ phase: "done" });
   log(`canary: DONE ${newVersionId} at 100% (previous ${currentVersionId ?? "none"})`);
   return { ok: true, stage: "done", mode, currentVersionId, newVersionId, gate };
@@ -2229,22 +2585,59 @@ export async function runCleanup(config, deps = {}) {
     log(`canary cleanup: live ${liveSummary} is not the previous version, but the state file has no previous version id; roll back by hand`);
     return { ok: false, rolledBack: false };
   }
+  if (state.forwardFixOnly === true) {
+    const tags = Array.isArray(state.migrationCheck?.tags) ? state.migrationCheck.tags.filter((tag) => present(tag)) : [];
+    log(`canary cleanup: FORWARD-FIX ONLY — the run applies pending migration(s) ${tags.length > 0 ? tags.join(", ") : "(see the canary log)"}; NOT attempting a rollback to ${target}@100%. Live is ${liveSummary}; roll forward with a fix`);
+    if (!config.noSlack && state.phase !== "forward_fix_only") {
+      const text = buildSlackText({
+        outcome: "rolled_back",
+        environment: config.environment,
+        mode: "split",
+        gateSeconds: config.gateSeconds,
+        currentVersionId: target,
+        newVersionId: state.newVersionId ?? null,
+        failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) before the canary finished while another version was live" }],
+        summary: "The canary job did not finish; the cleanup step could not roll back because the deploy applies a pending Durable Object migration.",
+        rollback: rollbackCommand(config, target),
+        rollbackOutcome: "forward_fix_only",
+        liveSummary,
+        migrationTags: tags,
+        liveCodeSha: state.migrationCheck?.liveCodeSha,
+        runUrl,
+      });
+      const posted = await postSlack(config.slackWebhook, text, fetchImpl);
+      if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
+      else log("canary cleanup: Slack forward-fix post sent to #product-eng");
+    }
+    return { ok: false, rolledBack: false, forwardFixOnly: true };
+  }
   log(`canary cleanup: live ${liveSummary} (phase ${state.phase ?? "unknown"}) is not the previous version ${target}; putting ${target}@100% back`);
   const command = rollbackCommand(config, target);
   log(`canary cleanup: command: ${command}`);
   let rolledBack = false;
+  let afterSummary = null;
   try {
     const result = await d.exec(wranglerArgs(config, ["versions", "deploy", `${target}@100%`, "-y", "--message", "canary cleanup rollback"]));
-    if (result.code === 0) {
-      rolledBack = true;
-      log(`canary cleanup: rolled back to ${target}@100%`);
-    } else {
+    if (result.code === 0) log(`canary cleanup: rollback command succeeded; reading the live deployment back`);
+    else {
       log(`canary cleanup: ROLLBACK COMMAND FAILED (exit ${result.code}): ${firstLine(`${result.stderr || ""} ${result.stdout || ""}`, 300)}`);
       log(`canary cleanup: run it by hand: ${command}`);
     }
   } catch (error) {
     log(`canary cleanup: ROLLBACK COMMAND FAILED: ${error?.message || String(error)}`);
     log(`canary cleanup: run it by hand: ${command}`);
+  }
+  // ENG-1275: read the live deployment back; never report ROLLED BACK unless the previous version is the only one live.
+  const after = await readDeploymentStatus(config, d);
+  if (!after.ok) {
+    log(`canary cleanup: could not read the live deployment back after the rollback attempt (${after.error}); not claiming a rollback`);
+  } else {
+    const afterLive = parseDeploymentVersions(after.raw).filter((v) => v.percentage > 0);
+    const afterUnique = [...new Map(afterLive.map((v) => [v.versionId, v])).values()];
+    afterSummary = afterUnique.length > 0 ? afterUnique.map((v) => `${v.versionId}@${v.percentage}%`).join(", ") : "none";
+    rolledBack = afterUnique.length === 1 && afterUnique[0].versionId === target && afterUnique[0].percentage >= 100;
+    if (rolledBack) log(`canary cleanup: rolled back to ${target}@100% (live verified: ${afterSummary})`);
+    else log(`canary cleanup: ROLLBACK NOT CONFIRMED: live reads back as ${afterSummary}, expected ${target}@100%`);
   }
   if (rolledBack && !config.noSlack && state.phase !== "rolled_back") {
     const text = buildSlackText({
@@ -2257,11 +2650,33 @@ export async function runCleanup(config, deps = {}) {
       failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) before the canary finished while another version was live" }],
       summary: "The canary job did not finish; the cleanup step put the previous version back at 100%.",
       rollback: command,
+      rollbackOutcome: "verified",
+      liveSummary: afterSummary,
       runUrl,
     });
     const posted = await postSlack(config.slackWebhook, text, fetchImpl);
     if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
     else log("canary cleanup: Slack rollback post sent to #product-eng");
+  }
+  if (!rolledBack && !config.noSlack && state.phase !== "rollback_failed" && state.phase !== "rollback_unverified") {
+    const text = buildSlackText({
+      outcome: "rolled_back",
+      environment: config.environment,
+      mode: "split",
+      gateSeconds: config.gateSeconds,
+      currentVersionId: target,
+      newVersionId: state.newVersionId ?? null,
+      failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) before the canary finished while another version was live" }],
+      summary: "The canary job did not finish; the automatic rollback did not take effect.",
+      rollback: command,
+      rollbackOutcome: "failed",
+      liveSummary: afterSummary ?? "unknown",
+      liveReadOk: after.ok,
+      runUrl,
+    });
+    const posted = await postSlack(config.slackWebhook, text, fetchImpl);
+    if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
+    else log("canary cleanup: Slack rollback-failed post sent to #product-eng");
   }
   return { ok: rolledBack, rolledBack };
 }

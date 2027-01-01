@@ -131,6 +131,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.changes.outputs.target || github.event.workflow_run.head_sha || github.sha }}
+          # ENG-1275: canary.mjs reads the wrangler config at the LIVE version's source sha
+          # (`git show <sha>:services/free/wrangler.cloudflare.jsonc`) to detect pending migrations.
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -241,6 +244,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.changes.outputs.target || github.event.workflow_run.head_sha || github.sha }}
+          # ENG-1275: canary.mjs reads the wrangler config at the LIVE version's source sha
+          # (`git show <sha>:services/free/wrangler.cloudflare.jsonc`) to detect pending migrations.
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22

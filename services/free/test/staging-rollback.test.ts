@@ -22,18 +22,26 @@ function makeConfig(stateFile: string, overrides: Record<string, any> = {}) {
   };
 }
 
-function makeExec(options: { status?: unknown; statusRaw?: string; statusCode?: number; statusThrows?: boolean; deployFails?: boolean } = {}) {
+function makeExec(options: { status?: unknown; statusRaw?: string; statusRawAfterDeploy?: string; statusCode?: number; statusThrows?: boolean; deployFails?: boolean; deploySucceedsSilently?: boolean; rollbackFails?: boolean } = {}) {
   const calls: string[][] = [];
+  // The fake tracks the live deployment: a successful `versions deploy <id>@100%` changes what
+  // `deployments status` reports next, so the rollback read-back can verify it (ENG-1275).
+  let status: any = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
+  let deployed = false;
   const exec = async (args: string[]) => {
     calls.push(args);
     if (args.includes("deployments") && args.includes("status")) {
       if (options.statusThrows) throw new Error("wrangler exploded");
+      if (deployed && options.statusRawAfterDeploy !== undefined) return { code: 0, stdout: options.statusRawAfterDeploy, stderr: "" };
       if (options.statusRaw !== undefined) return { code: options.statusCode ?? 0, stdout: options.statusRaw, stderr: "" };
-      const status = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
       return { code: options.statusCode ?? 0, stdout: JSON.stringify(status), stderr: options.statusCode ? "forbidden" : "" };
     }
     if (args.includes("versions") && args.includes("deploy")) {
+      deployed = true;
       if (options.deployFails) return { code: 1, stdout: "", stderr: "deploy exploded" };
+      if (options.rollbackFails) return { code: 1, stdout: "", stderr: 'Invalid deployment: The version cannot be deployed because it has a resource the migration created' };
+      const assigned = args.map((arg) => /^([0-9a-f-]{36})@(\d+)%$/.exec(arg)).find(Boolean);
+      if (assigned && !options.deploySucceedsSilently) status = { versions: [{ version_id: assigned[1], percentage: Number(assigned[2]) }] };
       return { code: 0, stdout: "deployed", stderr: "" };
     }
     return { code: 0, stdout: "", stderr: "" };
@@ -182,7 +190,8 @@ describe("staging rollback: rollback", () => {
       assert.equal(result.ok, false, JSON.stringify(options));
       assert.equal(result.rolledBack, false);
       assert.equal(calls.some((args) => args.includes("deploy")), false);
-      assert.equal(posts.length, 0);
+      assert.equal(posts.length, 1);
+      assert.match(posts[0]!.body.text, /ROLLBACK FAILED/);
     }
   });
 
@@ -196,7 +205,8 @@ describe("staging rollback: rollback", () => {
     assert.equal(result.ok, false);
     assert.equal(result.rolledBack, false);
     assert.equal(calls.some((args) => args.includes("deploy")), false);
-    assert.equal(posts.length, 0);
+    assert.equal(posts.length, 1);
+    assert.match(posts[0]!.body.text, /ROLLBACK FAILED/);
     assert.match(logs.join("\n"), /roll back by hand/);
   });
 
@@ -210,7 +220,8 @@ describe("staging rollback: rollback", () => {
     const result = await runStagingRollback(config, { exec, fetchImpl, log: (line: string) => logs.push(line) });
     assert.equal(result.ok, false);
     assert.equal(result.rolledBack, false);
-    assert.equal(posts.length, 0);
+    assert.equal(posts.length, 1);
+    assert.match(posts[0]!.body.text, /ROLLBACK FAILED/);
     assert.ok(logs.join("\n").includes(rollbackCommand(config, OLD)));
   });
 
@@ -265,5 +276,91 @@ describe("staging rollback: args and config", () => {
     assert.equal(config.noSlack, true);
     assert.equal(config.config, "a.jsonc");
     assert.equal(config.stateFile, "/tmp/s.json");
+  });
+});
+
+describe("staging rollback: ENG-1275 pending migrations and verified rollbacks", () => {
+  const LIVE_SHA = "27b5f357e7ab890bc0fbaa88250d075261667b8b";
+  const prodConfig = JSON.parse(readFileSync("services/free/wrangler.cloudflare.jsonc", "utf8"));
+  const stagingWranglerConfig = { ...prodConfig, name: "directionallylocal-free-staging" };
+  const liveConfig = { ...prodConfig, migrations: prodConfig.migrations.filter((entry: any) => entry.tag !== "v6") };
+
+  function versionFetch() {
+    return async (url: string | URL) => {
+      if (String(url).includes("/versions/")) {
+        return new Response(JSON.stringify({ success: true, errors: [], result: { annotations: { "workers/message": `canary ${LIVE_SHA} run=1 attempt=1 2027-01-01T00:00:00.000Z`, "workers/triggered_by": "upload" } } }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+  }
+
+  it("records forwardFixOnly when the staging deploy adds a migration the live code does not have", async () => {
+    const stateFile = tempStateFile();
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: OLD, percentage: 100 }] } });
+    const logs: string[] = [];
+    const config = makeConfig(stateFile, { accountId: "acct-id", apiToken: "cf-token", wranglerConfig: stagingWranglerConfig });
+    const result = await recordStagingBaseline(config, { exec, log: (line: string) => logs.push(line), fetchImpl: versionFetch(), gitShow: () => JSON.stringify(liveConfig) });
+    assert.equal(result.ok, true);
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(state.stagingPreviousVersionId, OLD);
+    assert.equal(state.forwardFixOnly, true);
+    assert.deepEqual(state.migrationCheck.tags, ["v6"]);
+    assert.match(logs.join("\n"), /FORWARD-FIX ONLY: this deploy adds migration\(s\) v6/);
+    assert.equal(calls.length, 1, "only the deployments status read");
+  });
+
+  it("does not attempt a rollback when forwardFixOnly was recorded, and reports the real live version", async () => {
+    const stateFile = tempStateFile();
+    writeState(stateFile, { stagingPreviousVersionId: OLD, recordedAt: "2027-01-01T00:00:00.000Z", forwardFixOnly: true, migrationCheck: { known: true, blocked: true, tags: ["v6"] } });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] } });
+    const { fetchImpl, posts } = makeFetch();
+    const logs: string[] = [];
+    const result = await runStagingRollback(makeConfig(stateFile), { exec, fetchImpl: fetchImpl as unknown as typeof fetch, log: (line: string) => logs.push(line) });
+    assert.equal(result.ok, false);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false, "no rollback deploy");
+    assert.equal(posts.length, 1);
+    const text = posts[0]!.body.text;
+    assert.match(text, /FORWARD-FIX ONLY/);
+    assert.ok(text.includes(`Live is \`${NEW}@100%\``));
+    const joined = logs.join("\n");
+    assert.match(joined, /FORWARD-FIX ONLY/);
+    assert.match(joined, /NOT attempting a rollback/);
+    assert.match(joined, new RegExp(`Live is ${NEW}@100%`));
+  });
+
+  it("does not post a rollback when the rollback command succeeds but the live version did not change", async () => {
+    const stateFile = tempStateFile();
+    writeState(stateFile, { stagingPreviousVersionId: OLD, recordedAt: "2027-01-01T00:00:00.000Z" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] }, deploySucceedsSilently: true });
+    const { fetchImpl, posts } = makeFetch();
+    const logs: string[] = [];
+    const result = await runStagingRollback(makeConfig(stateFile), { exec, fetchImpl: fetchImpl as unknown as typeof fetch, log: (line: string) => logs.push(line) });
+    assert.equal(result.ok, false);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), true, "rollback was attempted");
+    assert.equal(posts.length, 1);
+    const text = posts[0]!.body.text;
+    assert.match(text, /ROLLBACK FAILED/);
+    assert.ok(text.includes(`Live is \`${NEW}@100%\``));
+    assert.match(logs.join("\n"), /ROLLBACK NOT CONFIRMED: live reads back as .*@100%/);
+  });
+
+  it("posts ROLLBACK FAILED with live unknown when the read-back after the rollback attempt fails", async () => {
+    const stateFile = tempStateFile();
+    writeState(stateFile, { stagingPreviousVersionId: OLD, recordedAt: "2027-01-01T00:00:00.000Z" });
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] }, statusRawAfterDeploy: "not json" });
+    const { fetchImpl, posts } = makeFetch();
+    const logs: string[] = [];
+    const result = await runStagingRollback(makeConfig(stateFile), { exec, fetchImpl: fetchImpl as unknown as typeof fetch, log: (line: string) => logs.push(line) });
+    assert.equal(result.ok, false);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), true, "rollback was attempted");
+    assert.equal(posts.length, 1);
+    const text = posts[0]!.body.text;
+    assert.match(text, /ROLLBACK FAILED/);
+    assert.match(text, /Live is `unknown`/);
+    assert.match(text, /could not be read back/);
+    assert.match(logs.join("\n"), /could not read the live deployment back/);
   });
 });
