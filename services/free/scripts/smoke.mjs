@@ -19,7 +19,8 @@
 //   - the sign-in page loads (200, the sign-in title and the GitHub/Google buttons).
 //   - every plan model answers through api.*: DeepSeek, Kimi, Hy4, GLM with SMOKE_API_KEY and
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
-//     x-dl-fallback header (a model that fell back is not answering).
+//     x-dl-fallback header (ENG-1275: a 200 served by a fallback model is a provider-side
+//     WARNING, not a failed check — it does not fail the smoke or trigger a rollback).
 //   - every model id /v1/plans lists answers a 1-token request on BOTH routes: OpenAI
 //     (POST /v1/chat/completions) and Anthropic (POST /anthropic/v1/messages), with max_tokens: 1
 //     (GLM uses max_tokens: 256, ENG-1106), 200 and no x-dl-fallback (empty content is expected at
@@ -29,13 +30,14 @@
 //     (detail: "<model> route=<route> status=<status> latency=<latency_ms>ms"). A transient
 //     failure on a plan-model probe (HTTP status >= 500, error code/type upstream_unavailable, or
 //     a thrown fetch) is retried up to 2 times (3 attempts total, 250ms then 500ms backoff);
-//     4xx responses, x-dl-fallback 200s and invalid 200 bodies fail immediately. Retried checks
-//     append " retried <N>x" to the detail and report retried (ENG-878).
+//     4xx responses and invalid 200 bodies fail immediately. A 200 with x-dl-fallback is a
+//     provider-side WARNING (ENG-1275), never a failed check. Retried checks append
+//     " retried <N>x" to the detail and report retried (ENG-878).
 //   - one Anthropic-route content check (models:anthropic:content): POST /anthropic/v1/messages
 //     with DEEPSEEK and max_tokens: 256 (enough for reasoning models to return content, ENG-764),
-//     200, no x-dl-fallback, and at least one non-empty text block in content. Reports model,
-//     route, status and latency_ms like the plan probes (detail: "<model> route=anthropic
-//     status=<status> latency=<latency_ms>ms" plus any failure reason).
+//     200, no x-dl-fallback (a fallback 200 is a WARNING), and at least one non-empty text block
+//     in content. Reports model, route, status and latency_ms like the plan probes (detail:
+//     "<model> route=anthropic status=<status> latency=<latency_ms>ms" plus any failure reason).
 //   - --wait-probes=SECONDS waits before the checks until the status probes are fresh (a fresh
 //     staging Worker gets its first probes from the 5-minute cron trigger).
 //   - admin config reads: GET /v1/admin/config with an admin bearer (SMOKE_ADMIN_TOKEN) or a
@@ -50,10 +52,10 @@
 //     /v1/plans (staging requires true; on prod `available === false` is a WARNING skip because
 //     the global weekly Free pool legitimately fills during the week, while a missing freePlan,
 //     a non-boolean or a non-200 fails). free-plan:deepseek sends a 1-token chat completion on
-//     DEEPSEEK with SMOKE_FREE_API_KEY (200, non-empty choices, no x-dl-fallback; any 4xx
-//     including 402 free_capacity_full fails at once). Staging requires SMOKE_FREE_API_KEY; on
-//     prod a missing key skips the chat probe with a WARNING (the freePlan.available read still
-//     runs).
+//     DEEPSEEK with SMOKE_FREE_API_KEY (200, non-empty choices; an x-dl-fallback 200 is a
+//     provider-side WARNING, ENG-1275; any 4xx including 402 free_capacity_full fails at once).
+//     Staging requires SMOKE_FREE_API_KEY; on prod a missing key skips the chat probe with a
+//     WARNING (the freePlan.available read still runs).
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
 //     (cs_test_...). Staging mode refuses to run when the API or site host is a prod host
 //     (api.dl.new, dl.new, ...), so it can never write to prod; prod is read-only in this script.
@@ -450,7 +452,13 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   };
   const guard = async (name, fn) => {
     try {
-      const { ok, detail, ...extra } = await fn();
+      const { ok, detail, warn, ...extra } = await fn();
+      // ENG-1275: a provider-side signal (x-dl-fallback 200) is a WARNING in `skipped`, never a
+      // failed check: it does not fail the smoke and does not trigger a deploy rollback.
+      if (warn === true) {
+        skipped.push({ name, detail: `WARNING: ${detail}` });
+        return true;
+      }
       return record(name, ok, detail, extra);
     } catch (error) {
       const message = error?.name === "TimeoutError" ? `timed out after ${config.timeoutMs}ms` : firstLine(error?.message || String(error));
@@ -588,7 +596,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       return { ok: false, detail: `${model}: ${statusLine(response.status)} ${error}` };
     }
     if (typeof content !== "string" || !content.trim()) return { ok: false, detail: `${model}: 200 but empty content` };
-    if (fallback) return { ok: false, detail: `${model}: fell back to ${fallback} (x-dl-fallback)` };
+    if (fallback) return { warn: true, detail: `${model}: fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
     return { ok: true, detail: `${model}: 200` };
   };
   for (const [name, model] of [
@@ -685,7 +693,9 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
                 // ENG-878: retry only transient upstream failures; 4xx is a real routing/auth bug.
                 transient = status >= 500 || (status < 400 && errorCode === "upstream_unavailable");
               } else if (fallback) {
-                return result(false, `fell back to ${fallback} (x-dl-fallback)`);
+                // ENG-1275: provider-side fallback (the model's own provider failed and the router
+                // served another model) is a WARNING, not a code regression or rollback trigger.
+                return { warn: true, detail: `${detailBase()} fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
               } else {
                 const validBody = route === "openai" ? Array.isArray(body?.choices) && body.choices.length > 0 : Array.isArray(body?.content);
                 if (!validBody) return result(false, route === "openai" ? "response has no choices" : "response has no content array");
@@ -731,7 +741,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
         const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
         return result(false, error);
       }
-      if (fallback) return result(false, `fell back to ${fallback} (x-dl-fallback)`);
+      if (fallback) return { warn: true, detail: `${detailBase()} fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
       const hasText = Array.isArray(body?.content) && body.content.some((block) => block && block.type === "text" && typeof block.text === "string" && block.text.trim() !== "");
       if (!hasText) return result(false, "200 but empty content");
       return result(true);
@@ -793,7 +803,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
           // 4xx (incl. 402 free_capacity_full) is a real Free-plan breakage: fail at once.
           transient = status >= 500;
         } else if (fallback) {
-          return { ok: false, detail: `${DEEPSEEK}: fell back to ${fallback} (x-dl-fallback)` };
+          return { warn: true, detail: `${DEEPSEEK}: fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
         } else if (!Array.isArray(body?.choices) || body.choices.length === 0) {
           return { ok: false, detail: `${DEEPSEEK}: 200 but response has no choices` };
         } else {
@@ -989,7 +999,8 @@ function printHuman(config, result) {
   for (const skip of result.skipped) console.log(`${String(skip.detail).startsWith("WARNING") ? "WARN" : "SKIP"} ${skip.name}: ${skip.detail}`);
   const passed = result.checks.filter((c) => c.ok).length;
   const failed = result.checks.length - passed;
-  console.log(`smoke: ${passed} passed, ${failed} failed`);
+  const warnings = result.skipped.filter((s) => String(s.detail).startsWith("WARNING")).length;
+  console.log(`smoke: ${passed} passed, ${failed} failed${warnings > 0 ? `, ${warnings} warning${warnings === 1 ? "" : "s"}` : ""}`);
 }
 
 async function main() {

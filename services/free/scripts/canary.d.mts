@@ -113,6 +113,23 @@ export function buildCanaryUploadMessage(input?: { sha?: string; runId?: string 
 export function resolveCanarySourceSha(deps: Record<string, any> | undefined, env: Record<string, string | undefined> | undefined): string;
 export function parseCanaryUploadProvenance(message: unknown): { sha: string; runId: string | null; runAttempt: number | null } | null;
 export function parseCanaryUploadMessage(message: unknown): string | null;
+export const WRANGLER_CONFIG_COMMITTED_PATH: string;
+export function pendingMigrations(liveMigrations: unknown, targetMigrations: unknown): Array<Record<string, unknown>>;
+export function resolvePendingMigrations(options?: {
+  config: Record<string, any>;
+  currentVersionId?: string | null;
+  deps?: Record<string, any>;
+  log?: (line: string) => void;
+}): Promise<{
+  known: boolean;
+  blocked: boolean;
+  tags: string[];
+  reason?: string;
+  liveCodeSha?: string;
+  liveVersionId?: string;
+  liveMigrationCount?: number;
+  targetMigrationCount?: number;
+}>;
 export function matchesDeployFreeRun(run: unknown, sha: string, createdOn: string): boolean;
 export function matchesDeployFreeJob(job: unknown, createdOn: string, runAttempt?: number | null): boolean;
 export function pickNewVersionId(entries: Array<{ id: string; createdOn: string }>, excludeId: string | null): string | null;

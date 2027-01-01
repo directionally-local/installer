@@ -547,7 +547,7 @@ describe("runSmoke: full suite against a fake dl.new", () => {
     assert.equal(site.calls.some((call) => call.url === "/v1/me"), false);
   });
 
-  it("fails a model that is down, falls back, or when the Fast key is not on a Fast plan", async () => {
+  it("fails a model that is down or when the Fast key is not on a Fast plan; a provider fallback is a WARNING (ENG-1275)", async () => {
     const downSite = fakeSite({ failModel: "tencent/hy4.1-flash" });
     const down = await runSmoke(downSite.cfg, { fetchImpl: downSite.fetchImpl, now: NOW });
     assert.equal(down.ok, false);
@@ -555,8 +555,11 @@ describe("runSmoke: full suite against a fake dl.new", () => {
 
     const site = fakeSite({ fallbackModel: "z-ai/glm-5.3-flash" });
     const fellBack = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW });
-    assert.equal(fellBack.ok, false);
-    assert.match(fellBack.checks.find((c) => c.name === "models:glm")!.detail, /fell back to deepseek/);
+    assert.equal(fellBack.ok, true, "a provider fallback does not fail the smoke");
+    assert.equal(fellBack.checks.some((c) => c.name === "models:glm"), false);
+    const warning = fellBack.skipped.find((s) => s.name === "models:glm")!;
+    assert.ok(warning);
+    assert.match(warning.detail, /^WARNING: .*fell back to deepseek.*x-dl-fallback/);
 
     const notFast = fakeSite({ fastPlan: "plus" });
     const wrongPlan = await runSmoke(notFast.cfg, { fetchImpl: notFast.fetchImpl, now: NOW });
@@ -582,11 +585,14 @@ describe("runSmoke: full suite against a fake dl.new", () => {
 
     const fellBack = fakeSite({ fallbackPlanModel: ULTRAFAST });
     const fallbackResult = await runSmoke(fellBack.cfg, { fetchImpl: fellBack.fetchImpl, now: NOW });
-    assert.equal(fallbackResult.ok, false);
+    assert.equal(fallbackResult.ok, true, "ENG-1275: a provider fallback on a plan probe is a WARNING, not a failed check");
     for (const route of ["openai", "anthropic"]) {
-      const check = fallbackResult.checks.find((c) => c.name === `models:plan:${route}:${ULTRAFAST}`)!;
-      assert.equal(check.ok, false);
-      assert.match(check.detail, /fell back to deepseek/);
+      const name = `models:plan:${route}:${ULTRAFAST}`;
+      assert.equal(fallbackResult.checks.some((c) => c.name === name), false, `${name} is not recorded as a pass/fail check`);
+      const warning = fallbackResult.skipped.find((s) => s.name === name)!;
+      assert.ok(warning, `${name} is reported as a WARNING`);
+      assert.match(warning.detail, /^WARNING: .*fell back to deepseek.*x-dl-fallback/);
+      assert.match(warning.detail, new RegExp(`route=${route} status=200 latency=`));
     }
 
     // A renamed id listed in /v1/plans gets probed too, whatever it is.
@@ -669,10 +675,10 @@ describe("runSmoke: full suite against a fake dl.new", () => {
 
     const anthropicFallback = fakeSite({ fallbackModel: HY4 });
     const fallbackResult = await runSmoke(anthropicFallback.cfg, { fetchImpl: anthropicFallback.fetchImpl, now: NOW });
-    assert.equal(fallbackResult.ok, false);
-    const fallbackCheck = fallbackResult.checks.find((c) => c.name === `models:plan:anthropic:${HY4}`)!;
-    assert.equal(fallbackCheck.ok, false);
-    assert.match(fallbackCheck.detail, /fell back to deepseek/);
+    assert.equal(fallbackResult.ok, true, "ENG-1275: a provider fallback is a WARNING");
+    const fallbackWarning = fallbackResult.skipped.find((s) => s.name === `models:plan:anthropic:${HY4}`)!;
+    assert.ok(fallbackWarning);
+    assert.match(fallbackWarning.detail, /^WARNING: .*fell back to deepseek.*x-dl-fallback/);
 
     // Removing a model's provider fails both routes and names the model.
     const providerGone = fakeSite({ failModel: "tencent/hy4.1-flash" });
@@ -1236,17 +1242,23 @@ describe("runSmoke: Free-plan checks (ENG-982)", () => {
     assert.match(check.detail, /free_capacity_full/);
   });
 
-  it("fails free-plan:deepseek on a 4xx, a 200 with x-dl-fallback, or a 200 with no choices", async () => {
-    for (const overrides of [{ freePlanChatStatus: 403, freePlanChatCode: "forbidden", freePlanChatMessage: "not allowed" }, { freePlanChatFallback: DEEPSEEK }, { freePlanChatEmptyChoices: true }]) {
+  it("fails free-plan:deepseek on a 4xx or a 200 with no choices; a 200 with x-dl-fallback is a WARNING (ENG-1275)", async () => {
+    for (const overrides of [{ freePlanChatStatus: 403, freePlanChatCode: "forbidden", freePlanChatMessage: "not allowed" }, { freePlanChatEmptyChoices: true }]) {
       const site = fakeSite(overrides);
       const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
       assert.equal(result.ok, false, JSON.stringify(overrides));
       const check = result.checks.find((c) => c.name === "free-plan:deepseek")!;
       assert.equal(check.ok, false, JSON.stringify(overrides));
       if (overrides.freePlanChatStatus) assert.match(check.detail, /403 forbidden/);
-      if (overrides.freePlanChatFallback) assert.match(check.detail, /x-dl-fallback/);
       if (overrides.freePlanChatEmptyChoices) assert.match(check.detail, /no choices/);
     }
+    const fallbackSite = fakeSite({ freePlanChatFallback: DEEPSEEK });
+    const fallbackResult = await runSmoke(fallbackSite.cfg, { fetchImpl: fallbackSite.fetchImpl, now: NOW, sleep: async () => {} });
+    assert.equal(fallbackResult.ok, true);
+    assert.equal(fallbackResult.checks.some((c) => c.name === "free-plan:deepseek"), false);
+    const warning = fallbackResult.skipped.find((s) => s.name === "free-plan:deepseek")!;
+    assert.ok(warning);
+    assert.match(warning.detail, /^WARNING: .*x-dl-fallback/);
   });
 
   it("skips free-plan:deepseek on prod with a WARNING while SMOKE_FREE_API_KEY is absent, and still reads freePlan.available", async () => {
@@ -1320,15 +1332,17 @@ describe("runSmoke: plan-model probe retries (ENG-878)", () => {
     }
   });
 
-  it("does not retry a 200 with x-dl-fallback", async () => {
+  it("does not retry a 200 with x-dl-fallback (reported once as a WARNING, ENG-1275)", async () => {
     const site = fakeSite({ fallbackPlanModel: DEEPSEEK });
     const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    assert.equal(result.ok, true);
     for (const route of ["openai", "anthropic"] as const) {
-      const check = result.checks.find((c) => c.name === `models:plan:${route}:${DEEPSEEK}`)!;
-      assert.equal(check.ok, false);
-      assert.equal(check.status, 200);
-      assert.equal(check.retried, undefined);
-      assert.match(check.detail, /x-dl-fallback/);
+      const name = `models:plan:${route}:${DEEPSEEK}`;
+      assert.equal(result.checks.some((c) => c.name === name), false);
+      const warning = result.skipped.find((s) => s.name === name)!;
+      assert.ok(warning);
+      assert.match(warning.detail, /^WARNING: /);
+      assert.match(warning.detail, /x-dl-fallback/);
       assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 1);
     }
   });

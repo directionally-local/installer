@@ -28,11 +28,13 @@ import {
   parseDeploymentVersions,
   parseUploadedVersionId,
   parseVersionList,
+  pendingMigrations,
   pickNewVersionId,
   planZoneRouteSync,
   readConfig,
   readStateFile,
   resolveCanarySourceSha,
+  resolvePendingMigrations,
   rollbackCommand,
   runCanary,
   runCleanup,
@@ -1076,9 +1078,11 @@ describe("runProbeRound", () => {
   });
 });
 
-function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput?: unknown; deployFails?: boolean; uploadFails?: boolean; migrationDeployFails?: boolean; migrationDeployOutput?: string } = {}) {
+function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput?: unknown; deployFails?: boolean; uploadFails?: boolean; migrationDeployFails?: boolean; migrationDeployOutput?: string; rollbackFails?: boolean; rollbackSucceedsSilently?: boolean } = {}) {
   const calls: string[][] = [];
-  const status = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
+  // The fake tracks the live deployment across commands: a successful `versions deploy` or
+  // `wrangler deploy` changes what `deployments status` reports next, so rollbacks can be read back.
+  let status: unknown = options.status ?? { versions: [{ version_id: OLD, percentage: 100 }] };
   const uploadOutput = options.uploadOutput ?? `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\n`;
   const listOutput = options.listOutput ?? [{ id: NEW, metadata: { created_on: "2026-12-19T06:00:02Z" } }, { id: OLD, metadata: { created_on: "2026-12-18T10:00:00Z" } }];
   const exec = async (args: string[]) => {
@@ -1091,12 +1095,20 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
     if (args.includes("deploy") && !args.includes("versions")) {
       // ENG-1207: the full/migration deploy (`wrangler deploy`): uploads, applies migrations, live at 100%.
       if (options.migrationDeployFails) return { code: 1, stdout: "", stderr: "This Worker has a pending Durable Object migration" };
+      status = { versions: [{ version_id: NEW, percentage: 100 }] };
       const out = options.migrationDeployOutput ?? `Uploaded directionallylocal-free (1 sec)\nWorker Version ID: ${NEW}\nDeployed directionallylocal-free triggers\n`;
       return { code: 0, stdout: out, stderr: "" };
     }
     if (args.includes("versions") && args.includes("list")) return { code: 0, stdout: JSON.stringify(listOutput), stderr: "" };
     if (args.includes("versions") && args.includes("deploy")) {
       if (options.deployFails) return { code: 1, stdout: "", stderr: "deploy exploded" };
+      const assignments = args.map(parseVersionAssignment).filter(Boolean) as Array<{ versionId: string; percentage: number }>;
+      const isRollback = assignments.some((a) => a.versionId === OLD && a.percentage === 100);
+      if (isRollback && options.rollbackFails) {
+        return { code: 1, stdout: "", stderr: `Invalid deployment: The version "${OLD}" cannot be deployed because it has a resource the migration created` };
+      }
+      if (isRollback && options.rollbackSucceedsSilently) return { code: 0, stdout: "deployed", stderr: "" };
+      if (assignments.length > 0) status = { versions: assignments.map((a) => ({ version_id: a.versionId, percentage: a.percentage })) };
       return { code: 0, stdout: "deployed", stderr: "" };
     }
     return { code: 0, stdout: "", stderr: "" };
@@ -1104,7 +1116,13 @@ function makeExec(options: { status?: unknown; uploadOutput?: string; listOutput
   return { exec, calls };
 }
 
-function makeFetch(options: { plansStatus?: number | ((call: number) => number); chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; zoneRoutes?: Array<{ id?: string; pattern: string; script: string }>; zoneRoutePages?: Array<Array<{ pattern: string; script: string }>>; zoneLookupStatus?: number; zoneRoutesStatus?: number; routeCreateStatus?: number; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void; onRouteCreate?: (body: { pattern: string; script?: string }) => void; onRoutePost?: (url: string, init: any, body: { pattern: string; script?: string }) => void; onRouteEvent?: (event: { method: string; url: string; pattern?: string }) => void } = {}) {
+/** `versionId@NN%` argument of `wrangler versions deploy`. */
+function parseVersionAssignment(arg: string): { versionId: string; percentage: number } | null {
+  const match = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})@(\d+)%$/.exec(String(arg));
+  return match ? { versionId: match[1]!, percentage: Number(match[2]) } : null;
+}
+
+function makeFetch(options: { plansStatus?: number | ((call: number) => number); chatStatus?: number; trafficRows?: unknown[]; graphqlStatus?: number; workflowRuns?: unknown[]; workflowRunsUnfiltered?: unknown[]; runById?: Record<string, unknown>; jobsByRunId?: Record<string, unknown[]>; runStatus?: number; jobsStatus?: number; githubStatus?: number; zoneRoutes?: Array<{ id?: string; pattern: string; script: string }>; zoneRoutePages?: Array<Array<{ pattern: string; script: string }>>; zoneLookupStatus?: number; zoneRoutesStatus?: number; routeCreateStatus?: number; versionDetails?: Record<string, unknown>; cfDeployments?: unknown[]; onSlack?: (text: string) => void; onGraphql?: () => void; onGithub?: (url: string, init: any) => void; onRouteCreate?: (body: { pattern: string; script?: string }) => void; onRoutePost?: (url: string, init: any, body: { pattern: string; script?: string }) => void; onRouteEvent?: (event: { method: string; url: string; pattern?: string }) => void } = {}) {
   const trafficRows = options.trafficRows ?? [
     { dimensions: { scriptVersion: NEW, status: "success", httpResponseStatus: 200 }, sum: { requests: 100, errors: 0 } },
     { dimensions: { scriptVersion: OLD, status: "success", httpResponseStatus: 200 }, sum: { requests: 500, errors: 0 } },
@@ -1139,6 +1157,18 @@ function makeFetch(options: { plansStatus?: number | ((call: number) => number);
       options.onGraphql?.();
       if (options.graphqlStatus && options.graphqlStatus !== 200) return new Response("forbidden", { status: options.graphqlStatus });
       return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: trafficRows }] } }, errors: null }), { status: 200 });
+    }
+    if (href.startsWith(`${CLOUDFLARE_API_BASE}/accounts/`)) {
+      // ENG-1275: Cloudflare versions/deployments API used by the pending-migration check.
+      const versionMatch = /\/workers\/scripts\/([^/]+)\/versions\/([^/?]+)/.exec(href);
+      if (versionMatch) {
+        const detail = options.versionDetails?.[versionMatch[2]!];
+        if (detail === undefined) return new Response(JSON.stringify({ success: false, errors: [{ message: "version not found" }], result: null }), { status: 404 });
+        return new Response(JSON.stringify({ success: true, errors: [], result: detail }), { status: 200 });
+      }
+      if (/\/workers\/scripts\/[^/]+\/deployments(\?|$)/.test(href)) {
+        return new Response(JSON.stringify({ success: true, errors: [], result: { deployments: options.cfDeployments ?? [] } }), { status: 200 });
+      }
     }
     if (href.startsWith(`${CLOUDFLARE_API_BASE}/zones?name=`)) {
       options.onRouteEvent?.({ method: "GET", url: href });
@@ -3391,5 +3421,247 @@ describe("Directory DO drain and warm (ENG-1180)", () => {
     assert.match(joined, /canary: post-full warm ok after \d+s \(\d+ attempts\)/);
     const deploys = calls.filter((args) => args.includes("deploy") && !args.includes("versions"));
     assert.equal(deploys.length, 1);
+  });
+});
+
+describe("ENG-1275: pending migrations and truthful rollbacks", () => {
+  const PROD_CONFIG_JSON = JSON.parse(readFileSync(PROD_CONFIG, "utf8"));
+  // The live code predates migration v6: same config as the target minus v6.
+  const LIVE_CONFIG = { ...PROD_CONFIG_JSON, migrations: PROD_CONFIG_JSON.migrations.filter((entry: any) => entry.tag !== "v6") };
+  const LIVE_SHA = "27b5f357e7ab890bc0fbaa88250d075261667b8b";
+
+  it("pendingMigrations lists target migrations the live code does not already contain", () => {
+    const v6 = { tag: "v6", new_sqlite_classes: ["FraudLevelObject"] };
+    const v7 = { tag: "v7", new_sqlite_classes: ["NextObject"] };
+    assert.deepEqual(pendingMigrations([], [v6]), [v6]);
+    assert.deepEqual(pendingMigrations([v6], [v6]), []);
+    assert.deepEqual(pendingMigrations([v6], [v6, v7]).map((m: any) => m.tag), ["v7"]);
+    assert.deepEqual(pendingMigrations(null, null), []);
+  });
+
+  it("resolvePendingMigrations compares the target config with the live version's source config", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const versionDetails = {
+      [OLD]: { id: OLD, annotations: { "workers/message": `canary ${LIVE_SHA} run=53098040909 attempt=1 2027-01-01T06:00:00.000Z`, "workers/triggered_by": "upload" } },
+    };
+    const fetchImpl = makeFetch({ versionDetails }) as unknown as typeof fetch;
+    // Live code predates v6 while the target PROD_CONFIG adds it.
+    const blocked = await resolvePendingMigrations({ config, currentVersionId: OLD, deps: { fetchImpl, gitShow: () => JSON.stringify(LIVE_CONFIG) } });
+    assert.equal(blocked.known, true);
+    assert.equal(blocked.blocked, true);
+    assert.deepEqual(blocked.tags, ["v6"]);
+    assert.equal(blocked.liveCodeSha, LIVE_SHA);
+
+    const liveSame = await resolvePendingMigrations({ config, currentVersionId: OLD, deps: { fetchImpl, gitShow: () => readFileSync(PROD_CONFIG, "utf8") } });
+    assert.equal(liveSame.known, true);
+    assert.equal(liveSame.blocked, false);
+    assert.deepEqual(liveSame.tags, []);
+  });
+
+  it("resolvePendingMigrations resolves a secret-change live version through the previous deployment", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const prev = "33333333-3333-4333-8333-333333333333";
+    const versionDetails = {
+      [OLD]: { id: OLD, annotations: { "workers/triggered_by": "secret" } },
+      [prev]: { id: prev, annotations: { "workers/message": `canary ${LIVE_SHA} run=53098040909 attempt=1 2027-01-01T06:00:00.000Z`, "workers/triggered_by": "upload" } },
+    };
+    const cfDeployments = [
+      { id: "dep-2", versions: [{ version_id: OLD, percentage: 100 }] },
+      { id: "dep-1", versions: [{ version_id: prev, percentage: 100 }] },
+    ];
+    const result = await resolvePendingMigrations({
+      config,
+      currentVersionId: OLD,
+      deps: { fetchImpl: makeFetch({ versionDetails, cfDeployments }) as unknown as typeof fetch, gitShow: () => JSON.stringify(LIVE_CONFIG) },
+    });
+    assert.equal(result.known, true);
+    assert.equal(result.blocked, true);
+    assert.equal(result.liveCodeSha, LIVE_SHA);
+    assert.deepEqual(result.tags, ["v6"]);
+  });
+
+  it("resolvePendingMigrations returns unknown (never throws) when the live version or its config cannot be resolved", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`]));
+    const noSha = await resolvePendingMigrations({
+      config,
+      currentVersionId: OLD,
+      deps: { fetchImpl: makeFetch({ versionDetails: {} }) as unknown as typeof fetch, gitShow: () => null },
+    });
+    assert.equal(noSha.known, false);
+    assert.equal(noSha.blocked, false);
+
+    const noHistory = await resolvePendingMigrations({
+      config,
+      currentVersionId: OLD,
+      deps: {
+        fetchImpl: makeFetch({ versionDetails: { [OLD]: { annotations: { "workers/message": `canary ${LIVE_SHA}`, "workers/triggered_by": "upload" } } } }) as unknown as typeof fetch,
+        gitShow: () => null,
+      },
+    });
+    assert.equal(noHistory.known, false);
+    assert.equal(noHistory.blocked, false);
+    assert.match(String(noHistory.reason), /not in the local git history/);
+  });
+
+  it("runCanary forward-fix only: a smoke failure across a pending migration attempts no rollback and posts the real live version", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=1", "--probe-interval-seconds=1"]));
+    const { exec, calls } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const fetchImpl = makeFetch({
+      versionDetails: { [OLD]: { annotations: { "workers/message": `canary ${LIVE_SHA} run=53098040909 attempt=1 2027-01-01T06:00:00.000Z`, "workers/triggered_by": "upload" } } },
+      onSlack: (text) => slack.push(text),
+    }) as unknown as typeof fetch;
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: false, detail: "smoke exited 1" }),
+      log: (line: string) => logs.push(line),
+      gitShow: () => JSON.stringify(LIVE_CONFIG),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "smoke");
+    const rollbacks = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`));
+    assert.equal(rollbacks.length, 0, "no rollback attempt across a pending migration");
+    const joined = logs.join("\n");
+    assert.match(joined, /FORWARD-FIX ONLY: the target adds migration\(s\) v6/);
+    assert.match(joined, /NOT attempting rollback/);
+    assert.match(joined, /live deployment read back: .*@100%/);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /FORWARD-FIX ONLY/);
+    assert.match(slack[0]!, /v6/);
+    assert.ok(slack[0]!.includes(`${NEW}@100%`));
+    assert.equal(slack[0]!.includes("ROLLED BACK"), false);
+  });
+
+  it("runCanary rollback refused by Cloudflare: posts ROLLBACK FAILED with the version that is actually live", async () => {
+    const config = readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, "--migrations-changed", "--full-gate-seconds=3", "--probe-interval-seconds=1"]));
+    const { exec, calls } = makeExec({ rollbackFails: true });
+    const clock = makeClock();
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ plansStatus: (call: number) => (call >= 2 ? 503 : 200), onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => { throw new Error("smoke must not run after a failed gate"); },
+      log: (line: string) => logs.push(line),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "gate");
+    const rollbacks = calls.filter((args) => args.includes("versions") && args.includes("deploy") && args.includes(`${OLD}@100%`));
+    assert.equal(rollbacks.length, 1, "rollback was attempted (migration detection unknown)");
+    const joined = logs.join("\n");
+    assert.match(joined, /ROLLBACK COMMAND FAILED/);
+    assert.match(joined, /live deployment read back: .*@100%/);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /ROLLBACK FAILED \(prod\)/);
+    assert.match(slack[0]!, new RegExp(`Live is \`${NEW}@100%\``));
+    assert.match(slack[0]!, /forward fix required/);
+    assert.equal(slack[0]!.includes("ROLLED BACK"), false);
+  });
+
+  it("runCanary promotes with a smoke provider WARNING in the post", async () => {
+    const config = readConfig(BASE_ENV, parseArgs(fastArgs));
+    const { exec } = makeExec();
+    const clock = makeClock();
+    const slack: string[] = [];
+    const result = await runCanary(config, {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      sleep: clock.sleep,
+      now: clock.now,
+      runSmoke: () => ({ ok: true, detail: "smoke passed", warnings: ["models:plan:anthropic:z-ai/glm-5.3-flash: WARNING: z-ai/glm-5.3-flash route=anthropic status=200 latency=3451ms fell back to deepseek/deepseek-v4.1-flash-1214 (x-dl-fallback); provider-side fallback, not a deploy failure"] }),
+      log: () => {},
+      sha: "abc1234",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(slack.length, 1);
+    assert.match(slack[0]!, /canary promoted \(prod\)/);
+    assert.match(slack[0]!, /Smoke warnings: models:plan:anthropic:z-ai\/glm-5\.3-flash: WARNING: .*x-dl-fallback/);
+  });
+
+  it("runCleanup honours forwardFixOnly state: no rollback attempt, reports the real live version", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = join(dir, "canary-state.json");
+    writeFileSync(statePath, JSON.stringify({ currentVersionId: OLD, newVersionId: NEW, phase: "forward_fix_only", forwardFixOnly: true, migrationCheck: { tags: ["v6"] } }));
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] } });
+    const logs: string[] = [];
+    const result = await runCleanup(readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, `--state-file=${statePath}`])), {
+      exec,
+      fetchImpl: makeFetch({}) as unknown as typeof fetch,
+      log: (line: string) => logs.push(line),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.rolledBack, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), false);
+    const joined = logs.join("\n");
+    assert.match(joined, /FORWARD-FIX ONLY/);
+    assert.match(joined, /NOT attempting a rollback/);
+    assert.match(joined, new RegExp(`Live is ${NEW}@100%`));
+  });
+
+  it("runCleanup does not claim ROLLED BACK when the rollback command succeeds but the live version did not change", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-cleanup-"));
+    const statePath = join(dir, "canary-state.json");
+    writeFileSync(statePath, JSON.stringify({ currentVersionId: OLD, newVersionId: NEW, phase: "deployed" }));
+    const { exec, calls } = makeExec({ status: { versions: [{ version_id: NEW, percentage: 100 }] }, rollbackSucceedsSilently: true });
+    const slack: string[] = [];
+    const logs: string[] = [];
+    const result = await runCleanup(readConfig(BASE_ENV, parseArgs([`--config=${PROD_CONFIG}`, `--state-file=${statePath}`])), {
+      exec,
+      fetchImpl: makeFetch({ onSlack: (text) => slack.push(text) }) as unknown as typeof fetch,
+      log: (line: string) => logs.push(line),
+    });
+    assert.equal(result.rolledBack, false);
+    assert.equal(result.ok, false);
+    assert.equal(calls.some((args) => args.includes("versions") && args.includes("deploy")), true);
+    assert.match(logs.join("\n"), /ROLLBACK NOT CONFIRMED: live reads back as .*@100%/);
+    assert.equal(slack.length, 0, "no ROLLED BACK post when the rollback is not confirmed live");
+  });
+
+  it("buildSlackText: forward-fix and rollback-failed wording states the real live version", () => {
+    const forward = buildSlackText({
+      outcome: "rolled_back",
+      environment: "prod",
+      mode: "full",
+      gateSeconds: 300,
+      currentVersionId: OLD,
+      newVersionId: NEW,
+      failures: [{ check: "smoke", detail: "smoke exited 1" }],
+      summary: "The post-deploy smoke suite failed.",
+      rollback: "npx wrangler versions deploy OLD@100%",
+      rollbackOutcome: "forward_fix_only",
+      liveSummary: `${NEW}@100%`,
+      migrationTags: ["v6"],
+      liveCodeSha: "27b5f357e7ab890bc0fbaa88250d075261667b8b",
+      runUrl: "https://github.com/directionally-local/installer/actions/runs/1",
+    });
+    assert.match(forward, /FORWARD-FIX ONLY/);
+    assert.match(forward, /v6/);
+    assert.match(forward, new RegExp(`Live is \`${NEW}@100%\``));
+    assert.match(forward, /Rollback command \(not run\)/);
+    assert.equal(forward.includes("ROLLED BACK"), false);
+
+    const failed = buildSlackText({
+      outcome: "rolled_back",
+      environment: "prod",
+      mode: "full",
+      gateSeconds: 300,
+      currentVersionId: OLD,
+      newVersionId: NEW,
+      failures: [{ check: "smoke", detail: "smoke exited 1" }],
+      rollbackOutcome: "failed",
+      liveSummary: `${NEW}@100%`,
+      liveReadOk: true,
+    });
+    assert.match(failed, /ROLLBACK FAILED \(prod\)/);
+    assert.match(failed, new RegExp(`Live is \`${NEW}@100%\``));
+    assert.match(failed, /forward fix required/);
+    assert.equal(failed.includes("ROLLED BACK"), false);
   });
 });
