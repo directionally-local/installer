@@ -197,6 +197,24 @@ export function runDirectoryWarm(options: {
   cancelled?: boolean;
   skipped?: boolean;
 }>;
+export function runDirectoryWarmBurst(options: {
+  config: ReturnType<typeof readConfig>;
+  versionId: string;
+  deps?: Record<string, any>;
+  log?: (line: string) => void;
+  label?: string;
+  graceMs: number;
+  intervalMs?: number;
+  count?: number;
+  readTimeoutMs?: number;
+}): Promise<{
+  ok: boolean;
+  rounds: number;
+  attempts: number;
+  elapsedMs?: number;
+  cancelled?: boolean;
+  skipped?: boolean;
+}>;
 export function runGate(options: {
   config: ReturnType<typeof readConfig>;
   mode: "split" | "full";

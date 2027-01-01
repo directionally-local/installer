@@ -38,6 +38,7 @@ import {
   runCleanup,
   runDirectoryDrain,
   runDirectoryWarm,
+  runDirectoryWarmBurst,
   runProbeRound,
   summarizeTraffic,
   syncWorkerRoutes,
@@ -3262,6 +3263,74 @@ describe("Directory DO drain and warm (ENG-1180)", () => {
     assert.equal(noFastPlans.ok, false, "a 200 without fastPlans is not ok");
   });
 
+  it("ENG-1240 warm burst sends `count` concurrent forced-version reads per round and waits until one answers", async () => {
+    const config = probeConfig();
+    const clock = fakeClock();
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetchImpl = async (url: string | URL, init: any = {}) => {
+      requests.push({ url: String(url), headers: { ...(init.headers || {}) } });
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      inFlight -= 1;
+      // Round 1 (4 reads) all overloaded, round 2 (4 reads) the DO answers.
+      return requests.length <= 4 ? new Response("overloaded", { status: 503 }) : new Response(JSON.stringify(plansBody()), { status: 200 });
+    };
+    const result = await runDirectoryWarmBurst({
+      config,
+      versionId: NEW,
+      deps: { now: clock.now, sleep: clock.sleep, fetchImpl: fetchImpl as unknown as typeof fetch },
+      graceMs: 5000,
+      intervalMs: 100,
+      count: 4,
+      readTimeoutMs: 1000,
+      log: () => {},
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.rounds, 2);
+    assert.equal(result.attempts, 8, "4 reads in each of 2 rounds");
+    assert.equal(maxInFlight, 4, "read in parallel, not one after another");
+    const override = versionOverrideHeader(config.scriptName, NEW);
+    for (const request of requests) {
+      assert.ok(request.url.endsWith("/v1/plans"));
+      assert.equal(request.headers["user-agent"], DO_CHECK_USER_AGENT);
+      assert.equal(request.headers["Cloudflare-Workers-Version-Overrides"], override["Cloudflare-Workers-Version-Overrides"]);
+    }
+  });
+
+  it("ENG-1240 warm burst gives up after graceMs on persistent failures and skips when disabled", async () => {
+    const config = probeConfig();
+    const clock = fakeClock();
+    const failing = await runDirectoryWarmBurst({
+      config,
+      versionId: NEW,
+      deps: { now: clock.now, sleep: clock.sleep, fetchImpl: (async () => new Response("overloaded", { status: 503 })) as unknown as typeof fetch },
+      graceMs: 2000,
+      intervalMs: 1000,
+      count: 2,
+      readTimeoutMs: 500,
+      log: () => {},
+    });
+    assert.equal(failing.ok, false);
+    assert.ok(failing.attempts >= 2);
+    assert.ok((failing.elapsedMs ?? 0) >= 2000);
+    let calls = 0;
+    const skipped = await runDirectoryWarmBurst({
+      config,
+      versionId: NEW,
+      deps: { fetchImpl: (async () => {
+        calls += 1;
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch },
+      graceMs: 0,
+      log: () => {},
+    });
+    assert.equal(skipped.skipped, true);
+    assert.equal(calls, 0, "no reads when the warm is disabled");
+  });
+
   it("0 seconds disables drain and warm without calling fetch", async () => {
     const config = probeConfig();
     let calls = 0;
@@ -3367,6 +3436,7 @@ describe("Directory DO drain and warm (ENG-1180)", () => {
     assert.match(joined, /canary: pre-split drain ok after \d+s \(\d+ attempts\)/);
     assert.match(joined, /canary: post-split warm ok after \d+s \(\d+ attempts\)/);
     assert.match(joined, /canary: pre-promote drain ok after \d+s \(\d+ attempts\)/);
+    assert.match(joined, /canary: post-promote warm reads ok after \d+s \(\d+ attempts\)/);
     assert.match(joined, /canary: post-promote warm ok after \d+s \(\d+ attempts\)/);
     const deploys = calls.filter((args) => args.includes("versions") && args.includes("deploy"));
     assert.equal(deploys.length, 2);

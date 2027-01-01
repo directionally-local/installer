@@ -1281,6 +1281,59 @@ export async function runDirectoryWarm({ config, versionId, deps, log = () => {}
   }
 }
 
+/**
+ * ENG-1240: a few warming reads sent straight after the promote, before the single-probe
+ * post-promote warm. Promoting to 100% updates the Directory Durable Object's code: the DO
+ * resets (~2.7 s after the promote in the 1 Jan deploy), is unreachable for ~11 s, then the
+ * requests that queued while it restarted land on it together and the DO answers "Durable
+ * Object is overloaded. Requests queued for too long." to new arrivals for ~30 s. The
+ * single-probe warm waits up to probeTimeoutMs (30 s) on each /v1/plans call, so it sends one
+ * read and blocks while all that happens. This step instead sends `count` concurrent light
+ * reads (forced to the new version) every `interval` right after the promote: as soon as the
+ * DO answers, the cold start is done and the queued calls drain before user traffic builds up.
+ * Each read has a short timeout (`readTimeoutMs`, default 5 s) so a hung read never blocks the
+ * next round. Never throws; the last round's result decides ok. Returns
+ * { ok, rounds, attempts, elapsedMs, cancelled? }.
+ */
+export async function runDirectoryWarmBurst({ config, versionId, deps, log = () => {}, label = "promote warm reads", graceMs, intervalMs, count = 4, readTimeoutMs = 5000 }) {
+  const d = deps && typeof deps === "object" ? deps : {};
+  const now = typeof d.now === "function" ? d.now : () => Date.now();
+  const sleep = typeof d.sleep === "function" ? d.sleep : defaultSleep;
+  const fetchImpl = d.fetchImpl ?? fetch;
+  const isCancelled = () => typeof d.isCancelled === "function" && d.isCancelled();
+  const grace = Number(graceMs);
+  if (!(grace > 0)) return { ok: false, skipped: true, rounds: 0, attempts: 0, elapsedMs: 0 };
+  const interval = Number.isFinite(Number(intervalMs)) && Number(intervalMs) >= 0 ? Number(intervalMs) : 1000;
+  const reads = Number.isFinite(Number(count)) && Number(count) >= 1 ? Math.floor(Number(count)) : 4;
+  const readTimeout = Number.isFinite(Number(readTimeoutMs)) && Number(readTimeoutMs) > 0 ? Number(readTimeoutMs) : 5000;
+  const url = `${String(config.apiBase).replace(/\/+$/, "")}/v1/plans`;
+  const headers = { "user-agent": DO_CHECK_USER_AGENT, "cache-control": "no-cache", ...versionOverrideHeader(config.scriptName, versionId) };
+  const startedAt = now();
+  let rounds = 0;
+  let attempts = 0;
+  for (;;) {
+    if (isCancelled()) return { ok: false, rounds, attempts, elapsedMs: now() - startedAt, cancelled: true };
+    const before = now();
+    const responses = await Promise.all(Array.from({ length: reads }, () => fetchJson(fetchImpl, url, { method: "GET", headers }, readTimeout)));
+    attempts += responses.length;
+    rounds += 1;
+    const latencyMs = now() - before;
+    const okCount = responses.filter((response) => directoryPlansOk(response)).length;
+    const elapsed = now() - startedAt;
+    log(`[${label} round ${rounds} t=${Math.round(elapsed / 1000)}s] ${okCount}/${reads} GET /v1/plans ok in ${latencyMs}ms`);
+    if (okCount > 0) {
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] warm reads ok: the Directory DO answered after ${rounds} round(s) in ${Math.round(elapsed / 1000)}s (${attempts} reads)`);
+      return { ok: true, rounds, attempts, elapsedMs: elapsed };
+    }
+    if (isCancelled()) return { ok: false, rounds, attempts, elapsedMs: elapsed, cancelled: true };
+    if (elapsed >= grace) {
+      log(`[${label} t=${Math.round(elapsed / 1000)}s] warm reads did not complete in ${Math.round(elapsed / 1000)}s (${rounds} round(s), ${attempts} reads)`);
+      return { ok: false, rounds, attempts, elapsedMs: elapsed };
+    }
+    await sleep(interval);
+  }
+}
+
 function logDirectoryResult(log, label, result) {
   const seconds = Math.round((result.elapsedMs ?? 0) / 1000);
   if (result.skipped) log(`canary: ${label} skipped`);
@@ -2001,6 +2054,20 @@ export async function runCanary(config, deps = {}) {
     logDirectoryResult(log, label, result);
     return result;
   };
+  const warmDirectoryBurst = async (label) => {
+    if (!(config.doWarmSeconds > 0)) return null;
+    const result = await runDirectoryWarmBurst({
+      config,
+      versionId: newVersionId,
+      deps: { ...d, isCancelled: d.isCancelled },
+      log,
+      label,
+      graceMs: config.doWarmSeconds * 1000,
+      intervalMs: config.doCheckIntervalMs,
+    });
+    logDirectoryResult(log, label, result);
+    return result;
+  };
 
   // A split deploy uploads a version first (versions upload, then 5% split). A full deploy
   // (migrations changed, Deploy: full, full_deploy, or a bootstrap) goes live at 100% with
@@ -2113,6 +2180,8 @@ export async function runCanary(config, deps = {}) {
       await notifyRollback({ summary: "The gate passed but the promote to 100% failed.", failures: [{ check: "promote", detail: firstLine(error?.message || String(error), 300) }], newTraffic: gate.newTraffic, currentTraffic: gate.currentTraffic, rollback, probeRequestsOk: gate.probeOkRequests });
       return { ok: false, stage: "promote", currentVersionId, newVersionId, gate };
     }
+    // ENG-1240: a few warming reads straight after the promote, then the single-probe warm.
+    await warmDirectoryBurst("post-promote warm reads");
     await warmDirectory("post-promote warm");
     if (cancel.requested) {
       await cancelRun(cancel.signal);
