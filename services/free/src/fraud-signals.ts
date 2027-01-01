@@ -180,6 +180,11 @@ export async function noteCardFingerprint(c: Ctx, input: { fingerprint: string |
   return count;
 }
 
+/** A failed attempt on a card with no account to count: a per-card failed-attempts signal (never the across-accounts counter). */
+export async function noteFailedCardAttempt(c: Ctx, fingerprint: string): Promise<void> {
+  await noteFraudSignal(c, "failed_attempt_card", [await hashCardFingerprint(fingerprint)]);
+}
+
 export async function classifyFromPaymentReview(c: Ctx, input: { githubId: number | null; customerId: string | null; reviewSignals: readonly string[]; card?: { cardCountry?: string | null; billingCountry?: string | null; fingerprint?: string | null }; amountCents?: number | null }): Promise<{ result: ClassifiedResult; event: ReturnType<typeof fraudLevelChangedEvent> | null }> {
   const accountId = input.githubId !== null ? accountIdOf(input.githubId) : input.customerId ? `stripe:${input.customerId}` : null;
   if (!accountId) return { result: { level: null, changed: false, score: null }, event: null };
@@ -292,7 +297,7 @@ export async function fraudLevelsAdmin(c: Ctx, account?: string | null): Promise
 }
 
 /** Record one alert-window signal in the ledger (best effort, never throws). */
-export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected", ids: readonly string[], amountUsd?: number | null): Promise<void> {
+export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected" | "failed_attempt_card", ids: readonly string[], amountUsd?: number | null): Promise<void> {
   await fraudLevelCall(c, (object) => object.recordSignal({ kind, ids, amountUsd: amountUsd ?? null, at: c.now() }), undefined);
 }
 

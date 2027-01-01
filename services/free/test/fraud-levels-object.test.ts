@@ -486,7 +486,7 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
   });
 
   for (const customer of ["null", "omitted"] as const) {
-    it(`a failed Checkout attempt with ${customer} customer still counts towards the fraud window and fingerprint record, with no per-account ledger row`, async () => {
+    it(`a failed Checkout attempt with ${customer} customer still counts towards the fraud window and the per-card attempt signal, never the card-across-accounts counter, with no per-account ledger row`, async () => {
       const { service, stripe } = await world();
       const session = await buy(service, stripe, "plus", "victim@example.com");
       const pi = stripe.decline(session.id);
@@ -509,13 +509,66 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
       const attemptId = `pi:${String(pi.id)}`;
       assert.ok(counts.idsByKind.failed_payment_spike.some((id: string) => id === attemptId), JSON.stringify(counts.idsByKind));
       assert.ok(counts.idsByKind.cvc_fail_spike.some((id: string) => id === attemptId));
+      assert.equal(counts.failedAttemptsByCard, 1);
+      assert.equal(counts.cardAcrossAccounts, 0);
       const db = ledgerDb(service);
-      const fps = db.prepare("SELECT account_id FROM fraud_card_fingerprints").all() as Array<Record<string, any>>;
-      assert.equal(fps.length, 1);
-      assert.equal(fps[0]!.account_id, attemptId);
+      assert.deepEqual(db.prepare("SELECT * FROM fraud_card_fingerprints").all(), [], "no account -> not on the card-across-accounts counter");
       assert.deepEqual(db.prepare("SELECT * FROM fraud_level_changes").all(), [], "no account -> no per-account level change");
     });
   }
+
+  it("same card, 3 failed attempts with no customer: the cross-account counter stays unchanged, the per-card signal counts 3", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "victim@example.com");
+    for (let n = 1; n <= 3; n++) {
+      const pi = stripe.decline(session.id);
+      pi.id = `pi_retry_${n}`;
+      pi.customer = null;
+      pi.last_payment_error = {
+        code: "card_declined",
+        decline_code: "incorrect_cvc",
+        message: "Your card's security code is incorrect.",
+        payment_method: { card: { fingerprint: "cardfp_retry_same_card" } },
+      };
+      const res = await webhook(service, "payment_intent.payment_failed", pi);
+      assert.equal(res.status, 200);
+    }
+    await service.settle();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
+    assert.equal(counts.failedPayments, 3);
+    assert.equal(counts.failedAttemptsByCard, 3);
+    assert.equal(counts.cardAcrossAccounts, 0, "one card retried 3 times is not one card across 3 accounts");
+    const db = ledgerDb(service);
+    assert.deepEqual(db.prepare("SELECT * FROM fraud_card_fingerprints").all(), [], "the cross-account counter has no row for any of the 3 attempts");
+  });
+
+  it("a failed attempt with no customer but an account_id metadata counts under that account (not the per-card signal)", async () => {
+    const { service, stripe } = await world();
+    const session = await buy(service, stripe, "plus", "victim@example.com");
+    const pi = stripe.decline(session.id);
+    pi.customer = null;
+    (pi as Record<string, unknown>).metadata = { account_id: "acct_d8i5qltk32" };
+    pi.last_payment_error = {
+      code: "card_declined",
+      decline_code: "incorrect_cvc",
+      message: "Your card's security code is incorrect.",
+      payment_method: { card: { fingerprint: "cardfp_with_meta_account" } },
+    };
+    const res = await webhook(service, "payment_intent.payment_failed", pi);
+    assert.equal(res.status, 200);
+    await service.settle();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
+    assert.equal(counts.failedPayments, 1);
+    assert.equal(counts.failedAttemptsByCard, 0);
+    const db = ledgerDb(service);
+    const fps = db.prepare("SELECT account_id FROM fraud_card_fingerprints").all() as Array<Record<string, any>>;
+    assert.equal(fps.length, 1);
+    assert.equal(fps[0]!.account_id, "acct_d8i5qltk32");
+  });
 });
 
 describe("ENG-1230 small first charge signal", () => {

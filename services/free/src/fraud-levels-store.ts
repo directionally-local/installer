@@ -174,7 +174,7 @@ export function releaseFraudAlert(sql: SqlLike, input: { key: string; token: str
 }
 
 /** One signal event for the 5-minute alert windows (failed payment, CVC fail, small first charge, card reuse, suspected). Opaque ids only. Sign-up signals (network burst, GitHub age) are out of scope for this PR. */
-export type FraudSignalKind = "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected";
+export type FraudSignalKind = "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected" | "failed_attempt_card";
 
 export function recordFraudSignal(sql: SqlLike, input: { kind: FraudSignalKind; ids: readonly string[]; amountUsd?: number | null; at: number }): void {
   sql.exec("INSERT INTO fraud_level_signals (kind, ids, amount_usd, at) VALUES (?, ?, ?, ?)", input.kind, JSON.stringify(input.ids), input.amountUsd ?? null, input.at);
@@ -189,11 +189,13 @@ export interface FraudWindowCountsResult {
   smallFirstCharges: number;
   cardAcrossAccounts: number;
   newSuspected: number;
+  /** Failed attempts per card with no account to count (never the card-used-across-accounts counter). */
+  failedAttemptsByCard: number;
   /** Ids per alert kind (only the kind's own rows), so an alert never lists unrelated accounts. */
   idsByKind: Record<"failed_payment_spike" | "cvc_fail_spike" | "small_charge_burst" | "card_across_accounts" | "suspected_jump", string[]>;
 }
 
-const ALERT_KIND_OF_SIGNAL: Record<FraudSignalKind, keyof FraudWindowCountsResult["idsByKind"]> = {
+const ALERT_KIND_OF_SIGNAL: Partial<Record<FraudSignalKind, keyof FraudWindowCountsResult["idsByKind"]>> = {
   failed_payment: "failed_payment_spike",
   cvc_fail: "cvc_fail_spike",
   small_first_charge: "small_charge_burst",
@@ -222,6 +224,7 @@ export function fraudWindowCounts(sql: SqlLike, start: number, end: number): Fra
     smallFirstCharges: count("small_first_charge"),
     cardAcrossAccounts: count("card_across_accounts"),
     newSuspected: count("suspected"),
+    failedAttemptsByCard: count("failed_attempt_card"),
     idsByKind,
   };
 }
