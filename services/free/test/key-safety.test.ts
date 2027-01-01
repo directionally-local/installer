@@ -139,7 +139,17 @@ describe("ENG-883 key-safety: through the service", () => {
     assert.match(String(slack.body.text), /No automatic block was applied/);
     assert.doesNotMatch(JSON.stringify(slack.body), /abnormal burn/i);
     assert.doesNotMatch(JSON.stringify(slack.body), /203\.0\.113\.7|198\.51\.100\.9/, "never the raw IP");
-    assert.equal(JSON.stringify(slack.body).includes(key.split("_").pop()!), false, "never the secret");
+    // `key` is `dlk_<github id>_<id>_<secret>` (or `dl_sk_<account>_<id>_<secret>`) and a base64url
+    // secret can contain "_", so splitting on "_" and taking the last piece yields only the 1-4
+    // characters after the final underscore; that fragment then matched the hint in the alert mask
+    // (`…<last4>`) or a single letter in the body some of the time. Assert on the real secret — the
+    // tail after the fixed prefix — as a plain string, never a RegExp.
+    const prefix = key.split("_").slice(0, 3).join("_") + "_"; // dlk_<account>_<id>_
+    const secret = key.slice(prefix.length);
+    assert.equal(secret.length, 43, "the secret is the 43-char base64url tail");
+    const body = JSON.stringify(slack.body);
+    assert.equal(body.includes(secret), false, "never the secret");
+    assert.equal(body.includes(key), false, "never the whole key");
     // The day is now used: another network change the same day does not alert again.
     assert.equal((await chat(service, key, "192.0.2.55")).status, 200);
     await service.settle();
