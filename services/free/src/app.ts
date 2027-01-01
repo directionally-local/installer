@@ -2254,14 +2254,16 @@ export function failoverBudgetMs(primaryTimeoutMs: number, backupTimeoutMs: numb
 }
 
 /** The failover budget for one request, scaled to its primary and next-hop first-byte timeouts. */
-function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext): number {
+function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext, fallbackProvider?: Upstream): number {
   const primaryTimeoutMs = firstByteTimeoutMsFor(provider, model, config, promptEstimate, stream, context);
   const nextProvider = backups?.[0];
-  const fallback = nextProvider === undefined ? fallbackOf(model.id) : undefined;
+  // ENG-1164: a fallback model can be served by its live route (DeepSeek's first-choice
+  // upstreams) when its own provider is not ready; the caller passes that provider's timeout.
+  const fallback = nextProvider === undefined ? (fallbackProvider ?? fallbackOf(model.id)?.provider) : undefined;
   const backupTimeoutMs = nextProvider !== undefined
     ? firstByteTimeoutMsFor(nextProvider, model, config, promptEstimate, stream, context)
     : fallback !== undefined
-      ? firstByteTimeoutMsFor(fallback.provider, fallback, config, promptEstimate, stream, context)
+      ? firstByteTimeoutMsFor(fallback, model, config, promptEstimate, stream, context)
       : 0;
   return failoverBudgetMs(primaryTimeoutMs, backupTimeoutMs);
 }
@@ -8887,7 +8889,28 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
   const started = c.now();
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) });
+  /**
+   * ENG-1164: the step to the model's fallback model (GLM/Hy4/GPT-6 -> DeepSeek) after a failure
+   * before any bytes reach the client. The fallback model's own provider when it can serve now,
+   * as before; otherwise the fallback model's live serving route (DeepSeek's first-choice
+   * upstreams while Luminal is out of credit), never the provider that just failed when another
+   * can serve it. Undefined when no other provider can serve the fallback model.
+   */
+  const fallbackStep = (model: FreeModel, avoid: Upstream | undefined): Step | undefined => {
+    const backup = fallbackOf(model.id);
+    if (!backup) return undefined;
+    if (providerReady(backup.provider, gate.config, gate)) return { model: backup, provider: backup.provider, fallback: true };
+    const routed = servingModel(backup, gate, gate.config, identity.githubId, false, planState?.team !== undefined, promptTokens, speedTier, null, recordedClient);
+    if (!routed) return undefined;
+    // Only a live first-choice upstream of the fallback model is a route for it; the legacy
+    // OpenRouter compatibility route (when Luminal has no key at all) is not one.
+    const ready: readonly Upstream[] = firstChoiceUpstreams(gate.config, backup, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, identity.githubId, false);
+    const provider = [routed.provider, ...(routed.backups ?? [])].find((candidate) => candidate !== avoid && ready.includes(candidate));
+    if (provider === undefined) return undefined;
+    return { model: onUpstream(backup, provider), provider, fallback: true };
+  };
+  const failoverFallback = fallbackStep(serving.model, serving.provider);
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) }, failoverFallback?.provider);
   let warmRetried = false;
   const trustSession = sessionId ?? (identity.harnessKeyId ? `harness:${identity.harnessKeyId}` : undefined);
 
@@ -9089,15 +9112,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   /**
    * What to try next when an attempt fails before anything reaches the client (429, 5xx, a
-   * timeout): a model's other upstreams that can serve, in order (GLM 5.3 Flash: Open Relay after
-   * DeepInfra; DeepSeek: Luminal after its first choices), then the model's fallback (DeepSeek)
-   * when its provider is ready. OpenAI's models have only the fallback.
+   * timeout, an empty answer): a model's other upstreams that can serve, in order (GLM 5.3 Flash:
+   * Open Relay after DeepInfra; DeepSeek: Luminal after its first choices), then the model's
+   * fallback (DeepSeek) on its ready route (see fallbackStep). OpenAI's models have only the
+   * fallback.
    */
   const nextSteps = (model: FreeModel, backups: readonly Upstream[]): Step[] => {
     const requestedModel = modelById(model.id)!;
     const steps: Step[] = backups.map((provider) => ({ model: onUpstream(requestedModel, provider), provider, fallback: false }));
-    const backup = fallbackOf(model.id);
-    if (backup && providerReady(backup.provider, gate.config, gate)) steps.push({ model: backup, provider: backup.provider, fallback: true });
+    const fallback = fallbackStep(model, serving.provider);
+    if (fallback) steps.push(fallback);
     return steps;
   };
 
