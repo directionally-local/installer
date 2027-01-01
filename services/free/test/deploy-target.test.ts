@@ -1,11 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { anyTouchesDeploy, decideDeploy, durableObjectMethods, pathTouchesDeploy } from "../scripts/deploy-target.mjs";
+import { anyTouchesDeploy, decideDeploy, durableObjectMethods, lastDeployedSourceSha, pathTouchesDeploy } from "../scripts/deploy-target.mjs";
 
 /**
  * ENG-962: the deploy target guard. Pure decisions cover the workflow_run cases (superseded,
@@ -207,6 +208,77 @@ describe("deploy target decisions", () => {
     assert.equal(doUnchanged.migrations, false);
     const omitted = decideDeploy(base);
     assert.equal(omitted.migrations, false, "an omitted doMethodsChanged keeps the pre-ENG-1148 behaviour");
+  });
+
+  it("uses the last deployed source as the base instead of HEAD^1 on dispatch and workflow_run (ENG-1280)", () => {
+    const deployed = "3333333333333333333333333333333333333333";
+    const dispatch = decideDeploy({
+      eventName: "workflow_dispatch",
+      head,
+      headParent: parent,
+      deployedBase: deployed,
+      migrationsChanged: false,
+    });
+    assert.equal(dispatch.base, deployed);
+    assert.match(dispatch.log.join("\n"), new RegExp(`deploy base: ${deployed} \\(source of the last successful production deploy\\)`));
+
+    // The current commit is docs-only, but an earlier pending commit (since the last deploy)
+    // touched deploy paths: the workflow_run must still deploy.
+    const pending = decideDeploy({
+      eventName: "workflow_run",
+      head,
+      tip: head,
+      headParent: parent,
+      changed: ["docs/guide.md"],
+      deployedBase: deployed,
+      pendingChanged: ["services/free/src/directory-object.ts", "docs/guide.md"],
+      migrationsChanged: false,
+    });
+    assert.equal(pending.run, true, "pending deploy changes since the last deploy still trigger the run");
+    assert.equal(pending.base, deployed);
+    assert.equal(pending.target, head);
+
+    // Same for the moved-non-deploy path, where the target is the tip.
+    const moved = decideDeploy({
+      eventName: "workflow_run",
+      head,
+      tip,
+      headParent: parent,
+      headIsAncestor: true,
+      newerChanged: ["docs/guide.md"],
+      changed: ["docs/guide.md"],
+      deployedBase: deployed,
+      pendingChanged: ["services/free/src/app.ts", "docs/guide.md"],
+      migrationsChanged: false,
+    });
+    assert.equal(moved.run, true);
+    assert.equal(moved.target, tip);
+    assert.equal(moved.base, deployed);
+
+    // Nothing deploy-related since the last deploy: skip cleanly.
+    const nothing = decideDeploy({
+      eventName: "workflow_run",
+      head,
+      tip: head,
+      headParent: parent,
+      changed: ["docs/guide.md"],
+      deployedBase: deployed,
+      pendingChanged: ["docs/guide.md"],
+      migrationsChanged: false,
+    });
+    assert.equal(nothing.run, false);
+  });
+
+  it("forces the full deploy when the last deployed base lookup failed (ENG-1280)", () => {
+    const decision = decideDeploy({
+      eventName: "workflow_dispatch",
+      head,
+      headParent: parent,
+      migrationsChanged: false,
+      deployedBaseUnknown: true,
+    });
+    assert.equal(decision.migrations, true);
+    assert.match(decision.log.join("\n"), /migrations: last deployed base could not be resolved; forcing full deploy/);
   });
 });
 
@@ -590,5 +662,137 @@ describe("deploy-target CLI integration: Durable Object RPC methods (ENG-1148)",
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+/** Run the script asynchronously (the Promise lets the in-process GitHub API stub answer requests). */
+function runScriptAsync(cwd: string, outFile: string, { eventName = "workflow_run", fullDeploy = "", extraEnv = {} as Record<string, string> } = {}): Promise<{ stdout: string; outputs: Record<string, string> }> {
+  const env: Record<string, string | undefined> = { ...process.env, GITHUB_EVENT_NAME: eventName, FULL_DEPLOY_INPUT: fullDeploy, GITHUB_OUTPUT: outFile };
+  delete env.GITHUB_TOKEN;
+  delete env.GITHUB_REPOSITORY;
+  delete env.GITHUB_API_URL;
+  delete env.GITHUB_RUN_ID;
+  Object.assign(env, extraEnv);
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, [SCRIPT], { cwd, encoding: "utf8", env }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`deploy-target exited ${error.code}: ${stderr || stdout}`));
+      else resolve({ stdout, outputs: parseOutputs(outFile) });
+    });
+  });
+}
+
+/** Local GitHub Actions API stub serving successful deploy-free runs and their jobs. */
+async function withGithubApiStub(
+  fixture: { runs: Array<{ id: number; head_sha: string }>; jobs: Record<string, Array<{ name: string; conclusion: string }>>; failRuns?: boolean },
+  fn: (apiBase: string, requests: Array<{ path: string; authorization: string }>) => Promise<void>,
+): Promise<void> {
+  const requests: Array<{ path: string; authorization: string }> = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    requests.push({ path: url.pathname, authorization: String(req.headers.authorization || "") });
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === "/repos/test/installer/actions/workflows/deploy-free.yml/runs") {
+      if (fixture.failRuns) return send(500, { message: "stub failure" });
+      return send(200, { workflow_runs: fixture.runs });
+    }
+    const match = /^\/repos\/test\/installer\/actions\/runs\/(\d+)\/jobs$/.exec(url.pathname);
+    if (match) return send(200, { jobs: fixture.jobs[match[1] ?? ""] ?? [] });
+    send(404, { message: "not found" });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  try {
+    await fn(`http://127.0.0.1:${port}`, requests);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+describe("deploy-target CLI integration: last deployed base (ENG-1280)", () => {
+  it("finds a DO method change in an earlier pending commit on manual dispatch (1 Jan #1273 incident)", async () => {
+    const { root, work } = setupRepo();
+    try {
+      const deployed = commitDoBase(work, BASE_METHODS);
+      // #1273-like: adds a DirectoryObject RPC method.
+      commitFile(
+        work,
+        "services/free/src/directory-object.ts",
+        DIRECTORY_SOURCE(`${BASE_METHODS}\n  async accountTokenTotals(input: { since: number }, adminIds: readonly number[], now: number): Promise<{ rows: number }> {\n    return { rows: [input.since, adminIds.length, now] };\n  }\n`),
+        "feat(free): bounded account token totals (#1273)",
+      );
+      git(work, ["push", "origin", "main"]);
+      // #1274-like: a non-DO change on top, so HEAD^1..HEAD no longer sees the DO change.
+      const tip = commitFile(work, "services/free/src/app.ts", "export const x = 1;\n", "feat(free): one-off seed route (#1274)");
+      git(work, ["push", "origin", "main"]);
+
+      await withGithubApiStub(
+        {
+          runs: [
+            // A newer successful staging-only dispatch: no prod job, must be ignored.
+            { id: 9003, head_sha: tip },
+            // The actual last production deploy.
+            { id: 9002, head_sha: deployed },
+          ],
+          jobs: {
+            "9003": [{ name: "changes", conclusion: "success" }, { name: "staging", conclusion: "success" }],
+            "9002": [{ name: "changes", conclusion: "success" }, { name: "staging", conclusion: "success" }, { name: "prod", conclusion: "success" }],
+          },
+        },
+        async (apiBase, requests) => {
+          const env = { GITHUB_TOKEN: "test-token", GITHUB_REPOSITORY: "test/installer", GITHUB_API_URL: apiBase, GITHUB_RUN_ID: "9999" };
+          const dispatch = await runScriptAsync(work, join(root, "dispatch-stub.txt"), { eventName: "workflow_dispatch", extraEnv: env });
+          assert.equal(dispatch.outputs.run, "true");
+          assert.equal(dispatch.outputs.migrations, "true", "the DO method in #1273 forces the full deploy");
+          assert.equal(dispatch.outputs.target, tip);
+          assert.match(dispatch.stdout, /DO methods changed: DirectoryObject added accountTokenTotals/);
+          assert.match(dispatch.stdout, new RegExp(`deploy base: ${deployed} \\(source of the last successful production deploy\\)`));
+          assert.ok(requests.some((r) => r.authorization === "Bearer test-token"), "the lookup sends the Actions token");
+          assert.ok(requests.some((r) => r.path.endsWith("/9003/jobs")), "the staging-only run is checked for a prod job");
+
+          const workflowRun = await runScriptAsync(work, join(root, "workflow-run-stub.txt"), { eventName: "workflow_run", extraEnv: env });
+          assert.equal(workflowRun.outputs.run, "true");
+          assert.equal(workflowRun.outputs.migrations, "true");
+          assert.equal(workflowRun.outputs.target, tip);
+          assert.match(workflowRun.stdout, /DO methods changed: DirectoryObject added accountTokenTotals/);
+
+          // Without the lookup (no token, as in the old code path) HEAD^1 misses the earlier DO change.
+          const legacy = await runScriptAsync(work, join(root, "dispatch-legacy.txt"), { eventName: "workflow_dispatch" });
+          assert.equal(legacy.outputs.run, "true");
+          assert.equal(legacy.outputs.migrations, "false", "reproduces the miss when only HEAD^1 is compared");
+        },
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails safe to the full deploy when the last deployed base lookup fails", async () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      commitFile(work, "services/free/src/app.ts", "export const x = 1;\n", "feat(free): non-DO file");
+      git(work, ["push", "origin", "main"]);
+      await withGithubApiStub({ runs: [], jobs: {}, failRuns: true }, async (apiBase) => {
+        const env = { GITHUB_TOKEN: "test-token", GITHUB_REPOSITORY: "test/installer", GITHUB_API_URL: apiBase };
+        const result = await runScriptAsync(work, join(root, "lookup-fail.txt"), { eventName: "workflow_dispatch", extraEnv: env });
+        assert.equal(result.outputs.run, "true");
+        assert.equal(result.outputs.migrations, "true");
+        assert.match(result.stdout, /could not resolve the last deployed source from GitHub Actions/);
+        assert.match(result.stdout, /migrations: last deployed base could not be resolved; forcing full deploy/);
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("lastDeployedSourceSha (ENG-1280)", () => {
+  it("is not attempted without GITHUB_TOKEN or GITHUB_REPOSITORY", async () => {
+    const missing = await lastDeployedSourceSha({ env: {}, fetchImpl: (async () => { throw new Error("should not be called"); }) as typeof fetch });
+    assert.deepEqual(missing, { sha: null, runId: null, attempted: false, error: null });
   });
 });

@@ -26,6 +26,11 @@
 //     fails with Cloudflare error 1101 (ENG-1148: DirectoryObject.backfillSupplierCostDaily,
 //     freePlanDailyRange and a changed customerSupplierCost went out as a 5% split; second time
 //     after ENG-340).
+//   - ENG-1280: the base is the source sha of the last successful production deploy (from the
+//     GitHub Actions API), not HEAD^1. On 1 Jan a manual dispatch of two pending commits compared
+//     only HEAD^1..HEAD (#1274) and missed #1273's new DirectoryObject method -> 5% split. If the
+//     lookup is attempted and fails, the deploy fails safe to the full path; when no previous
+//     production deploy exists (or there is no GitHub token, e.g. local runs) HEAD^1 is used.
 //
 // Outputs are always written: run=true|false, target=<sha>, migrations=true|false.
 
@@ -52,6 +57,9 @@ export function anyTouchesDeploy(files) {
 /**
  * Pure target decision. Inputs are the event name, the checked-out head, the current main tip,
  * the head's first parent, whether head is an ancestor of tip, and the relevant changed-file lists.
+ * `deployedBase` (ENG-1280) is the source sha of the last successful production deploy, already
+ * verified by the caller to be an ancestor of the candidate target; when present it replaces
+ * HEAD^1 as the base, and `pendingChanged` is the diff from it to the target.
  */
 export function chooseTarget({
   eventName = "",
@@ -61,16 +69,19 @@ export function chooseTarget({
   headIsAncestor = false,
   newerChanged = [],
   changed = [],
+  deployedBase = null,
+  pendingChanged = [],
 } = {}) {
+  const baseLog = deployedBase ? [`deploy base: ${deployedBase} (source of the last successful production deploy)`] : [];
   if (eventName === "workflow_dispatch") {
     return {
       target: head,
-      base: headParent || null,
+      base: deployedBase || headParent || null,
       run: true,
       skip: false,
       fatal: false,
       reason: "workflow_dispatch",
-      log: [`workflow_dispatch: deploying HEAD ${head}`],
+      log: [`workflow_dispatch: deploying HEAD ${head}`, ...baseLog],
     };
   }
 
@@ -87,8 +98,8 @@ export function chooseTarget({
   }
 
   if (head === tip) {
-    const base = headParent || null;
-    const run = base == null ? true : anyTouchesDeploy(changed);
+    const base = deployedBase || headParent || null;
+    const run = base == null ? true : anyTouchesDeploy(deployedBase ? pendingChanged : changed);
     return {
       target: head,
       base,
@@ -96,7 +107,7 @@ export function chooseTarget({
       skip: false,
       fatal: false,
       reason: "current",
-      log: [`main tip is ${tip}; deploying HEAD ${head}`],
+      log: [`main tip is ${tip}; deploying HEAD ${head}`, ...baseLog],
     };
   }
 
@@ -112,8 +123,8 @@ export function chooseTarget({
         log: [`superseded by ${tip}: newer commits touch deploy paths; their own deploy run covers it`],
       };
     }
-    const base = headParent || null;
-    const run = base == null ? true : anyTouchesDeploy(changed);
+    const base = deployedBase || headParent || null;
+    const run = base == null ? true : anyTouchesDeploy(deployedBase ? pendingChanged : changed);
     return {
       target: tip,
       base,
@@ -121,7 +132,7 @@ export function chooseTarget({
       skip: false,
       fatal: false,
       reason: "moved-non-deploy",
-      log: [`main moved from ${head} to ${tip} without touching deploy paths; deploying ${tip}`],
+      log: [`main moved from ${head} to ${tip} without touching deploy paths; deploying ${tip}`, ...baseLog],
     };
   }
 
@@ -150,12 +161,15 @@ export function decideDeploy({
   headIsAncestor = false,
   newerChanged = [],
   changed = [],
+  deployedBase = null,
+  pendingChanged = [],
+  deployedBaseUnknown = false,
   fullDeployInput = "",
   targetMessage = "",
   migrationsChanged = null,
   doMethodsChanged,
 } = {}) {
-  const choice = chooseTarget({ eventName, head, tip, headParent, headIsAncestor, newerChanged, changed });
+  const choice = chooseTarget({ eventName, head, tip, headParent, headIsAncestor, newerChanged, changed, deployedBase, pendingChanged });
   const log = [...choice.log];
 
   if (choice.skip) {
@@ -177,6 +191,12 @@ export function decideDeploy({
     log.push("migrations: unknown (missing base or wrangler config); forcing full deploy");
   } else {
     migrations = migrationsChanged === true;
+  }
+
+  // ENG-1280: the last deployed source could not be resolved from the GitHub Actions API.
+  if (deployedBaseUnknown === true) {
+    migrations = true;
+    log.push("migrations: last deployed base could not be resolved; forcing full deploy");
   }
 
   // ENG-1148: a Durable Object RPC method added, removed or changed also forces the full deploy.
@@ -485,8 +505,60 @@ function writeOutputs(decision, env) {
   }
 }
 
+const DEPLOY_WORKFLOW_FILE = "deploy-free.yml";
+const GITHUB_API_TIMEOUT_MS = 15000;
+
+/**
+ * ENG-1280: the source sha of the last successful production deploy of services/free, from the
+ * GitHub Actions API: the newest successful run of deploy-free.yml with a successful `prod` job.
+ * Returns { sha, runId, attempted, error }:
+ *   - sha is null and attempted false when the lookup cannot run (no GITHUB_TOKEN or
+ *     GITHUB_REPOSITORY, e.g. local runs; tested without a token) or there is no previous
+ *     successful production deploy (attempted true, error null).
+ *   - attempted true with error set means the lookup was tried and failed; the caller fails safe
+ *     to the full deploy.
+ */
+export async function lastDeployedSourceSha({ env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  const token = env.GITHUB_TOKEN || "";
+  const repoSlug = env.GITHUB_REPOSITORY || "";
+  const api = String(env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+  if (!token || !repoSlug.includes("/") || typeof fetchImpl !== "function") {
+    return { sha: null, runId: null, attempted: false, error: null };
+  }
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28",
+    "user-agent": "dl-deploy-target",
+  };
+  const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(GITHUB_API_TIMEOUT_MS) : undefined;
+  const getJson = async (path) => {
+    const response = await fetchImpl(`${api}${path}`, { headers, signal });
+    if (!response.ok) throw new Error(`GitHub API answered ${response.status} for ${path.split("?")[0]}`);
+    return response.json();
+  };
+  try {
+    const currentRunId = String(env.GITHUB_RUN_ID || "");
+    const runs = await getJson(`/repos/${repoSlug}/actions/workflows/${DEPLOY_WORKFLOW_FILE}/runs?branch=main&status=success&per_page=50`);
+    const list = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : [];
+    for (const run of list) {
+      if (!run || !run.id || String(run.id) === currentRunId) continue;
+      const sha = typeof run.head_sha === "string" ? run.head_sha.trim() : "";
+      if (!sha) continue;
+      const jobs = await getJson(`/repos/${repoSlug}/actions/runs/${run.id}/jobs?per_page=100`);
+      const jobList = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
+      if (jobList.some((job) => job && job.name === "prod" && job.conclusion === "success")) {
+        return { sha, runId: run.id, attempted: true, error: null };
+      }
+    }
+    return { sha: null, runId: null, attempted: true, error: null };
+  } catch (error) {
+    return { sha: null, runId: null, attempted: true, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Resolve the deploy target in `cwd`, log the decision, and write the GitHub Actions outputs. */
-export function runDeployTarget({ cwd = process.cwd(), env = process.env } = {}) {
+export async function runDeployTarget({ cwd = process.cwd(), env = process.env } = {}) {
   const eventName = env.GITHUB_EVENT_NAME || "";
   const fullDeployInput = env.FULL_DEPLOY_INPUT || "";
   const extraLog = [];
@@ -522,7 +594,30 @@ export function runDeployTarget({ cwd = process.cwd(), env = process.env } = {})
     }
   }
 
-  const choice = chooseTarget({ eventName, head, tip, headParent, headIsAncestor, newerChanged, changed });
+  // ENG-1280: base the change detection on the commit that is actually live in production (the
+  // last successful production deploy), not on HEAD^1: several commits can be pending deploy
+  // (manual dispatch after skipped/frozen/cancelled auto runs, or a superseded auto run), and
+  // HEAD^1..HEAD would miss a DO method change in an earlier pending commit.
+  let deployedBase = null;
+  let deployedBaseUnknown = false;
+  if (eventName === "workflow_dispatch" || eventName === "workflow_run") {
+    const lookup = await lastDeployedSourceSha({ env });
+    const targetCandidate = eventName === "workflow_dispatch" ? head : tip || head;
+    if (lookup.sha) {
+      const ancestor = isAncestor(cwd, lookup.sha, targetCandidate);
+      if (ancestor === true) {
+        deployedBase = lookup.sha;
+      } else {
+        extraLog.push(`last deployed source ${lookup.sha} (run ${lookup.runId}) is not an ancestor of ${targetCandidate}; keeping HEAD^1 as base`);
+      }
+    } else if (lookup.attempted && lookup.error) {
+      deployedBaseUnknown = true;
+      extraLog.push(`could not resolve the last deployed source from GitHub Actions (${lookup.error}); forcing the full deploy`);
+    }
+  }
+  const pendingChanged = deployedBase && eventName !== "workflow_dispatch" ? diffNames(cwd, deployedBase, tip || head) : [];
+
+  const choice = chooseTarget({ eventName, head, tip, headParent, headIsAncestor, newerChanged, changed, deployedBase, pendingChanged });
 
   let migrationsChanged = null;
   if (!choice.skip && choice.base != null) {
@@ -555,6 +650,9 @@ export function runDeployTarget({ cwd = process.cwd(), env = process.env } = {})
     headIsAncestor,
     newerChanged,
     changed,
+    deployedBase,
+    pendingChanged,
+    deployedBaseUnknown,
     fullDeployInput,
     targetMessage,
     migrationsChanged,
@@ -566,9 +664,9 @@ export function runDeployTarget({ cwd = process.cwd(), env = process.env } = {})
   return decision;
 }
 
-function main() {
+async function main() {
   try {
-    const decision = runDeployTarget({ cwd: process.cwd(), env: process.env });
+    const decision = await runDeployTarget({ cwd: process.cwd(), env: process.env });
     if (decision.fatal) {
       const detail = decision.reason === "no-tip" ? "could not resolve origin/main (fetch failed)" : "could not confirm HEAD is an ancestor of origin/main";
       console.error(`deploy-target: FATAL: ${detail}; failing the changes job so the skipped deploy is visible`);
