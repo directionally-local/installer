@@ -11330,6 +11330,13 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const actor = { githubId: identity.githubId, login: identity.login, now };
   // Team plans (ENG-189): the team object and the manual set-up path in /admin.
   if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
+  // ENG-1230: the fraud classification ledger (read-only view: counts, recent changes, alerts).
+  if (method === "GET" && rest === "fraud-levels") {
+    const { fraudLevelsAdmin } = await import("./fraud-signals.js");
+    const view = await fraudLevelsAdmin(c, c.url.searchParams.get("account"));
+    if (!view) return apiError(503, "fraud_levels_unavailable", "The fraud ledger isn't available in this environment.");
+    return json(view);
+  }
   // ENG-1135: subscriptions held for payment review at their first paid invoice.
   if ((method === "GET" && rest === "payment-review") || (method === "POST" && rest === "payment-review/release")) {
     return paidAdmin(c, rest.endsWith("/release") ? "payment-review/release" : "payment-review", method);

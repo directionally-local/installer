@@ -198,6 +198,18 @@ export function cardFingerprintAccounts(sql: SqlLike, fpHash: string, at: number
   return [...sql.exec<{ account_id: string }>("SELECT DISTINCT account_id FROM fraud_card_fingerprints WHERE fp_hash = ? AND at >= ? ORDER BY account_id LIMIT 12", fpHash, since)].map((r) => r.account_id);
 }
 
+/** The most recent classification changes (newest first, capped), for the admin view. */
+export function recentFraudChanges(sql: SqlLike, limit = 50): FraudLevelChangeRow[] {
+  const n = Math.max(1, Math.min(200, Math.floor(limit)));
+  return [...sql.exec<Record<string, unknown>>("SELECT id, account_id, level, prev_level, reasons, set_by, at, account_type FROM fraud_level_changes ORDER BY id DESC LIMIT ?", n)].map(hydrate);
+}
+
+/** The most recent alerts posted (newest first), for the admin view. */
+export function recentFraudAlerts(sql: SqlLike, limit = 20): Array<{ key: string; kind: string; count: number; window_start: number; window_end: number; posted_at: number }> {
+  const n = Math.max(1, Math.min(100, Math.floor(limit)));
+  return [...sql.exec<{ key: string; kind: string; count: number; window_start: number; window_end: number; posted_at: number }>("SELECT key, kind, count, window_start, window_end, posted_at FROM fraud_level_alerts ORDER BY posted_at DESC, id DESC LIMIT ?", n)];
+}
+
 /** The time the last alert of this kind was posted (0 when never). */
 export function lastFraudAlertAt(sql: SqlLike, kind: string): number {
   return Number([...sql.exec<{ at: number | null }>("SELECT MAX(posted_at) AS at FROM fraud_level_alerts WHERE kind = ?", kind)][0]?.at ?? 0);

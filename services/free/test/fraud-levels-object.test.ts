@@ -334,3 +334,24 @@ describe("ENG-1230 per-kind alert cooldown", () => {
     assert.equal((await runFraudAlertTick({ env, now: t2 + 1000, fetch: fetchIt })).length, 1);
   });
 });
+
+describe("ENG-1230 GET /admin/fraud-levels", () => {
+  it("returns counts, recent changes and alerts (read-only) for an admin", async () => {
+    const { service } = await world();
+    const { adminCookie } = await import("./admin-web.js");
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    await ledger.setFraudLevel({ accountId: "acct_adm", level: "suspected", prevLevel: "legitimate", reasons: ["cvc_fail"], setBy: "rule:score", at: NOW });
+    const cookie = await adminCookie(service);
+    const res = await service.request("GET", "/admin/fraud-levels", { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as any;
+    assert.equal(body.counts.suspected, 1);
+    assert.equal(body.changes[0].account_id, "acct_adm");
+    assert.equal(body.changes[0].level, "suspected");
+    const one = (await (await service.request("GET", "/admin/fraud-levels?account=acct_adm", { headers: { cookie } })).json()) as any;
+    assert.equal(one.changes.length, 1);
+    // an unauthenticated request is refused
+    assert.equal((await service.request("GET", "/admin/fraud-levels")).status, 401);
+  });
+});
