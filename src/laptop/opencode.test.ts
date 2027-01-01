@@ -426,3 +426,38 @@ describe("OpenCode's config for a run", () => {
     assert.deepEqual(opencodeArgs(["-c"], 1), ["-c"]);
   });
 });
+
+describe("dl opencode: a refused key refresh prints one line (ENG-1090)", () => {
+  it("prints 'the session key was refused. Run dl opencode again to continue.' once, because OpenCode keeps the key it was started with", async () => {
+    let tick: (() => void) | undefined;
+    let err = "";
+    const calls: string[] = [];
+    const service = {
+      fetch: async (url: string, init: RequestInit) => {
+        calls.push(`${init.method} ${new URL(url).pathname}`);
+        if (url.endsWith("/v1/harness-keys") && init.method === "POST") return Response.json({ id: "abcdefabcdef", key: KEY, harness: "opencode", expiresAt: "x", ttlSeconds: 900 }, { status: 201 });
+        if (url.endsWith("/refresh")) return new Response("{}", { status: 404 });
+        if (url.endsWith("/v1/models")) return Response.json({ object: "list", data: FREE_TIER_MODELS.map((m) => ({ id: m.id, object: "model", name: m.name, context_window: m.contextWindow, max_output_tokens: m.maxOutputTokens, vision: m.vision })) });
+        return Response.json({ accepted: 1 }, { status: 202 });
+      },
+    };
+    const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
+    child.kill = () => true;
+    let done = false;
+    setTimeout(() => { tick?.(); tick?.(); setTimeout(() => { done = true; child.emit("exit", 0, null); }, 10); }, 10);
+    const code = await opencodeCommand([], { out: () => {}, err: (t) => void (err += t) }, deps({
+      env: { PATH: "/usr/bin", HOME: "/home/alice", NO_COLOR: "1" },
+      fetch: service.fetch,
+      spawn: () => child as unknown as ChildProcess,
+      setInterval: (fn) => { if (!tick) tick = fn; return {}; },
+      terminal: false,
+    }));
+    assert.equal(code, 0);
+    assert.equal(done, true);
+    const lines = err.split("\n").filter((line) => /session key was refused/.test(line));
+    assert.equal(lines.length, 1, err);
+    assert.equal(lines[0], "  dl opencode: the session key was refused. Run dl opencode again to continue.");
+    assert.ok(calls.includes("POST /v1/harness-keys"));
+    assert.ok(calls.filter((c) => c === "POST /v1/harness-keys/abcdefabcdef/refresh").length >= 1);
+  });
+});

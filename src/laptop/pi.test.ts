@@ -290,3 +290,32 @@ describe("Pi's provider for a run", () => {
     assert.deepEqual(piArgs([], "/x.js", [legacy]), ["-e", "/x.js", "--provider", "dl", "--model", "dl/tencent/hy4.1-flash"]);
   });
 });
+
+describe("dl pi: a refused key refresh prints one line (ENG-1090)", () => {
+  it("prints 'the session key was refused. Run dl pi again to continue.' once, because pi keeps the key it was started with", async () => {
+    let tick: (() => void) | undefined;
+    let err = "";
+    const service = {
+      fetch: async (url: string, init: RequestInit) => {
+        if (url.endsWith("/v1/harness-keys") && init.method === "POST") return Response.json({ id: "abcdefabcdef", key: KEY, harness: "pi", expiresAt: "x", ttlSeconds: 900 }, { status: 201 });
+        if (url.endsWith("/refresh")) return new Response("{}", { status: 404 });
+        if (url.endsWith("/v1/models")) return Response.json({ object: "list", data: FREE_TIER_MODELS.map((m) => ({ id: m.id, object: "model", name: m.name, context_window: m.contextWindow, max_output_tokens: m.maxOutputTokens, vision: m.vision })) });
+        return Response.json({ accepted: 1 }, { status: 202 });
+      },
+    };
+    const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
+    child.kill = () => true;
+    setTimeout(() => { tick?.(); tick?.(); setTimeout(() => child.emit("exit", 0, null), 10); }, 10);
+    const code = await piCommand([], { out: () => {}, err: (t) => void (err += t) }, await deps({
+      env: { PATH: "/usr/bin", HOME: "/home/alice", NO_COLOR: "1" },
+      fetch: service.fetch,
+      spawn: () => child as unknown as ChildProcess,
+      setInterval: (fn) => { if (!tick) tick = fn; return {}; },
+      terminal: false,
+    }));
+    assert.equal(code, 0);
+    const lines = err.split("\n").filter((line) => /session key was refused/.test(line));
+    assert.equal(lines.length, 1, err);
+    assert.equal(lines[0], "  dl pi: the session key was refused. Run dl pi again to continue.");
+  });
+});
