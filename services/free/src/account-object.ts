@@ -54,6 +54,7 @@ import { KEY_SAFETY_SCHEMA, claimKeySafetyAlert, keySafetyAlert, recordKeyNetwor
 import { ACCOUNT_NOTICE_SCHEMA, accountNoticeDue, claimAccountNotice, setAccountNotice, stopAccountNotice } from "./personal-notice.js";
 import { planUsageView } from "./plan-usage.js";
 import { freePlanCountedLimit } from "./free-plan.js";
+import { DISCONNECT_STAGES } from "./attempt-progress.js";
 
 /**
  * One person's allowance: `getByName("gh:<githubId>")`. The single serialization point for
@@ -706,6 +707,11 @@ const SCHEMA = [
    )`,
 ];
 
+/** ENG-1164: a finite non-negative floored integer, else null (invalid progress values are ignored). */
+function progressInt(value: number | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
 export class AccountObject extends DurableObject<AccountEnv> {
   constructor(ctx: DurableObjectState, env: AccountEnv) {
     super(ctx, env);
@@ -753,6 +759,17 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // ENG-872: the Free lapse's start (Unix ms) when this reservation was admitted under the
       // lapse; null otherwise. Settle records it in the lapse meter and nowhere in the paid week.
       if (!columns.includes("lapse_start")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN lapse_start INTEGER");
+      // ENG-1164: progress reported by the serving Worker while a request is in flight, so the
+      // alarm sweep can record elapsed time, the stage at disconnect and the attempt timings on
+      // the abandoned row it writes. Null on reservations made before (and on settled ones).
+      if (!columns.includes("stage")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN stage TEXT");
+      if (!columns.includes("last_seen_at")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN last_seen_at INTEGER");
+      if (!columns.includes("attempt_index")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN attempt_index INTEGER");
+      if (!columns.includes("attempt_start_ms")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN attempt_start_ms INTEGER");
+      if (!columns.includes("headers_ms")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN headers_ms INTEGER");
+      if (!columns.includes("first_content_ms")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN first_content_ms INTEGER");
+      if (!columns.includes("last_content_ms")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN last_content_ms INTEGER");
+      if (!columns.includes("attempt_end_ms")) this.ctx.storage.sql.exec("ALTER TABLE reservations ADD COLUMN attempt_end_ms INTEGER");
       // Dollar top-ups: `usd` is the usage dollars bought (null on a token top-up), `used_usd` what is spent.
       const topupColumns = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM pragma_table_info('topups')").toArray().map((column) => column.name);
       if (!topupColumns.includes("usd")) this.ctx.storage.sql.exec("ALTER TABLE topups ADD COLUMN usd REAL");
@@ -1019,7 +1036,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     const reservationId = crypto.randomUUID();
     const expiresAt = input.now + RESERVATION_TTL_MS;
     this.ctx.storage.sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, stop_loss_id, shadow_cap_counted, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, stop_loss_id, shadow_cap_counted, key_id, stage, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL)",
       reservationId,
       plan.amount,
       input.now,
@@ -1147,7 +1164,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
       // for top-ups, but the reservation should describe itself as it is).
       const topupCost = model ? estimateCostUsd(input.promptEstimate, topup.maxTokens, model.prices) : ((Math.max(0, input.promptEstimate) + topup.maxTokens) * FALLBACK_USD_PER_MILLION_TOKENS) / 1_000_000;
       sql.exec(
-        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?)",
+        "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id, stage, last_seen_at) VALUES (?, ?, ?, ?, 'topup', 1, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, ?, 'reserved', NULL)",
         topupId,
         topup.amount,
         input.now,
@@ -1165,7 +1182,7 @@ export class AccountObject extends DurableObject<AccountEnv> {
     }
     const reservationId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id, lapse_start) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reservations (id, amount, created_at, expires_at, source, paid, pool, provider, model, prompt_estimate, cost_estimate, cost_tokens, uncapped, test_guard, stop_loss_id, shadow_cap_counted, key_id, lapse_start, stage, last_seen_at) VALUES (?, ?, ?, ?, 'weekly', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL)",
       reservationId,
       plan.amount,
       input.now,
@@ -3533,11 +3550,54 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
     await this.sweep(Date.now());
   }
 
+  /**
+   * ENG-1164: the serving Worker's progress report for an in-flight reservation, so the alarm
+   * sweep can record elapsed time, the stage at disconnect and the attempt timings on the
+   * abandoned row it writes. A report for a reservation already settled or swept is ignored;
+   * invalid values are ignored, never thrown.
+   */
+  async noteProgress(input: { reservationId: string; at: number; stage?: string; attemptIndex?: number; attemptStartMs?: number; headersMs?: number; firstContentMs?: number; lastContentMs?: number; attemptEndMs?: number }): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const existing = sql.exec<{ id: string }>("SELECT id FROM reservations WHERE id = ?", input.reservationId).toArray()[0];
+    if (!existing) return;
+    const stage = typeof input.stage === "string" && (DISCONNECT_STAGES as readonly string[]).includes(input.stage) ? input.stage : null;
+    const at = progressInt(input.at);
+    const attemptIndex = progressInt(input.attemptIndex);
+    const attemptStartMs = progressInt(input.attemptStartMs);
+    const headersMs = progressInt(input.headersMs);
+    const firstContentMs = progressInt(input.firstContentMs);
+    const lastContentMs = progressInt(input.lastContentMs);
+    const attemptEndMs = progressInt(input.attemptEndMs);
+    sql.exec(
+      `UPDATE reservations
+          SET stage = COALESCE(?, stage),
+              last_seen_at = CASE WHEN ? IS NOT NULL AND (last_seen_at IS NULL OR last_seen_at < ?) THEN ? ELSE last_seen_at END,
+              attempt_index = COALESCE(?, attempt_index),
+              attempt_start_ms = COALESCE(?, attempt_start_ms),
+              headers_ms = COALESCE(?, headers_ms),
+              first_content_ms = COALESCE(?, first_content_ms),
+              last_content_ms = COALESCE(?, last_content_ms),
+              attempt_end_ms = COALESCE(?, attempt_end_ms)
+        WHERE id = ?`,
+      stage,
+      at,
+      at,
+      at,
+      attemptIndex,
+      attemptStartMs,
+      headersMs,
+      firstContentMs,
+      lastContentMs,
+      attemptEndMs,
+      input.reservationId,
+    );
+  }
+
   async sweep(now: number): Promise<number> {
     const row = this.#current(now);
     const stale = this.ctx.storage.sql
-      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null; key_id: string | null; lapse_start: number | null }>(
-        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted, key_id, lapse_start FROM reservations WHERE expires_at <= ?",
+      .exec<{ id: string; amount: number; created_at: number; source: Source; paid: number; pool: Pool; provider: Upstream | null; model: string | null; prompt_estimate: number | null; uncapped: number | null; stop_loss_id: string | null; shadow_cap_counted: number | null; key_id: string | null; lapse_start: number | null; stage: string | null; last_seen_at: number | null; attempt_index: number | null; attempt_start_ms: number | null; headers_ms: number | null; first_content_ms: number | null; last_content_ms: number | null; attempt_end_ms: number | null }>(
+        "SELECT id, amount, created_at, source, paid, pool, provider, model, prompt_estimate, uncapped, stop_loss_id, shadow_cap_counted, key_id, lapse_start, stage, last_seen_at, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms FROM reservations WHERE expires_at <= ?",
         now,
       )
       .toArray();
@@ -3614,6 +3674,14 @@ const underCounted = capCounted > 0 ? Math.max(0, Math.min(beforeCounted + ledge
           latencyMs: null,
           upstream: provider,
           creditUsd,
+          ...(reservation.stage !== null ? { disconnectStage: reservation.stage } : {}),
+          ...(reservation.last_seen_at !== null ? { disconnectElapsedMs: Math.max(0, reservation.last_seen_at - reservation.created_at) } : {}),
+          ...(reservation.attempt_index !== null ? { attemptIndex: reservation.attempt_index } : {}),
+          ...(reservation.attempt_start_ms !== null ? { attemptStartMs: reservation.attempt_start_ms } : {}),
+          ...(reservation.headers_ms !== null ? { headersMs: reservation.headers_ms } : {}),
+          ...(reservation.first_content_ms !== null ? { firstContentMs: reservation.first_content_ms } : {}),
+          ...(reservation.last_content_ms !== null ? { lastContentMs: reservation.last_content_ms } : {}),
+          ...(reservation.attempt_end_ms !== null ? { attemptEndMs: reservation.attempt_end_ms } : {}),
           ...(reservation.key_id !== null ? { keyId: reservation.key_id } : {}),
           ...(reservation.paid === 1 ? { paid: true } : {}),
           // ENG-1195: an abandoned reservation is still a request row: the account's plan tier
