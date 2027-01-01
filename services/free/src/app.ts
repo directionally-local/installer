@@ -13905,10 +13905,12 @@ async function countCampaignStep(c: Ctx, campaign: Campaign, step: CampaignStep)
  */
 async function recordFunnel(c: Ctx, input: FunnelEventInput): Promise<void> {
   try {
-    // ENG-1231 follow-up: a coarse country on every funnel row (Cloudflare's request.cf.country,
-    // two letters) for growth and fraud scoring; the row's own country prop, when it has one, wins.
-    const country = input.props?.country === undefined ? cleanCountry((c.request as Request & { cf?: RequestCf }).cf?.country) : undefined;
-    await directory(c).funnelEvent(country === undefined ? input : { ...input, props: { ...(input.props ?? {}), country } });
+    // ENG-1231 follow-up (Ash review): country comes from Cloudflare's request.cf.country ONLY, never
+    // from a prop (props can come from public request bodies; fraud scoring needs an unfakeable value).
+    // Any country the caller put in props is overwritten.
+    const country = cleanCountry((c.request as Request & { cf?: RequestCf }).cf?.country);
+    const props = country === undefined ? input.props : { ...(input.props ?? {}), country };
+    await directory(c).funnelEvent(props === input.props ? input : { ...input, props });
   } catch (error) {
     console.error("funnel: write failed", error instanceof Error ? error.name : "error");
   }

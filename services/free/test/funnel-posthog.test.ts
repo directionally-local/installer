@@ -102,11 +102,13 @@ describe("funnel-posthog: deterministic ids and payload", () => {
     assert.ok(!body.includes("free_plan@") && !body.includes("curl/8") && !body.includes("login"));
   });
 
-  it("cleanCountry keeps a 2-letter ISO code and drops Cloudflare's non-ISO markers (T1, T2, XK, XX) and junk", () => {
+  it("cleanCountry keeps 2-letter codes (XK is Kosovo) and drops only Cloudflare's markers T1, T2, XX and junk", () => {
     assert.equal(cleanCountry("de"), "DE");
     assert.equal(cleanCountry("US"), "US");
-    for (const bad of ["T1", "T2", "XK", "XX", "USA", "", "U1", null, 42]) assert.equal(cleanCountry(bad), undefined, String(bad));
+    assert.equal(cleanCountry("XK"), "XK");
+    for (const bad of ["T1", "T2", "XX", "USA", "", "U1", null, 42]) assert.equal(cleanCountry(bad), undefined, String(bad));
     assert.deepEqual(sanitizeFunnelProps({ country: "T1", path: "/" }), { path: "/" });
+    assert.deepEqual(sanitizeFunnelProps({ country: "xk" }), { country: "XK" });
     assert.deepEqual(sanitizeFunnelProps({ country: "fr" }), { country: "FR" });
   });
 
@@ -226,6 +228,15 @@ describe("funnel-posthog: Worker path", () => {
     assert.equal(visitCapture.body.properties.$geoip_disable, true);
     for (const p of posthog) assert.equal(p.body.properties.$geoip_disable, true, `$geoip_disable on ${p.body.event}`);
     assert.equal(identify.body.properties.$geoip_disable, true);
+
+    // The client cannot set the country: a later visit from another country carries Cloudflare's code.
+    const SECOND_VID = "visitor7654321";
+    const second = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: SECOND_VID, path: "/pricing", country: "ZZ" }, ip: "192.0.2.31", cf: { country: "NL" } });
+    assert.equal(second.status, 204);
+    await service.settle();
+    const visitCaptures = posthog.filter((p) => p.body.event === "funnel_web_visit");
+    assert.equal(visitCaptures.length, 2, JSON.stringify(visitCaptures.map((p) => p.body.properties)));
+    assert.equal(visitCaptures[1]!.body.properties.country, "NL", "recordFunnel takes country from cf only, never the row prop");
 
     // Every forwarded call is identifiable (an account, a visitor or an install); none has the login, email, IP or a ua prop.
     const all = JSON.stringify(posthog);

@@ -25,12 +25,15 @@ const PROP_ALLOW: Readonly<Record<string, string>> = { utm_source: "utm_source",
 /** Props that are never sent, even if a future funnel row adds them (PII or noise). */
 const PROP_DROP = new Set(["ua", "signedIn", "session", "cacheShare", "budgetUsedPct", "arm", "variant", "w1", "w2", "index", "referrer", "email", "login", "ip"]);
 
-/** A coarse Cloudflare country code: a 2-letter ISO code, upper-case; Cloudflare's non-ISO markers (T1, T2, XK, XX) and anything malformed are dropped. */
+/**
+ * A coarse Cloudflare country code: a 2-letter code, upper-case. Cloudflare's markers T1 (Tor),
+ * T2 and XX are dropped; XK is kept — it is Kosovo, a real code (Ash review).
+ */
 export function cleanCountry(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const code = raw.trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(code)) return undefined;
-  if (code === "T1" || code === "T2" || code === "XK" || code === "XX") return undefined;
+  if (code === "T1" || code === "T2" || code === "XX") return undefined;
   return code;
 }
 
