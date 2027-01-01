@@ -126,6 +126,7 @@ import {
 } from "./checkout-blocklist-store.js";
 import { bindPaymentReviewAccount, listPaymentReview, paymentReviewRow, putPaymentReview, releasePaymentReview, reviewHeld, PAYMENT_REVIEW_SCHEMA, type PaymentReviewRow } from "./payment-review-store.js";
 import { accountIdOf, paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
+import { readRequestDays, type RequestDaysInput } from "./request-days.js";
 import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName, syntheticAccounts, type SyntheticAccountRow } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
@@ -11695,6 +11696,11 @@ export class DirectoryObject extends DurableObject {
       // The Directory's own storage: size, big tables' rows, and the raw log's retention.
       storage: this.#storage(input.rawLogKeepDays),
     };
+  }
+
+  /** ENG-1270: one account, validated completed UTC bounds; SELECT only, no referral/state work. */
+  async requestDays(input: RequestDaysInput, now: number) {
+    return readRequestDays(this.ctx.storage.sql, input, now);
   }
 
   /** One person's weekly usage (last `weeks` weeks), sessions and events. */

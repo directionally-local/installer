@@ -5,6 +5,7 @@ import { clientReply } from "./client-reply.js";
 import { adminCampaigns } from "./campaign-readout.js";
 import { adminFoundUs } from "./found-us.js";
 import { adminAccountEmailHashes } from "./account-email-hashes.js";
+import { parseRequestDays } from "./request-days.js";
 import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
@@ -11432,6 +11433,18 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "funnel/trace") return adminFunnelTrace(c);
   if (method === "GET" && rest === "funnel/rows") return adminFunnelRows(c);
+  if (rest === "analytics/request-days") {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "Use GET /v1/admin/analytics/request-days.");
+    const input = parseRequestDays(c.url.searchParams, now);
+    if (!input) return apiError(400, "invalid_request", "Use exactly one account=acct_... or subscription=sub_..., with from/to YYYY-MM-DD UTC (to exclusive): at most 31 completed days within the last 35 days.");
+    const result = await directory(c).requestDays(input, now);
+    if ("error" in result) {
+      return result.error === "ambiguous_subscription"
+        ? apiError(409, "ambiguous_subscription", "Subscription maps to multiple accounts.")
+        : apiError(404, "not_found", "Account or claimed subscription not found.");
+    }
+    return json(result, 200, { "cache-control": "no-store" });
+  }
   if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);
   if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
