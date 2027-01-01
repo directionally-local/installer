@@ -75,6 +75,81 @@ describe("ENG-1226/ENG-1259 analytics outbox in the Directory", () => {
     } finally { restore(); }
   });
 
+  for (const first of ["alarm", "cron"] as const) {
+    for (const status of [200, 500]) {
+      it(`${first} holds the shared drain guard across fetch (${status}) and releases it for later work`, async () => {
+        const { service, state, directory, bucket, restore } = await world();
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        let started!: () => void;
+        const entered = new Promise<void>((resolve) => { started = resolve; });
+        let running: Promise<void> | undefined;
+        try {
+          service.clock.now = Date.UTC(2027, 0, 2, 0, 5);
+          const originalFetch = service.env.ANALYTICS_FETCH as AnalyticsFetch;
+          let calls = 0;
+          const fetcher: AnalyticsFetch = async (input, init) => {
+            calls += 1;
+            started();
+            await held;
+            return status === 200 ? originalFetch(input, init) : new Response("retry", { status });
+          };
+          service.env.ANALYTICS_FETCH = fetcher;
+          const cron = () => directory.analyticsOutboxCron(fetcher, async () => true, {}, service.clock.now, 0);
+          await directory.analyticsEnqueue({ source: "req", recordId: "held", event: "request", distinctId: "acct_test", tsMs: service.clock.now, props: {} });
+          running = first === "alarm" ? directory.alarm() : cron();
+          await entered;
+          state.alarm = null;
+          await (first === "alarm" ? cron() : directory.alarm());
+          assert.equal(calls, 1, "overlapping entry point must not send the in-flight row");
+          assert.equal(state.alarm, service.clock.now + ANALYTICS_ALARM_MS, "skipped drain still re-arms pending work");
+          release();
+          await running;
+          assert.equal(bucket.putCount, status === 200 ? 1 : 0);
+          assert.equal(bucket.objects.size, status === 200 ? 1 : 0);
+          service.env.ANALYTICS_FETCH = originalFetch;
+          service.clock.now += 3_600_000;
+          await directory.alarm();
+          assert.equal(bucket.putCount, 1, "failed sends retry; successful sends never archive twice");
+          await directory.analyticsEnqueue({ source: "req", recordId: "later", event: "request", distinctId: "acct_test", tsMs: service.clock.now, props: {} });
+          await directory.analyticsOutboxCron(originalFetch, async () => true, {}, service.clock.now, 0);
+          assert.equal(bucket.putCount, 2, "the guard releases for subsequent drains");
+        } finally {
+          release();
+          await running;
+          restore();
+        }
+      });
+    }
+
+    it(`${first} releases the shared guard when the store throws`, async () => {
+      const { service, state, directory, bucket, restore } = await world();
+      const sql = state.storage.sql;
+      const exec = sql.exec;
+      try {
+        service.clock.now = Date.UTC(2027, 0, 2, 0, 5);
+        await directory.analyticsEnqueue({ source: "req", recordId: "store-error", event: "request", distinctId: "acct_test", tsMs: service.clock.now, props: {} });
+        let failed = false;
+        sql.exec = (query, ...params) => {
+          if (!failed && query.includes("SELECT * FROM analytics_outbox")) {
+            failed = true;
+            throw new Error("outbox test store failure");
+          }
+          return exec.call(sql, query, ...params);
+        };
+        if (first === "alarm") await directory.alarm();
+        else await directory.analyticsOutboxCron(service.env.ANALYTICS_FETCH!, async () => true, {}, service.clock.now, 0);
+        assert.equal(failed, true);
+        sql.exec = exec;
+        await directory.alarm();
+        assert.equal(bucket.putCount, 1, "a thrown drain must not leave the guard stuck");
+      } finally {
+        sql.exec = exec;
+        restore();
+      }
+    });
+  }
+
   it("a double enqueue in the same transaction is a no-op; new rows are sent with the same uuid", async () => {
     const { service, directory, restore } = await world();
     try {

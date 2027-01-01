@@ -2223,6 +2223,8 @@ export class DirectoryObject extends DurableObject {
   #overridesGen = 0;
   /** ENG-1226: last in-memory check that armed the outbox drain alarm (at most one storage read per 30s from the request path). */
   #analyticsAlarmCheckAt = 0;
+  /** Alarm and cron can interleave while sending; only one may select/archive outbox rows. */
+  #analyticsDraining = false;
   /** ENG-1259: last admin funnel R2 page request (server-side <=1 page/s). */
   #funnelR2LastAt = 0;
   /** Per-minute gate memo tally (hit = gate() call served entirely from the memo) for the canary logs. */
@@ -10581,13 +10583,18 @@ export class DirectoryObject extends DurableObject {
    */
   async drainAnalyticsOutbox(): Promise<void> {
     const store = sqlOutboxStore(this.ctx.storage.sql);
-    try {
-      const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket; ANALYTICS_FETCH?: AnalyticsFetch };
-      // Workers' global fetch on the platform; the harness injects its fake through ANALYTICS_FETCH.
-      const fetcher: AnalyticsFetch = env.ANALYTICS_FETCH ?? ((input, init) => fetch(input, init));
-      await analyticsOutboxRun({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => Date.now() });
-    } catch (error) {
-      console.error("analytics outbox: drain failed", error instanceof Error ? error.name : "error");
+    if (!this.#analyticsDraining) {
+      this.#analyticsDraining = true;
+      try {
+        const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket; ANALYTICS_FETCH?: AnalyticsFetch };
+        // Workers' global fetch on the platform; the harness injects its fake through ANALYTICS_FETCH.
+        const fetcher: AnalyticsFetch = env.ANALYTICS_FETCH ?? ((input, init) => fetch(input, init));
+        await analyticsOutboxRun({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => Date.now() });
+      } catch (error) {
+        console.error("analytics outbox: drain failed", error instanceof Error ? error.name : "error");
+      } finally {
+        this.#analyticsDraining = false;
+      }
     }
     if (store.hasPending()) await this.ctx.storage.setAlarm(Date.now() + ANALYTICS_ALARM_MS);
   }
@@ -10606,10 +10613,15 @@ export class DirectoryObject extends DurableObject {
   async analyticsOutboxCron(fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at: number = Date.now(), funnelPaceMs: number = FUNNEL_ARCHIVE_PACE_MS): Promise<void> {
     const store = sqlOutboxStore(this.ctx.storage.sql);
     const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket };
-    try {
-      await analyticsOutboxDrain({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => at });
-    } catch (error) {
-      console.error("analytics outbox: cron drain failed", error instanceof Error ? error.name : "error");
+    if (!this.#analyticsDraining) {
+      this.#analyticsDraining = true;
+      try {
+        await analyticsOutboxDrain({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => at });
+      } catch (error) {
+        console.error("analytics outbox: cron drain failed", error instanceof Error ? error.name : "error");
+      } finally {
+        this.#analyticsDraining = false;
+      }
     }
     // Backstop: if rows still need work (a burst bigger than one batch, a lost alarm, or an
     // acked row whose R2 copy is missing), arm the 30s alarm so the next batches do not wait
