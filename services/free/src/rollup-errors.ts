@@ -39,12 +39,13 @@ function mergeCombo(map: Map<string, ErrorsRollupCombo>, combo: ErrorsRollupComb
   const key = `${combo.status}\u0000${combo.provider}\u0000${combo.model}`;
   const current = map.get(key);
   if (!current) {
-    map.set(key, { status: combo.status, provider: combo.provider, model: combo.model, recovered: combo.recovered, final: combo.final, superseded: combo.superseded });
+    map.set(key, { status: combo.status, provider: combo.provider, model: combo.model, recovered: combo.recovered, final: combo.final, superseded: combo.superseded, upstreamErrors: combo.upstreamErrors });
     return;
   }
   current.recovered += combo.recovered;
   current.final += combo.final;
   current.superseded += combo.superseded;
+  current.upstreamErrors += combo.upstreamErrors;
 }
 
 /** Reads one UTC day from its non-future 6-hour chunks (or until `now` for today) and builds its row. */
@@ -91,6 +92,7 @@ const DEFINITIONS: RollupErrors["definitions"] = {
   recovered: "failed attempt whose request also wrote a status = 'ok' row (served by a later attempt or failover)",
   final: "the last row of a request that never wrote an ok row: the failure (or cancel) the client saw; one per failed request",
   superseded: "an earlier failed attempt of a request that also ended in a final failure",
+  upstreamError: "failed rows of the combo with upstream_error = 1 (the provider failed); the rest are client cancels or closes (upstream_error = 0)",
 };
 
 export async function refreshRollupErrors(
@@ -104,7 +106,10 @@ export async function refreshRollupErrors(
   if (lastAt !== null && now - lastAt < ERRORS_REFRESH_INTERVAL_MS) return;
   const startedAt = Date.now();
   const { today, firstDay, lastDay } = errorsWindow(now);
-  const prev = await vitals.rollupErrors();
+  // A rollup stored by an older version (ENG-1164 v2 adds upstreamErrors) is not reused: every
+  // day in the window is rebuilt from the request log (today now, past days 2 per tick).
+  const storedPrev = await vitals.rollupErrors();
+  const prev = storedPrev !== null && storedPrev.version === ERRORS_ROLLUP_VERSION ? storedPrev : undefined;
   const byDate = new Map<string, ErrorsRollupDay>();
   const dayOfDate = (date: string): number => Math.floor(Date.parse(`${date}T00:00:00.000Z`) / DAY_MS);
   for (const day of prev?.days ?? []) {

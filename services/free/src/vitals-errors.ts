@@ -21,7 +21,7 @@
 
 import { DAY_MS, isoDay } from "./week.js";
 
-export const ERRORS_ROLLUP_VERSION = 1;
+export const ERRORS_ROLLUP_VERSION = 2;
 
 /**
  * UTC days in the window: today plus the 7 days before it. On a Monday that covers today and the
@@ -57,6 +57,12 @@ export interface ErrorsRollupCombo {
   final: number;
   /** Earlier failed attempts of a request that also ended in a final failure. */
   superseded: number;
+  /**
+   * Failed rows of this combo with upstream_error = 1 (the provider failed: error frame, dropped
+   * stream, refusal, timeout); the rest have upstream_error = 0 (usually a client cancel/close,
+   * e.g. the client stopped at finish_reason). ENG-1164 v2.
+   */
+  upstreamErrors: number;
 }
 
 /** One UTC day of the errors rollup. date is yyyy-mm-dd (UTC). */
@@ -97,6 +103,8 @@ export interface RollupErrors {
     recovered: string;
     final: string;
     superseded: string;
+    /** ENG-1164 v2: failed rows of the combo with upstream_error = 1 (provider failure); the rest are client cancels or closes (upstream_error = 0). */
+    upstreamError: string;
   };
 }
 
