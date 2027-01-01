@@ -14,9 +14,12 @@ account. Every argument after `claude` goes to it unchanged (`dl claude -p "fix 
   official install command (`curl -fsSL https://claude.ai/install.sh | bash`) and stops.
 - **The model:** DeepSeek V4.1 Flash for every request, whatever model Claude Code names.
 - **Only while dl claude runs:** dl gets a key that lasts 15 minutes, refreshes it while Claude
-  Code runs and ends it when Claude Code exits. It's in Claude Code's environment only, never on a
-  command line. Free tokens don't work in Claude Code started any other way, except through
-  `dl proxy` (below).
+  Code runs and ends it when Claude Code exits. It never reaches Claude Code: the run has its own
+  loopback proxy (`http://127.0.0.1:<port>`, a random local token per run), and Claude Code talks
+  to that. If the free tier refuses the key (the 15-minute key is capped at 24 hours in total, or
+  it was revoked), the proxy makes a new one on your sign-in and sends the request again, so an
+  open session keeps going. Free tokens don't work in Claude Code started any other way, except
+  through `dl proxy` (below).
 - **The full free allowance:** Claude Code gets your whole weekly free allowance (and the
   new-user trial), the same as Autopilot, counting everything you used that week. With dl Pro,
   Claude Code gets your whole Pro allowance; top-ups work as in any other agent.
@@ -216,7 +219,9 @@ plan. Every argument after `codex` goes to it unchanged (`dl codex exec "fix the
 - **Your settings stay yours:** `~/.codex/config.toml` isn't read or changed. For this run only,
   dl passes Codex `-c` overrides that add the "dl" provider (`wire_api = "responses"`) and turn
   off hosted web search (dl has none); your sessions, `codex resume`, MCP servers and AGENTS.md
-  work as before. The key is in `DL_API_KEY`, never in a file or on the command line.
+  work as before. The key is in `DL_API_KEY`, never in a file or on the command line; like
+  `dl claude`, the run goes through its own loopback proxy with a random local token, so a key
+  the free tier refuses (its 24-hour lifetime cap) is replaced without restarting Codex.
 - **Limit note:** `dl codex hook install` adds a `PostModelRequest` hook to `~/.codex/hooks.json` (after asking; backs the file up) that shows `Codex hit its limit. Continue in dl: dl codex` as a terminal notification and window title when a request fails on a usage or rate limit; Codex asks you to trust a new hook once with `/hooks`. `dl codex hook remove` takes it out.
 - **By hand:** the same provider in `~/.codex/config.toml`, with your key from `dl api-key` in
   `DL_API_KEY`:
@@ -253,7 +258,9 @@ unchanged (`dl grok -p "fix the test"`), and its exit code is dl's.
   tables are removed when `dl grok` exits (a run that crashed is cleaned by the next one), and the
   first change copies your file to `config.toml.dl-backup`.
 - **The key:** in `DL_GROK_API_KEY` in Grok's environment, named by each table's `env_key`, never
-  written into the file or onto the command line.
+  written into the file or onto the command line. Like `dl claude`, the run goes through its own
+  loopback proxy (a random local token per run), so a key the free tier refuses (its 24-hour
+  lifetime cap) is replaced without restarting Grok Build.
 - **By hand:** the same table in `~/.grok/config.toml`, with your key from `dl api-key` in
   `DL_GROK_API_KEY`, then `grok -m dl-deepseek`:
 

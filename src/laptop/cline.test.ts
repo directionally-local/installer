@@ -99,12 +99,18 @@ describe("dl cline", () => {
     const text = JSON.parse(spawned.started[0]!.settingsText!);
     assert.equal(text.version, 1);
     assert.equal(text.lastUsedProvider, "openai-compatible");
-    assert.deepEqual(text.providers["openai-compatible"].settings, {
+    // ENG-1090: Cline's provider entry points at the run's loopback proxy with the run's own
+    // local token; the harness key stays in dl (and never reaches Cline's settings or argv).
+    const settings = text.providers["openai-compatible"].settings as Record<string, unknown>;
+    assert.match(String(settings.apiKey), /^dlp_[A-Za-z0-9_-]{43}$/);
+    assert.match(String(settings.baseUrl), /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    assert.deepEqual({ ...settings, apiKey: "X", baseUrl: "X" }, {
       provider: "openai-compatible",
-      apiKey: KEY,
+      apiKey: "X",
       model: DEEPSEEK,
-      baseUrl: `${ORIGIN}/v1`,
+      baseUrl: "X",
     });
+    assert.ok(!spawned.started[0]!.settingsText!.includes(KEY), "the harness key never reaches Cline's settings");
     assert.equal(text.providers["openai-compatible"].tokenSource, "manual");
 
     const run = spawned.started[0]!;
@@ -130,7 +136,7 @@ describe("dl cline", () => {
     const during = JSON.parse(spawned.started[0]!.settingsText!);
     assert.equal(during.providers.anthropic.settings.apiKey, "sk-ant", "the person's provider is untouched");
     assert.equal(during.modes.act, "anthropic");
-    assert.equal(during.providers["openai-compatible"].settings.apiKey, KEY);
+    assert.match((during.providers["openai-compatible"].settings as { apiKey: string }).apiKey, /^dlp_[A-Za-z0-9_-]{43}$/, "dl's own run token, not the harness key");
 
     const after = await readFile(path, "utf8");
     assert.equal(after, original, "the person's file is restored byte for byte");
@@ -228,6 +234,9 @@ describe("dl uninstall only takes out dl's own entry", () => {
       personEntry({ apiKey: KEY, baseUrl: "https://gateway.example.com/v1" }),
       // A look-alike host: exact origin only, not a suffix or subdomain match.
       personEntry({ apiKey: KEY, baseUrl: "https://api.dl.new.evil.example/v1" }),
+      // A local gateway on 127.0.0.1 with its own key isn't a dl run proxy (no dlp_ token).
+      personEntry({ apiKey: "local-gateway-key", baseUrl: "http://127.0.0.1:8080/v1" }),
+      personEntry({ apiKey: `dlp_${"a".repeat(43)}`, baseUrl: "http://127.0.0.1.evil.example:1/v1" }),
     ];
     for (const entry of cases) {
       const path = await testSettings(t, { [PROVIDER_ID]: entry });
@@ -244,6 +253,8 @@ describe("dl uninstall only takes out dl's own entry", () => {
       ["https://free.directionallylocal.com/v1", `dl_sk_${"k".repeat(40)}`],
       ["https://free.directionallylocal.com/v1", KEY],
       ["https://api.dl.new/v1", `dlh_100_abcdefabcdef_${"s".repeat(43)}`],
+      // ENG-1090: a crashed dl cline run's own loopback proxy entry (127.0.0.1 + the run's dlp_ token).
+      ["http://127.0.0.1:54321/v1", `dlp_${"a".repeat(43)}`],
     ] as const) {
       // A run that left dl's entry behind (a crashed dl cline), beside the person's own entry
       // under another provider id, and dl's first-change backup of the file.

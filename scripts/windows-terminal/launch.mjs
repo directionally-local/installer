@@ -69,8 +69,9 @@ process.stderr.write(`agent exited ${code}\n`);
 const checks = [
   "AGENT_OK",
   "DL_HARNESS=claude-code",
-  "ANTHROPIC_BASE_URL=http://127.0.0.1:9/anthropic",
-  "ANTHROPIC_AUTH_TOKEN=dlh_test",
+  // ENG-1090: the agent gets the per-run loopback proxy, never the harness key itself.
+  "ANTHROPIC_BASE_URL=http://127.0.0.1:",
+  "ANTHROPIC_AUTH_TOKEN=dlp_",
 ];
 let failed = false;
 for (const want of checks) {
@@ -78,6 +79,10 @@ for (const want of checks) {
     process.stderr.write(`missing from agent output: ${want}\n`);
     failed = true;
   }
+}
+if (output.includes("ANTHROPIC_AUTH_TOKEN=dlh_test")) {
+  process.stderr.write("the harness key itself was passed to the agent\n");
+  failed = true;
 }
 if (failed) {
   process.stderr.write(`--- agent output ---\n${output}`);

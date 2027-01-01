@@ -273,6 +273,8 @@ export function codexLaunch(deps: CodexDeps = {}): HarnessLaunch {
     command: "dl codex",
     product: "Codex",
     sessionPrefix: "dl-codex",
+    // ENG-1090: Codex reads DL_API_KEY once at start; a per-run proxy (proxy.ts createRunProxy) holds the harness key so a refused refresh re-mints without a restart.
+    runProxy: true,
     missing: CODEX_INSTALL,
     binaries: { posix: ["codex"], win32: ["codex.cmd", "codex.exe", "codex"] },
     prepare: async ({ env, args, origin, key, binary, plan: planPromise, tryKey }) => {
