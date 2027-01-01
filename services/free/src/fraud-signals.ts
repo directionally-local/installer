@@ -22,7 +22,7 @@ import type { Ctx } from "./app.js";
 import { accountIdOf } from "./accounts.js";
 import { directory } from "./directory-rpc.js";
 import { postSlackText } from "./slack-feedback.js";
-import { evaluateFraudAlerts, FALLBACK_RULES, fraudLevelChangedEvent, isSmallFirstCharge, parseFraudRules, scoreFraud, type FraudAlert, type FraudRules, type FraudScore, type FraudSignals } from "./fraud-scorer.js";
+import { evaluateFraudAlerts, FALLBACK_RULES, fraudLevelChangedEvent, fraudLevelRank, isSmallFirstCharge, parseFraudRules, scoreFraud, type FraudAlert, type FraudRules, type FraudScore, type FraudSignals } from "./fraud-scorer.js";
 import type { FraudLevel } from "./fraud-scorer.js";
 
 /** How long a classifier call may take before the caller moves on (the webhook is on the clock). */
@@ -296,4 +296,43 @@ export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail
   await fraudLevelCall(c, (object) => object.recordSignal({ kind, ids, amountUsd: amountUsd ?? null, at: c.now() }), undefined);
 }
 
+
+/**
+ * ENG-1230 seed (one-off load from the existing lists): append one classification row directly
+ * (the scorer is not used) and enqueue `fraud_level_changed` like classifyAccount does. Never
+ * lowers a level: the new level must rank above the current one (a repeat is a no-op).
+ */
+export async function seedFraudLevel(c: Ctx, input: { accountId: string; level: FraudLevel; reasons: readonly string[]; setBy: string }): Promise<{ changed: boolean; level: FraudLevel; prevLevel: FraudLevel }> {
+  const current = await fraudLevelCall(c, (object) => object.fraudLevel(input.accountId), null);
+  const prev: FraudLevel = (current?.level as FraudLevel | undefined) ?? "legitimate";
+  if (fraudLevelRank(input.level) <= fraudLevelRank(prev)) return { changed: false, level: prev, prevLevel: prev };
+  const row = await fraudLevelCall(
+    c,
+    (object) => object.setFraudLevel({ accountId: input.accountId, level: input.level, prevLevel: prev, reasons: input.reasons, setBy: input.setBy, at: c.now(), accountType: "real" }),
+    null,
+  );
+  if (!row) return { changed: false, level: prev, prevLevel: prev };
+  const event = fraudLevelChangedEvent({ distinctId: input.accountId, changeId: row.id, level: row.level, prevLevel: row.prev_level, reasons: row.reasons, setBy: row.set_by, at: row.at, accountType: "real" });
+  await enqueueFraudEvent(c, event);
+  return { changed: true, level: row.level, prevLevel: row.prev_level };
+}
+
+const SEED_ACCOUNT = /^(acct_[0-9a-z]{1,11}|stripe:cus_[A-Za-z0-9]+)$/;
+const SEED_SET_BY = /^(rule|agent|human)(:[A-Za-z0-9_.-]{1,60})?$/;
+
+/** POST /admin/fraud-levels/seed {accountId, level, reasons, setBy}: one seed row per call. */
+export async function seedFraudLevelAdmin(c: Ctx, body: Record<string, unknown>): Promise<Response> {
+  const { apiError, json } = await import("./errors.js");
+  const { FRAUD_LEVELS } = await import("./fraud-scorer.js");
+  const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+  if (!SEED_ACCOUNT.test(accountId)) return apiError(400, "invalid_request", "Send {accountId}: acct_… or stripe:cus_…");
+  const level = typeof body.level === "string" ? body.level : "";
+  if (!(FRAUD_LEVELS as readonly string[]).includes(level)) return apiError(400, "invalid_request", `Send {level}: ${FRAUD_LEVELS.join(", ")}.`);
+  const rawReasons = body.reasons === undefined ? [] : body.reasons;
+  if (!Array.isArray(rawReasons) || rawReasons.length > 12 || rawReasons.some((r) => typeof r !== "string" || !/^[a-z0-9_]{1,40}$/.test(r))) return apiError(400, "invalid_request", "Send {reasons}: up to 12 short codes (a-z0-9_).");
+  const setBy = typeof body.setBy === "string" ? body.setBy.trim() : "";
+  if (!SEED_SET_BY.test(setBy)) return apiError(400, "invalid_request", "Send {setBy}: rule:<id>, agent:<name> or human.");
+  const out = await seedFraudLevel(c, { accountId, level: level as FraudLevel, reasons: rawReasons as string[], setBy });
+  return json({ accountId, ...out });
+}
 export { isSmallFirstCharge, FALLBACK_RULES };

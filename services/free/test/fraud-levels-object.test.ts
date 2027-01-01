@@ -547,3 +547,40 @@ describe("ENG-1230 GET /admin/fraud-levels", () => {
     assert.equal((await service.request("GET", "/admin/fraud-levels")).status, 401);
   });
 });
+
+describe("ENG-1230 POST /admin/fraud-levels/seed (one-off load)", () => {
+  it("an admin seeds a level: appends a row and enqueues fraud_level_changed; a repeat is a no-op and bad input or no auth is refused", async () => {
+    const { service } = await world();
+    const { adminCookie } = await import("./admin-web.js");
+    const dir = service.directory();
+    const calls: Array<Record<string, unknown>> = [];
+    (dir as any).analyticsEnqueue = async (input: Record<string, unknown>) => {
+      calls.push(input);
+      return input.recordId;
+    };
+    service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const cookie = await adminCookie(service);
+    const seed = (body: Record<string, unknown>) => service.request("POST", "/admin/fraud-levels/seed", { headers: { cookie }, body });
+    const res = await seed({ accountId: "acct_seed1", level: "suspected", reasons: ["cvc_fail"], setBy: "rule:seed_cvc_fail" });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as any;
+    assert.equal(body.changed, true);
+    assert.equal(body.level, "suspected");
+    const ledger = service.fraudLevels();
+    assert.equal((await ledger.fraudLevel("acct_seed1")).level, "suspected");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.source, "fraud");
+    assert.equal(calls[0]!.event, "fraud_level_changed");
+    assert.equal(calls[0]!.distinctId, "acct_seed1");
+    const again = await seed({ accountId: "acct_seed1", level: "suspected", reasons: ["cvc_fail"], setBy: "rule:seed_cvc_fail" });
+    assert.equal(((await again.json()) as any).changed, false);
+    assert.equal((await ledger.fraudLevelHistory("acct_seed1")).length, 1);
+    // a lower level never overwrites a higher one
+    const lower = await seed({ accountId: "acct_seed1", level: "ambiguous", reasons: ["rule"], setBy: "rule:x" });
+    assert.equal(((await lower.json()) as any).changed, false);
+    assert.equal((await seed({ accountId: "nope", level: "suspected", reasons: [], setBy: "rule:x" })).status, 400);
+    assert.equal((await seed({ accountId: "acct_seed1", level: "nonsense", reasons: [], setBy: "rule:x" })).status, 400);
+    assert.equal((await service.request("POST", "/admin/fraud-levels/seed", { body: { accountId: "acct_seed1", level: "confirmed", reasons: [], setBy: "rule:x" } })).status, 401);
+  });
+});
