@@ -53,6 +53,7 @@ import type { HeartbeatObject } from "./heartbeat-object.js";
 import { VITALS_OBJECT_NAME } from "./vitals-usage.js";
 import type { VitalsObject } from "./vitals-object.js";
 import { refreshRollupUsage } from "./rollup-usage.js";
+import { refreshRollupErrors } from "./rollup-errors.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -947,6 +948,14 @@ export function createHandler(options: HandlerOptions = {}): {
           await refreshRollupUsage({ DIRECTORY: env.DIRECTORY, VITALS: env.VITALS }, at, adminIds);
         } catch (error) {
           console.error("rollup usage: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1164: the daily errors rollup into the same VITALS DO, off the Directory's heavy
+        // reports; a few bounded 6-hour Directory aggregates per tick, served at
+        // GET /v1/admin/rollup-errors.json.
+        try {
+          await refreshRollupErrors({ DIRECTORY: env.DIRECTORY, VITALS: env.VITALS }, now());
+        } catch (error) {
+          console.error("rollup errors: run failed", error instanceof Error ? error.name : "error");
         }
         // Mondays from 01:30 UTC through Tuesday, it carries on the weekly_reset email where the
         // daily run stopped (nothing on other days, without touching the Directory).
@@ -11203,6 +11212,15 @@ async function adminRollupUsage(c: Ctx): Promise<Response> {
   return json(usage);
 }
 
+/** ENG-1164: GET /admin/rollup-errors.json, the light daily errors rollup from the VITALS DO only (never the Directory). */
+async function adminRollupErrors(c: Ctx): Promise<Response> {
+  const vitals = c.env.VITALS?.getByName(VITALS_OBJECT_NAME);
+  if (!vitals) return apiError(503, "unavailable", "Rollup storage is not configured.");
+  const errors = await vitals.rollupErrors();
+  if (!errors) return apiError(503, "rollup_errors_unavailable", "The errors rollup has not been built yet.");
+  return json(errors);
+}
+
 async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // ENG-1204: the dl-test heartbeat beat has its own credential (HEARTBEAT_KEY secret, so it still
   // posts when the admin login on the box is down) or an admin session. A refused POST is only
@@ -11542,6 +11560,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // source while adminReportsOff is on. Deliberately not in HEAVY_ADMIN_REPORT_READS.
   if (method === "GET" && rest === "rollup-usage.json") {
     return adminRollupUsage(c);
+  }
+  // ENG-1164: light daily errors rollup read (the VITALS DO only, never the Directory), while
+  // adminReportsOff is on. Deliberately not in HEAVY_ADMIN_REPORT_READS.
+  if (method === "GET" && rest === "rollup-errors.json") {
+    return adminRollupErrors(c);
   }
   // ENG-1197: light supplier-cost rollup read (supplier_cost_daily only, admins left out): per UTC
   // day and per upstream totals plus coverage (oldest kept day). Deliberately not in

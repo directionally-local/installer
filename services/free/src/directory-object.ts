@@ -1,6 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
+import { ERRORS_CHUNK_MS, type ErrorsRollupChunk, type ErrorsRollupCombo } from "./vitals-errors.js";
 import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, REFERRED_SIGNUPS_START_DAY, type ActivationExperimentDay, type ActivationReferredDay, type ActivationRollupDaily, type RollupActivation } from "./vitals-activation.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
@@ -11046,6 +11047,65 @@ export class DirectoryObject extends DurableObject {
           "by the friend's sign-up UTC day (date(referrals.at)); ok = referrals outcome ok (current outcome, the dashboard/referrals.csv count); rewarded = ok rows with a referral_rewards row (capped per referrer: 3 rewarded friends each since 26 Dec, 10 before)",
       },
     };
+  }
+
+  /**
+   * ENG-1164: one bounded slice of the light daily errors rollup. Aggregates the non-admin
+   * `requests` rows in [from, until) in SQL (no rows go over the wire) and returns counts only:
+   *
+   *   requests / errors        every non-admin row / the rows with status != 'ok'
+   *   combos[].recovered       failed attempt (status != 'ok') whose request (same github_id and
+   *                            at: all attempts of one request share them) also wrote an ok row
+   *   combos[].final           failed attempt that is the LAST row of a request with no ok row
+   *                            (one per failed request: the failure the client saw)
+   *   combos[].superseded      earlier failed attempts of a request that also ended in a final
+   *                            failure, so recovered + final + superseded = errors
+   *
+   * The window is capped at ERRORS_CHUNK_MS (6 hours, the rollup writer's chunk), so one call
+   * reads one indexed range of `requests` and stays far below the Directory DO's 250 ms CPU
+   * budget; the correlated lookups on (github_id, at) use the existing requests_person index and
+   * run only for non-ok rows. No gate(), no other Directory work, no per-account rows returned.
+   */
+  async rollupErrorsChunk(input: { from: number; until: number }): Promise<ErrorsRollupChunk> {
+    const from = input.from;
+    const until = input.until;
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from >= until || until - from > ERRORS_CHUNK_MS) {
+      throw new Error("rollupErrorsChunk: range must be integer epoch ms, from < until, at most 6 hours");
+    }
+    const sql = this.ctx.storage.sql;
+    const totals = sql
+      .exec<{ requests: number; errors: number | null }>(
+        `SELECT COUNT(*) AS requests, SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors
+           FROM requests WHERE at >= ? AND at < ? AND is_admin = 0`,
+        from,
+        until,
+      )
+      .toArray()[0];
+    const rows = sql
+      .exec<{ status: string; upstream: string; model: string; recovered: number; finalCount: number; superseded: number }>(
+        `SELECT r.status AS status, r.upstream AS upstream, r.model AS model,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at AND o.status = 'ok') THEN 1 ELSE 0 END) AS recovered,
+                SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at AND o.status = 'ok')
+                           AND r.id = (SELECT MAX(o.id) FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at) THEN 1 ELSE 0 END) AS finalCount,
+                SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at AND o.status = 'ok')
+                           AND r.id != (SELECT MAX(o.id) FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at) THEN 1 ELSE 0 END) AS superseded
+           FROM requests r
+          WHERE r.at >= ? AND r.at < ? AND r.is_admin = 0 AND r.status != 'ok'
+          GROUP BY r.status, r.upstream, r.model
+          ORDER BY r.status, r.upstream, r.model`,
+        from,
+        until,
+      )
+      .toArray();
+    const combos: ErrorsRollupCombo[] = rows.map((row) => ({
+      status: row.status,
+      provider: row.upstream,
+      model: row.model,
+      recovered: row.recovered,
+      final: row.finalCount,
+      superseded: row.superseded,
+    }));
+    return { from, until, requests: totals?.requests ?? 0, errors: totals?.errors ?? 0, combos };
   }
 
   /**
