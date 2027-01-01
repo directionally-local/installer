@@ -112,6 +112,14 @@ describe("funnel-posthog: deterministic ids and payload", () => {
     assert.deepEqual(sanitizeFunnelProps({ country: "fr" }), { country: "FR" });
   });
 
+  it("sanitizeFunnelProps: hero_variant, utm_medium/content and landing_path pass; landing_path is masked like path", () => {
+    assert.deepEqual(
+      sanitizeFunnelProps({ utm_medium: "social", utm_content: "c1", hero_variant: "f3", landing_path: "/pricing", variant: "a" }),
+      { utm_medium: "social", utm_content: "c1", hero_variant: "f3", landing_path: "/pricing" },
+    );
+    assert.equal(sanitizeFunnelProps({ landing_path: "/claim/9f3ae2c1d4b84a6e9f0c1d2e3f4a5b6c?x=1" }).landing_path, "/claim/:id");
+  });
+
   it("buildCapture on an anonymous web_visit uses v:<visitor> and historical_migration when asked", () => {
     const row: FunnelRow = { id: "visit:visitor1234567:20364", at: 1, event: "web_visit", account: null, visitor: VID, install: null, props: { path: "/", referrer: "https://www.google.com/" } };
     const event = buildCapture(row, { historical: true });
@@ -179,7 +187,7 @@ describe("funnel-posthog: Worker path", () => {
       throw new Error(`unexpected fetch ${url}`);
     }) as typeof fetch;
 
-    const visit = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VID, path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/x", variant: "a" }, ip: "192.0.2.30", cf: { country: "DE" } });
+    const visit = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VID, path: "/pricing", utm_source: "producthunt", utm_medium: "social", utm_campaign: "launch", utm_content: "hero", referrer: "https://www.producthunt.com/posts/x", hero_variant: "e5", landing_path: "/pricing" }, ip: "192.0.2.30", cf: { country: "DE" } });
     assert.equal(visit.status, 204);
     await service.settle();
     // The proxy caches the DO per request Ctx; the DO instance's seam must be set before the
@@ -225,6 +233,14 @@ describe("funnel-posthog: Worker path", () => {
     // ENG-1231 follow-up: the coarse country from Cloudflare's cf.country, and $geoip_disable on every event.
     const visitCapture = posthog.find((p) => p.body.event === "funnel_web_visit")!;
     assert.equal(visitCapture.body.properties.country, "DE");
+    // Ash review: utm set, referrer_host and the homepage hero variant (and the landing path) now arrive.
+    assert.equal(visitCapture.body.properties.utm_source, "producthunt");
+    assert.equal(visitCapture.body.properties.utm_medium, "social");
+    assert.equal(visitCapture.body.properties.utm_campaign, "launch");
+    assert.equal(visitCapture.body.properties.utm_content, "hero");
+    assert.equal(visitCapture.body.properties.referrer_host, "producthunt.com");
+    assert.equal(visitCapture.body.properties.hero_variant, "e5");
+    assert.equal(visitCapture.body.properties.landing_path, "/pricing");
     assert.equal(visitCapture.body.properties.$geoip_disable, true);
     for (const p of posthog) assert.equal(p.body.properties.$geoip_disable, true, `$geoip_disable on ${p.body.event}`);
     assert.equal(identify.body.properties.$geoip_disable, true);

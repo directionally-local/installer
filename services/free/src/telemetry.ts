@@ -142,6 +142,8 @@ export const INSTALL_METHODS = ["curl", "npm"] as const;
 export const VISIT_PATH = /^\/(?:pricing|plan|continue|providers|trial|teams|free|caching|install|start|bill|support|blog|claude|t3|cursor|zed|grok|codex|opencode|cline|pi|vs\/[a-z0-9][a-z0-9-]{0,80}|blog\/[a-z0-9][a-z0-9-]{0,80})?$/;
 /** A utm tag, the same shape the site's campaign counter keeps: lowercase and plain. */
 const CAMPAIGN_TAG = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/** ENG-1231: a homepage hero split-test arm (e5, f3, g2, or a/b/c/d); plain, short, no user data. */
+export const HERO_VARIANT = /^[a-z0-9][a-z0-9_-]{0,15}$/;
 const REFERRER_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,98}[a-z0-9])?$/;
 
 export interface WebEventInput {
@@ -150,8 +152,15 @@ export interface WebEventInput {
   path?: string;
   utm_source?: string;
   utm_campaign?: string;
+  /** ENG-1231: the rest of the utm set and the landing path the site's beacon sends (attribution). */
+  utm_medium?: string;
+  utm_content?: string;
+  landing_path?: string;
   /** The referring site's hostname (news.ycombinator.com); the page's own host is left out. */
   referrer?: string;
+  /** ENG-1231: the homepage hero split-test arm as the site sends it (e5/f3/g2), not only a/b/c/d. */
+  hero_variant?: string;
+  /** The older a/b/c/d visit test (kept as `variant`). */
   variant?: (typeof VISIT_VARIANTS)[number];
   /** The install command the copy button copied (install_copied only). */
   method?: (typeof INSTALL_METHODS)[number];
@@ -179,6 +188,16 @@ export function cleanWebEvent(input: unknown): WebEventInput | string {
   if (host && host !== "dl.new" && host !== "www.dl.new" && REFERRER_HOST.test(host)) event.referrer = host;
   const variant = value("variant").toLowerCase();
   if ((VISIT_VARIANTS as readonly string[]).includes(variant)) event.variant = variant as WebEventInput["variant"];
+  // ENG-1231 (Ash review): the homepage hero split test (e5/f3/g2) arrives as `hero_variant`;
+  // campaigns also send the rest of the utm set and a landing path. Same plain-tag shapes as above.
+  const medium = value("utm_medium").toLowerCase();
+  if (CAMPAIGN_TAG.test(medium)) event.utm_medium = medium;
+  const content = value("utm_content").toLowerCase();
+  if (CAMPAIGN_TAG.test(content)) event.utm_content = content;
+  const hero = value("hero_variant").toLowerCase();
+  if (HERO_VARIANT.test(hero)) event.hero_variant = hero;
+  const landing = value("landing_path");
+  if (VISIT_PATH.test(landing)) event.landing_path = landing;
   const method = oneOf(INSTALL_METHODS, raw.method);
   if (method) event.method = method;
   return event;

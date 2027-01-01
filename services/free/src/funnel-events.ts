@@ -124,7 +124,7 @@ export function cleanVisitorId(raw: unknown): string | undefined {
  * checkout steps' (ENG-658): the browser's own user-agent string, whether the page had a dl.new
  * session, and Stripe's opaque Checkout session id.
  */
-export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_medium", "utm_campaign", "utm_content", "referrer", "dl_version", "client", "country", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "index", "w1", "w2", "sent", "ua", "signedIn", "session"] as const;
+export const FUNNEL_PROP_KEYS = ["via", "level", "reason", "tool", "model", "plan", "campaign", "os", "result", "step", "status", "amountCents", "promo", "limit", "path", "utm_source", "utm_medium", "utm_campaign", "utm_content", "referrer", "hero_variant", "landing_path", "dl_version", "client", "country", "variant", "method", "arm", "surface", "cacheShare", "budgetUsedPct", "index", "w1", "w2", "sent", "ua", "signedIn", "session"] as const;
 export type FunnelPropKey = (typeof FUNNEL_PROP_KEYS)[number];
 export type FunnelProps = Partial<Record<FunnelPropKey, string | number | boolean | null>>;
 
