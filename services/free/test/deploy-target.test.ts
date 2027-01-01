@@ -770,6 +770,55 @@ describe("deploy-target CLI integration: last deployed base (ENG-1280)", () => {
     }
   });
 
+  it("forces the full deploy when the lookup finds no successful production deploy", async () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      const tip = commitFile(work, "services/free/src/app.ts", "export const x = 1;\n", "feat(free): non-DO file");
+      git(work, ["push", "origin", "main"]);
+      // Successful staging runs do not establish a production baseline; neither does empty history.
+      for (const runs of [[], [{ id: 9003, head_sha: tip }]]) {
+        await withGithubApiStub({ runs, jobs: { "9003": [{ name: "staging", conclusion: "success" }] } }, async (apiBase) => {
+          const env = { GITHUB_TOKEN: "test-token", GITHUB_REPOSITORY: "test/installer", GITHUB_API_URL: apiBase };
+          for (const eventName of ["workflow_dispatch", "workflow_run"]) {
+            const result = await runScriptAsync(work, join(root, `no-prod-${runs.length}-${eventName}.txt`), { eventName, extraEnv: env });
+            assert.equal(result.outputs.run, "true");
+            assert.equal(result.outputs.target, tip);
+            assert.equal(result.outputs.migrations, "true", "unchanged DO signatures must not allow an unknown prod baseline to split");
+            assert.match(result.stdout, /no successful production deploy found.*forcing the full deploy/);
+          }
+        });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("forces the full deploy when the last deployed commit is not an ancestor of the target", async () => {
+    const { root, work } = setupRepo();
+    try {
+      commitDoBase(work, BASE_METHODS);
+      git(work, ["checkout", "-q", "-b", "previous-prod"]);
+      const deployed = commitFile(work, "services/free/src/previous.ts", "export const previous = 1;\n", "feat(free): previous prod branch");
+      git(work, ["checkout", "-q", "main"]);
+      const tip = commitFile(work, "services/free/src/app.ts", "export const x = 1;\n", "feat(free): divergent target");
+      git(work, ["push", "origin", "main"]);
+      await withGithubApiStub({ runs: [{ id: 9002, head_sha: deployed }], jobs: { "9002": [{ name: "prod", conclusion: "success" }] } }, async (apiBase) => {
+        const env = { GITHUB_TOKEN: "test-token", GITHUB_REPOSITORY: "test/installer", GITHUB_API_URL: apiBase };
+        for (const eventName of ["workflow_dispatch", "workflow_run"]) {
+          const result = await runScriptAsync(work, join(root, `divergent-prod-${eventName}.txt`), { eventName, extraEnv: env });
+          assert.equal(result.outputs.run, "true");
+          assert.equal(result.outputs.target, tip);
+          assert.equal(result.outputs.migrations, "true", "unchanged DO signatures must not allow a divergent prod baseline to split");
+          assert.match(result.stdout, /last deployed source .* is not an ancestor of .*forcing the full deploy/);
+          assert.doesNotMatch(result.stdout, /keeping HEAD\^1 as base/);
+        }
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("fails safe to the full deploy when the last deployed base lookup fails", async () => {
     const { root, work } = setupRepo();
     try {

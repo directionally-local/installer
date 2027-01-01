@@ -513,10 +513,9 @@ const GITHUB_API_TIMEOUT_MS = 15000;
  * GitHub Actions API: the newest successful run of deploy-free.yml with a successful `prod` job.
  * Returns { sha, runId, attempted, error }:
  *   - sha is null and attempted false when the lookup cannot run (no GITHUB_TOKEN or
- *     GITHUB_REPOSITORY, e.g. local runs; tested without a token) or there is no previous
- *     successful production deploy (attempted true, error null).
- *   - attempted true with error set means the lookup was tried and failed; the caller fails safe
- *     to the full deploy.
+ *     GITHUB_REPOSITORY, e.g. local runs; tested without a token).
+ *   - attempted true with sha null means no successful production deploy was found (error null)
+ *     or the lookup failed (error set); both cases force the full deploy.
  */
 export async function lastDeployedSourceSha({ env = process.env, fetchImpl = globalThis.fetch } = {}) {
   const token = env.GITHUB_TOKEN || "";
@@ -608,11 +607,13 @@ export async function runDeployTarget({ cwd = process.cwd(), env = process.env }
       if (ancestor === true) {
         deployedBase = lookup.sha;
       } else {
-        extraLog.push(`last deployed source ${lookup.sha} (run ${lookup.runId}) is not an ancestor of ${targetCandidate}; keeping HEAD^1 as base`);
+        deployedBaseUnknown = true;
+        extraLog.push(`last deployed source ${lookup.sha} (run ${lookup.runId}) is not an ancestor of ${targetCandidate} (or ancestry is unknown); forcing the full deploy`);
       }
-    } else if (lookup.attempted && lookup.error) {
+    } else if (lookup.attempted) {
       deployedBaseUnknown = true;
-      extraLog.push(`could not resolve the last deployed source from GitHub Actions (${lookup.error}); forcing the full deploy`);
+      const reason = lookup.error || "no successful production deploy found";
+      extraLog.push(`could not resolve the last deployed source from GitHub Actions (${reason}); forcing the full deploy`);
     }
   }
   const pendingChanged = deployedBase && eventName !== "workflow_dispatch" ? diffNames(cwd, deployedBase, tip || head) : [];
