@@ -497,3 +497,19 @@ describe("ENG-1228 re-run preconditions (Ash, 1 Jan)", () => {
     assert.equal(unmapped[0]?.properties.account_unresolved, true);
   });
 });
+
+describe("ENG-1228 metadata join (Ash, 1 Jan): no Directory read", () => {
+  it("invoice and refund resolve their account from the subscription's metadata.account_id via parent.subscription_details.subscription", async () => {
+    const subscription = sub({ id: "sub_meta", customer: "cus_meta", metadata: { account_id: "acct_meta" } });
+    const invoice = inv({ id: "in_meta", customer: "cus_meta", parent: { subscription_details: { subscription: "sub_meta", metadata: {} } } });
+    const refund = { id: "re_meta", charge: { id: "ch_meta", customer: "cus_meta" }, amount: 2000, currency: "usd", created: before, reason: "requested_by_customer" };
+    const rows = await buildBackfill(
+      { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [subscription], invoices: [invoice], refunds: [refund], disputes: [], earlyFraudWarnings: [] },
+      () => undefined,
+    );
+    for (const row of rows) {
+      assert.equal(row.distinctId, "acct_meta", `${row.event} unresolved`);
+      assert.equal(row.properties.account_unresolved, undefined);
+    }
+  });
+});

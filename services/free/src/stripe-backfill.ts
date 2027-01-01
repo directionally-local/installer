@@ -156,9 +156,27 @@ export async function buildBackfill(
   accountOf: (customerId: string | undefined) => string | undefined,
 ): Promise<BackfillRow[]> {
   const out: BackfillRow[] = [];
+  // Stripe metadata join (Ash, 1 Jan): subscriptions carry metadata.account_id (set at claim), and an
+  // invoice's parent.subscription_details.subscription names its subscription. Resolve invoices and
+  // refunds through that instead of the Directory; only an object whose customer has no subscription
+  // with account_id metadata stays unresolved (`stripe:<cus>` + account_unresolved=true).
+  const subscriptionAccount = new Map<string, string>();
+  const customerAccount = new Map<string, string>();
+  for (const sub of input.subscriptions) {
+    const accountId = typeof sub.metadata?.account_id === "string" && /^acct_[a-z0-9]+$/.test(sub.metadata.account_id) ? sub.metadata.account_id : undefined;
+    if (!accountId) continue;
+    if (typeof sub.id === "string") subscriptionAccount.set(sub.id, accountId);
+    const customerId = typeof sub.customer === "string" ? sub.customer : typeof sub.customer?.id === "string" ? sub.customer.id : undefined;
+    if (customerId && !customerAccount.has(customerId)) customerAccount.set(customerId, accountId);
+  }
+  const subscriptionOf = (object: Record<string, any>): string | undefined => {
+    const sid = object.parent?.subscription_details?.subscription ?? object.subscription_details?.subscription ?? object.subscription;
+    return typeof sid === "string" ? sid : typeof sid?.id === "string" ? sid.id : undefined;
+  };
   const idsFor = (object: Record<string, any>): StripeAnalyticsIds => {
     const customerId = typeof object.customer === "string" ? object.customer : undefined;
-    const accountId = metadataAccountId(object) ?? accountOf(customerId);
+    const sid = subscriptionOf(object);
+    const accountId = metadataAccountId(object) ?? (sid ? subscriptionAccount.get(sid) : undefined) ?? (customerId ? customerAccount.get(customerId) : undefined) ?? accountOf(customerId);
     return { prices: input.prices, ...(accountId ? { accountId } : {}) };
   };
   // Every backfill row's uuid is the object-keyed rule (`stripe:<object id>:<event name>`), not the
@@ -199,7 +217,7 @@ export async function buildBackfill(
     const at = objectBackfillTime(refund);
     const charge = typeof refund.charge === "object" && refund.charge ? refund.charge : { id: refund.charge };
     const refundCustomer = typeof refund.customer === "string" ? refund.customer : typeof charge.customer === "string" ? charge.customer : undefined;
-    const accountId = refundCustomer ? accountOf(refundCustomer) : undefined;
+    const accountId = (refundCustomer ? customerAccount.get(refundCustomer) : undefined) ?? (refundCustomer ? accountOf(refundCustomer) : undefined);
     const ids: StripeAnalyticsIds = { prices: input.prices, ...(accountId ? { accountId } : {}) };
     if (beforeCutover(at, input.cutoverMs)) {
       const e = await stripeEvent(ids, asEvent("charge.refunded", { id: charge.id ?? refund.charge, customer: refundCustomer, currency: refund.currency, refunds: { data: [{ id: refund.id, amount: refund.amount, reason: refund.reason }] } }, at!));
