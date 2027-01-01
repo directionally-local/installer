@@ -1,4 +1,5 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { analyticsOutboxRun } from "./analytics-outbox-run.js";
 import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { ERRORS_CHUNK_MS, type ErrorsRollupChunk, type ErrorsRollupCombo } from "./vitals-errors.js";
@@ -10573,8 +10574,8 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-1226: the alarm body. Drains the outbox (PostHog /batch, then the R2 copy, then the
-   * ack; a failure backs the batch off) and re-arms the alarm 30s out while rows are unacked.
+   * ENG-1264: the alarm body. Drains up to 10 batches of 200, checking a 5s budget
+   * between batches, and re-arms the alarm 30s out while rows are unacked.
    * Never throws: the alarm retry is the re-arm, not an exception.
    */
   async drainAnalyticsOutbox(): Promise<void> {
@@ -10583,7 +10584,7 @@ export class DirectoryObject extends DurableObject {
       const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket; ANALYTICS_FETCH?: AnalyticsFetch };
       // Workers' global fetch on the platform; the harness injects its fake through ANALYTICS_FETCH.
       const fetcher: AnalyticsFetch = env.ANALYTICS_FETCH ?? ((input, init) => fetch(input, init));
-      await analyticsOutboxDrain({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => Date.now() });
+      await analyticsOutboxRun({ store, token: env.POSTHOG_TOKEN, bucket: env.ANALYTICS_R2, fetch: fetcher, now: () => Date.now() });
     } catch (error) {
       console.error("analytics outbox: drain failed", error instanceof Error ? error.name : "error");
     }
