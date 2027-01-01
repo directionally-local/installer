@@ -2229,72 +2229,113 @@ export class DirectoryObject extends DurableObject {
     super(ctx, env);
     const token = (env as { POSTHOG_TOKEN?: unknown } | null)?.POSTHOG_TOKEN;
     this.#posthogToken = typeof token === "string" && token.length > 0 ? token : undefined;
-    ctx.blockConcurrencyWhile(async () => {
-      for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA, ...PAYMENT_REVIEW_SCHEMA, ...ANALYTICS_OUTBOX_SCHEMA]) this.ctx.storage.sql.exec(statement);
-      ensureAllocatorSchema(this.ctx.storage.sql);
+    ctx.blockConcurrencyWhile(async () => this.#startupStep("total", () => {
+      this.#startupStep("schema", () => {
+        for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA, ...PAYMENT_REVIEW_SCHEMA, ...ANALYTICS_OUTBOX_SCHEMA]) this.ctx.storage.sql.exec(statement);
+      });
+      this.#startupStep("allocator_schema", () => ensureAllocatorSchema(this.ctx.storage.sql));
       const added = new Set<string>();
-      for (const [table, column, definition] of ADDED_COLUMNS) {
-        const columns = this.ctx.storage.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray();
-        if (columns.some((existing) => existing.name === column)) continue;
-        this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-        added.add(`${table}.${column}`);
-      }
-      // ENG-675: unclaimed Checkouts marked "sent" by the old binding path get one more attempt
-      // from the claim-email backfill (the column is new once).
-      if (added.has("paid_checkouts.claim_email_failed_at")) {
-        this.ctx.storage.sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = NULL WHERE claimed_by IS NULL");
-      }
-      // ENG-706 follow-up: keys claimed before `carried_at` existed already had their usage moved.
-      if (added.has("try_keys.carried_at")) {
-        this.ctx.storage.sql.exec("UPDATE try_keys SET carried_at = claimed_at WHERE claimed_by IS NOT NULL AND carried_at IS NULL");
-      }
-      // ENG-890: accounts that already had an ok request in the raw request log still kept
-      // (rawLogKeepDays) get their first_ok_request funnel row and people.first_ok_at once.
-      if (added.has("people.first_ok_at")) {
-        this.ctx.storage.sql.exec(
-          `INSERT OR IGNORE INTO funnel_events (id, at, event, account, props)
-           SELECT 'first_ok:' || github_id, MIN(at), 'first_ok_request', github_id, NULL
-             FROM requests WHERE status = 'ok' GROUP BY github_id`,
-        );
-        this.ctx.storage.sql.exec(
-          `UPDATE people SET first_ok_at = (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)
-           WHERE first_ok_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)`,
-        );
-      }
-      // ENG-889: the column was just added to older databases above, so its index is made here.
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_install ON funnel_events (install)");
-      // ENG-988: the visitor id's indexes on old and new databases alike.
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
-      // ENG-1138: the column was just added to older databases above, so its index is made here.
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_github_verified_email ON people (github_verified_email_norm)");
-      this.#migrateModelId();
-      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)");
+      this.#startupStep("added_columns", () => {
+        for (const [table, column, definition] of ADDED_COLUMNS) {
+          const columns = this.ctx.storage.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray();
+          if (columns.some((existing) => existing.name === column)) continue;
+          this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+          added.add(`${table}.${column}`);
+        }
+      });
+      this.#startupStep("column_backfills", () => {
+        // ENG-675: unclaimed Checkouts marked "sent" by the old binding path get one more attempt
+        // from the claim-email backfill (the column is new once).
+        if (added.has("paid_checkouts.claim_email_failed_at")) {
+          this.ctx.storage.sql.exec("UPDATE paid_checkouts SET claim_email_sent_at = NULL WHERE claimed_by IS NULL");
+        }
+        // ENG-706 follow-up: keys claimed before `carried_at` existed already had their usage moved.
+        if (added.has("try_keys.carried_at")) {
+          this.ctx.storage.sql.exec("UPDATE try_keys SET carried_at = claimed_at WHERE claimed_by IS NOT NULL AND carried_at IS NULL");
+        }
+        // ENG-890: accounts that already had an ok request in the raw request log still kept
+        // (rawLogKeepDays) get their first_ok_request funnel row and people.first_ok_at once.
+        if (added.has("people.first_ok_at")) {
+          this.ctx.storage.sql.exec(
+            `INSERT OR IGNORE INTO funnel_events (id, at, event, account, props)
+             SELECT 'first_ok:' || github_id, MIN(at), 'first_ok_request', github_id, NULL
+               FROM requests WHERE status = 'ok' GROUP BY github_id`,
+          );
+          this.ctx.storage.sql.exec(
+            `UPDATE people SET first_ok_at = (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)
+             WHERE first_ok_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_ok_request' AND f.account = people.github_id)`,
+          );
+        }
+      });
+      this.#startupStep("indexes", () => {
+        // ENG-889: the column was just added to older databases above, so its index is made here.
+        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_install ON funnel_events (install)");
+        // ENG-988: the visitor id's indexes on old and new databases alike.
+        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS funnel_events_visitor ON funnel_events (visitor)");
+        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_visitor_id ON people (visitor_id)");
+        // ENG-1138: the column was just added to older databases above, so its index is made here.
+        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_github_verified_email ON people (github_verified_email_norm)");
+      });
+      this.#startupStep("model_ids", () => this.#migrateModelId());
+      this.#startupStep("created_day_index", () => this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS people_created_day ON people (github_created_day)"));
       // ENG-88: the first request's time, taken from the same `first_request` funnel rows the
       // service has written since 2 Dec, for accounts whose stored time is still NULL (the
       // funnel rows and the column are one definition; nothing is read from the raw log).
-      this.ctx.storage.sql.exec(
-        `UPDATE people SET first_request_at = (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_request' AND f.account = people.github_id)
-         WHERE first_request_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_request' AND f.account = people.github_id)`,
-      );
+      this.#startupBackfill("first_request_at", "first_request_at_backfilled_v1", () => {
+        this.ctx.storage.sql.exec(
+          `UPDATE people SET first_request_at = (SELECT MIN(f.at) FROM funnel_events f WHERE f.event = 'first_request' AND f.account = people.github_id)
+           WHERE first_request_at IS NULL AND EXISTS (SELECT 1 FROM funnel_events f WHERE f.event = 'first_request' AND f.account = people.github_id)`,
+        );
+      });
       // The creation day for rows read before it was stored: the age in days when the signals
       // were read, counted back from then (exact to the day, give or take one).
-      this.ctx.storage.sql.exec(
-        `UPDATE people SET github_created_day = signals_at / ${DAY_MS} - account_age_days
-         WHERE github_created_day IS NULL AND signals_at IS NOT NULL AND account_age_days IS NOT NULL`,
-      );
-      const rebuilt = this.#backfillDailyActivity();
-      if (rebuilt || added.has("daily_activity.sessions")) this.#backfillSessions();
-      this.#backfillUpstreams();
-      if (rebuilt || added.has("daily_activity.deepseek_cost_usd")) this.#backfillDeepseekCost();
-      if (rebuilt || added.has("daily_activity.prompt_tokens")) this.#backfillDailyTokens();
-      this.#backfillPersonTotals();
-      this.#seedGrantHistory();
-      this.#backfillRawRollups();
-      this.#backfillBurnDaily();
-      this.#dropModerationQuotes();
-      this.#seedSupplierCostLiveFromId();
-    });
+      this.#startupBackfill("github_created_day", "github_created_day_backfilled_v1", () => {
+        this.ctx.storage.sql.exec(
+          `UPDATE people SET github_created_day = signals_at / ${DAY_MS} - account_age_days
+           WHERE github_created_day IS NULL AND signals_at IS NOT NULL AND account_age_days IS NOT NULL`,
+        );
+      });
+      // These four backfills already own durable settings markers; reuse them rather than
+      // rebuilding derived data from a request log that may since have been pruned.
+      const rebuilt = this.#startupStep("daily_activity", () => this.#backfillDailyActivity(), this.#startupDone(ROLLUP_READY));
+      this.#startupStep("sessions", () => this.#backfillSessions(), !(rebuilt || added.has("daily_activity.sessions")));
+      this.#startupStep("upstreams", () => this.#backfillUpstreams(), this.#startupDone(UPSTREAM_ROLLUP_READY));
+      this.#startupStep("deepseek_cost", () => this.#backfillDeepseekCost(), !(rebuilt || added.has("daily_activity.deepseek_cost_usd")));
+      this.#startupStep("daily_tokens", () => this.#backfillDailyTokens(), !(rebuilt || added.has("daily_activity.prompt_tokens")));
+      this.#startupStep("person_totals", () => this.#backfillPersonTotals(), this.#startupDone(PERSON_TOTALS_READY));
+      this.#startupStep("grant_history", () => this.#seedGrantHistory(), this.#startupDone(GRANT_HISTORY_READY));
+      this.#startupStep("raw_rollups", () => this.#backfillRawRollups());
+      this.#startupStep("burn_daily", () => this.#backfillBurnDaily());
+      this.#startupStep("moderation_quotes", () => this.#dropModerationQuotes());
+      this.#startupStep("supplier_cost_watermark", () => this.#seedSupplierCostLiveFromId());
+    }));
+  }
+
+  /** ENG-1240: startup metadata lives in the existing settings key/value table. */
+  #startupDone(key: string): boolean {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM settings WHERE key = ?", key).toArray().length > 0;
+  }
+
+  /** Only fixed step names, durations and outcomes: never SQL, account data or error text. */
+  #startupStep<T>(step: string, action: () => T, skip = false): T | undefined {
+    const started = Date.now();
+    let outcome = skip ? "skipped" : "ok";
+    try {
+      return skip ? undefined : action();
+    } catch (error) {
+      outcome = "error";
+      throw error;
+    } finally {
+      console.info(JSON.stringify({ event: "directory_startup_step", step, durationMs: Date.now() - started, outcome }));
+    }
+  }
+
+  /** Commit the update and its completion marker together; failures remain retryable. */
+  #startupBackfill(step: string, key: string, action: () => void): void {
+    this.#startupStep(step, () => this.ctx.storage.transactionSync(() => {
+      action();
+      this.ctx.storage.sql.exec("INSERT INTO settings (key, value) VALUES (?, '1')", key);
+    }), this.#startupDone(key));
   }
 
   /**
