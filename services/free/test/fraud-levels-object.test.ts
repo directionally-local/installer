@@ -149,3 +149,40 @@ describe("ENG-1230 EFW and dispute", () => {
     assert.equal(stripe.refunds.length, 0, "classification never refunds or blocks");
   });
 });
+
+describe("ENG-1230 fraud alerts: 5-minute tick", () => {
+  it("records signals and raises one alert per kind per window bucket to #product-eng", async () => {
+    const { service } = await world();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const { runFraudAlertTick } = await import("../src/fraud-signals.js");
+    const t0 = NOW;
+    for (let i = 0; i < 5; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: t0 });
+    await ledger.recordSignal({ kind: "cvc_fail", ids: ["acct_1"], at: t0 });
+    const posts: string[] = [];
+    const fetchIt = (async (url: string, init?: RequestInit) => {
+      posts.push(String(JSON.parse(String(init?.body ?? "{}")).text ?? ""));
+      return new Response("ok");
+    }) as never;
+    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, SLACK_ALERT_WEBHOOK_URL: SLACK }, now: t0 + 1000, fetch: fetchIt });
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0]!.kind, "failed_payment_spike");
+    assert.equal(posts.length, 1);
+    assert.ok(posts[0]!.includes("FRAUD ALERT") && posts[0]!.includes("failed_payment_spike"));
+    assert.ok(posts[0]!.includes("nothing was blocked"));
+    // same window again: the key is claimed, nothing posts twice
+    const again = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, SLACK_ALERT_WEBHOOK_URL: SLACK }, now: t0 + 1000, fetch: fetchIt });
+    assert.equal(again.length, 0);
+    assert.equal(posts.length, 1);
+  });
+
+  it("a clean window posts nothing", async () => {
+    const { service } = await world();
+    const { runFraudAlertTick } = await import("../src/fraud-signals.js");
+    let called = 0;
+    const fetchIt = (async () => { called += 1; return new Response("ok"); }) as never;
+    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, SLACK_ALERT_WEBHOOK_URL: SLACK }, now: NOW, fetch: fetchIt });
+    assert.deepEqual(posted, []);
+    assert.equal(called, 0);
+  });
+});

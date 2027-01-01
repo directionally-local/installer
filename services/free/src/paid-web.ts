@@ -3669,9 +3669,11 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
  */
 async function fraudFlag(c: Ctx, accountNumber: number, signals: import("./fraud-scorer.js").FraudSignals, reason: string): Promise<void> {
   try {
-    const { classifyAccount } = await import("./fraud-signals.js");
+    const { classifyAccount, noteFraudSignal } = await import("./fraud-signals.js");
     const result = await classifyAccount(c, { accountId: accountIdOf(accountNumber), signals });
     if (result.event) console.log("fraud: classified", accountIdOf(accountNumber), result.event.properties.level, reason);
+    // ENG-1230: alert-window signal only (never blocks, refunds or suspends anyone).
+    if (reason === "efw" || reason === "dispute" || reason === "dispute_lost") await noteFraudSignal(c, "suspected", [accountIdOf(accountNumber)]);
   } catch (error) {
     console.error("fraud flag failed", error instanceof Error ? error.name : "error");
   }
@@ -3714,6 +3716,13 @@ async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string
   const keys = checkoutFailKeys({ customerId, email, visitorId: cleanVisitorId(metadata.visitor_id) }).fail;
   if (keys.length === 0) return "ignored";
   const tripped = await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
+  // ENG-1230: a failed payment counts toward the 5-minute fraud alert windows (no Directory read).
+  try {
+    const { noteFraudSignal } = await import("./fraud-signals.js");
+    await noteFraudSignal(c, "failed_payment", [customerId]);
+  } catch (error) {
+    console.error("fraud failed-payment note failed", error instanceof Error ? error.name : "error");
+  }
   if (tripped.length === 0) return "checkout_failure_counted";
   await expireOpenCheckoutSessions(c, customerId);
   return "plan_card_testing_blocked";
