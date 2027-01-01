@@ -15,6 +15,7 @@
  */
 import type { Ctx } from "./app.js";
 import { accountIdOf } from "./accounts.js";
+import { directory } from "./directory-rpc.js";
 import { postSlackText } from "./slack-feedback.js";
 import { evaluateFraudAlerts, FALLBACK_RULES, fraudLevelChangedEvent, isSmallFirstCharge, parseFraudRules, scoreFraud, type FraudAlert, type FraudRules, type FraudScore, type FraudSignals } from "./fraud-scorer.js";
 import type { FraudLevel } from "./fraud-scorer.js";
@@ -65,8 +66,27 @@ export interface ClassifiedResult {
 }
 
 /**
- * Score one account from the given signals, append a row when the level changes, and return the
- * new level plus the event payload for the outbox (null when nothing changed). Never throws.
+ * ENG-1230: enqueue the fraud_level_changed row into Mateo's analytics outbox (ENG-1226) as
+ * the Directory DO's `analyticsEnqueue` (one INSERT OR IGNORE, uuid `fraud:<change id>`,
+ * timestamp = when the change happened). Best effort and bounded: while ENG-1226's PR is not
+ * merged the method is absent and this is a no-op; the ledger row stays the source of truth
+ * and the daily count check reconciles.
+ */
+async function enqueueFraudEvent(c: Ctx, event: { event: "fraud_level_changed"; distinctId: string; uuid: string; timestamp: number; properties: Record<string, unknown> }): Promise<boolean> {
+  try {
+    const dir = directory(c) as unknown as { analyticsEnqueue?: (input: { source: "fraud"; event: string; distinctId: string; tsMs: number; props: Record<string, unknown>; recordId: string }) => Promise<unknown> };
+    if (typeof dir.analyticsEnqueue !== "function") return false;
+    await Promise.race([dir.analyticsEnqueue({ source: "fraud", event: event.event, distinctId: event.distinctId, tsMs: event.timestamp, props: event.properties, recordId: event.uuid }), new Promise((resolve) => setTimeout(resolve, FRAUD_LEVEL_CALL_TIMEOUT_MS))]);
+    return true;
+  } catch (error) {
+    console.error("fraud outbox enqueue failed", error instanceof Error ? error.name : "error");
+    return false;
+  }
+}
+
+/**
+ * Score one account from the given signals, append a row when the level changes, enqueue
+ * `fraud_level_changed` to the outbox, and return the new level plus the event payload. Never throws.
  */
 export async function classifyAccount(c: Ctx, input: { accountId: string; signals: FraudSignals; rules?: FraudRules; accountType?: "real" | "internal" | "test" }): Promise<{ result: ClassifiedResult; event: ReturnType<typeof fraudLevelChangedEvent> | null }> {
   const rules = input.rules ?? fraudRulesFor(c);
@@ -83,6 +103,7 @@ export async function classifyAccount(c: Ctx, input: { accountId: string; signal
   );
   if (!row) return { result: { level: prev, changed: false, score }, event: null };
   const event = fraudLevelChangedEvent({ distinctId: input.accountId, changeId: row.id, level: row.level, prevLevel: row.prev_level, reasons: row.reasons, setBy: row.set_by, at: row.at, accountType: input.accountType ?? "real" });
+  await enqueueFraudEvent(c, event);
   return { result: { level: row.level, changed: true, score }, event };
 }
 
@@ -102,43 +123,35 @@ export function signalsFromReview(reviewSignals: readonly string[], card?: { car
  * ledger is keyed by the account id when the owner is known, else by the Stripe customer id's
  * account handle (the claim binds it once the account exists).
  */
-export async function classifyFromPaymentReview(c: Ctx, input: { githubId: number | null; customerId: string | null; reviewSignals: readonly string[]; card?: { cardCountry?: string | null; billingCountry?: string | null }; amountCents?: number | null }): Promise<{ result: ClassifiedResult; event: ReturnType<typeof fraudLevelChangedEvent> | null }> {
+/** A short, opaque hash of a Stripe card fingerprint (sha256 hex prefix). The raw value never reaches the ledger. */
+export async function hashCardFingerprint(fingerprint: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`cardfp:${fingerprint}`));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
+}
+
+/** Record a card fingerprint hash against an account; when the card is on >= threshold accounts, note card_across_accounts. */
+export async function noteCardFingerprint(c: Ctx, input: { fingerprint: string | null | undefined; accountId: string; rules?: FraudRules }): Promise<number> {
+  if (!input.fingerprint) return 0;
+  const fpHash = await hashCardFingerprint(input.fingerprint);
+  const count = await fraudLevelCall(c, (object) => object.recordCardFingerprint({ fpHash, accountId: input.accountId, at: c.now() }), 0);
+  const rules = input.rules ?? fraudRulesFor(c);
+  if (count >= rules.cardAcrossAccounts) {
+    const ids = await fraudLevelCall(c, (object) => object.cardFingerprintAccounts(fpHash, c.now()), [input.accountId]);
+    await noteFraudSignal(c, "card_across_accounts", ids.length > 0 ? ids : [input.accountId]);
+  }
+  return count;
+}
+
+export async function classifyFromPaymentReview(c: Ctx, input: { githubId: number | null; customerId: string | null; reviewSignals: readonly string[]; card?: { cardCountry?: string | null; billingCountry?: string | null; fingerprint?: string | null }; amountCents?: number | null }): Promise<{ result: ClassifiedResult; event: ReturnType<typeof fraudLevelChangedEvent> | null }> {
   const accountId = input.githubId !== null ? accountIdOf(input.githubId) : input.customerId ? `stripe:${input.customerId}` : null;
   if (!accountId) return { result: { level: null, changed: false, score: null }, event: null };
   const out = await classifyAccount(c, { accountId, signals: signalsFromReview(input.reviewSignals, input.card) });
   // ENG-1230: alert-window signals, from the same verdict (never blocks anything).
   if (input.reviewSignals.includes("cvc_fail")) await noteFraudSignal(c, "cvc_fail", [accountId]);
   if (typeof input.amountCents === "number" && isSmallFirstCharge(input.amountCents)) await noteFraudSignal(c, "small_first_charge", [accountId], input.amountCents / 100);
+  await noteCardFingerprint(c, { fingerprint: input.card?.fingerprint ?? null, accountId });
   if (out.result.changed && (out.result.level === "suspected" || out.result.level === "confirmed")) await noteFraudSignal(c, "suspected", [accountId]);
   return out;
-}
-
-/**
- * The 5-minute alert check: given the window's counts (computed by the alerts path), return the
- * alerts to post and claim each key in the ledger so one alert posts once per bucket. Posting is
- * the caller's job (postSlack), keeping this function testable.
- */
-export async function dueFraudAlerts(c: Ctx, counts: { windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids?: string[] }, rules: FraudRules = fraudRulesFor(c)): Promise<FraudAlert[]> {
-  const due = evaluateFraudAlerts(counts, rules);
-  const first: FraudAlert[] = [];
-  for (const alert of due) {
-    const claimed = await fraudLevelCall(c, (object) => object.claimAlert({ key: alert.key, kind: alert.kind, count: alert.count, ids: alert.ids, windowStart: alert.windowStart, windowEnd: alert.windowEnd, at: c.now() }), false);
-    if (claimed) first.push(alert);
-  }
-  return first;
-}
-
-/** Post one fraud alert to #product-eng (ids and counts only, never a name or email). */
-export async function postFraudAlert(c: Ctx, alert: FraudAlert): Promise<boolean> {
-  const url = c.env.SLACK_ALERT_WEBHOOK_URL ?? c.env.PRODUCT_ENG_WEBHOOK_URL;
-  const text = [`FRAUD ALERT (ENG-1230): ${alert.kind}`, `count: ${alert.count} in ${Math.round((alert.windowEnd - alert.windowStart) / 60000)} min`, alert.ids.length > 0 ? `ids: ${alert.ids.slice(0, 12).join(", ")}` : null, "Classification only: nothing was blocked, refunded or suspended."]
-    .filter((line): line is string => line !== null)
-    .join("\n");
-  if (!url) {
-    console.log(`fraud alert: no webhook configured: ${text}`);
-    return false;
-  }
-  return postSlackText(url, text, c.fetch, 3000, "fraud alert");
 }
 
 /**
@@ -148,27 +161,31 @@ export async function postFraudAlert(c: Ctx, alert: FraudAlert): Promise<boolean
  */
 export interface FraudTickEnv {
   FRAUD_LEVELS?: { getByName(name: string): { signalCounts(start: number, end: number): Promise<{ windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] }>; claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean> } };
-  SLACK_ALERT_WEBHOOK_URL?: string;
+  /** The #product-eng webhook (the ticket's channel). The ops SLACK_ALERT_WEBHOOK_URL is never used for fraud alerts. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
   FRAUD_RULES?: unknown;
 }
 
+/** How wide the alert window is: one STATUS_CRON period (5 min), so each signal is seen by one tick. */
+export const FRAUD_ALERT_WINDOW_MS = 5 * 60_000;
+
 /**
- * The 5-minute alert tick (STATUS_CRON, every 5 minutes): read the last window's signal counts
- * from the ledger, raise one alert per kind per bucket to #product-eng. No Directory reads and
- * no request context needed (only env, now and fetch). Never throws.
+ * The 5-minute alert tick (STATUS_CRON, every 5 minutes): read the last 5-minute window's signal
+ * counts from the ledger and raise one alert per kind per 5-minute bucket to #product-eng
+ * (PRODUCT_ENG_WEBHOOK_URL only; unset -> log, post nothing). No Directory reads and no request
+ * context needed (only env, now and fetch). Never throws.
  */
 export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number; fetch: Ctx["fetch"]; windowMs?: number }): Promise<FraudAlert[]> {
-  const windowMs = input.windowMs ?? 10 * 60_000;
+  const windowMs = input.windowMs ?? FRAUD_ALERT_WINDOW_MS;
   const end = input.now;
   const start = end - windowMs;
   const post = async (alert: FraudAlert): Promise<boolean> => {
-    const url = input.env.SLACK_ALERT_WEBHOOK_URL ?? input.env.PRODUCT_ENG_WEBHOOK_URL;
+    const url = input.env.PRODUCT_ENG_WEBHOOK_URL;
     const text = [`FRAUD ALERT (ENG-1230): ${alert.kind}`, `count: ${alert.count} in ${Math.round((alert.windowEnd - alert.windowStart) / 60000)} min`, alert.ids.length > 0 ? `ids: ${alert.ids.slice(0, 12).join(", ")}` : null, "Classification only: nothing was blocked, refunded or suspended."]
       .filter((line): line is string => line !== null)
       .join("\n");
     if (!url) {
-      console.log(`fraud alert: no webhook configured: ${text}`);
+      console.log(`fraud alert: PRODUCT_ENG_WEBHOOK_URL unset, not posted: ${text}`);
       return false;
     }
     return postSlackText(url, text, input.fetch, 3000, "fraud alert");
@@ -182,8 +199,7 @@ export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number;
     for (const alert of due) {
       const claimed = await object.claimAlert({ key: alert.key, kind: alert.kind, count: alert.count, ids: alert.ids, windowStart: alert.windowStart, windowEnd: alert.windowEnd, at: end });
       if (!claimed) continue;
-      await post(alert);
-      posted.push(alert);
+      if (await post(alert)) posted.push(alert);
     }
     return posted;
   } catch (error) {

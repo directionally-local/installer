@@ -9,7 +9,8 @@ import { evaluateFraudAlerts, FALLBACK_RULES, FRAUD_LEVELS, fraudLevelChangedEve
  * rules with the safe fallback rules only (no private numbers in the repo).
  */
 
-const RULES: FraudRules = {
+// An arbitrary rules fixture for the tests; the real thresholds live in the private rules file.
+const SAMPLE_RULES: FraudRules = {
   ...FALLBACK_RULES,
   weights: { cvc_fail: 40, country_mismatch: 20, efw: 100, dispute: 60, dispute_lost: 100, reviewer_block: 100, card_across_accounts: 30, small_first_charge_burst: 30, failed_payment_spike: 30, signup_burst_network: 25, github_account_age: 20 },
   suspectedAt: 60,
@@ -20,6 +21,8 @@ const RULES: FraudRules = {
   failedPaymentSpike: 5,
   signupBurstNetwork: 10,
   githubAgeBurstDays: 7,
+  smallFirstChargeUsd: 8,
+  alert: { failedPaymentSpike: 5, cvcFailSpike: 5, smallChargeBurst: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, suspectedJump: 5, windowMin: 10 },
 };
 
 describe("ENG-1230 fraud scorer: levels", () => {
@@ -32,51 +35,51 @@ describe("ENG-1230 fraud scorer: levels", () => {
   });
 
   it("returns likely_legitimate for a new account with no signals, legitimate with clean history", () => {
-    const none = scoreFraud({ signals: {}, rules: RULES });
+    const none = scoreFraud({ signals: {}, rules: SAMPLE_RULES });
     assert.equal(none.level, "likely_legitimate");
     assert.deepEqual(none.reasons, []);
     assert.equal(none.prevLevel, "legitimate");
-    assert.equal(scoreFraud({ signals: {}, rules: RULES, cleanHistory: true }).level, "legitimate");
+    assert.equal(scoreFraud({ signals: {}, rules: SAMPLE_RULES, cleanHistory: true }).level, "legitimate");
   });
 });
 
 describe("ENG-1230 fraud scorer: hard rules", () => {
   it("a failed CVC ALONE is at most suspected, never confirmed", () => {
-    const lone = scoreFraud({ signals: { cvcCheck: "fail" }, rules: RULES });
+    const lone = scoreFraud({ signals: { cvcCheck: "fail" }, rules: SAMPLE_RULES });
     assert.notEqual(lone.level, "confirmed");
     assert.ok(fraudLevelRank(lone.level) <= fraudLevelRank("suspected"));
     assert.deepEqual(lone.reasons, ["cvc_fail"]);
     // even with a huge cvc_fail weight the clamp holds
-    const huge = scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...RULES, weights: { cvc_fail: 1000 } } });
+    const huge = scoreFraud({ signals: { cvcCheck: "fail" }, rules: { ...SAMPLE_RULES, weights: { cvc_fail: 1000 } } });
     assert.equal(huge.level, "suspected");
   });
 
   it("a CVC fail plus actual evidence can reach confirmed", () => {
-    const withEvidence = scoreFraud({ signals: { cvcCheck: "fail", efw: true }, rules: RULES });
+    const withEvidence = scoreFraud({ signals: { cvcCheck: "fail", efw: true }, rules: SAMPLE_RULES });
     assert.equal(withEvidence.level, "confirmed");
     assert.ok(withEvidence.reasons.includes("efw"));
     assert.ok(withEvidence.reasons.includes("cvc_fail"));
   });
 
   it("country mismatch plus CVC fail reaches confirmed by score when both are present", () => {
-    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: { ...RULES, suspectedAt: 40, confirmedAt: 60 } });
+    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: { ...SAMPLE_RULES, suspectedAt: 40, confirmedAt: 60 } });
     assert.equal(s.level, "confirmed");
   });
 
   it("an EFW, a lost dispute or a reviewer block is confirmed on its own", () => {
-    assert.equal(scoreFraud({ signals: { efw: true }, rules: RULES }).level, "confirmed");
-    assert.equal(scoreFraud({ signals: { disputeLost: true }, rules: RULES }).level, "confirmed");
-    assert.equal(scoreFraud({ signals: { reviewerBlocked: true }, rules: RULES }).level, "confirmed");
+    assert.equal(scoreFraud({ signals: { efw: true }, rules: SAMPLE_RULES }).level, "confirmed");
+    assert.equal(scoreFraud({ signals: { disputeLost: true }, rules: SAMPLE_RULES }).level, "confirmed");
+    assert.equal(scoreFraud({ signals: { reviewerBlocked: true }, rules: SAMPLE_RULES }).level, "confirmed");
   });
 
   it("never lowers the level: a scorer call cannot make a confirmed account legitimate again", () => {
-    const s = scoreFraud({ signals: {}, rules: RULES, current: "confirmed", cleanHistory: true });
+    const s = scoreFraud({ signals: {}, rules: SAMPLE_RULES, current: "confirmed", cleanHistory: true });
     assert.equal(s.level, "confirmed");
     assert.equal(s.prevLevel, "confirmed");
   });
 
   it("records the reasons and set_by as rule:<id>, never free text", () => {
-    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: RULES });
+    const s = scoreFraud({ signals: { cvcCheck: "fail", countryMismatch: true }, rules: SAMPLE_RULES });
     assert.ok(s.reasons.includes("cvc_fail"));
     assert.ok(s.reasons.includes("country_mismatch"));
     assert.match(s.setBy, /^rule:[a-z_]+$/);
@@ -84,36 +87,44 @@ describe("ENG-1230 fraud scorer: hard rules", () => {
 });
 
 describe("ENG-1230 fraud scorer: alerts", () => {
-  it("raises one alert per kind over threshold, keyed by the window bucket", () => {
-    const alerts = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0, ids: ["acct_x"] }, RULES);
+  it("raises one alert per kind over threshold, keyed on the 5-minute bucket (floor(at/5min))", () => {
+    const alerts = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0, ids: ["acct_x"] }, SAMPLE_RULES);
     assert.equal(alerts.length, 1);
     assert.equal(alerts[0]!.kind, "failed_payment_spike");
     assert.equal(alerts[0]!.count, 12);
-    assert.equal(alerts[0]!.key, "failed_payment_spike:1000-4000");
-    const again = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0 }, RULES);
-    assert.equal(again[0]!.key, alerts[0]!.key);
+    assert.equal(alerts[0]!.key, `failed_payment_spike:${Math.floor(4000 / 300000)}`);
+    // a second tick 5 minutes later in the same bucket is the same key; the next bucket is a new one
+    const sameBucket = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 4000 + 1000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0 }, SAMPLE_RULES);
+    assert.equal(sameBucket[0]!.key, alerts[0]!.key);
+    const nextBucket = evaluateFraudAlerts({ windowStart: 1000, windowEnd: 300000, failedPayments: 12, cvcFails: 0, smallFirstCharges: 0, cardAcrossAccounts: 0, signupBurstNetwork: 0, newSuspected: 0 }, SAMPLE_RULES);
+    assert.notEqual(nextBucket[0]!.key, alerts[0]!.key);
   });
 
   it("all six alert kinds fire at their thresholds", () => {
     const alerts = evaluateFraudAlerts(
       { windowStart: 1, windowEnd: 2, failedPayments: 5, cvcFails: 5, smallFirstCharges: 5, cardAcrossAccounts: 3, signupBurstNetwork: 10, newSuspected: 5 },
-      RULES,
+      SAMPLE_RULES,
     );
     assert.deepEqual(alerts.map((a) => a.kind).sort(), ["card_across_accounts", "cvc_fail_spike", "failed_payment_spike", "signup_burst_network", "small_charge_burst", "suspected_jump"]);
   });
 
   it("a small first charge is judged against the private threshold", () => {
-    assert.equal(isSmallFirstCharge(300, RULES), true);
-    assert.equal(isSmallFirstCharge(50000, RULES), false);
-    assert.equal(isSmallFirstCharge(0, RULES), false);
+    assert.equal(isSmallFirstCharge(300, SAMPLE_RULES), true);
+    assert.equal(isSmallFirstCharge(50000, SAMPLE_RULES), false);
+    assert.equal(isSmallFirstCharge(0, SAMPLE_RULES), false);
   });
 });
 
 describe("ENG-1230 fraud scorer: rules and event shape", () => {
-  it("parseFraudRules falls back safely and never confirms on CVC alone", () => {
+  it("parseFraudRules falls back to the inert default (no thresholds in the repo) and never confirms on CVC alone", () => {
     const broken = parseFraudRules(null);
-    assert.equal(broken.confirmedAt, FALLBACK_RULES.confirmedAt);
+    assert.equal(broken.confirmedAt, Number.POSITIVE_INFINITY);
+    assert.equal(broken.suspectedAt, Number.POSITIVE_INFINITY);
+    assert.deepEqual(broken.weights, {});
     assert.equal(scoreFraud({ signals: { cvcCheck: "fail" }, rules: broken }).level !== "confirmed", true);
+    assert.equal(scoreFraud({ signals: { cvcCheck: "fail" }, rules: broken }).level, "ambiguous");
+    // hard single confirms still work on the default (they come from Stripe/the reviewer)
+    assert.equal(scoreFraud({ signals: { efw: true }, rules: broken }).level, "confirmed");
   });
 
   it("the fraud_level_changed event carries only the schema fields and a deterministic fraud:<id> uuid", () => {

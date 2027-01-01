@@ -30,6 +30,12 @@ export const FRAUD_LEVELS_SCHEMA = [
      at         INTEGER NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS fraud_level_signals_kind_at ON fraud_level_signals (kind, at)`,
+  `CREATE TABLE IF NOT EXISTS fraud_card_fingerprints (
+     fp_hash    TEXT NOT NULL,
+     account_id TEXT NOT NULL,
+     at         INTEGER NOT NULL,
+     PRIMARY KEY (fp_hash, account_id)
+   ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS fraud_level_alerts (
      id         INTEGER PRIMARY KEY AUTOINCREMENT,
      key        TEXT UNIQUE NOT NULL,
@@ -151,6 +157,24 @@ export function fraudWindowCounts(sql: SqlLike, start: number, end: number): { w
 /** Drops signal rows older than the keep window (called by the 5-minute tick). */
 export function pruneFraudSignals(sql: SqlLike, before: number): void {
   sql.exec("DELETE FROM fraud_level_signals WHERE at < ?", before);
+}
+
+/**
+ * ENG-1230: record that `accountId` paid with a card fingerprint hash (never the raw fingerprint).
+ * Returns the distinct accounts now seen on that card (within `windowMs` of `at`), so the caller
+ * can flag card reuse across accounts. No Directory read: the ledger counts its own rows.
+ */
+export function recordCardFingerprint(sql: SqlLike, input: { fpHash: string; accountId: string; at: number; windowMs?: number }): number {
+  sql.exec("INSERT OR IGNORE INTO fraud_card_fingerprints (fp_hash, account_id, at) VALUES (?, ?, ?)", input.fpHash, input.accountId, input.at);
+  const since = input.at - (input.windowMs ?? 7 * 86_400_000);
+  const rows = [...sql.exec<{ n: number }>("SELECT COUNT(DISTINCT account_id) AS n FROM fraud_card_fingerprints WHERE fp_hash = ? AND at >= ?", input.fpHash, since)];
+  return Number(rows[0]?.n ?? 0);
+}
+
+/** The card fingerprint hash's distinct accounts (most recent first, capped), for the `card_across_accounts` alert ids. */
+export function cardFingerprintAccounts(sql: SqlLike, fpHash: string, at: number, windowMs?: number): string[] {
+  const since = at - (windowMs ?? 7 * 86_400_000);
+  return [...sql.exec<{ account_id: string }>("SELECT DISTINCT account_id FROM fraud_card_fingerprints WHERE fp_hash = ? AND at >= ? ORDER BY account_id LIMIT 12", fpHash, since)].map((r) => r.account_id);
 }
 
 /** How many accounts are currently suspected or confirmed (for the jump alert and the admin view). */

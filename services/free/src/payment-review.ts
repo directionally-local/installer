@@ -66,6 +66,8 @@ export interface CardCheck {
   cvcCheck: string | null;
   cardCountry: string | null;
   billingCountry: string | null;
+  /** ENG-1230: the card's Stripe fingerprint (hashed before it reaches the fraud ledger; never sent raw). */
+  fingerprint?: string | null;
 }
 
 /** The outcome of a review attempt: a verdict, or `unavailable` when Stripe couldn't be read. */
@@ -90,6 +92,7 @@ function cardOf(charge: Record<string, any>, invoice: Record<string, any>): Card
     cvcCheck: typeof checks.cvc_check === "string" ? checks.cvc_check : null,
     cardCountry: typeof cardDetails.country === "string" ? cardDetails.country : null,
     billingCountry: billingCountryOf(invoice, charge),
+    fingerprint: typeof cardDetails.fingerprint === "string" ? cardDetails.fingerprint : null,
   };
 }
 
