@@ -27,6 +27,7 @@ import {
   withoutDlModels,
   type GrokDeps,
 } from "./grok.js";
+import { dlVersion } from "../versions.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
@@ -111,7 +112,7 @@ describe("dl grok", () => {
     assert.match(text, new RegExp(`base_url = "http://127\\.0\\.0\\.1:\\d+/v1"`));
     assert.ok(text.includes('env_key = "DL_GROK_API_KEY"'));
     assert.ok(text.includes('api_backend = "chat_completions"'));
-    assert.ok(text.includes('extra_headers = { "x-dl-harness" = "grok" }'), "the service counts the request as Grok Build's");
+    assert.ok(text.includes(`extra_headers = { "x-dl-harness" = "grok", "x-dl-cli-version" = "${dlVersion()}" }`), "the service counts the request as Grok Build's, from this dl");
     assert.ok(text.includes(`context_window = ${FREE_TIER_MODELS[0]!.contextWindow}`));
     assert.ok(text.includes(DL_TABLE_MARKER));
     assert.equal(text.includes(KEY), false, "the key is never in the file");

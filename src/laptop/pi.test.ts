@@ -10,6 +10,7 @@ import { FREE_TIER_MODELS } from "./opencode.js";
 import { GLM_MODEL, HY4_MODEL, KIMI_MODEL } from "./plan-models.js";
 import { EXTENSION_FILE, KEY_ENV, PI_COMPAT, PI_INSTALL_NPM, piArgs, piCommand, piExtension, piProvider, type PiDeps } from "./pi.js";
 import { main } from "../cli.js";
+import { dlVersion } from "../versions.js";
 import { snapshotTree } from "../test-support/config-snapshot.js";
 
 const ORIGIN = "https://free.test";
@@ -248,7 +249,8 @@ describe("Pi's provider for a run", () => {
     assert.equal(provider.baseUrl, `${ORIGIN}/v1`);
     assert.equal(provider.api, "openai-completions");
     assert.equal(provider.apiKey, "$DL_FREE_TIER_KEY");
-    assert.deepEqual(provider.headers, { "x-dl-harness": "pi" });
+    assert.deepEqual(provider.headers, { "x-dl-harness": "pi", "x-dl-cli-version": dlVersion() }, "dl pi names itself and the dl version on every request");
+    assert.deepEqual(piProvider({ origin: ORIGIN, models: [LUNA, ...FREE_TIER_MODELS], version: "0.100.0" }).headers, { "x-dl-harness": "pi", "x-dl-cli-version": "0.100.0" });
     assert.equal(provider.compat, undefined, "Pi reads compat per model only");
     const deepseek = provider.models.find((model: any) => model.id === DEEPSEEK);
     assert.deepEqual(deepseek, { type: "chat", id: DEEPSEEK, name: "dl / DeepSeek V4.1 Flash 1214 (Free)", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576, maxTokens: 65_536, compat: PI_COMPAT });
@@ -305,12 +307,19 @@ describe("dl pi: a refused key refresh prints one line (ENG-1090)", () => {
     };
     const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
     child.kill = () => true;
-    setTimeout(() => { tick?.(); tick?.(); setTimeout(() => child.emit("exit", 0, null), 10); }, 10);
+    // Armed by the interval itself, so it starts only once the refresher it ticks exists: under
+    // load the launch can take longer than a fixed 10 ms, and a tick before then would be lost.
     const code = await piCommand([], { out: () => {}, err: (t) => void (err += t) }, await deps({
       env: { PATH: "/usr/bin", HOME: "/home/alice", NO_COLOR: "1" },
       fetch: service.fetch,
       spawn: () => child as unknown as ChildProcess,
-      setInterval: (fn) => { if (!tick) tick = fn; return {}; },
+      setInterval: (fn) => {
+        if (!tick) {
+          tick = fn;
+          setTimeout(() => { tick?.(); tick?.(); setTimeout(() => child.emit("exit", 0, null), 10); }, 10);
+        }
+        return {};
+      },
       terminal: false,
     }));
     // Let the refresh responses (two 404s) settle before the test ends: their then-callbacks

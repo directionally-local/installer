@@ -36,6 +36,7 @@ import type { ProFunnelStep } from "./pro-funnel.js";
 import { cancelsAtPeriodEnd, createCheckout, createPortal, githubIdFrom, isMissingCustomer, idOf, invoicePeriodEnd, invoiceSubscription, periodEnd, proState, StripeError, stripeRequest, subscriptionPrice, verifyWebhook, type Product, type StripeEvent } from "./stripe.js";
 import { reconcileSubscriptions, type SubscriptionDrift, type StripePlanSubscription } from "./paid-reconcile.js";
 import { analyticsOutboxCronFor, type AnalyticsBucket } from "./analytics-outbox.js";
+import { isFunnelBackfillOffPeak, parseUtcDay } from "./funnel-r2.js";
 import { accessRequestAlert, autoPauseAlert, correlatedFailureAlert, deliverAlerts, isFreePlanPoolAlert, isHeaderSafeAddress, lastUpstreamAlert, pauseAlert, PRODUCT_ENG_OWNER_MENTION, providerLowBalanceAlert, sendEmail, userErrorAlert, type Alert, type EmailBinding, type ServingContext, type UpstreamOutcome } from "./alerts.js";
 import { ADMIN_COOKIE_DOMAIN, ADMIN_HOST, ADMIN_ORIGIN, ADMIN_URL, OAUTH_CALLBACK_ORIGIN } from "./admin-url.js";
 import { modelsLeftDarkByRoute, userErrorRollup } from "./routing-safety.js";
@@ -464,7 +465,7 @@ export interface Env {
   /** PostHog project id (857154) and web host for the daily check; defaults to "857154" / https://us.posthog.com. */
   POSTHOG_PROJECT_ID?: string;
   POSTHOG_HOST?: string;
-  /** The R2 bucket that keeps a copy of every drained analytics batch (ENG-1226). Optional: unset = PostHog only. */
+  /** The R2 bucket that archives every raw analytics event (ENG-1226, ENG-1259). Required for the outbox (no ack without it; R2 also covers the funnel archive). */
   ANALYTICS_R2?: AnalyticsBucket;
   /** ENG-514: the global stop-loss coordinator for the uncapped-DeepSeek test (stop-loss-object.ts). */
   STOPLOSS?: DurableObjectNamespace<StopLossObject>;
@@ -6458,23 +6459,31 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // payment we may not have granted.
   await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
-  // ENG-1228: one outbox row per live stripe_* event (ids and amounts only). Catch, log and
-  // continue: an analytics failure never fails the webhook or rolls back the billing write.
+  // ENG-1228: one outbox row per live stripe_* event (ids and amounts only), behind the
+  // stripeAnalyticsLive runtime setting: off until the new code is at 100%, then switched on once
+  // (the config-log time of that switch is the backfill cutover). Catch, log and continue: an
+  // analytics failure never fails the webhook or rolls back the billing write.
   try {
     const dir = directory(c);
-    // Resolve the customer once through the existing Directory mapping (one indexed row, no scan);
-    // events whose payload has no account_id are the only ones that need it.
-    const object = event.data?.object as Record<string, any> | undefined;
-    const chargeCustomer = typeof object?.charge === "object" && object?.charge && typeof object.charge.customer === "string" ? object.charge.customer : undefined;
-    const customerId = typeof object?.customer === "string" ? object.customer : chargeCustomer;
-    let owner: number | undefined;
-    if (customerId && !analyticsAccountOf(event)) owner = await dir.customerOwner(customerId);
-    const accountId = analyticsAccountOf(event, () => owner);
-    await enqueueStripeAnalytics(
-      (args) => dir.analyticsEnqueue(args),
-      { prices: c.config.stripe.prices ?? {}, ...(accountId ? { accountId } : {}) },
-      event,
-    );
+    const live = applyOverrides(c.config, await dir.overrides()).stripeAnalyticsLive === true;
+    if (live) {
+      // Resolve the customer once through the existing Directory mapping (one indexed row, no
+      // scan); events whose payload has no account_id are the only ones that need it.
+      const object = event.data?.object as Record<string, any> | undefined;
+      const chargeCustomer = typeof object?.charge === "object" && object?.charge && typeof object.charge.customer === "string" ? object.charge.customer : undefined;
+      const customerId = typeof object?.customer === "string" ? object.customer : chargeCustomer;
+      let owner: number | undefined;
+      let accountId = analyticsAccountOf(event);
+      if (!accountId && customerId) {
+        owner = await dir.customerOwner(customerId);
+        accountId = analyticsAccountOf(event, () => owner);
+      }
+      await enqueueStripeAnalytics(
+        (args) => dir.analyticsEnqueue(args),
+        { prices: c.config.stripe.prices ?? {}, ...(accountId ? { accountId } : {}) },
+        event,
+      );
+    }
   } catch (error) {
     console.error("stripe analytics enqueue failed", error instanceof Error ? error.message : "error");
   }
@@ -11409,6 +11418,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "funnel/trace") return adminFunnelTrace(c);
   if (method === "GET" && rest === "funnel/rows") return adminFunnelRows(c);
+  if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);
   if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
   if (method === "GET" && rest === "referrals") {
@@ -13069,6 +13079,53 @@ async function adminFunnelRows(c: Ctx): Promise<Response> {
   if (afterAt === undefined && afterRowid !== undefined) return apiError(400, "invalid_request", "afterRowid needs afterAt.");
   const rows = await directory(c).funnelRowsForBackfill({ ...(afterAt !== undefined ? { afterAt } : {}), ...(afterRowid !== undefined ? { afterRowid } : {}) }, limit);
   return json({ rows });
+}
+
+/**
+ * POST /admin/analytics/funnel-r2 (ENG-1259): one page of a closed UTC day's funnel rows into
+ * the R2 archive. Off-peak only (00:00-06:00 UTC) unless forceNow: true; <=1 page/s server-side.
+ * Body: { day: "YYYY-MM-DD", afterAt?, afterRowid?, limit?, forceNow? }.
+ */
+async function adminAnalyticsFunnelR2(c: Ctx, method: string, now: number): Promise<Response> {
+  if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/analytics/funnel-r2.");
+  const body = (await readJson(c)) ?? {};
+  if (typeof body.day !== "string") return apiError(400, "invalid_request", 'Send {day: "YYYY-MM-DD"} (a UTC day).');
+  const day = body.day;
+  const range = parseUtcDay(day);
+  if (!range) return apiError(400, "invalid_request", "day must be a UTC date YYYY-MM-DD.");
+  if (range.endMs > now) return apiError(400, "invalid_request", "day must be a closed UTC day (yesterday or earlier).");
+  if (body.forceNow !== undefined && typeof body.forceNow !== "boolean") return apiError(400, "invalid_request", "forceNow must be a boolean.");
+  const forceNow = body.forceNow === true;
+  if (!forceNow && !isFunnelBackfillOffPeak(now)) return apiError(409, "off_peak", "Outside the off-peak window (00:00-06:00 UTC); send forceNow: true to override.");
+  let afterAt: number | undefined;
+  if (body.afterAt !== undefined) {
+    if (typeof body.afterAt !== "number" || !Number.isSafeInteger(body.afterAt) || body.afterAt < 0) return apiError(400, "invalid_request", "afterAt must be a Unix time in ms (a whole number >= 0).");
+    afterAt = body.afterAt;
+  }
+  let afterRowid: number | undefined;
+  if (body.afterRowid !== undefined) {
+    if (typeof body.afterRowid !== "number" || !Number.isSafeInteger(body.afterRowid) || body.afterRowid < 0) return apiError(400, "invalid_request", "afterRowid must be a whole number >= 0.");
+    afterRowid = body.afterRowid;
+  }
+  if (afterAt === undefined && afterRowid !== undefined) return apiError(400, "invalid_request", "afterRowid needs afterAt.");
+  let limit: number | undefined;
+  if (body.limit !== undefined) {
+    if (typeof body.limit !== "number" || !Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > 500) return apiError(400, "invalid_request", "limit must be a whole number from 1 to 500.");
+    limit = body.limit;
+  }
+  const result = await directory(c).analyticsFunnelR2Page({
+    day,
+    ...(afterAt !== undefined ? { afterAt, afterRowid: afterRowid ?? 0 } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    now,
+  });
+  if (!result.ok) {
+    if (result.error === "rate_limited") return apiError(429, "rate_limited", "At most 1 page request per second; retry shortly.");
+    if (result.error === "r2_unavailable") return apiError(503, "r2_unavailable", "ANALYTICS_R2 is not configured.");
+    return apiError(400, "invalid_request", "day must be a UTC date YYYY-MM-DD.");
+  }
+  const { ok: _ok, ...page } = result;
+  return json(page);
 }
 
 /**

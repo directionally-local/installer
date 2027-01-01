@@ -417,6 +417,15 @@ describe("run proxy (ENG-1090): one harness per `dl <agent>` run, a fresh key on
     assert.equal(reply.body, "data: first\n\ndata: second\n\n");
     const upstream = service.seen.find((s) => s.path === "/anthropic/v1/messages")!;
     assert.equal(upstream.headers.authorization, "Bearer key-claude-code-1", "the harness key goes upstream, from the proxy");
+    // Every upstream request says who is calling and which dl is relaying it.
+    assert.equal(upstream.headers["x-dl-harness"], "claude-code");
+    assert.equal(upstream.headers["x-dl-cli-version"], dlVersion());
+    // The agent's own values (here a stale one) don't win over dl's.
+    const again = await callRun("/v1/messages", { headers: { "x-dl-harness": "spoof", "x-dl-cli-version": "0.0.1" }, body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [] }) });
+    assert.equal(again.status, 200);
+    const second = service.seen.filter((s) => s.path === "/anthropic/v1/messages").at(-1)!;
+    assert.equal(second.headers["x-dl-harness"], "claude-code");
+    assert.equal(second.headers["x-dl-cli-version"], dlVersion());
     const mint = service.seen.find((s) => s.path === "/v1/harness-keys")!;
     assert.equal(JSON.parse(mint.body).harness, "claude-code");
     assert.equal(mint.headers.authorization, "Bearer access");

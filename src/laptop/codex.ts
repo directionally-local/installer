@@ -4,7 +4,8 @@ import { writeFile, rm } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentSpawn } from "./executable.js";
-import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { tomlInlineTable } from "./grok.js";
+import { harnessHeaders, launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { canonicalModelId, planModelName, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
@@ -63,7 +64,7 @@ type Env = Record<string, string | undefined>;
 const toml = (value: string) => JSON.stringify(value);
 
 /** The `-c` overrides that define the dl provider (also what the by-hand steps put in config.toml). */
-export function providerOverrides(origin: string, plan: string | null | undefined = null): string[] {
+export function providerOverrides(origin: string, plan: string | null | undefined = null, version: string | undefined = undefined): string[] {
   const at = `model_providers.${PROVIDER_ID}`;
   return [
     `${at}.name=${toml(planProviderName(plan))}`,
@@ -71,7 +72,7 @@ export function providerOverrides(origin: string, plan: string | null | undefine
     `${at}.env_key=${toml(KEY_ENV)}`,
     `${at}.env_key_instructions=${toml("Run Codex through dl (dl codex), or set DL_API_KEY to your key from dl.new/keys.")}`,
     `${at}.wire_api=${toml("responses")}`,
-    `${at}.http_headers={ "x-dl-harness" = ${toml(HARNESS)} }`,
+    `${at}.http_headers=${tomlInlineTable(harnessHeaders(HARNESS, version))}`,
   ];
 }
 

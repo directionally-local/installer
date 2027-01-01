@@ -215,6 +215,30 @@ export function allowanceNote(share: unknown): string | undefined {
   return `Free tokens: this agent gets ${part} of your weekly free allowance.`;
 }
 
+/** The header that names which dl agent is calling (`x-dl-harness: claude-code`). */
+export const HARNESS_HEADER = "x-dl-harness";
+/** The header that carries the dl CLI version that launched the agent (`x-dl-cli-version: 0.100.0`). */
+export const CLI_VERSION_HEADER = "x-dl-cli-version";
+/** The dl version this CLI is (package.json's version), as sent in CLI_VERSION_HEADER. */
+export function cliVersion(): string {
+  return dlVersion();
+}
+/**
+ * The headers dl asks every agent it launches to send on each request, in order: who is calling,
+ * and which dl launched them. An agent's own header setting names them from here, so every agent
+ * reports the same pair (the service stores the version on the request as `cli_version`).
+ */
+export function harnessHeaders(harness: Harness, version: string = cliVersion()): Record<string, string> {
+  return { [HARNESS_HEADER]: harness, [CLI_VERSION_HEADER]: version };
+}
+
+/** The value of an `ANTHROPIC_CUSTOM_HEADERS` variable (Claude Code): one `Name: value` a line. */
+export function claudeCustomHeaders(version: string = cliVersion()): string {
+  return Object.entries(harnessHeaders("claude-code", version))
+    .map(([name, value]) => `${name}: ${value}`)
+    .join("\n");
+}
+
 /** Refresh the harness key this often (it lasts 15 minutes). */
 export const REFRESH_EVERY_MS = 4 * 60_000;
 /** Send session.start again this often: a session event covers the dl-only check for 24 hours. */

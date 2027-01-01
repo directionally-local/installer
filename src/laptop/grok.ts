@@ -2,7 +2,7 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { harnessHeaders, launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { canonicalModelId, KIMI_MODEL, planModelLabel, planModelsLine, planOrder } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
@@ -91,6 +91,13 @@ export interface GrokModelsInput {
   models: readonly FreeTierModel[];
   /** The account's plan, for the display names; null is Free. */
   plan?: string | null;
+  /** The dl version for the CLI version header; the running one unless replaced (tests). */
+  version?: string;
+}
+
+/** A TOML inline table of string pairs: `{ "a" = "b", "c" = "d" }`. */
+export function tomlInlineTable(pairs: Record<string, string>): string {
+  return `{ ${Object.entries(pairs).map(([key, value]) => `${toml(key)} = ${toml(value)}`).join(", ")} }`;
 }
 
 /**
@@ -110,8 +117,8 @@ export function dlModelTables(input: GrokModelsInput): string {
         `env_key = ${toml(KEY_ENV)}`,
         `api_backend = ${toml("chat_completions")}`,
         `context_window = ${model.contextWindow}`,
-        // So the service counts the request as Grok Build's, not as an unnamed client.
-        `extra_headers = { ${toml("x-dl-harness")} = ${toml(HARNESS)} }`,
+        // So the service counts the request as Grok Build's (and knows which dl launched it).
+        `extra_headers = ${tomlInlineTable(harnessHeaders(HARNESS, input.version))}`,
       ].join("\n"),
     )
     .join("\n\n");

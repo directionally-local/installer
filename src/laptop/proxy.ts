@@ -13,7 +13,7 @@ import { dlVersion } from "../versions.js";
 import { oneLine } from "./printable.js";
 import { freeTierAccessToken, type FreeTierToken } from "./free-tier-token.js";
 import { telemetryOff } from "./telemetry.js";
-import { allowanceNote, REFRESH_EVERY_MS, SESSION_EVENT_EVERY_MS, type Harness, type LaunchIO } from "./harness-launch.js";
+import { allowanceNote, harnessHeaders, REFRESH_EVERY_MS, SESSION_EVENT_EVERY_MS, type Harness, type LaunchIO } from "./harness-launch.js";
 import { readDlKey } from "./dl-key.js";
 
 /**
@@ -709,7 +709,9 @@ export async function createRunProxy(options: RunProxyOptions): Promise<RunProxy
         try {
           upstream = await options.fetch(`${got.origin}${matched.upstream}${url.search}`, {
             method,
-            headers: { ...headers, authorization: `Bearer ${got.key}` },
+            // dl says who is calling: this run's agent, and which dl is relaying. The agent may
+            // send its own copy too; dl's values win.
+            headers: { ...headers, ...harnessHeaders(options.harness), authorization: `Bearer ${got.key}` },
             ...(body ? { body: new Uint8Array(body) as Uint8Array<ArrayBuffer> } : {}),
             redirect: "error",
             signal: abort.signal,

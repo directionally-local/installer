@@ -51,6 +51,52 @@ describe("doctor", () => {
     assert.doesNotMatch(formatChecks(broken), /journalctl|systemctl|tailscale serve/);
   });
 
+  it("reports only password presence, without probing with it or changing files", async () => {
+    const system = await installed();
+    const password = "dummy-doctor-password-not-for-real-use";
+    system.files.set(PATHS.autopilotEnv, { content: `AUTOPILOT_SERVER_PASSWORD=${password}\n`, mode: 0o640 });
+    const files = structuredClone(system.files);
+    const commands = system.commands.length;
+    const probes: string[][] = [];
+    const probe = system.probe.bind(system);
+    system.probe = async (command: string, args: string[]) => {
+      probes.push([command, ...args]);
+      return probe(command, args);
+    };
+
+    const checks = await doctor(system, undefined, { env: {} });
+    assert.deepEqual(checks.find((check) => check.name === "agent server password"), {
+      name: "agent server password", ok: true, detail: "configured", fix: "sudo dl up",
+    });
+    assert.match(formatChecks(checks), /✓ agent server password +configured/);
+    for (const output of [JSON.stringify(checks), formatChecks(checks), JSON.stringify(probes), JSON.stringify(system.logs)]) {
+      assert.ok(!output.includes(password), "password never leaves the presence check");
+    }
+    assert.deepEqual(system.files, files, "doctor never changes the env file");
+    assert.equal(system.commands.length, commands, "doctor runs no mutating commands");
+  });
+
+  for (const [name, content] of [
+    ["missing key", "OTHER_SETTING=dummy\n"],
+    ["empty key", "AUTOPILOT_SERVER_PASSWORD=\n"],
+    ["missing file", undefined],
+  ] as const) {
+    it(`warns about the agent server password with a ${name}`, async () => {
+      const system = await installed();
+      if (content === undefined) system.files.delete(PATHS.autopilotEnv);
+      else system.files.set(PATHS.autopilotEnv, { content, mode: 0o640 });
+      const files = structuredClone(system.files);
+      const checks = await doctor(system, undefined, { env: {} });
+      assert.deepEqual(checks.find((check) => check.name === "agent server password"), {
+        name: "agent server password", ok: true, warn: true,
+        detail: "missing; legacy API has no password", fix: "sudo dl up",
+      });
+      assert.match(formatChecks(checks), /! agent server password +missing; legacy API has no password\n +fix: sudo dl up/);
+      assert.deepEqual(system.files, files, "doctor is read-only even when the password is missing");
+      assert.equal(checks.find((check) => check.name === "agent server API")?.ok, true, "bearer API health is unchanged");
+    });
+  }
+
   it("names leftover by-hand setup and points at the exact line", async () => {
     const system = new FakeSystem();
     system.files.set("/home/alice/.codex/config.toml", { content: 'model_provider = "dl"\n\n[model_providers.dl]\nbase_url = "https://api.dl.new/v1"\n', mode: 0o644 });

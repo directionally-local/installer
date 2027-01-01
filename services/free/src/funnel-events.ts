@@ -1331,3 +1331,25 @@ export function backfillRows(sql: Sql, after: { afterAt?: number; afterRowid?: n
     : sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null; rowid: number }>("SELECT rowid, id, at, event, account, install, visitor, props FROM funnel_events WHERE (at, rowid) > (?, ?) ORDER BY at, rowid LIMIT ?", after.afterAt, after.afterRowid ?? 0, limit).toArray();
   return rows.map((row) => ({ rowid: row.rowid, id: row.id, at: row.at, event: row.event, account: row.account, install: row.install, visitor: row.visitor, props: row.props ? parseProps(row.props) : null }));
 }
+
+/**
+ * ENG-1259: one UTC day's funnel rows after the (at, rowid) cursor, oldest first, for the R2
+ * archive. Rides the existing funnel_events_at index (at); no new index for the DO to build.
+ */
+export function r2DayRows(sql: Sql, dayStartMs: number, dayEndMs: number, after: { afterAt?: number; afterRowid?: number } = {}, limit = 500): FunnelBackfillRow[] {
+  const rows = after.afterAt === undefined
+    ? sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null; rowid: number }>("SELECT rowid, id, at, event, account, install, visitor, props FROM funnel_events WHERE at >= ? AND at < ? ORDER BY at, rowid LIMIT ?", dayStartMs, dayEndMs, limit).toArray()
+    : sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null; rowid: number }>("SELECT rowid, id, at, event, account, install, visitor, props FROM funnel_events WHERE (at, rowid) > (?, ?) AND at < ? ORDER BY at, rowid LIMIT ?", after.afterAt, after.afterRowid ?? 0, dayEndMs, limit).toArray();
+  return rows.map((row) => ({ rowid: row.rowid, id: row.id, at: row.at, event: row.event, account: row.account, install: row.install, visitor: row.visitor, props: row.props ? parseProps(row.props) : null }));
+}
+
+/** ENG-1259: funnel rows in [fromMs, toMs) that have a distinct_id (mirrorable = distinctId(row) !== undefined). */
+export function mirrorableFunnelCount(sql: Sql, fromMs: number, toMs: number): number {
+  return sql
+    .exec<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM funnel_events WHERE at >= ? AND at < ? AND (account IS NOT NULL OR (visitor IS NOT NULL AND visitor <> '') OR (install IS NOT NULL AND install <> ''))",
+      fromMs,
+      toMs,
+    )
+    .toArray()[0]?.n ?? 0;
+}

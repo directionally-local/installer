@@ -6,6 +6,7 @@ import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, REFERRED_SIGNUPS_STA
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { capturesForRow, sendCapture } from "./funnel-posthog.js";
+import { archiveFunnelDay, funnelLedger, funnelR2Page, parseUtcDay, FUNNEL_ARCHIVE_PACE_MS, FUNNEL_R2_MIN_INTERVAL_MS, type FunnelR2AdminResult } from "./funnel-r2.js";
 import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, freeCapacityFullByDay as readFreeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, backfillRows as readBackfillRows, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelBackfillRow, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
@@ -2227,6 +2228,10 @@ export class DirectoryObject extends DurableObject {
   #providersAdminMinute?: { at: number; policyFingerprint: string; providers: ProviderAdminView[]; routing: PerformanceRoutingAdmin; tieredDeps: ProvidersAdminTieredDeps };
   /** Bumped on every write to the overrides store; a memo overrides entry of an older gen never hits. */
   #overridesGen = 0;
+  /** ENG-1226: last in-memory check that armed the outbox drain alarm (at most one storage read per 30s from the request path). */
+  #analyticsAlarmCheckAt = 0;
+  /** ENG-1259: last admin funnel R2 page request (server-side <=1 page/s). */
+  #funnelR2LastAt = 0;
   /** Per-minute gate memo tally (hit = gate() call served entirely from the memo) for the canary logs. */
   #gateMemoMinute?: number;
   #gateMemoHits = 0;
@@ -8135,7 +8140,27 @@ export class DirectoryObject extends DurableObject {
       enqueued++;
     }
     if (claim) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", claimKey, String(dayNumber));
+    if (enqueued > 0) this.#armAnalyticsAlarm();
     return enqueued;
+  }
+
+  /**
+   * ENG-1226: arms the outbox drain alarm from the hot request/usage_day path. The DO RPC
+   * analyticsEnqueue does this for stripe/fraud; rows inserted with the pure enqueue function
+   * (recordRequest, usageDayEnqueue) did not arm it, so after a drain emptied the queue the alarm
+   * stopped and rows waited for the 10-minute cron. In-memory throttle: one getAlarm() per 30s
+   * per isolate, never awaited (the alarm only ever drains; a missed arm costs one cron tick).
+   */
+  #armAnalyticsAlarm(): void {
+    const now = Date.now();
+    if (now - this.#analyticsAlarmCheckAt < ANALYTICS_ALARM_MS) return;
+    this.#analyticsAlarmCheckAt = now;
+    // Deferred to a microtask: recordRequest calls this inside its transactionSync callback, and
+    // storage calls must not run while that synchronous transaction is open.
+    void Promise.resolve()
+      .then(() => this.ctx.storage.getAlarm())
+      .then((alarm) => (alarm === null ? this.ctx.storage.setAlarm(now + ANALYTICS_ALARM_MS) : undefined))
+      .catch(() => undefined);
   }
 
   /**
@@ -8208,7 +8233,9 @@ export class DirectoryObject extends DurableObject {
         ttftMs: record.ttftMs ?? null,
       });
       // recordId is the bare request row id: the outbox hashes UUIDv5("req:<request id>") (ENG-1226).
-      enqueueAnalyticsOutbox(sql, { source: "req", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: requestAnalyticsRecordId(requestId) });
+      const enqueued = enqueueAnalyticsOutbox(sql, { source: "req", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: requestAnalyticsRecordId(requestId) });
+      // Arm the drain alarm: without it a drained queue leaves new rows waiting for the 10-min cron.
+      if (enqueued.inserted) this.#armAnalyticsAlarm();
     } catch {
       // analytics must never fail a settle.
     }
@@ -8290,7 +8317,7 @@ export class DirectoryObject extends DurableObject {
         return;
       }
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
-      const requestId = this.ctx.storage.sql.exec(
+      const insertedRequest = this.ctx.storage.sql.exec<{ id: number }>(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
                                received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id, plan_tier, disconnect_stage, disconnect_elapsed_ms)
@@ -8336,7 +8363,10 @@ export class DirectoryObject extends DurableObject {
         record.planTier ?? null,
         record.disconnectStage ?? null,
         record.disconnectElapsedMs ?? null,
-      ).toArray()[0]?.id as number;
+      ).toArray()[0];
+      // Ash review: an explicit guard, so a missing id fails loudly instead of becoming `undefined`.
+      if (!insertedRequest || typeof insertedRequest.id !== "number") throw new Error("requests insert returned no id");
+      const requestId = insertedRequest.id;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
       // ENG-902: content-free financial detail, kept beyond the raw log's pruning. INSERT OR IGNORE
@@ -10570,7 +10600,7 @@ export class DirectoryObject extends DurableObject {
     } catch (error) {
       console.error("analytics outbox: drain failed", error instanceof Error ? error.name : "error");
     }
-    if (store.hasUnacked()) await this.ctx.storage.setAlarm(Date.now() + ANALYTICS_ALARM_MS);
+    if (store.hasPending()) await this.ctx.storage.setAlarm(Date.now() + ANALYTICS_ALARM_MS);
   }
 
   /** The DO's alarm dispatcher: account sweeps are not here; the outbox is the only alarm this object arms. */
@@ -10584,7 +10614,7 @@ export class DirectoryObject extends DurableObject {
    * (ledger vs PostHog vs R2) and posts to #product-eng only on a mismatch. `post` is the
    * #product-eng webhook post (the cron owns the webhook URL).
    */
-  async analyticsOutboxCron(fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at: number = Date.now()): Promise<void> {
+  async analyticsOutboxCron(fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at: number = Date.now(), funnelPaceMs: number = FUNNEL_ARCHIVE_PACE_MS): Promise<void> {
     const store = sqlOutboxStore(this.ctx.storage.sql);
     const env = this.env as { POSTHOG_TOKEN?: string; ANALYTICS_R2?: AnalyticsBucket };
     try {
@@ -10592,22 +10622,66 @@ export class DirectoryObject extends DurableObject {
     } catch (error) {
       console.error("analytics outbox: cron drain failed", error instanceof Error ? error.name : "error");
     }
+    // Backstop: if rows still need work (a burst bigger than one batch, a lost alarm, or an
+    // acked row whose R2 copy is missing), arm the 30s alarm so the next batches do not wait
+    // for the next 10-minute tick.
+    if (store.hasPending()) await this.ctx.storage.setAlarm(Math.max(at, Date.now()) + ANALYTICS_ALARM_MS);
     // The daily check runs on the first tick after 00:10 UTC (yesterday is closed and the
     // usage_day rows are in), once per UTC day whatever the tick's wall time.
     const utcDayStart = Math.floor(at / 86_400_000) * 86_400_000;
     if (at < utcDayStart + 10 * 60_000) return;
     const range = yesterdayUtc(at);
     if (!this.#markAlert(`analytics-outbox-check:${range.fromIso}`, at)) return;
+    // ENG-1259: archive yesterday's funnel rows to R2 before the check, so the check sees them.
+    const day = range.fromIso.slice(0, 10);
+    if (env.ANALYTICS_R2) {
+      try {
+        await archiveFunnelDay({ sql: this.ctx.storage.sql, bucket: env.ANALYTICS_R2, day, paceMs: funnelPaceMs });
+      } catch (error) {
+        console.error("analytics funnel archive: failed", error instanceof Error ? error.name : "error");
+      }
+    } else {
+      console.error("analytics funnel archive: ANALYTICS_R2 binding missing");
+    }
     // The PostHog read (HogQL) goes through plain fetch: the cron's own fetcher is the harness's
     // for the drain; the query uses the env's fetch (the platform's global fetch on Workers).
     const queryFetch: AnalyticsFetch = posthog.queryFetch ?? ((input, init) => fetch(input, init));
     const query = posthogSourceQuery({ POSTHOG_API_KEY: posthog.key, POSTHOG_PROJECT_ID: posthog.project, POSTHOG_QUERY_URL: posthog.host } as never, queryFetch);
     try {
-      const result = await runAnalyticsOutboxCheck({ store, posthog: query, r2Side: env.ANALYTICS_R2 ? () => readR2SideForCheck(env.ANALYTICS_R2, range as CheckRange) : undefined, range: range as CheckRange, post });
+      const result = await runAnalyticsOutboxCheck({
+        store,
+        posthog: query,
+        r2Side: env.ANALYTICS_R2 ? () => readR2SideForCheck(env.ANALYTICS_R2, range as CheckRange) : undefined,
+        range: range as CheckRange,
+        post,
+        funnelLedger: funnelLedger(this.ctx.storage.sql, range.fromMs, range.toMs),
+      });
       if (result.posted) console.error("analytics outbox: daily check posted a mismatch");
     } catch (error) {
       console.error("analytics outbox: daily check failed", error instanceof Error ? error.name : "error");
     }
+  }
+
+  /**
+   * ENG-1259: one admin page of a UTC day's funnel rows into R2. Server-side <=1 page/s; the
+   * caller validates the day and the off-peak window (app.ts).
+   */
+  async analyticsFunnelR2Page(input: { day: string; afterAt?: number; afterRowid?: number; limit?: number; now: number }): Promise<FunnelR2AdminResult> {
+    if (!parseUtcDay(input.day)) return { ok: false, error: "invalid_day" };
+    const env = this.env as { ANALYTICS_R2?: AnalyticsBucket };
+    if (!env.ANALYTICS_R2) return { ok: false, error: "r2_unavailable" };
+    if (this.#funnelR2LastAt > 0 && input.now - this.#funnelR2LastAt < FUNNEL_R2_MIN_INTERVAL_MS) {
+      return { ok: false, error: "rate_limited", retryAfterMs: FUNNEL_R2_MIN_INTERVAL_MS - (input.now - this.#funnelR2LastAt) };
+    }
+    this.#funnelR2LastAt = input.now;
+    const page = await funnelR2Page({
+      sql: this.ctx.storage.sql,
+      bucket: env.ANALYTICS_R2,
+      day: input.day,
+      ...(input.afterAt !== undefined ? { after: { afterAt: input.afterAt, afterRowid: input.afterRowid ?? 0 } } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+    return { ok: true, ...page };
   }
 
   /**
@@ -11062,15 +11136,26 @@ export class DirectoryObject extends DurableObject {
     // NOT filtered through the external list on purpose: the dashboard's ok count and the feed's
     // referred_signups_all_time count every ok row; filtering here would make the two numbers
     // disagree.
+    // ENG-1237 (Amos 12:46 SGT, 1 Jan): how many of each day's ok referred friends made their
+    // first request within 24h of sign-up (people.first_request_at between referrals.at and
+    // referrals.at + 24h), split rewarded vs not rewarded — so the 24-26 Dec spike can be told
+    // apart from real users: a referred friend who never made a first request was not an
+    // activated user. Same single aggregate (LEFT JOIN people on the friend).
     const referredStartDay = REFERRED_SIGNUPS_START_DAY;
+    const FIRST_REQUEST_WINDOW_MS = 24 * 60 * 60 * 1000;
     const referredByDay = new Map(
       sql
-        .exec<{ day: number; ok: number; rewarded: number }>(
+        .exec<{ day: number; ok: number; rewarded: number; fr24Rewarded: number; fr24NotRewarded: number }>(
           `SELECT r.at / ${DAY_MS} AS day,
                   COUNT(*) AS ok,
-                  SUM(CASE WHEN rr.referred_id IS NOT NULL THEN 1 ELSE 0 END) AS rewarded
+                  SUM(CASE WHEN rr.referred_id IS NOT NULL THEN 1 ELSE 0 END) AS rewarded,
+                  SUM(CASE WHEN rr.referred_id IS NOT NULL AND p.first_request_at IS NOT NULL
+                            AND p.first_request_at >= r.at AND p.first_request_at <= r.at + ${FIRST_REQUEST_WINDOW_MS} THEN 1 ELSE 0 END) AS fr24Rewarded,
+                  SUM(CASE WHEN rr.referred_id IS NULL AND p.first_request_at IS NOT NULL
+                            AND p.first_request_at >= r.at AND p.first_request_at <= r.at + ${FIRST_REQUEST_WINDOW_MS} THEN 1 ELSE 0 END) AS fr24NotRewarded
            FROM referrals r
            LEFT JOIN referral_rewards rr ON rr.referred_id = r.referred_id
+           LEFT JOIN people p ON p.github_id = r.referred_id
            WHERE r.outcome = 'ok' AND r.at >= ? AND r.at < ?
            GROUP BY day`,
           referredStartDay * DAY_MS,
@@ -11082,7 +11167,12 @@ export class DirectoryObject extends DurableObject {
     const referredSignupsBySignupDay: ActivationReferredDay[] = [];
     for (let day = referredStartDay; day < untilDay; day += 1) {
       const counts = referredByDay.get(day);
-      referredSignupsBySignupDay.push({ date: isoDay(day * DAY_MS), ok: counts?.ok ?? 0, rewarded: counts?.rewarded ?? 0 });
+      referredSignupsBySignupDay.push({
+        date: isoDay(day * DAY_MS),
+        ok: counts?.ok ?? 0,
+        rewarded: counts?.rewarded ?? 0,
+        firstRequest24h: { rewarded: counts?.fr24Rewarded ?? 0, notRewarded: counts?.fr24NotRewarded ?? 0 },
+      });
     }
 
     return {
@@ -11098,7 +11188,7 @@ export class DirectoryObject extends DurableObject {
         firstRequest: "people.first_request_at within the sign-up's UTC day",
         experimentReach: "distinct external accounts per arm per UTC day, first assignment row per account",
         referredSignupsBySignupDay:
-          "by the friend's sign-up UTC day (date(referrals.at)); ok = referrals outcome ok (current outcome, the dashboard/referrals.csv count); rewarded = ok rows with a referral_rewards row (capped per referrer: 3 rewarded friends each since 26 Dec, 10 before)",
+          "by the friend's sign-up UTC day (date(referrals.at)); ok = referrals outcome ok (current outcome, the dashboard/referrals.csv count); rewarded = ok rows with a referral_rewards row (capped per referrer: 3 rewarded friends each since 26 Dec, 10 before); firstRequest24h = ok friends whose people.first_request_at falls within 24h of referrals.at (between referrals.at and referrals.at + 24h), split rewarded vs notRewarded",
       },
     };
   }

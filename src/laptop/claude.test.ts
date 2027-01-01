@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { CLAUDE_INSTALL, CLAUDE_MODEL, CLAUDE_OPUS_KIMI, UNRECOGNIZED_MODEL_PREFIX, claudeCommand, claudeEnv, claudeModelsLine, claudePrintMode, type ClaudeDeps } from "./claude.js";
+import { CLAUDE_INSTALL, CLAUDE_MODEL, CLAUDE_OPUS_KIMI, UNRECOGNIZED_MODEL_PREFIX, claudeCommand, claudeCustomHeaders, claudeEnv, claudeModelsLine, claudePrintMode, type ClaudeDeps } from "./claude.js";
 import { FREE_TIER_MODELS } from "./opencode.js";
 import { GLM_MODEL, HY4_MODEL } from "./plan-models.js";
 import { diverter } from "./harness-launch.js";
@@ -213,6 +213,8 @@ describe("dl claude", () => {
         DISABLE_TELEMETRY: "1",
         DISABLE_ERROR_REPORTING: "1",
         CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+        // Claude Code sends these on every request: Claude Code, and the dl version that launched it.
+        ANTHROPIC_CUSTOM_HEADERS: `x-dl-harness: claude-code\nx-dl-cli-version: ${dlVersion()}`,
       },
     );
     assert.equal(env.HOME, "/home/alice", "the rest of the environment passes through");
@@ -462,6 +464,13 @@ describe("claudeEnv", () => {
     fable: [env.ANTHROPIC_DEFAULT_FABLE_MODEL, env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME],
     small: env.ANTHROPIC_SMALL_FAST_MODEL,
     subagents: env.CLAUDE_CODE_SUBAGENT_MODEL,
+  });
+
+  it("sends the dl headers on every request: Claude Code, and this dl version; the person's own custom headers are dropped and named", () => {
+    const { env, removed } = claudeEnv({ ANTHROPIC_CUSTOM_HEADERS: "x-mine: 1" }, { origin: ORIGIN, key: KEY, models: FREE_TIER_MODELS, plan: "plus" });
+    assert.equal(env.ANTHROPIC_CUSTOM_HEADERS, `x-dl-harness: claude-code\nx-dl-cli-version: ${dlVersion()}`);
+    assert.ok(removed.includes("ANTHROPIC_CUSTOM_HEADERS"));
+    assert.equal(claudeCustomHeaders("0.100.0"), "x-dl-harness: claude-code\nx-dl-cli-version: 0.100.0");
   });
 
   it("on a plan with Kimi (Plus): Opus is Kimi K3.1, Sonnet, Haiku, Fable and the Default row DeepSeek", () => {
