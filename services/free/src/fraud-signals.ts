@@ -8,10 +8,15 @@
  * answer in FRAUD_LEVEL_CALL_TIMEOUT_MS is logged and ignored: the caller's path (the Stripe
  * webhook, the claim, a sign-up) is never slowed or failed by classification.
  *
- * Thresholds and the high-risk country/card lists come from the private rules file on dl-test
- * (FRAUD_RULES_PATH, read once per isolate through the admin config endpoint that the owner
- * can rotate without a deploy). When the rules cannot be read, FALLBACK_RULES applies: it can
- * reach `suspected` from hard single signals and never `confirmed` from a CVC fail alone.
+ * Thresholds and the high-risk country/card lists come from the `FRAUD_RULES` env var (JSON,
+ * a Worker secret set from the private file on dl-test). When it is unset or unreadable the
+ * inert FALLBACK_RULES applies: no weights, no thresholds (nothing reaches suspected/confirmed
+ * by score, nothing alerts; only the hard single confirms EFW / lost dispute / reviewer block
+ * classify, and a CVC fail alone can never confirm).
+ *
+ * Latency: the request-path callers schedule the whole classification with `fraudInBackground`,
+ * which runs it on `c.background` (the execution context's background) under one total budget, so checkout and the
+ * Stripe webhooks never wait on scoring.
  */
 import type { Ctx } from "./app.js";
 import { accountIdOf } from "./accounts.js";
@@ -55,6 +60,37 @@ export async function fraudLevelCall<T>(c: Ctx, action: (object: NonNullable<Ret
  */
 export function fraudRulesFor(c: Ctx, override?: unknown): FraudRules {
   return parseFraudRules(override ?? (c.env as { FRAUD_RULES?: unknown }).FRAUD_RULES);
+}
+
+/** One total budget for a classification task (all ledger calls + the outbox enqueue). */
+export const FRAUD_TASK_BUDGET_MS = 2500;
+
+/**
+ * Runs a classification task off the request path when the request has a background
+ * (c.background), inside one total budget; never throws and never rejects. Without a background
+ * (tests, a cron) it awaits the task, still inside the budget. Returns the task's result or
+ * undefined when it timed out or failed.
+ */
+export async function fraudInBackground<T>(c: Pick<Ctx, "background">, task: () => Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), FRAUD_TASK_BUDGET_MS);
+  });
+  const run = (async () => {
+    try {
+      return await Promise.race([task(), budget]);
+    } catch (error) {
+      console.error("fraud task failed", error instanceof Error ? error.name : "error");
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+  if (c.background) {
+    c.background(run);
+    return undefined;
+  }
+  return run;
 }
 
 export interface ClassifiedResult {
@@ -150,8 +186,9 @@ export async function classifyFromPaymentReview(c: Ctx, input: { githubId: numbe
   const out = await classifyAccount(c, { accountId, signals: signalsFromReview(input.reviewSignals, input.card) });
   // ENG-1230: alert-window signals, from the same verdict (never blocks anything).
   if (input.reviewSignals.includes("cvc_fail")) await noteFraudSignal(c, "cvc_fail", [accountId]);
-  if (typeof input.amountCents === "number" && isSmallFirstCharge(input.amountCents)) await noteFraudSignal(c, "small_first_charge", [accountId], input.amountCents / 100);
-  await noteCardFingerprint(c, { fingerprint: input.card?.fingerprint ?? null, accountId });
+  const rules = fraudRulesFor(c);
+  if (typeof input.amountCents === "number" && isSmallFirstCharge(input.amountCents, rules)) await noteFraudSignal(c, "small_first_charge", [accountId], input.amountCents / 100);
+  await noteCardFingerprint(c, { fingerprint: input.card?.fingerprint ?? null, accountId, rules });
   if (out.result.changed && (out.result.level === "suspected" || out.result.level === "confirmed")) await noteFraudSignal(c, "suspected", [accountId]);
   return out;
 }
@@ -162,7 +199,7 @@ export async function classifyFromPaymentReview(c: Ctx, input: { githubId: numbe
  * Never throws: a cron must not fail on a missing binding or a Slack hiccup.
  */
 export interface FraudTickEnv {
-  FRAUD_LEVELS?: { getByName(name: string): { signalCounts(start: number, end: number): Promise<{ windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] }>; claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean> } };
+  FRAUD_LEVELS?: { getByName(name: string): { signalCounts(start: number, end: number): Promise<import("./fraud-levels-store.js").FraudWindowCountsResult>; claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean>; lastAlertAt?(kind: string): Promise<number> } };
   /** The #product-eng webhook (the ticket's channel). The ops SLACK_ALERT_WEBHOOK_URL is never used for fraud alerts. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
   FRAUD_RULES?: unknown;
@@ -196,9 +233,16 @@ export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number;
     const object = input.env.FRAUD_LEVELS?.getByName(FRAUD_LEVELS_OBJECT);
     if (!object) return [];
     const counts = await object.signalCounts(start, end);
-    const due = evaluateFraudAlerts(counts, parseFraudRules(input.env.FRAUD_RULES));
+    const rules = parseFraudRules(input.env.FRAUD_RULES);
+    const due = evaluateFraudAlerts(counts, rules);
+    const cooldownMs = Math.max(0, rules.alert.cooldownMin ?? 0) * 60_000;
     const posted: FraudAlert[] = [];
     for (const alert of due) {
+      // Per-kind cooldown (optional, private rules): a kind that keeps firing re-alerts at most once per cooldown.
+      if (cooldownMs > 0 && typeof object.lastAlertAt === "function") {
+        const last = await object.lastAlertAt(alert.kind);
+        if (last > 0 && end - last < cooldownMs) continue;
+      }
       const claimed = await object.claimAlert({ key: alert.key, kind: alert.kind, count: alert.count, ids: alert.ids, windowStart: alert.windowStart, windowEnd: alert.windowEnd, at: end });
       if (!claimed) continue;
       if (await post(alert)) posted.push(alert);
@@ -211,7 +255,7 @@ export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number;
 }
 
 /** Record one alert-window signal in the ledger (best effort, never throws). */
-export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "signup_burst" | "suspected", ids: readonly string[], amountUsd?: number | null): Promise<void> {
+export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected", ids: readonly string[], amountUsd?: number | null): Promise<void> {
   await fraudLevelCall(c, (object) => object.recordSignal({ kind, ids, amountUsd: amountUsd ?? null, at: c.now() }), undefined);
 }
 

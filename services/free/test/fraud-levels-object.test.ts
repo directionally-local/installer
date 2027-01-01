@@ -90,6 +90,7 @@ describe("ENG-1230 FraudLevelObject: wired to the Payment Review signals", () =>
     const session = await buy(service, stripe, "plus", "victim@example.com");
     cardOf(stripe, session, { cvc: "fail" });
     const signedIn = await emailSignIn(service, "victim@example.com", session.id);
+    await service.settle();
     // hold still applies: plan not granted (ENG-1135 behaviour unchanged)
     const view = (await (await service.request("GET", "/web/account", { token: signedIn.token })).json()) as any;
     assert.deepEqual(view.plans, []);
@@ -111,6 +112,7 @@ describe("ENG-1230 FraudLevelObject: wired to the Payment Review signals", () =>
     const session = await buy(service, stripe, "plus", "clean@example.com");
     cardOf(stripe, session, { cvc: "pass", cardCountry: "US", billingCountry: "US" });
     await emailSignIn(service, "clean@example.com", session.id);
+    await service.settle();
     const rows = ledgerDb(service).prepare("SELECT * FROM fraud_level_changes").all();
     assert.equal(rows.length, 0);
   });
@@ -121,14 +123,14 @@ describe("ENG-1230 fraud rules from config, never a repo threshold", () => {
     const { service } = await world();
     const fallback = fraudRulesFor(service as never);
     assert.deepEqual(fallback, FALLBACK_RULES);
-    const tuned = fraudRulesFor(service as never, { suspectedAt: 52, alert: { failedPaymentSpike: 9 } });
-    assert.equal(tuned.suspectedAt, 52);
-    assert.equal(tuned.alert.failedPaymentSpike, 9);
+    const tuned = fraudRulesFor(service as never, { suspectedAt: 47, alert: { failedPaymentSpike: 29 } });
+    assert.equal(tuned.suspectedAt, 47);
+    assert.equal(tuned.alert.failedPaymentSpike, 29);
     assert.equal(tuned.confirmedAt, FALLBACK_RULES.confirmedAt);
   });
 
   it("the scorer never confirms from a cvc fail alone under any parsed rules", () => {
-    const rules = parseFraudRules({ weights: { cvc_fail: 10000 }, suspectedAt: 1, confirmedAt: 2 });
+    const rules = parseFraudRules({ weights: { cvc_fail: 99991 }, suspectedAt: 3, confirmedAt: 5 });
     assert.notEqual(scoreFraud({ signals: { cvcCheck: "fail" }, rules }).level, "confirmed");
   });
 });
@@ -142,6 +144,7 @@ describe("ENG-1230 EFW and dispute", () => {
     assert.ok(signedIn.token);
     const res = await webhook(service, "radar.early_fraud_warning.created", { id: "efw_1", charge: chargeId, fraud_type: "unauthorized_use_of_card" });
     assert.equal(res.status, 200, JSON.stringify(res.body));
+    await service.settle();
     const rows = ledgerDb(service).prepare("SELECT level, reasons, set_by FROM fraud_level_changes").all() as Array<Record<string, any>>;
     assert.equal(rows.length, 1, JSON.stringify(rows));
     assert.equal(rows[0]!.level, "confirmed");
@@ -151,8 +154,8 @@ describe("ENG-1230 EFW and dispute", () => {
 });
 
 // Tuned rules for the alert tests (the repo default is inert: no thresholds in the repo).
-// Made-up numbers only: nothing here mirrors the private rules file.
-const TUNED_ALERT_RULES = { alert: { failedPaymentSpike: 4, cvcFailSpike: 5, smallChargeBurst: 4, cardAcrossAccounts: 6, signupBurstNetwork: 13, suspectedJump: 4, windowMin: 5 }, cardAcrossAccounts: 6 };
+// Deliberately arbitrary fixture numbers for the alert tests only; the tuned numbers live in the private rules file.
+const TUNED_ALERT_RULES = { alert: { failedPaymentSpike: 13, cvcFailSpike: 17, smallChargeBurst: 19, cardAcrossAccounts: 7, suspectedJump: 23, windowMin: 5 }, cardAcrossAccounts: 7 };
 
 describe("ENG-1230 fraud alerts: 5-minute tick", () => {
   it("records signals and raises one alert per kind per 5-minute bucket to #product-eng", async () => {
@@ -161,7 +164,7 @@ describe("ENG-1230 fraud alerts: 5-minute tick", () => {
     await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
     const { runFraudAlertTick } = await import("../src/fraud-signals.js");
     const t0 = NOW;
-    for (let i = 0; i < 5; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: t0 });
+    for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: t0 });
     await ledger.recordSignal({ kind: "cvc_fail", ids: ["acct_1"], at: t0 });
     const posts: string[] = [];
     const fetchIt = (async (url: string, init?: RequestInit) => {
@@ -191,7 +194,7 @@ describe("ENG-1230 fraud alerts: 5-minute tick", () => {
     const ledger = service.fraudLevels();
     await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
     const { runFraudAlertTick } = await import("../src/fraud-signals.js");
-    for (let i = 0; i < 5; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: NOW });
+    for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: NOW });
     let called = 0;
     const fetchIt = (async () => { called += 1; return new Response("ok"); }) as never;
     const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: undefined, FRAUD_RULES: TUNED_ALERT_RULES }, now: NOW + 1000, fetch: fetchIt });
@@ -219,16 +222,16 @@ describe("ENG-1230 card reuse across accounts", () => {
     const fp = "cardfp_test_abc123";
     const hash = await hashCardFingerprint(fp);
     assert.notEqual(hash, fp, "the raw fingerprint never reaches the ledger");
-    const rules = parseFraudRules({ cardAcrossAccounts: 3 }); // made-up: 3 accounts in this test
+    const rules = parseFraudRules({ cardAcrossAccounts: 7 });
     const c = { env: service.namespaces, now: () => NOW, fetch: (service as any).fetch as never } as never;
-    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_1", rules }), 1);
-    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_2", rules }), 2);
-    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_3", rules }), 3);
+    for (let i = 1; i <= 6; i++) assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: `acct_${i}`, rules }), i);
+    assert.equal((await ledger.signalCounts(NOW - 60_000, NOW + 60_000)).cardAcrossAccounts, 0, "six accounts are below the fixture threshold (7)");
+    assert.equal(await noteCardFingerprint(c, { fingerprint: fp, accountId: "acct_7", rules }), 7);
     const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
     assert.equal(counts.cardAcrossAccounts, 1);
-    assert.ok(counts.ids.includes("acct_1") && counts.ids.includes("acct_3"));
+    assert.ok(counts.idsByKind.card_across_accounts.includes("acct_1") && counts.idsByKind.card_across_accounts.includes("acct_7"));
     const rows = ledgerDb(service).prepare("SELECT fp_hash, account_id FROM fraud_card_fingerprints").all() as Array<Record<string, any>>;
-    assert.equal(rows.length, 3);
+    assert.equal(rows.length, 7);
     assert.equal(rows[0]!.fp_hash, hash);
   });
 });
@@ -280,11 +283,54 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
     (pi as any).last_payment_error = { code: "card_declined", decline_code: "incorrect_cvc", message: "Your card's security code is incorrect." };
     const res = await webhook(service, "payment_intent.payment_failed", pi);
     assert.equal(res.status, 200);
+    await service.settle();
     const ledger = service.fraudLevels();
     await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
     const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
     assert.equal(counts.failedPayments, 1);
     assert.equal(counts.cvcFails, 1);
-    assert.ok(counts.ids.some((id: string) => id.startsWith("stripe:cus_")));
+    assert.ok(counts.idsByKind.failed_payment_spike.some((id: string) => id.startsWith("stripe:cus_")));
+    assert.ok(counts.idsByKind.cvc_fail_spike.some((id: string) => id.startsWith("stripe:cus_")));
+  });
+});
+
+describe("ENG-1230 small first charge signal", () => {
+  it("a small first charge on a verdict records small_first_charge using the FRAUD_RULES threshold, and the tick raises the alert", async () => {
+    const service = await createService({ ...PAID_VARS, SLACK_ALERT_WEBHOOK_URL: SLACK, FRAUD_RULES: JSON.stringify({ smallFirstChargeUsd: 2500 }) }, { userEmail: true, email: true });
+    const stripe = new FakeStripe(service);
+    const session = await buy(service, stripe, "plus", "small@example.com");
+    cardOf(stripe, session, { cvc: "fail" });
+    await emailSignIn(service, "small@example.com", session.id);
+    await service.settle();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
+    assert.equal(counts.smallFirstCharges, 1, JSON.stringify(counts));
+    const { runFraudAlertTick } = await import("../src/fraud-signals.js");
+    const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/product-eng", FRAUD_RULES: JSON.stringify({ alert: { smallChargeBurst: 1 } }) }, now: NOW + 1000, fetch: (async () => new Response("ok")) as never });
+    assert.ok(posted.some((a) => a.kind === "small_charge_burst"), JSON.stringify(posted));
+  });
+});
+
+describe("ENG-1230 per-kind alert cooldown", () => {
+  it("a kind that keeps firing re-alerts only after the cooldown (when set in the rules)", async () => {
+    const { service } = await world();
+    const ledger = service.fraudLevels();
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const { runFraudAlertTick } = await import("../src/fraud-signals.js");
+    const env = { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/product-eng", FRAUD_RULES: JSON.stringify({ alert: { failedPaymentSpike: 13, cooldownMin: 60 } }) };
+    const fetchIt = (async () => new Response("ok")) as never;
+    // bucket 1 (NOW): posts
+    for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: NOW });
+    const first = await runFraudAlertTick({ env, now: NOW + 1000, fetch: fetchIt });
+    assert.equal(first.length, 1);
+    // next 5-minute bucket, still inside the 60-minute cooldown: suppressed though the bucket is new
+    const t1 = NOW + 1000 + 5 * 60_000;
+    for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: t1 });
+    assert.equal((await runFraudAlertTick({ env, now: t1 + 1000, fetch: fetchIt })).length, 0);
+    // past the cooldown: posts again
+    const t2 = t1 + 60 * 60_000;
+    for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: [`cus_${i}`], at: t2 });
+    assert.equal((await runFraudAlertTick({ env, now: t2 + 1000, fetch: fetchIt })).length, 1);
   });
 });

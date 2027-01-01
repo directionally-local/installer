@@ -17,7 +17,7 @@
  *  - claimAlert({ key, kind, count, ids, windowStart, windowEnd, at }): dedupe for one alert post.
  */
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { appendFraudLevel, cardFingerprintAccounts, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, pruneFraudSignals, recordCardFingerprint, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
+import { appendFraudLevel, cardFingerprintAccounts, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, lastFraudAlertAt, pruneFraudSignals, recordCardFingerprint, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
 import type { FraudLevel } from "./fraud-scorer.js";
 
 export interface FraudLevelsEnv {
@@ -49,13 +49,13 @@ export class FraudLevelObject extends DurableObject<FraudLevelsEnv> {
     return fraudLevelHistory(this.ctx.storage.sql, accountId);
   }
 
-  /** Records one alert-window signal (failed payment, CVC fail, small charge, card reuse, signup burst, suspected). */
+  /** Records one alert-window signal (failed payment, CVC fail, small charge, card reuse, suspected). */
   async recordSignal(input: { kind: FraudSignalKind; ids: readonly string[]; amountUsd?: number | null; at: number }): Promise<void> {
     recordFraudSignal(this.ctx.storage.sql, input);
   }
 
   /** The signal counts of the window [start, end), pruned to the last 2 days. */
-  async signalCounts(start: number, end: number): Promise<{ windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] }> {
+  async signalCounts(start: number, end: number): Promise<ReturnType<typeof fraudWindowCounts>> {
     pruneFraudSignals(this.ctx.storage.sql, end - 2 * 86_400_000);
     return fraudWindowCounts(this.ctx.storage.sql, start, end);
   }
@@ -68,6 +68,11 @@ export class FraudLevelObject extends DurableObject<FraudLevelsEnv> {
   /** The accounts seen on a card fingerprint hash (for the reuse alert's ids). */
   async cardFingerprintAccounts(fpHash: string, at: number, windowMs?: number): Promise<string[]> {
     return cardFingerprintAccounts(this.ctx.storage.sql, fpHash, at, windowMs);
+  }
+
+  /** When the last alert of a kind was posted (ms), 0 when never (for the per-kind cooldown). */
+  async lastAlertAt(kind: string): Promise<number> {
+    return lastFraudAlertAt(this.ctx.storage.sql, kind);
   }
 
   /** Claims an alert key; true the first time only (so one alert per window bucket posts once). */

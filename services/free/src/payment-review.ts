@@ -289,10 +289,17 @@ async function decide(
   }
   if (input.githubId !== null) await account(c, input.githubId).applyReviewHold(input.subscriptionId, decision.hold, c.now());
   // ENG-1230: append the fraud classification for this review verdict (read-only w.r.t. the
-  // hold; the ledger never blocks anyone). The classifier never throws and is bounded.
+  // hold; the ledger never blocks anyone). Runs off the request path (c.background, one total
+  // budget) and never throws: the claim and the invoice.paid webhook never wait on scoring.
   if (decision.signals.length > 0) {
-    const { classifyFromPaymentReview } = await import("./fraud-signals.js");
-    await classifyFromPaymentReview(c, { githubId: input.githubId, customerId: input.customerId, reviewSignals: decision.signals, card: input.card, amountCents: input.amountCents ?? null });
+    void (async () => {
+      try {
+        const { classifyFromPaymentReview, fraudInBackground } = await import("./fraud-signals.js");
+        await fraudInBackground(c, () => classifyFromPaymentReview(c, { githubId: input.githubId, customerId: input.customerId, reviewSignals: decision.signals, card: input.card, amountCents: input.amountCents ?? null }));
+      } catch (error) {
+        console.error("fraud classification failed", error instanceof Error ? error.name : "error");
+      }
+    })();
   }
   return { status: "decided", held: decision.hold, signals: decision.signals, chargeId: input.chargeId };
 }

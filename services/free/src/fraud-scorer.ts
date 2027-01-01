@@ -38,10 +38,6 @@ export type FraudReason =
   | "card_across_accounts"
   | "small_first_charge_burst"
   | "failed_payment_spike"
-  | "signup_burst_network"
-  | "github_account_age"
-  | "seed_eng1135_suspect"
-  | "seed_eng1135_cvc_fail"
   | "clean_history"
   | "rule";
 
@@ -66,10 +62,6 @@ export interface FraudSignals {
   smallFirstCharges?: number;
   /** Failed payments in the spike window. */
   failedPayments?: number;
-  /** New accounts on one network in the burst window. */
-  signupsOnNetwork?: number;
-  /** GitHub account age in days at sign-up. */
-  githubAgeDays?: number | null;
   /** Mapped countries of the billing address (ISO 3166-1 alpha-2), from the rules file only. */
   billingCountry?: string | null;
 }
@@ -88,9 +80,6 @@ export interface FraudRules {
   failedPaymentSpike: number;
   failedPaymentWindowMin: number;
   cardAcrossAccounts: number;
-  signupBurstNetwork: number;
-  signupBurstWindowMin: number;
-  githubAgeBurstDays: number;
   /** The wave's listed card countries and billing countries (private). */
   listedCardCountries: string[];
   listedBillingCountries: string[];
@@ -100,9 +89,10 @@ export interface FraudRules {
     cvcFailSpike: number;
     smallChargeBurst: number;
     cardAcrossAccounts: number;
-    signupBurstNetwork: number;
     suspectedJump: number;
     windowMin: number;
+    /** Optional per-kind cooldown (minutes): skip re-alerting the same kind within this period. 0 = off. */
+    cooldownMin?: number;
   };
 }
 
@@ -124,12 +114,9 @@ export const FALLBACK_RULES: FraudRules = {
   failedPaymentSpike: Number.POSITIVE_INFINITY,
   failedPaymentWindowMin: 0,
   cardAcrossAccounts: Number.POSITIVE_INFINITY,
-  signupBurstNetwork: Number.POSITIVE_INFINITY,
-  signupBurstWindowMin: 0,
-  githubAgeBurstDays: 0,
   listedCardCountries: [],
   listedBillingCountries: [],
-  alert: { failedPaymentSpike: Number.POSITIVE_INFINITY, cvcFailSpike: Number.POSITIVE_INFINITY, smallChargeBurst: Number.POSITIVE_INFINITY, cardAcrossAccounts: Number.POSITIVE_INFINITY, signupBurstNetwork: Number.POSITIVE_INFINITY, suspectedJump: Number.POSITIVE_INFINITY, windowMin: 0 },
+  alert: { failedPaymentSpike: Number.POSITIVE_INFINITY, cvcFailSpike: Number.POSITIVE_INFINITY, smallChargeBurst: Number.POSITIVE_INFINITY, cardAcrossAccounts: Number.POSITIVE_INFINITY, suspectedJump: Number.POSITIVE_INFINITY, windowMin: 0 },
 };
 
 /**
@@ -168,9 +155,6 @@ export function parseFraudRules(raw: unknown): FraudRules {
     failedPaymentSpike: num(obj.failedPaymentSpike, FALLBACK_RULES.failedPaymentSpike),
     failedPaymentWindowMin: num(obj.failedPaymentWindowMin, FALLBACK_RULES.failedPaymentWindowMin),
     cardAcrossAccounts: num(obj.cardAcrossAccounts, FALLBACK_RULES.cardAcrossAccounts),
-    signupBurstNetwork: num(obj.signupBurstNetwork, FALLBACK_RULES.signupBurstNetwork),
-    signupBurstWindowMin: num(obj.signupBurstWindowMin, FALLBACK_RULES.signupBurstWindowMin),
-    githubAgeBurstDays: num(obj.githubAgeBurstDays, FALLBACK_RULES.githubAgeBurstDays),
     listedCardCountries: strList(obj.listedCardCountries),
     listedBillingCountries: strList(obj.listedBillingCountries),
     alert: {
@@ -178,9 +162,9 @@ export function parseFraudRules(raw: unknown): FraudRules {
       cvcFailSpike: num(alertObj.cvcFailSpike, FALLBACK_RULES.alert.cvcFailSpike),
       smallChargeBurst: num(alertObj.smallChargeBurst, FALLBACK_RULES.alert.smallChargeBurst),
       cardAcrossAccounts: num(alertObj.cardAcrossAccounts, FALLBACK_RULES.alert.cardAcrossAccounts),
-      signupBurstNetwork: num(alertObj.signupBurstNetwork, FALLBACK_RULES.alert.signupBurstNetwork),
       suspectedJump: num(alertObj.suspectedJump, FALLBACK_RULES.alert.suspectedJump),
       windowMin: num(alertObj.windowMin, FALLBACK_RULES.alert.windowMin),
+      ...(typeof alertObj.cooldownMin === "number" && Number.isFinite(alertObj.cooldownMin) && alertObj.cooldownMin >= 0 ? { cooldownMin: alertObj.cooldownMin } : {}),
     },
   };
 }
@@ -232,8 +216,6 @@ export function scoreFraud(input: { signals: FraudSignals; current?: FraudLevel;
   if ((sig.accountsOnCard ?? 0) >= rules.cardAcrossAccounts) add("card_across_accounts");
   if ((sig.smallFirstCharges ?? 0) >= rules.smallFirstChargeBurst) add("small_first_charge_burst");
   if ((sig.failedPayments ?? 0) >= rules.failedPaymentSpike) add("failed_payment_spike");
-  if ((sig.signupsOnNetwork ?? 0) >= rules.signupBurstNetwork) add("signup_burst_network");
-  if (typeof sig.githubAgeDays === "number" && sig.githubAgeDays < rules.githubAgeBurstDays) add("github_account_age");
 
   let score = 0;
   for (const reason of reasons) score += rules.weights[reason] ?? 0;
@@ -259,7 +241,7 @@ export function scoreFraud(input: { signals: FraudSignals; current?: FraudLevel;
 }
 
 /** The five alert kinds, as the ticket names them. */
-export type FraudAlertKind = "failed_payment_spike" | "cvc_fail_spike" | "small_charge_burst" | "card_across_accounts" | "signup_burst_network" | "suspected_jump";
+export type FraudAlertKind = "failed_payment_spike" | "cvc_fail_spike" | "small_charge_burst" | "card_across_accounts" | "suspected_jump";
 
 export interface FraudAlert {
   kind: FraudAlertKind;
@@ -279,8 +261,10 @@ export interface FraudWindowCounts {
   cvcFails: number;
   smallFirstCharges: number;
   cardAcrossAccounts: number;
-  signupBurstNetwork: number;
   newSuspected: number;
+  /** Ids per alert kind: an alert lists only the ids of its own kind, never unrelated accounts. */
+  idsByKind?: Partial<Record<FraudAlertKind, string[]>>;
+  /** Fallback ids when a caller has no per-kind split (tests only). */
   ids?: string[];
 }
 
@@ -304,13 +288,12 @@ export function evaluateFraudAlerts(counts: FraudWindowCounts, rules: FraudRules
   const bucket = fraudAlertBucket(counts.windowEnd);
   const alerts: FraudAlert[] = [];
   const push = (kind: FraudAlertKind, n: number, threshold: number): void => {
-    if (n >= threshold) alerts.push({ kind, ids: counts.ids ?? [], count: n, windowStart: counts.windowStart, windowEnd: counts.windowEnd, key: `${kind}:${bucket}` });
+    if (n >= threshold) alerts.push({ kind, ids: counts.idsByKind?.[kind] ?? counts.ids ?? [], count: n, windowStart: counts.windowStart, windowEnd: counts.windowEnd, key: `${kind}:${bucket}` });
   };
   push("failed_payment_spike", counts.failedPayments, rules.alert.failedPaymentSpike);
   push("cvc_fail_spike", counts.cvcFails, rules.alert.cvcFailSpike);
   push("small_charge_burst", counts.smallFirstCharges, rules.alert.smallChargeBurst);
   push("card_across_accounts", counts.cardAcrossAccounts, rules.alert.cardAcrossAccounts);
-  push("signup_burst_network", counts.signupBurstNetwork, rules.alert.signupBurstNetwork);
   push("suspected_jump", counts.newSuspected, rules.alert.suspectedJump);
   return alerts;
 }

@@ -122,21 +122,43 @@ export function claimFraudAlert(sql: SqlLike, input: { key: string; kind: string
   return true;
 }
 
-/** One signal event for the 5-minute alert windows (failed payment, CVC fail, small first charge, card reuse, signup burst). Opaque ids only. */
-export type FraudSignalKind = "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "signup_burst" | "suspected";
+/** One signal event for the 5-minute alert windows (failed payment, CVC fail, small first charge, card reuse, suspected). Opaque ids only. Sign-up signals (network burst, GitHub age) are out of scope for this PR. */
+export type FraudSignalKind = "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected";
 
 export function recordFraudSignal(sql: SqlLike, input: { kind: FraudSignalKind; ids: readonly string[]; amountUsd?: number | null; at: number }): void {
   sql.exec("INSERT INTO fraud_level_signals (kind, ids, amount_usd, at) VALUES (?, ?, ?, ?)", input.kind, JSON.stringify(input.ids), input.amountUsd ?? null, input.at);
 }
 
 /** The signal counts of a window [start, end): one count per alert kind plus the distinct ids. */
-export function fraudWindowCounts(sql: SqlLike, start: number, end: number): { windowStart: number; windowEnd: number; failedPayments: number; cvcFails: number; smallFirstCharges: number; cardAcrossAccounts: number; signupBurstNetwork: number; newSuspected: number; ids: string[] } {
+export interface FraudWindowCountsResult {
+  windowStart: number;
+  windowEnd: number;
+  failedPayments: number;
+  cvcFails: number;
+  smallFirstCharges: number;
+  cardAcrossAccounts: number;
+  newSuspected: number;
+  /** Ids per alert kind (only the kind's own rows), so an alert never lists unrelated accounts. */
+  idsByKind: Record<"failed_payment_spike" | "cvc_fail_spike" | "small_charge_burst" | "card_across_accounts" | "suspected_jump", string[]>;
+}
+
+const ALERT_KIND_OF_SIGNAL: Record<FraudSignalKind, keyof FraudWindowCountsResult["idsByKind"]> = {
+  failed_payment: "failed_payment_spike",
+  cvc_fail: "cvc_fail_spike",
+  small_first_charge: "small_charge_burst",
+  card_across_accounts: "card_across_accounts",
+  suspected: "suspected_jump",
+};
+
+export function fraudWindowCounts(sql: SqlLike, start: number, end: number): FraudWindowCountsResult {
   const rows = [...sql.exec<{ kind: string; ids: string }>("SELECT kind, ids FROM fraud_level_signals WHERE at >= ? AND at < ?", start, end)];
   const count = (kind: FraudSignalKind): number => rows.filter((r) => r.kind === kind).length;
-  const ids = new Set<string>();
+  const idsByKind: FraudWindowCountsResult["idsByKind"] = { failed_payment_spike: [], cvc_fail_spike: [], small_charge_burst: [], card_across_accounts: [], suspected_jump: [] };
   for (const r of rows) {
+    const alertKind = ALERT_KIND_OF_SIGNAL[r.kind as FraudSignalKind];
+    if (!alertKind) continue;
     try {
-      for (const id of JSON.parse(r.ids) as unknown[]) if (typeof id === "string") ids.add(id);
+      for (const id of JSON.parse(r.ids) as unknown[]) if (typeof id === "string" && !idsByKind[alertKind].includes(id) && idsByKind[alertKind].length < 12) idsByKind[alertKind].push(id);
     } catch {
       // skip a malformed row
     }
@@ -148,9 +170,8 @@ export function fraudWindowCounts(sql: SqlLike, start: number, end: number): { w
     cvcFails: count("cvc_fail"),
     smallFirstCharges: count("small_first_charge"),
     cardAcrossAccounts: count("card_across_accounts"),
-    signupBurstNetwork: count("signup_burst"),
     newSuspected: count("suspected"),
-    ids: [...ids].slice(0, 12),
+    idsByKind,
   };
 }
 
@@ -175,6 +196,11 @@ export function recordCardFingerprint(sql: SqlLike, input: { fpHash: string; acc
 export function cardFingerprintAccounts(sql: SqlLike, fpHash: string, at: number, windowMs?: number): string[] {
   const since = at - (windowMs ?? 7 * 86_400_000);
   return [...sql.exec<{ account_id: string }>("SELECT DISTINCT account_id FROM fraud_card_fingerprints WHERE fp_hash = ? AND at >= ? ORDER BY account_id LIMIT 12", fpHash, since)].map((r) => r.account_id);
+}
+
+/** The time the last alert of this kind was posted (0 when never). */
+export function lastFraudAlertAt(sql: SqlLike, kind: string): number {
+  return Number([...sql.exec<{ at: number | null }>("SELECT MAX(posted_at) AS at FROM fraud_level_alerts WHERE kind = ?", kind)][0]?.at ?? 0);
 }
 
 /** How many accounts are currently suspected or confirmed (for the jump alert and the admin view). */
