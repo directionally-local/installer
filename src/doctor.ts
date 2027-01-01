@@ -88,6 +88,16 @@ export async function doctor(system: System, now = new Date(), options: DoctorOp
   const autopilot = (await system.probe("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", `http://127.0.0.1:${AUTOPILOT_PORT}/api/v1/health`])).stdout.trim();
   add({ name: "agent server API", ok: autopilot === "401", detail: autopilot === "401" ? "up (refuses requests without a token)" : `HTTP ${autopilot || "none"}`, fix: "dl logs autopilot · then dl up" });
 
+  // Only report presence: never send the password to a probe or include it in output.
+  const passwordSet = Boolean(parseEnvFile(await system.readFile(PATHS.autopilotEnv)).AUTOPILOT_SERVER_PASSWORD);
+  add({
+    name: "agent server password",
+    ok: true,
+    ...(passwordSet ? {} : { warn: true }),
+    detail: passwordSet ? "configured" : "missing; legacy API has no password",
+    fix: "sudo dl up",
+  });
+
   // Loopback and SSH access have nothing published to check: the tunnel is the laptop's.
   if (state?.access.mode === "tailscale") {
     const serve = await system.probe("tailscale", ["serve", "status"]);
