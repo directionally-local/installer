@@ -337,7 +337,8 @@ describe("the admin views of the additional signals", () => {
     service.directory();
     const namespace = service.namespaces.DIRECTORY! as unknown as { Class: new (ctx: never, env: never) => unknown; instances: Map<string, { state: { db: DatabaseSync } }> };
     const entry = namespace.instances.get("directory")!;
-    // A row from before the creation day was stored.
+    // A database from before the creation day was stored has no completion marker.
+    entry.state.db.exec("DELETE FROM settings WHERE key = 'github_created_day_backfilled_v1'");
     entry.state.db.exec("UPDATE people SET github_created_day = NULL WHERE github_id = 100");
     assert.equal((await person(service, admin, 100)).signals.githubCreatedDay, null);
     // The object starting again on the same storage.
