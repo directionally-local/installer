@@ -500,11 +500,11 @@ export function setupSteps(spec: AgentSpec, key: DlKey, models: readonly string[
   switch (spec.id) {
     case "cursor":
       return [
-        "Open Cursor Settings → Models.",
+        "Open Grok Build Settings → Models.",
         "Under API Keys, turn on OpenAI API Key and paste your key (below).",
         `Turn on Override OpenAI Base URL and enter ${openai}`,
         `Add ${others.length ? "custom models named" : "a custom model named"} ${all()} and pick ${others.length ? "one" : "it"} in the chat.`,
-        "(Your key works in Cursor's chat and agent; Tab completion stays on Cursor's own models. The cursor-agent CLI runs only Cursor's models.)",
+        "(Your key works in Grok Build's chat and agent; Tab completion stays on its own models. The cursor-agent CLI runs only its own models and doesn't take a custom base URL.)",
       ];
     case "cline":
       return [...compatible("In VS Code, open Cline's settings (the gear)"), "From a terminal with the Cline CLI: cline auth, then the same provider settings."];

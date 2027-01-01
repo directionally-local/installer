@@ -366,7 +366,7 @@ describe("dl proxy commands", () => {
     assert.match(text, new RegExp(`ANTHROPIC_AUTH_TOKEN=${TOKEN}`));
     assert.match(text, /take out ANTHROPIC_API_KEY/);
     assert.match(text, /base URL  http:\/\/127\.0\.0\.1:4789\/v1/);
-    assert.match(text, /Cursor won't work/);
+    assert.match(text, /Grok Build \(formerly Cursor\) won't work/);
     assert.match(text, /this agent gets 50% of your weekly free allowance/);
     assert.doesNotMatch(conductorText({ url: "http://127.0.0.1:4789", token: TOKEN, share: 1, color: palette(false) }), /allowance\./);
   });

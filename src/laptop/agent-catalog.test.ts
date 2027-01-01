@@ -96,6 +96,18 @@ describe("finding coding agents", () => {
     assert.deepEqual(found.map((agent) => agent.id), ["claude-code", "opencode", "aider"]);
   });
 
+  it("ENG-131: the renamed Cursor app (Grok Build) is still id cursor, by its new name too", async () => {
+    const spec = AGENT_CATALOG.find((one) => one.id === "cursor")!;
+    assert.equal(spec.name, "Grok Build (formerly Cursor)");
+    const mac = fs({ "/Applications": ["Grok Build.app"] });
+    const onMac = await detectAgents({ env: { PATH: "" }, platform: "darwin", home: "/home/me", list: mac.list, executable: mac.executable });
+    assert.deepEqual(onMac.map((agent) => [agent.id, agent.how.join(" · ")]), [["cursor", "app"]], "Grok Build.app is cursor, not the grok CLI");
+    const linux = fs({ "/usr/share/applications": ["grok-build.desktop"] });
+    const onLinux = await detectAgents({ env: { PATH: "" }, platform: "linux", home: "/home/me", list: linux.list, executable: linux.executable });
+    assert.deepEqual(onLinux.map((agent) => agent.id), ["cursor"]);
+    assert.equal(findSpec("Grok Build (formerly Cursor)")?.id, "cursor");
+  });
+
   it("knows agents by id, name or CLI name", () => {
     assert.equal(findSpec("claude")?.id, "claude-code");
     assert.equal(findSpec("Claude Code")?.id, "claude-code");
