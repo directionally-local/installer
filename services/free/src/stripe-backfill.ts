@@ -207,6 +207,14 @@ export async function buildBackfill(
   return out;
 }
 
+/** Only HTTP failures carry a path/status; network and JSON failures propagate unchanged. */
+export class StripeListHttpError extends Error {
+  constructor(readonly path: string, readonly status: number, readonly rows: Record<string, any>[]) {
+    super(`Stripe ${path} answered ${status}`);
+    this.name = "StripeListHttpError";
+  }
+}
+
 /** One page-through of a Stripe list endpoint with `starting_after`, at most 1 request per second. */
 async function listAll(
   fetcher: typeof fetch,
@@ -224,7 +232,7 @@ async function listAll(
     const params: Array<[string, string]> = [["limit", "100"], ...Object.entries(query), ...(cursor ? [["starting_after", cursor] as [string, string]] : [])];
     const qs = params.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
     const response = await fetcher(`${STRIPE_API}${path}?${qs}`, { headers: { authorization: `Bearer ${key}` } });
-    if (!response.ok) throw new Error(`Stripe ${path} answered ${response.status}`);
+    if (!response.ok) throw new StripeListHttpError(path, response.status, rows);
     const page = (await response.json()) as { data?: Record<string, any>[]; has_more?: boolean };
     const data = page.data ?? [];
     rows.push(...data);
@@ -253,8 +261,16 @@ export interface BackfillState {
 
 type Listed = Omit<Parameters<typeof buildBackfill>[0], "prices" | "cutoverMs">;
 
-/** Lists the objects the backfill rebuilds from, paging at most 1 request per second. */
-export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "key" | "sleep" | "now">, options: { skipDisputes?: boolean } = {}): Promise<Listed> {
+export interface BackfillOmissions {
+  /** Endpoints not fully read, including a denial after successful pages. */
+  skippedEndpointCount: number;
+  skippedEndpoints: Array<{ path: "/v1/disputes"; reason: "explicit_skip" | "http_403"; status: 403 | null; recordsRead: number }>;
+  /** null = unknown (never infer denied totals); 0 = dispute history fully read. */
+  disputesSkippedRecordCount: number | null;
+}
+
+/** Lists history, automatically omitting only disputes-list HTTP 403; retains earlier pages. */
+export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "key" | "sleep" | "now">, options: { skipDisputes?: boolean } = {}): Promise<Listed & { omissions: BackfillOmissions }> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   let last = 0;
@@ -268,13 +284,27 @@ export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "ke
   const subscriptions = await listAll(deps.fetcher, deps.key, "/v1/subscriptions", { status: "all" }, pace);
   const invoices = await listAll(deps.fetcher, deps.key, "/v1/invoices", {}, pace);
   const refunds = await listAll(deps.fetcher, deps.key, "/v1/refunds", { "expand[]": "data.charge" }, pace);
-  const disputes = options.skipDisputes ? [] : await listAll(deps.fetcher, deps.key, "/v1/disputes", {}, pace);
+  const omissions: BackfillOmissions = { skippedEndpointCount: 0, skippedEndpoints: [], disputesSkippedRecordCount: 0 };
+  let disputes: Listed["disputes"] = [];
+  if (options.skipDisputes) {
+    omissions.skippedEndpoints.push({ path: "/v1/disputes", reason: "explicit_skip", status: null, recordsRead: 0 });
+  } else {
+    try {
+      disputes = await listAll(deps.fetcher, deps.key, "/v1/disputes", {}, pace);
+    } catch (error) {
+      if (!(error instanceof StripeListHttpError) || error.path !== "/v1/disputes" || error.status !== 403) throw error;
+      disputes = error.rows;
+      omissions.skippedEndpoints.push({ path: "/v1/disputes", reason: "http_403", status: 403, recordsRead: disputes.length });
+    }
+  }
+  omissions.skippedEndpointCount = omissions.skippedEndpoints.length;
+  if (omissions.skippedEndpointCount > 0) omissions.disputesSkippedRecordCount = null;
   const earlyFraudWarnings = await listAll(deps.fetcher, deps.key, "/v1/radar/early_fraud_warnings", { "expand[]": "data.charge" }, pace);
-  return { subscriptions, invoices, refunds, disputes, earlyFraudWarnings };
+  return { subscriptions, invoices, refunds, disputes, earlyFraudWarnings, omissions };
 }
 
 /** Rows not yet sent in a previous run (state), and sends the new ones in batches for the PostHog `/batch` endpoint. */
-export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<Record<PlanId, string>>; cutoverMs: number; state?: BackfillState; dryRun?: boolean; skipDisputes?: boolean }): Promise<{ rows: BackfillRow[]; sentNow: number; skipped: number }> {
+export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<Record<PlanId, string>>; cutoverMs: number; state?: BackfillState; dryRun?: boolean; skipDisputes?: boolean }): Promise<{ rows: BackfillRow[]; sentNow: number; skipped: number; omissions: BackfillOmissions }> {
   const history = await listStripeHistory(deps, { skipDisputes: input.skipDisputes });
   // Resolve every customer once up front, so buildBackfill gets a synchronous lookup.
   const customers = new Set<string>();
@@ -293,7 +323,7 @@ export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<R
   const rows = await buildBackfill({ prices: input.prices, cutoverMs: input.cutoverMs, ...history }, (customerId) => (customerId ? accounts.get(customerId) : undefined));
   const already = new Set(input.state?.sent.uuids ?? []);
   const fresh = rows.filter((row) => !already.has(row.uuid));
-  if (input.dryRun) return { rows: fresh, sentNow: 0, skipped: rows.length - fresh.length };
+  if (input.dryRun) return { rows: fresh, sentNow: 0, skipped: rows.length - fresh.length, omissions: history.omissions };
   let sentNow = 0;
   for (let i = 0; i < fresh.length; i += BACKFILL_BATCH_MAX) {
     // Ash, 1 Jan: at most one PostHog batch per second too, not just the Stripe reads.
@@ -302,5 +332,5 @@ export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<R
     await deps.postBatch(chunk.map((row) => ({ event: row.event, uuid: row.uuid, distinct_id: row.distinctId, timestamp: row.timestamp, properties: row.properties })), true);
     sentNow += chunk.length;
   }
-  return { rows: fresh, sentNow, skipped: rows.length - fresh.length };
+  return { rows: fresh, sentNow, skipped: rows.length - fresh.length, omissions: history.omissions };
 }
