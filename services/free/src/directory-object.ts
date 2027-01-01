@@ -3,7 +3,8 @@ import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueu
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
-import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, freeCapacityFullByDay as readFreeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
+import { capturesForRow, sendCapture } from "./funnel-posthog.js";
+import { checkoutRows as readCheckoutRows, checkoutSessions as readCheckoutSessions, cleanVisitorId, countCopyMethods, freeCapacityFullByDay as readFreeCapacityFullByDay, FUNNEL_EVENT_SCHEMA, funnelReport as readFunnelReport, recordFunnelEvent, backfillRows as readBackfillRows, refusalRows as readRefusalRows, traceRows as readTraceRows, type CopyMethodCounts, type FunnelCheckoutRow, type FunnelCheckoutSession, type FunnelBackfillRow, type FunnelEventInput, type FunnelRefusalRow, type FunnelTrace } from "./funnel-events.js";
 import { experimentOutcomes as experimentOutcomesReport, type ExperimentOutcomes } from "./experiment-outcomes.js";
 import { r1Arm } from "./experiments.js";
 import { customerSupplierCost as readCustomerSupplierCost } from "./customer-supplier-cost.js";
@@ -2217,8 +2218,13 @@ export class DirectoryObject extends DurableObject {
   #gateMemoHits = 0;
   #gateMemoMisses = 0;
 
+  /** ENG-1231: the PostHog ingestion token (Worker secret, set by Mateo); unset = no forwarding. */
+  #posthogToken: string | undefined;
+
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
+    const token = (env as { POSTHOG_TOKEN?: unknown } | null)?.POSTHOG_TOKEN;
+    this.#posthogToken = typeof token === "string" && token.length > 0 ? token : undefined;
     ctx.blockConcurrencyWhile(async () => {
       for (const statement of [...SCHEMA, ...GPT6_GUARD_SCHEMA, ...PRO_FUNNEL_SCHEMA, ...FUNNEL_EVENT_SCHEMA, ...PROVIDER_SCHEMA, ...ROUTING_SAFETY_SCHEMA, ...EVENT_CODE_SCHEMA, ...BONUS_SCHEMA, ...PAID_SCHEMA, ...EMAIL_BUDGET_SCHEMA, ...TRIAL_SCHEMA, ...FREE_PLAN_SCHEMA, ...INTERNAL_ACCOUNT_SCHEMA, ...PROVIDER_LEDGER_SCHEMA, ...EMAIL_LOG_SCHEMA, ...TRY_KEY_SCHEMA, ...CHECKOUT_BLOCKLIST_SCHEMA, ...SUPPLIER_COST_SCHEMA, ...PAYMENT_REVIEW_SCHEMA, ...ANALYTICS_OUTBOX_SCHEMA]) this.ctx.storage.sql.exec(statement);
       ensureAllocatorSchema(this.ctx.storage.sql);
@@ -2904,6 +2910,8 @@ export class DirectoryObject extends DurableObject {
         // account from before it was recorded, its next GitHub sign-in records it.
         if (input.githubVerifiedEmail) noteGithubVerifiedEmail(sql, { account: input.githubId, email: input.githubVerifiedEmail, now: input.now });
         if (created) recordFunnelEvent(sql, { id: `acct:${input.githubId}`, at: input.now, event: "account_created", account: input.githubId, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via, level: createdLevel } });
+        // ENG-1231: mirror the sign-up row to PostHog (and $identify the visitor) fire-and-forget.
+        if (created) this._forwardFunnel(`acct:${input.githubId}`);
         // ENG-88: where a new account came from, kept once and never overwritten by a later sign-in.
         if (created && input.signupCampaign) {
           sql.exec(
@@ -5254,7 +5262,7 @@ export class DirectoryObject extends DurableObject {
   async startFreePlan(input: { githubId: number; login: string; email: string; emailNorm: string; githubVerifiedEmail?: string | undefined; signupCampaign?: Campaign; signupSource?: string; signals?: GithubSignals; touch?: Touch; visitorId?: string; now: number }): Promise<{ account: number; created: boolean }> {
     const sql = this.ctx.storage.sql;
     const visitorId = cleanVisitorId(input.visitorId) ?? null;
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const existing = resolveIdentity(sql, "github", String(input.githubId), input.now);
       if (existing !== undefined) {
         return { account: existing, created: false };
@@ -5295,6 +5303,9 @@ export class DirectoryObject extends DurableObject {
       recordFunnelEvent(sql, { id: `acct:${account}`, at: input.now, event: "account_created", account, ...(visitorId !== null ? { visitor: visitorId } : {}), props: { via: "free_plan" } });
       return { account, created: true };
     });
+    // ENG-1231: mirror the sign-up row to PostHog (and $identify the visitor) after the transaction commits.
+    if (result.created) this._forwardFunnel(`acct:${result.account}`);
+    return result;
   }
 
   /**
@@ -7852,7 +7863,49 @@ export class DirectoryObject extends DurableObject {
       const visitor = this.ctx.storage.sql.exec<{ visitor_id: string | null }>("SELECT visitor_id FROM people WHERE github_id = ?", input.account).toArray()[0]?.visitor_id;
       if (visitor) filled = { ...input, visitor };
     }
-    return recordFunnelEvent(this.ctx.storage.sql, filled);
+    const written = recordFunnelEvent(this.ctx.storage.sql, filled);
+    // Ash review: only a real insert is mirrored; a re-write that merely fills the account in
+    // (cli_started) would otherwise resend the same event under a second distinct_id.
+    if (written) this._forwardFunnel(input.id);
+    return written;
+  }
+
+  /**
+   * ENG-1231: mirrors a funnel row to PostHog, fire-and-forget (lossy class). The row is read back
+   * so the event carries what was actually stored (account/visitor filled by funnelEvent, a
+   * later claim's update). Never awaited by the caller's request: handed to the DO's background
+   * hook when the runtime has one, and every failure is swallowed — a lost analytics event is
+   * fine, a slow or failed send must never touch a sign-in, a payment or a request.
+   *
+   * Plain method (no `#`): the test harness instantiates this class without the Workers runtime,
+   * and a JS native private method is not reachable from the prototype there. Prefix `_` marks
+   * it internal — only funnelEvent/funnelEventOnce call it.
+   */
+  _forwardFunnel(id: string): void {
+    const token = this.#posthogToken ?? (typeof (this.env as { POSTHOG_TOKEN?: unknown } | undefined)?.POSTHOG_TOKEN === "string" ? String((this.env as { POSTHOG_TOKEN?: unknown }).POSTHOG_TOKEN) : undefined);
+    if (!token) return;
+    try {
+      const row = this.ctx.storage.sql.exec<{ id: string; at: number; event: string; account: number | null; install: string | null; visitor: string | null; props: string | null }>("SELECT id, at, event, account, install, visitor, props FROM funnel_events WHERE id = ?", id).toArray()[0];
+      if (!row) return;
+      let props: Record<string, unknown> | null = null;
+      if (row.props) { try { const parsed = JSON.parse(row.props) as unknown; if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) props = parsed as Record<string, unknown>; } catch { props = null; } }
+      const captures = capturesForRow({ id: row.id, at: row.at, event: row.event, account: row.account, install: row.install, visitor: row.visitor, props });
+      if (captures.length === 0) return;
+      const work = Promise.allSettled(captures.map((event) => sendCapture(token, event))).then(() => undefined);
+      const background = (this.ctx as unknown as { waitUntil?: (task: Promise<unknown>) => void }).waitUntil; // portable-exception: DO background hook, guarded; lossy analytics
+      if (typeof background === "function") background.call(this.ctx, work);
+      else void work.catch(() => undefined);
+    } catch {
+      // Analytics only: never let the mirror fail the funnel write.
+    }
+  }
+
+  /**
+   * ENG-1231: one page of funnel rows after the (at, rowid) cursor, oldest first, for the one-off
+   * PostHog backfill (GET /admin/funnel/rows, admin only). Read-only.
+   */
+  async funnelRowsForBackfill(after: { afterAt?: number; afterRowid?: number }, limit = 500): Promise<FunnelBackfillRow[]> {
+    return readBackfillRows(this.ctx.storage.sql, after, Math.max(1, Math.min(1000, Math.floor(limit))));
   }
 
   /** Whether an invite line was shown to this account on `surface` at or after `since` (Unix ms); the CLI's weekly throttle (ENG-479). */
@@ -7878,7 +7931,9 @@ export class DirectoryObject extends DurableObject {
       const seen = sql.exec("SELECT 1 FROM funnel_events WHERE event = ? AND account = ? LIMIT 1", input.event, input.account).toArray().length > 0;
       if (seen) return false;
     }
-    return recordFunnelEvent(sql, input);
+    const written = recordFunnelEvent(sql, input);
+    if (written) this._forwardFunnel(input.id);
+    return written;
   }
 
   /**
@@ -8227,6 +8282,7 @@ export class DirectoryObject extends DurableObject {
           ...(firstVisitor ? { visitor: firstVisitor } : {}),
           props: { tool: record.agent ?? (record.harness ? record.harness.replace(/^tool:/, "") : "autopilot"), model: record.model },
         });
+        this._forwardFunnel(`first:${record.githubId}`);
       }
       // ENG-890: the account's first successful (status ok) request, kept apart from the first
       // recorded attempt above (which can be a failed or abandoned request). recordFunnelEvent's
@@ -8244,6 +8300,7 @@ export class DirectoryObject extends DurableObject {
           // ENG-988: the first_ok row takes the account's visitor id (people.visitor_id) once, off the
           // hot path: only the first ok request runs this.
           this.ctx.storage.sql.exec("UPDATE funnel_events SET visitor = (SELECT visitor_id FROM people WHERE github_id = ?) WHERE id = ? AND visitor IS NULL AND (SELECT visitor_id FROM people WHERE github_id = ?) IS NOT NULL", record.githubId, `first_ok:${record.githubId}`, record.githubId);
+          this._forwardFunnel(`first_ok:${record.githubId}`);
           this.ctx.storage.sql.exec("UPDATE people SET first_ok_at = ? WHERE github_id = ? AND first_ok_at IS NULL", record.at, record.githubId);
         }
       }

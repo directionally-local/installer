@@ -453,7 +453,7 @@ export interface Env {
   SLACK_ALERT_WEBHOOK_URL?: string;
   /** A secret: a Slack Incoming Webhook for #product-eng (ENG-514 stop-loss notices). Never logged. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
-  /** A secret: PostHog project 857154's write-only ingestion token for the analytics outbox (ENG-1226). Unset: the drain is a no-op. Never logged. */
+  /** A secret: PostHog project 857154's write-only ingestion token for the analytics outbox (ENG-1226) and the funnel mirror (ENG-1231). Unset: both are no-ops. Never logged. */
   POSTHOG_TOKEN?: string;
   /** Read-only PostHog key for the daily outbox count+sum check (HogQL query API). Never logged. */
   POSTHOG_API_KEY?: string;
@@ -11084,6 +11084,8 @@ const HEAVY_ADMIN_REPORT_PREFIXES = ["funnel", "queries", "campaigns"];
 
 /** ENG-1180: the heavy admin report reads that must not touch the Directory DO while adminReportsOff is on. */
 export function isHeavyAdminReportRead(rest: string): boolean {
+  // ENG-1231: the backfill's cursor page (funnel/rows) stays under the "funnel" prefix on purpose:
+  // while adminReportsOff is on it answers 503 admin_reports_off and the backfill script stops.
   return HEAVY_ADMIN_REPORT_READS.has(rest) || HEAVY_ADMIN_REPORT_PREFIXES.some((prefix) => rest === prefix || rest.startsWith(`${prefix}/`));
 }
 
@@ -11262,6 +11264,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   if (rest === "found-us") return method === "GET" ? adminFoundUs(c) : apiError(405, "method_not_allowed", "GET /admin/found-us.");
   if (method === "GET" && rest === "funnel") return adminFunnel(c);
   if (method === "GET" && rest === "funnel/trace") return adminFunnelTrace(c);
+  if (method === "GET" && rest === "funnel/rows") return adminFunnelRows(c);
   if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
   if (method === "GET" && rest === "referrals") {
@@ -12889,6 +12892,34 @@ async function adminFunnelTrace(c: Ctx): Promise<Response> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return apiError(400, "invalid_request", "limit must be a whole number from 1 to 1000.");
   const trace = await directory(c).funnelTrace({ ...(visitorRaw !== null ? { visitor: visitorRaw } : {}), ...(account !== undefined ? { account } : {}), limit });
   return json({ since: "0", ...trace });
+}
+
+/**
+ * GET /admin/funnel/rows?afterAt=<ms>&afterRowid=<n>&limit=500 (ENG-1231): one page of raw funnel
+ * rows after the (at, rowid) cursor, oldest first, for the one-off PostHog backfill script
+ * (services/free/scripts/funnel-posthog-backfill.mjs). Each row carries its `rowid`, which the
+ * caller passes back as `afterRowid` with the last row's `at` as `afterAt`. Admin only,
+ * read-only; throttled by the caller, not by the route. No PII is in these rows (allowlisted props).
+ */
+async function adminFunnelRows(c: Ctx): Promise<Response> {
+  const afterAtRaw = c.url.searchParams.get("afterAt");
+  const afterRowidRaw = c.url.searchParams.get("afterRowid");
+  const limitRaw = c.url.searchParams.get("limit");
+  const limit = limitRaw === null ? 500 : Number(limitRaw);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) return apiError(400, "invalid_request", "limit must be a whole number from 1 to 1000.");
+  let afterAt: number | undefined;
+  if (afterAtRaw !== null) {
+    afterAt = Number(afterAtRaw);
+    if (!Number.isSafeInteger(afterAt) || afterAt < 0) return apiError(400, "invalid_request", "afterAt must be a Unix time in ms (a whole number >= 0).");
+  }
+  let afterRowid: number | undefined;
+  if (afterRowidRaw !== null) {
+    afterRowid = Number(afterRowidRaw);
+    if (!Number.isSafeInteger(afterRowid) || afterRowid < 0) return apiError(400, "invalid_request", "afterRowid must be a whole number >= 0.");
+  }
+  if (afterAt === undefined && afterRowid !== undefined) return apiError(400, "invalid_request", "afterRowid needs afterAt.");
+  const rows = await directory(c).funnelRowsForBackfill({ ...(afterAt !== undefined ? { afterAt } : {}), ...(afterRowid !== undefined ? { afterRowid } : {}) }, limit);
+  return json({ rows });
 }
 
 /**
