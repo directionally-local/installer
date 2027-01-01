@@ -9094,10 +9094,13 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   let attemptCount = 0;
   /** A retry on the first of `steps`, with a fresh reservation, and the rest after it; undefined with none. */
-  const retryOn = (steps: readonly Step[]): Retry | undefined => {
+  const retryOn = (steps: readonly Step[], onRetry?: () => void): Retry | undefined => {
     const [next, ...rest] = steps;
     if (!next) return undefined;
     const retry = (async (allowed?: boolean, elapsedMs?: number): Promise<Response> => {
+      // ENG-1164: an attempt dropped for a retry stops its progress tracker first, so its
+      // heartbeats can never overwrite the next attempt's stage and index.
+      onRetry?.();
       // ENG-518: the request has already waited out the failover budget, so it fails once here
       // instead of walking upstreams the person will give up on anyway.
       if (allowed !== true && c.now() - started >= budgetMs) {
@@ -9153,9 +9156,10 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
       progress.stop();
       return settle(model, provider, res.reservationId, usage, status, { ...options, attempt: timing }, res.stopLoss);
     };
-    const retry = retryOn(then);
+    const retry = retryOn(then, () => progress.stop());
     const warmRetry = provider === "inferact" && !noWarm && !warmRetried
       ? async (): Promise<Response | undefined> => {
+          progress.stop();
           if (warmRetried) return undefined;
           if (c.now() - started + WARM_RETRY_DELAY_MS >= budgetMs) return undefined;
           warmRetried = true;

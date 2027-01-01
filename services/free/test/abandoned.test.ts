@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { ADMIN_ID, adminSignIn, createService, MODEL, type Service } from "./harness.js";
+import { ADMIN_ID, adminSignIn, createService, MODEL, servedRecently, type Service } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 
 function db(service: Service): DatabaseSync {
@@ -153,6 +153,53 @@ describe("a reservation the request never settled", () => {
     assert.equal(rows[1]!.disconnect_elapsed_ms, null);
     const left = account.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM reservations").toArray()[0] as { n: number };
     assert.equal(left.n, 0, "both reservations settled normally");
+  });
+
+  it("stops the failed attempt's tracker when a failover retries: heartbeats never carry the old attempt's index", async () => {
+    const service = await createService(
+      {
+        OPEN_ADMISSION: "true",
+        OPENAI_API_KEY: "sk-openai-test",
+        LUMINAL_API_KEY: "lum-test",
+        OPENRELAY_API_KEY: "or-test",
+        OPENRELAY_STATUS: "on",
+        OPENRELAY_MODELS: MODEL,
+        OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
+      },
+      { progressHeartbeatMs: 10 },
+    );
+    const person = await service.signIn({ id: 100, login: "alice" });
+    servedRecently(service, "openrelay"); // a >10% share routes as written only after a recent serve
+    // First attempt lives long enough for a heartbeat or two, then fails over to Luminal, which hangs.
+    service.setOpenRelay(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return Response.json({ error: { type: "api_error" } }, { status: 503 });
+    });
+    service.setLuminal(() => new Promise<Response>(() => {}));
+    const account = service.account(100);
+    const reports: Array<{ attemptIndex?: number; stage?: string }> = [];
+    const originalNoteProgress = account.noteProgress.bind(account);
+    account.noteProgress = async (input: { attemptIndex?: number; stage?: string }) => {
+      reports.push({ attemptIndex: input.attemptIndex, stage: input.stage });
+      await originalNoteProgress(input);
+    };
+    void service.request("POST", "/v1/chat/completions", {
+      token: person.access_token,
+      body: { model: MODEL, stream: true, messages: [{ role: "user", content: "hello there" }] },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const firstOfSecond = reports.findIndex((report) => report.attemptIndex === 2);
+    assert.ok(firstOfSecond > 0, "attempt 1 reported and attempt 2 took over");
+    assert.ok(reports.slice(0, firstOfSecond).every((report) => report.attemptIndex === 1), "attempt 1 reports precede attempt 2");
+    assert.ok(reports.slice(firstOfSecond).every((report) => report.attemptIndex === 2 && report.stage === "upstream"), "no attempt 1 report after the retry took over");
+    assert.ok(reports.length > firstOfSecond + 1, "attempt 2 kept heartbeating");
+    service.clock.now += 31 * 60_000;
+    assert.equal(await account.sweep(service.clock.now), 1);
+    const row = db(service).prepare("SELECT status, upstream, disconnect_stage, attempt_index, attempt_start_ms FROM requests WHERE status = 'abandoned'").get() as Record<string, unknown>;
+    assert.equal(row.upstream, "luminal");
+    assert.equal(row.disconnect_stage, "upstream");
+    assert.equal(row.attempt_index, 2);
+    assert.ok((row.attempt_start_ms as number) > 0);
   });
 
   it("reports the upstream stage and heartbeat elapsed time for a request that hangs up", async () => {
