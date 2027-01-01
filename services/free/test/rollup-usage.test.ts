@@ -369,7 +369,7 @@ describe("Directory rollupActivationSummary (ENG-1237)", () => {
 
     const act = await directory(service).rollupActivationSummary({ now: NOW, days: 7, adminIds: [ADMIN_ID] });
     assert.equal(act.source, "rollup");
-    assert.equal(act.version, 1);
+    assert.equal(act.version, 2);
     assert.equal(act.generatedAt, new Date(NOW).toISOString());
     assert.equal(act.daily.length, 7);
     assert.deepEqual(act.experiments, ["a1", "d1", "r1", "c1"]);
@@ -527,5 +527,77 @@ describe("activation rollup through the tick and the route (ENG-1237)", () => {
     assert.equal((await postConfig({ adminReportsOff: null })).status, 200);
     assert.equal((await get("/v1/admin/rollup-usage.json")).status, 200);
     assert.equal((await get("/v1/admin/metrics")).status, 200);
+  });
+});
+
+// ─── ENG-1237 (Ash 09:05 SGT): referred sign-ups by the friend's sign-up UTC day ─────────────
+
+function seedReferral(db: DatabaseSync, referredId: number, referrerId: number | null, at: number, outcome: string): void {
+  db.prepare("INSERT INTO referrals (referred_id, referrer_id, code, at, outcome) VALUES (?, ?, ?, ?, ?)").run(referredId, referrerId, "code", at, outcome);
+}
+
+function seedReferralReward(db: DatabaseSync, referredId: number, referrerId: number, at: number): void {
+  db.prepare("INSERT INTO referral_rewards (referred_id, referrer_id, at) VALUES (?, ?, ?)").run(referredId, referrerId, at);
+}
+
+describe("Directory rollupActivationSummary: referred sign-ups by sign-up day (ENG-1237)", () => {
+  it("buckets referrals by date(referrals.at) from 18 Dec, with ok and rewarded as separate counts on the sign-up day", async () => {
+    const service = await createService();
+    const db = directoryDb(service);
+    // A fixed clock so the 18 Dec start is deterministic: 4 Jan 2027 12:00 UTC (no other test
+    // can seed the referral tables, so the query does not depend on run order).
+    const now = Date.UTC(2027, 0, 4, 12, 0, 0);
+    const day = (iso: string) => Date.parse(`${iso}T00:00:00Z`);
+
+    // 18 Dec: one ok (rewarded, reward paid the NEXT day: stays on 18 Dec), one ok (not yet rewarded).
+    seedReferral(db, 1, 10, day("2026-12-18") + 3_600_000, "ok");
+    seedReferralReward(db, 1, 10, day("2026-12-19") + 1000);
+    seedReferral(db, 2, 10, day("2026-12-18") + 7_200_000, "ok");
+    // 25 Dec: one self, one unknown_code, one same_network: none counted in ok; one ok, not rewarded.
+    seedReferral(db, 3, null, day("2026-12-25") + 1000, "self");
+    seedReferral(db, 4, null, day("2026-12-25") + 2000, "unknown_code");
+    seedReferral(db, 5, 10, day("2026-12-25") + 3000, "same_network");
+    seedReferral(db, 6, 10, day("2026-12-25") + 4000, "ok");
+    // 26 Dec: two ok, both rewarded: one reward on 26 (by at), one reward on 28 (by at), both stay
+    // on the friend's sign-up day 26 Dec.
+    seedReferral(db, 7, 11, day("2026-12-26") + 1000, "ok");
+    seedReferralReward(db, 7, 11, day("2026-12-26") + 5000);
+    seedReferral(db, 8, 11, day("2026-12-26") + 2000, "ok");
+    seedReferralReward(db, 8, 11, day("2026-12-28") + 5000);
+    // 17 Dec: before the 18 Dec start: not listed.
+    seedReferral(db, 9, 12, day("2026-12-17") + 1000, "ok");
+
+    // People, first requests, experiment arm rows, admin and internal accounts seeded too: the
+    // referred counts must not depend on them.
+    seedPerson(db, 500, { admittedAt: day("2026-12-26") + 10_000 });
+    seedFirstRequest(db, 500, day("2026-12-26") + 20_000);
+    seedFunnel(db, "d1_assigned:500", day("2026-12-26") + 30_000, "d1_assigned", 500, { variant: "treatment" });
+    seedPerson(db, 501, { status: "blocked" });
+    seedPerson(db, 502, { admittedVia: "admin" });
+    seedPerson(db, 503, { login: "bot@synthetic.dl.new" });
+    seedInternal(db, 504);
+    seedPerson(db, 505);
+    seedPerson(db, 506, { admittedAt: day("2026-12-26") + 40_000 });
+    seedPerson(db, ADMIN_ID);
+
+    const act = await directory(service).rollupActivationSummary({ now, days: 28, adminIds: [ADMIN_ID] });
+    assert.equal(act.version, 2);
+    const referred = act.referredSignupsBySignupDay!;
+    assert.ok(referred.length > 0);
+    // The 28-day window starts 8 Dec; the referred list starts 18 Dec on purpose.
+    assert.equal(act.daily[0]!.date, "2026-12-08");
+    assert.equal(referred[0]!.date, "2026-12-18");
+    assert.equal(referred[referred.length - 1]!.date, "2027-01-04");
+    const byDate = new Map(referred.map((d) => [d.date, d] as const));
+    assert.deepEqual(byDate.get("2026-12-18"), { date: "2026-12-18", ok: 2, rewarded: 1 });
+    assert.deepEqual(byDate.get("2026-12-25"), { date: "2026-12-25", ok: 1, rewarded: 0 });
+    assert.deepEqual(byDate.get("2026-12-26"), { date: "2026-12-26", ok: 2, rewarded: 2 });
+    // A day with no referrals is a zero row.
+    assert.deepEqual(byDate.get("2026-12-20"), { date: "2026-12-20", ok: 0, rewarded: 0 });
+    // 17 Dec is not in the list.
+    assert.equal(byDate.has("2026-12-17"), false);
+    assert.equal(referred.reduce((sum, d) => sum + d.ok, 0), 5);
+    assert.equal(referred.reduce((sum, d) => sum + d.rewarded, 0), 3);
+    assert.ok(act.definitions.referredSignupsBySignupDay?.includes("referrals.at"));
   });
 });

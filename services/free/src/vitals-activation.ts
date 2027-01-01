@@ -15,7 +15,36 @@
  * RPC (rollupActivationSummary: SQL aggregates only, no per-account rows over the wire).
  */
 
-export const ACTIVATION_ROLLUP_VERSION = 1;
+export const ACTIVATION_ROLLUP_VERSION = 2;
+
+/**
+ * ENG-1237 (Ash 09:05 SGT, 1 Jan): referred sign-ups bucketed by the FRIEND'S sign-up day, so
+ * the REF10 before/after (reward 100M -> 10M/side, live 26 Dec) is readable without the 28-day
+ * window smearing the switch. Each day is date(referrals.at), the moment the friend signed in
+ * with the code. Two definitions, kept as separate fields:
+ *   ok:       referrals rows with outcome 'ok' (the dashboard's signups and referrals.csv; the
+ *             pair's CURRENT outcome, so a pair that later turns same_network drops out).
+ *   rewarded: ok rows that also have a referral_rewards row (friend made their first request and
+ *             the reward was paid), on the friend's sign-up day, not referral_rewards.at.
+ *             CAPPED per referrer: at most 3 rewarded friends each since the 26 Dec switch, 10
+ *             before it (referralRewardMax) — part of what REF10 changed, so read `rewarded`
+ *             with that cap in mind.
+ * Starts at 18 Dec 2026 (so Amos has data from 19 Dec), i.e. EARLIER than the 28-day usage window
+ * when that starts later; older days still carry their referred counts. Not filtered through the
+ * external list: every ok row counts, as in the dashboard and the feed's all-time number.
+ */
+import { DAY_MS } from "./week.js";
+
+export const REFERRED_SIGNUPS_START_DAY = Math.floor(Date.UTC(2026, 11, 18) / DAY_MS);
+
+export interface ActivationReferredDay {
+  /** UTC day, yyyy-mm-dd (= date(referrals.at)). */
+  date: string;
+  /** referrals rows with outcome 'ok' (current outcome) whose friend signed in that day. */
+  ok: number;
+  /** Of those, the ones with a referral_rewards row (reward paid; capped per referrer). */
+  rewarded: number;
+}
 
 /** Funnel event that records an experiment arm assignment, and the props key holding the arm. */
 export interface ActivationExperimentSpec {
@@ -69,9 +98,12 @@ export interface RollupActivation {
   daily: ActivationRollupDaily[];
   /** The experiments this rollup reads; anything not listed here is not covered. */
   experiments: string[];
+  /** Referred sign-ups by the friend's sign-up UTC day (referrals.at), from 18 Dec; see ActivationReferredDay. */
+  referredSignupsBySignupDay?: ActivationReferredDay[];
   /** What a first request means here (so readers do not compare it with /admin/funnel's person_totals count). */
   definitions: {
     firstRequest: "people.first_request_at within the sign-up's UTC day";
     experimentReach: "distinct external accounts per arm per UTC day, first assignment row per account";
+    referredSignupsBySignupDay?: string;
   };
 }

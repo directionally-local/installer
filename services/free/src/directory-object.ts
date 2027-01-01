@@ -1,7 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
-import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, type ActivationExperimentDay, type ActivationRollupDaily, type RollupActivation } from "./vitals-activation.js";
+import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, REFERRED_SIGNUPS_START_DAY, type ActivationExperimentDay, type ActivationReferredDay, type ActivationRollupDaily, type RollupActivation } from "./vitals-activation.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { capturesForRow, sendCapture } from "./funnel-posthog.js";
@@ -10820,6 +10820,40 @@ export class DirectoryObject extends DurableObject {
       });
     }
 
+    // ENG-1237 (Ash 09:05 SGT): referred sign-ups by the FRIEND'S sign-up UTC day = date(referrals.at),
+    // from 18 Dec (so the readout has data from 19 Dec; the 28-day window alone would start 24 Dec
+    // while the reward switch went live on 26 Dec). Two separate counts from one aggregate:
+    //   ok       = referrals rows with outcome 'ok' (current outcome; the dashboard's signups /
+    //              referrals.csv number, the one the feed's 897 comes from)
+    //   rewarded = those ok rows that also have a referral_rewards row (friend's first request
+    //              paid the reward), kept on the friend's sign-up day, NOT referral_rewards.at.
+    //              Capped per referrer (referralRewardMax: 3 since 26 Dec, 10 before).
+    // NOT filtered through the external list on purpose: the dashboard's ok count and the feed's
+    // referred_signups_all_time count every ok row; filtering here would make the two numbers
+    // disagree.
+    const referredStartDay = REFERRED_SIGNUPS_START_DAY;
+    const referredByDay = new Map(
+      sql
+        .exec<{ day: number; ok: number; rewarded: number }>(
+          `SELECT r.at / ${DAY_MS} AS day,
+                  COUNT(*) AS ok,
+                  SUM(CASE WHEN rr.referred_id IS NOT NULL THEN 1 ELSE 0 END) AS rewarded
+           FROM referrals r
+           LEFT JOIN referral_rewards rr ON rr.referred_id = r.referred_id
+           WHERE r.outcome = 'ok' AND r.at >= ? AND r.at < ?
+           GROUP BY day`,
+          referredStartDay * DAY_MS,
+          until,
+        )
+        .toArray()
+        .map((row) => [row.day, row] as const),
+    );
+    const referredSignupsBySignupDay: ActivationReferredDay[] = [];
+    for (let day = referredStartDay; day < untilDay; day += 1) {
+      const counts = referredByDay.get(day);
+      referredSignupsBySignupDay.push({ date: isoDay(day * DAY_MS), ok: counts?.ok ?? 0, rewarded: counts?.rewarded ?? 0 });
+    }
+
     return {
       source: "rollup",
       version: ACTIVATION_ROLLUP_VERSION,
@@ -10828,9 +10862,12 @@ export class DirectoryObject extends DurableObject {
       to: new Date(input.now).toISOString(),
       daily,
       experiments: ACTIVATION_EXPERIMENTS.map((spec) => spec.id),
+      referredSignupsBySignupDay,
       definitions: {
         firstRequest: "people.first_request_at within the sign-up's UTC day",
         experimentReach: "distinct external accounts per arm per UTC day, first assignment row per account",
+        referredSignupsBySignupDay:
+          "by the friend's sign-up UTC day (date(referrals.at)); ok = referrals outcome ok (current outcome, the dashboard/referrals.csv count); rewarded = ok rows with a referral_rewards row (capped per referrer: 3 rewarded friends each since 26 Dec, 10 before)",
       },
     };
   }
