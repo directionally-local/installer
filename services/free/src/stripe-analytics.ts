@@ -184,7 +184,12 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
       const fromMeta = str(prev.items?.data?.[0]?.price?.id) ? planOfPrice(ids.prices ?? {}, prev.items.data[0].price.id) : undefined;
       const from = fromMeta ?? prevPlan;
       const changedPlan = !!(from && plan && from !== plan);
-      const cancelSet = (object.cancel_at != null && prev.cancel_at === undefined && object.cancel_at !== (object.canceled_at ?? null)) || (object.cancel_at_period_end === true && prev.cancel_at_period_end !== true);
+      // "Previously empty" comes in two shapes: the key absent from previous_attributes, or present
+      // as null (Stripe sends previous_attributes.cancel_at: null when the sub never had a cancel_at,
+      // e.g. the 12:27Z Starter cancel that was dropped; Amos, 1 Jan). Both mean cancel_at was
+      // unset before, so a cancel scheduled now counts.
+      const cancelWasUnset = prev.cancel_at === undefined || (prev.cancel_at === null && "cancel_at" in prev);
+      const cancelSet = (object.cancel_at != null && cancelWasUnset && object.cancel_at !== (object.canceled_at ?? null)) || (object.cancel_at_period_end === true && prev.cancel_at_period_end !== true);
       if (changedPlan) {
         name = "stripe_subscription_changed";
         extra = { from_plan: from, to_plan: plan, proration_cents: 0, status: str(object.status) ?? null };

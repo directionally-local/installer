@@ -99,6 +99,13 @@ describe("stripeEvent builder", () => {
     assert.equal(scheduled?.event, "stripe_subscription_cancel_scheduled");
     assert.equal(scheduled?.properties.cancel_at, 1799136000);
     assert.equal(await stripeEvent(IDS, ev("customer.subscription.updated", "evt_s4", { ...sub, status: "active" }, {})), undefined);
+    // Amos, 1 Jan: the 12:27Z Starter cancel arrived with previous_attributes.cancel_at: null (key
+    // present, null) because the sub never had a cancel_at. That is "previously unset" too.
+    const firstCancel = await stripeEvent(IDS, ev("customer.subscription.updated", "evt_s6", { ...sub, cancel_at: 1799136000, cancel_at_period_end: true }, { cancel_at: null }));
+    assert.equal(firstCancel?.event, "stripe_subscription_cancel_scheduled");
+    assert.equal(firstCancel?.properties.cancel_at, 1799136000);
+    // cancel_at null in previous AND object.cancel_at null now: nothing to emit.
+    assert.equal(await stripeEvent(IDS, ev("customer.subscription.updated", "evt_s7", { ...sub, cancel_at: null }, { cancel_at: null })), undefined);
     assert.equal((await stripeEvent(IDS, ev("customer.subscription.deleted", "evt_s5", sub)))?.event, "stripe_subscription_ended");
   });
 
