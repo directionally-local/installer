@@ -9959,7 +9959,12 @@ async function openRouterChat(
           input.attempt.endMs = endedAt ?? c.now();
         }
         // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
-        await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
+        // ENG-1164 v2: a client that closes after the usage chunk arrived (DeepInfra sends usage
+        // on its finish_reason chunk) has the complete answer; the cancel before [DONE]/close is
+        // not a stream error. Record it as ok, not stream_error (the v2 rollup showed every
+        // stream_error row had upstream_error = 0: a client close, no provider failure).
+        const closedAfterUsage = cancelled && !upstreamFailed && usage !== undefined;
+        await settle(usage, usage ? (errored && !closedAfterUsage ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
           upstreamStatus: httpStatus,
@@ -9967,7 +9972,7 @@ async function openRouterChat(
           streamEndAtMs: endedAt ?? null,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
-          ...(errored ? { visibleError: true } : {}),
+          ...(errored && !closedAfterUsage ? { visibleError: true } : {}),
           ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
           ...(host ? { host } : {}),
           ...(upstreamFailed ? { failure: { kind: "stream", upstreamStatus: null } as HostFailure } : {}),
@@ -10628,7 +10633,12 @@ async function compatibleChat(
           return;
         }
         // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
-        await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
+        // ENG-1164 v2: a client that closes after the usage chunk arrived (DeepInfra sends usage
+        // on its finish_reason chunk) has the complete answer; the cancel before [DONE]/close is
+        // not a stream error. Record it as ok, not stream_error (the v2 rollup showed every
+        // stream_error row had upstream_error = 0: a client close, no provider failure).
+        const closedAfterUsage = cancelled && !upstreamFailed && usage !== undefined;
+        await settle(usage, usage ? (errored && !closedAfterUsage ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
           upstreamStatus: httpStatus,
@@ -10636,7 +10646,7 @@ async function compatibleChat(
           streamEndAtMs: endedAt ?? null,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
-          ...(errored ? { visibleError: true } : {}),
+          ...(errored && !closedAfterUsage ? { visibleError: true } : {}),
           ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
           ...(chargeUsd !== undefined ? { creditUsd: chargeUsd } : {}),
         });
@@ -10887,7 +10897,12 @@ async function openaiChat(
           input.attempt.endMs = endedAt ?? c.now();
         }
         // ENG-1074: the client cancelled the stream after the provider's headers: bill the prompt estimate (no provider usage arrived).
-        await settle(usage, usage ? (errored ? "stream_error" : "ok") : "no_usage", {
+        // ENG-1164 v2: a client that closes after the usage chunk arrived (DeepInfra sends usage
+        // on its finish_reason chunk) has the complete answer; the cancel before [DONE]/close is
+        // not a stream error. Record it as ok, not stream_error (the v2 rollup showed every
+        // stream_error row had upstream_error = 0: a client close, no provider failure).
+        const closedAfterUsage = cancelled && !upstreamFailed && usage !== undefined;
+        await settle(usage, usage ? (errored && !closedAfterUsage ? "stream_error" : "ok") : "no_usage", {
           ttfbMs,
           upstreamId,
           upstreamStatus: httpStatus,
@@ -10895,7 +10910,7 @@ async function openaiChat(
           streamEndAtMs: endedAt ?? null,
           ...(firstContentAt !== undefined ? { ttftMs: firstContentAt - started } : {}),
           ...(upstreamFailed ? { upstreamError: true } : {}),
-          ...(errored ? { visibleError: true } : {}),
+          ...(errored && !closedAfterUsage ? { visibleError: true } : {}),
           ...(cancelled && usage === undefined ? { billPrompt: true } : {}),
         });
       },
