@@ -68,7 +68,7 @@ describe("ENG-1196: invoiced provider prices", () => {
   it("DeepSeek's upstream order is unchanged", () => {
     assert.deepEqual(
       upstreamsOf(modelById(DEEPSEEK_MODEL)!).map((upstream) => upstream.provider),
-      ["fireworks", "openrelay", "deepinfra", "relace", "autoloops", "inferact", "luminal", "openrouter"],
+      ["fireworks", "openrelay", "deepinfra", "relace", "autoloops", "inferact", "openrouter", "luminal"],
     );
   });
 });

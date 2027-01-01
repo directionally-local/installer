@@ -8764,7 +8764,8 @@ export class DirectoryObject extends DurableObject {
     // over to it; any other is hidden (402 provider_limit).
     const on = providerModels(provider).filter((model) => (isRegistryProvider(provider) ? providerSettings(policy as unknown as ProviderConfig, provider).models.includes(model.id) : true));
     // Another registry upstream counts only while it lists the model (Kimi on Open Relay once listed).
-    const listed = (other: string, id: string) => !isRegistryProvider(other) || providerSettings(policy as unknown as ProviderConfig, other).models.includes(id);
+    // ENG-1223: a hidden allowlisted pilot (OpenRouter) is not a public alternative and is never named here.
+    const listed = (other: string, id: string) => !isRegistryProvider(other) || (providerSpec(other).hidden !== true && providerSettings(policy as unknown as ProviderConfig, other).models.includes(id));
     const elsewhere = (model: (typeof on)[number]) => upstreamsOf(model).filter((upstream) => upstream.provider !== provider && listed(upstream.provider, model.id)).map((upstream) => PROVIDERS.find((entry) => entry.id === upstream.provider)?.name ?? upstream.provider);
     if (on.some((model) => elsewhere(model).length > 0)) {
       const lines = on.map((model) => {

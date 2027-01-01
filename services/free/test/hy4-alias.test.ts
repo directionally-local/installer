@@ -80,6 +80,8 @@ describe("Hy4.1 Flash and hidden Hy4 Flash alias: catalogue", () => {
       [
         ["deepinfra", "tencent/Hy4.1-flash"],
         ["fireworks", "accounts/fireworks/models/hy4p1-flash"],
+        // ENG-1223: OpenRouter is the last backup, an allowlisted pilot only.
+        ["openrouter", "tencent/hy4.1-flash"],
       ],
     );
     assert.deepEqual(upstreamsOf(model)[1]!.creditPrices, { input: 0.07, cached: 0.003, output: 0.281 });

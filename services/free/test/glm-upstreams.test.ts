@@ -67,8 +67,9 @@ describe("GLM 5.3 Flash upstreams: settings", () => {
     const config = readFreeConfig({ ...BASE_ENV });
     const glm = modelById(GLM_FLASH)!;
     assert.deepEqual([glm.provider, glm.upstreamModel], ["deepinfra", "zai-org/GLM-5.3-Flash"]);
-    assert.deepEqual(glm.backups?.map((entry) => [entry.provider, entry.upstreamModel]), [["openrelay", "openrelay/glm-5.3-flash"]]);
-    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"]]);
+    // ENG-1223: OpenRouter is the last backup, an allowlisted pilot only.
+    assert.deepEqual(glm.backups?.map((entry) => [entry.provider, entry.upstreamModel]), [["openrelay", "openrelay/glm-5.3-flash"], ["openrouter", "z-ai/glm-5.3-flash"]]);
+    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"], ["openrouter", "z-ai/glm-5.3-flash"]]);
     assert.equal(glm.fallback, MODEL);
     assert.deepEqual(glm.prices, { input: 0.15, cached: 0.03, output: 0.5 });
     // Its own per-person cap, across all its upstreams.

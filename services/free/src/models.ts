@@ -232,9 +232,12 @@ export const FREE_MODELS: readonly FreeModel[] = [
       { provider: "autoloops", upstreamModel: "deepseek-v4.1-flash", creditPrices: { input: 0.141, cached: 0.00282, output: 0.564 } },
       // ENG-824: disabled backup after Relace; USD/M from https://inferact.ai/pricing.
       { provider: "inferact", upstreamModel: "deepseek-v4.1-flash-1214", creditPrices: { input: 0.09, cached: 0.003, output: 0.36 } },
+      // ENG-1223: OpenRouter is a per-person pilot (providers.ts allowlistedOnly, only the account
+      // numbers in `providerAllowlist.openrouter` reach it, never a default, first choice or backup
+      // for anyone else, and never in a public provider list). Cash provider: charged at the
+      // reported `usage.cost`, so no creditPrices.
+      { provider: "openrouter", upstreamModel: "deepseek/deepseek-v4.1-flash-1214" },
     ],
-    // ENG-816: cash-backed last resort, never a performance-ranked first choice.
-    backups: [{ provider: "openrouter", upstreamModel: "deepseek/deepseek-v4.1-flash-1214" }],
   },
   // ENG-751: the Ultra Fast entry, the second DeepSeek model id. DeepSeek V4.1 Flash on the gated
   // Fireworks ultra-fast route only (never the Standard upstreams), drawn from a Fast plan's
@@ -319,6 +322,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
     backups: [
       // Open Relay: its list price is its credit price; it reports its cost (`openrelay.cost_nano_usd`).
       { provider: "openrelay", upstreamModel: "openrelay/glm-5.3-flash" },
+      // ENG-1223: OpenRouter as a second source for GLM, allowlisted pilot only (providers.ts
+      // allowlistedOnly, `providerAllowlist.openrouter`); cash, charged at the reported usage.cost.
+      { provider: "openrouter", upstreamModel: "z-ai/glm-5.3-flash" },
     ],
     plans: "all",
     ownCaps: true,
@@ -353,6 +359,9 @@ export const FREE_MODELS: readonly FreeModel[] = [
       // ENG-604/ENG-1185: Fireworks, second, while `providerModels.fireworks` lists this model. Its
       // list prices, USD per million tokens (input / cached input / output): $0.07 / $0.003 / $0.281.
       { provider: "fireworks", upstreamModel: "accounts/fireworks/models/hy4p1-flash", creditPrices: { input: 0.07, cached: 0.003, output: 0.281 } },
+      // ENG-1223: OpenRouter as a second source for Hy4, allowlisted pilot only (providers.ts
+      // allowlistedOnly, `providerAllowlist.openrouter`); cash, charged at the reported usage.cost.
+      { provider: "openrouter", upstreamModel: "tencent/hy4.1-flash" },
     ],
   },
 ];
