@@ -158,11 +158,11 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     keyEnv: "AUTOLOOPS_API_KEY",
     kind: "registry",
     hidden: true,
-    // ENG-1152: an ordinary hidden first-choice upstream now (was the internal-only pilot of
-    // ENG-1089): Open Relay, DeepInfra, Relace, Inferact and Autoloops are all reached the same
-    // way, through their `firstChoicePercent` share and the tiered `tierPriority` lists. Never
-    // named in a public provider list (`hidden`), and never a default or backup on its own: the
-    // live share and tier priority decide who it serves.
+    // ENG-1152: hidden first-choice upstream with a rollout gate: a nonempty allowlist retains
+    // the internal pilot on every request path; clearing it explicitly opens eligibility to all.
+    // Eligible callers follow firstChoicePercent / tierPriority like other upstreams. Unlike
+    // Fireworks' allowlistedOnly pilot, an empty list opens rather than closes eligibility.
+    // The first-choice path does NOT enforce providerPersonWeeklyUsd (capsEveryone included).
     capsEveryone: true,
   },
   { id: "openrouter", name: "OpenRouter", website: "https://openrouter.ai/", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "openai-chat", keyEnv: "OPENROUTER_API_KEY", kind: "registry" },
@@ -383,9 +383,9 @@ export type RegistrySettingsConfig = {
    */
   "providerAllowlist.fireworks": readonly number[];
   /**
-   * ENG-1152: Autoloops is an ordinary first-choice upstream now, so its allowlist no longer gates
-   * it (empty or not); kept only so saved config keeps validating. Its `firstChoicePercent` share
-   * and the tiered `tierPriority` lists decide who it serves.
+   * ENG-1152 rollout gate: nonempty retains pilot-only eligibility on every request path; empty
+   * explicitly opens eligibility to everyone. Eligible callers follow firstChoicePercent and
+   * tierPriority. This does not enforce the existing per-person upstream spend cap.
    */
   "providerAllowlist.autoloops": readonly number[];
   "providerStatus.autoloops": ProviderStatus;
@@ -774,23 +774,26 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
 }
 
 /**
- * The account numbers (personId) a provider serves, when it is an `allowlistedOnly` pilot:
- * `providerAllowlist.<id>` (empty: nobody). [] for every other provider, which its allowlist (if
- * any) doesn't gate — an ordinary first-choice upstream such as Autoloops (ENG-1152) is gated
- * only by its `firstChoicePercent` share and `tierPriority`, not by an allowlist.
+ * The account numbers (personId) in a provider's eligibility gate. Fireworks' allowlistedOnly
+ * pilot serves nobody on an empty list (except Fast plans); Autoloops' rollout gate opens to
+ * everyone on an empty list. Other providers have no allowlist gate.
  */
 export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: ProviderId): readonly number[] {
-  if (providerSpec(id).allowlistedOnly !== true) return [];
+  if (id !== "autoloops" && providerSpec(id).allowlistedOnly !== true) return [];
   const value = (config as Record<string, unknown>)[`providerAllowlist.${id}`];
   return Array.isArray(value) ? value.filter((entry): entry is number => typeof entry === "number" && Number.isSafeInteger(entry) && entry > 0) : [];
 }
 
 /**
- * Whether `provider` may serve this caller at all: always true for a provider that isn't gated,
- * else an account number (personId) on its `providerAllowlist`, or — for the Fast plans' upstream
- * (`fastTier`) — an account on a Fast plan. Never for an unknown caller, and never a standard plan.
+ * Whether `provider` may serve this caller at all, before shares, ranking, backups or affinity.
+ * Autoloops: a nonempty list admits only its pilot ids (not unknown callers or other Fast plans);
+ * empty explicitly opens everyone. Fireworks keeps its closed-empty pilot and Fast-plan access.
  */
 export function providerAllows(config: Partial<RegistrySettingsConfig>, id: ProviderId, personId: number | undefined, fast = false): boolean {
+  if (id === "autoloops") {
+    const allowlist = providerAllowlist(config, id);
+    return allowlist.length === 0 || (typeof personId === "number" && allowlist.includes(personId));
+  }
   if (providerSpec(id).allowlistedOnly !== true) return true;
   if (fast && providerSpec(id).fastTier === true) return true;
   return typeof personId === "number" && providerAllowlist(config, id).includes(personId);
@@ -859,9 +862,9 @@ export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeMo
 /**
  * The `firstChoice` upstreams (models.ts) of a model whose own provider isn't a registry one
  * (DeepSeek on Luminal) that can serve this caller now, in order; [] when none can or it has
- * none. The gated pilot upstream (Fireworks) is left out for everyone who isn't allowlisted or
- * on a Fast plan, so it is never a default or a backup for them. A registry model's own are in
- * registryRoute.
+ * none. Eligibility is filtered here BEFORE tier/performance ranking, emergency backups and
+ * affinity: Autoloops' nonempty-list rollout gate and Fireworks' pilot/Fast gate cannot be bypassed
+ * by any of those paths. A registry model's own upstreams are in registryRoute.
  */
 export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personId?: number, fast = false): RegistryProviderId[] {
   return (model.firstChoice ?? [])
@@ -915,6 +918,7 @@ export function firstChoiceServing(
   fast: boolean,
   recentlyOk?: ProviderId | readonly ProviderId[],
 ): boolean {
+  if (!providerAllows(config, provider, typeof personId === "number" ? personId : undefined, fast)) return false;
   if (providerSpec(provider).allowlistedOnly === true) return firstChoiceFor(config, model, provider, personId, fast);
   const percent = firstChoicePercentCapped(config, model, provider, recentlyOk);
   if (percent >= 100) return true;
@@ -962,11 +966,13 @@ export function luminalShortPromptFor(config: Partial<RegistrySettingsConfig>, m
 /**
  * Whether `provider`, a `firstChoice` upstream of `model` (DeepSeek: Open Relay), is tried first
  * for this person: their place in the split is under `firstChoicePercent` (100: everyone; 0:
- * nobody). A caller without an id (availability checks) is outside the split unless it is 100.
+ * nobody), after providerAllows checks eligibility. A caller without an id (availability checks)
+ * is outside the split unless it is 100 AND the provider permits unknown callers.
  * A gated upstream (Fireworks) is first for exactly the people on its allowlist or on a Fast
  * plan (`fast`), whatever the percent says — and for nobody else, whatever their bucket.
  */
 export function firstChoiceFor(config: Partial<RegistrySettingsConfig>, model: FreeModel, provider: ProviderId, personId: string | number | undefined, fast = false): boolean {
+  if (!providerAllows(config, provider, typeof personId === "number" ? personId : undefined, fast)) return false;
   if (providerSpec(provider).allowlistedOnly === true) {
     return (typeof personId === "number" || fast) && providerAllows(config, provider, typeof personId === "number" ? personId : undefined, fast);
   }

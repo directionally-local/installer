@@ -112,9 +112,15 @@ name it in `backups` (a model with more than one upstream; see "GLM 5.3 Flash" b
   (0.075 / 0.0015 / 0.30 per Mtok).
 - **Autoloops** is a hidden first-choice upstream of Standard DeepSeek 1214 (ENG-1152; it was the
   internal-only pilot of ENG-1089). It serves the model on its wire id `deepseek-v4.1-flash`, and
-  whoever it serves is decided the same way as the other first-choice upstreams: its
-  `firstChoicePercent.autoloops.<model>` share and the tiered `tierPriority` lists. Its
-  `providerAllowlist.autoloops` key is still accepted but no longer gates it. It is
+  eligibility is gated by `providerAllowlist.autoloops` (`AUTOLOOPS_ALLOWLIST`): while NONEMPTY,
+  only those GitHub ids may reach it on ANY path, including tiered ranking, first choice, backups,
+  emergency failover, team routing and conversation affinity. This retains the existing internal
+  pilot; probes, a 100% share, Fast plans or upstream failures cannot admit outsiders. Clearing
+  the list to `[]` explicitly opens eligibility to everyone (unlike Fireworks' closed-empty gate).
+  Eligible callers follow its `firstChoicePercent.autoloops.<model>` share and tiered
+  `tierPriority` lists like other first-choice upstreams. The existing per-person upstream cap
+  (`providerPersonWeeklyUsd.autoloops`) is **NOT enforced** on this first-choice path; this rollout
+  gate does not implement caps. Provider credit and weekly budgets still apply. It is
   never named in a public provider list (`hidden`). It is OpenAI-compatible
   (`https://api.autoloops.ai/v1`), ships paused with no models on
   by default, and its model is on once `providerModels.autoloops` lists
