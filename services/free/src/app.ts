@@ -143,6 +143,7 @@ import { rankPerformance, type PerformanceRoutingView } from "./performance-rout
 import { publicSpeedFromPolicy, speedTierFor, tieredSpeedRules, tierOrder, tierStateKey, type PublicSpeed, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { conversationKeyFor, type ConversationServe } from "./conversation-affinity.js";
 import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
+import { usageDayDueDay } from "./usage-analytics.js";
 import { expireUnclaimedCheckouts, sendDueClaimEmails } from "./claim-backfill.js";
 import { runEfwAutoRefundCron } from "./efw-refund.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
@@ -925,6 +926,18 @@ export function createHandler(options: HandlerOptions = {}): {
           await analyticsOutboxCronFor(env, fetcher, post, now());
         } catch (error) {
           console.error("analytics outbox: cron run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1227: analytics usage_day for yesterday, once per UTC day on the 00:10-00:20 tick
+        // (Ash, 30 Dec). One indexed read of that day's person_daily rows in the Directory DO, no
+        // per-request work; enqueued for the ENG-1226 outbox.
+        try {
+          const dueDay = usageDayDueDay(now());
+          if (dueDay !== null) {
+            const directoryStub = directoryFor(env, "cron:usage-day", now);
+            await directoryStub.usageDayEnqueue(dueDay, true);
+          }
+        } catch (error) {
+          console.error("analytics usage_day: run failed", error instanceof Error ? error.name : "error");
         }
         // ENG-1131: refresh the light usage rollup in the VITALS DO at most once an hour (one bounded
         // Directory RPC of SQL-counted totals, no gate(); a tick sooner than an hour skips it).
@@ -2606,8 +2619,8 @@ function routeServingCore(
     const chosen = ready.filter((provider) => firstChoiceServing(config, requested, provider, personId, fast, recentlyOk));
     // ENG-1198: a ready allowlisted pilot provider (Fireworks) ranks ahead of the firstChoicePercent
     // split, so a 100% share on another upstream (Open Relay, the status-probe target) never pulls
-    // a pilot-listed account off its pilot; everyone else keeps the split order. (Autoloops was the
-    // pilot this was written for; since ENG-1152 it is an ordinary first-choice upstream.)
+    // a pilot-listed account off its pilot; everyone else keeps the split order. Autoloops' separate
+    // nonempty-list rollout gate is applied by firstChoiceUpstreams, before any ranking.
     const ordered = [
       ...chosen.filter((provider) => providerSpec(provider).allowlistedOnly === true),
       ...chosen.filter((provider) => providerSpec(provider).allowlistedOnly !== true),

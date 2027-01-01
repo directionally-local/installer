@@ -5,7 +5,7 @@ import { PAID_VARS, PRICES } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the modules reach app.ts, which needs its cloudflare: stubs.
-const { buildBackfill, beforeCutover, invoiceBackfillTime, listStripeHistory, runBackfill, StripeListHttpError, BACKFILL_BATCH_MAX } = await import("../src/stripe-backfill.js");
+const { buildBackfill, beforeCutover, invoiceBackfillTime, subscriptionBackfillTime, listStripeHistory, runBackfill, StripeListHttpError, BACKFILL_BATCH_MAX } = await import("../src/stripe-backfill.js");
 const { stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
 
 const CUTOVER = Date.parse("2027-01-01T02:30:00Z");
@@ -83,9 +83,27 @@ describe("stripe backfill (ENG-1228)", () => {
     );
     const by = (id: string) => rows.filter((r) => r.objectId === id).map((r) => `${r.event}:${String(r.properties.fidelity)}`);
     assert.deepEqual(by("sub_a"), ["stripe_subscription_started:complete"]);
-    assert.ok(by("sub_b").includes("stripe_subscription_cancel_scheduled:partial"), by("sub_b").join(","));
+    // ENG-1249: an active subscription with a scheduled cancel has NOT ended: no stripe_subscription_ended row.
+    assert.deepEqual(by("sub_b"), ["stripe_subscription_started:complete", "stripe_subscription_cancel_scheduled:partial"]);
     assert.ok(by("sub_c").includes("stripe_subscription_ended:complete"), by("sub_c").join(","));
+    assert.equal(rows.find((r) => r.objectId === "sub_c" && r.event === "stripe_subscription_ended")?.properties.status, "canceled");
     assert.deepEqual(by("sub_d"), []);
+  });
+
+  it("ENG-1249: a cancel-at-period-end subscription keeps its status active, emits only cancel_scheduled (never ended)", async () => {
+    // The 37 live rows from the 1 Jan backfill: status active, cancel_at in the future, canceled_at = when the cancel was requested.
+    const sched = sub({ id: "sub_e", status: "active", cancel_at_period_end: true, cancel_at: before + 30 * 86400, canceled_at: before - 5 });
+    const rows = await buildBackfill(
+      { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [sched], invoices: [], refunds: [], disputes: [], earlyFraudWarnings: [] },
+      () => undefined,
+    );
+    assert.deepEqual(rows.map((r) => r.event).sort(), ["stripe_subscription_cancel_scheduled", "stripe_subscription_started"]);
+    assert.equal(rows.find((r) => r.event === "stripe_subscription_cancel_scheduled")?.properties.status, "active");
+    // ENG-1249: subscription rows carry stripe_subscription (sub_e) so v_stripe_subs joins them to the invoices.
+    assert.ok(rows.every((r) => r.properties.stripe_subscription === "sub_e"), JSON.stringify(rows.map((r) => [r.event, r.properties.stripe_subscription])));
+    assert.equal(subscriptionBackfillTime(sched).ended, undefined);
+    assert.equal(subscriptionBackfillTime(sub({ status: "canceled", canceled_at: before })).ended, before);
+    assert.equal(subscriptionBackfillTime(sub({ status: "canceled", canceled_at: before, ended_at: before + 1 })).ended, before + 1);
   });
 
   it("refunds come from /v1/refunds as their own objects; disputes and EFWs from their created time", async () => {

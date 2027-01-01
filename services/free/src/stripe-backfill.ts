@@ -36,9 +36,13 @@ export function invoiceBackfillTime(invoice: Record<string, any>): number | unde
   return typeof paid === "number" && paid > 0 ? paid : undefined;
 }
 export function subscriptionBackfillTime(sub: Record<string, any>): { started?: number; ended?: number } {
+  // ENG-1249: only a canceled subscription has ended. A cancel-at-period-end subscription keeps
+  // status "active" and has canceled_at set (when the cancel was requested), so canceled_at alone
+  // is the scheduled-cancel time, not an end time (Ash's webhook uses the same rule).
+  const endedAt = typeof sub.ended_at === "number" && sub.ended_at > 0 ? sub.ended_at : typeof sub.canceled_at === "number" && sub.canceled_at > 0 ? sub.canceled_at : undefined;
   return {
     started: typeof sub.created === "number" ? sub.created : undefined,
-    ended: typeof sub.canceled_at === "number" && sub.canceled_at > 0 ? sub.canceled_at : undefined,
+    ended: sub.status === "canceled" ? endedAt : undefined,
   };
 }
 export function objectBackfillTime(object: Record<string, any>): number | undefined {

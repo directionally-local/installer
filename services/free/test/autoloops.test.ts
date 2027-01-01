@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { createService, MODEL, NOW, servedRecently, type Service } from "./harness.js";
 import { readFreeConfig } from "../src/config.js";
 import { modelById, upstreamsOf } from "../src/models.js";
-import { firstChoiceFor, firstChoiceUpstreams, providerAllowlist, providerModels, providerSettings } from "../src/providers.js";
+import { firstChoiceFor, firstChoiceUpstreams, providerAllowlist, providerAllows, providerModels, providerSettings } from "../src/providers.js";
 import { probeRequest, probeTargets } from "../src/probes.js";
 import { adminCookie } from "./admin-web.js";
 
@@ -12,12 +12,13 @@ import { adminCookie } from "./admin-web.js";
  * Autoloops (providers.ts, kind "registry", ENG-1152; was the internal-only pilot of ENG-1089): a
  * hidden first-choice upstream of Standard DeepSeek, before Inferact, reached like the other
  * first-choice upstreams through its `firstChoicePercent` share and the tiered `tierPriority`
- * lists. It is never in a public provider list.
+ * lists, after its nonempty-list pilot gate. Clearing the list opens eligibility to everyone.
+ * It is never in a public provider list.
  */
 
 const KEY = "al_test_secret";
 const WIRE_MODEL = "deepseek-v4.1-flash";
-const BASE_ENV = { OPENROUTER_API_KEY: "k", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
+const BASE_ENV = { OPENROUTER_API_KEY: "sk_test_dummy", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32) };
 /** Autoloops on, listing DeepSeek, with credit and a 100% first-choice share. */
 const ENABLED = {
   AUTOLOOPS_API_KEY: KEY,
@@ -66,16 +67,17 @@ describe("Autoloops: settings", () => {
     assert.deepEqual(providerAllowlist(defaults, "autoloops"), []);
   });
 
-  it("reads its env names; its allowlist no longer gates it (it is an ordinary first-choice upstream now)", () => {
+  it("reads its env names and retains a nonempty allowlist as the pilot gate", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...ENABLED, AUTOLOOPS_CREDIT_USD: "500", AUTOLOOPS_PERSON_WEEKLY_USD: "none", AUTOLOOPS_ALLOWLIST: "100, 200" });
     const settings = providerSettings(config, "autoloops");
     assert.equal(settings.status, "on");
     assert.equal(settings.creditUsd, 500);
     assert.equal(settings.personWeeklyUsd, undefined);
     assert.equal(config.autoloopsApiKey, KEY);
-    // ENG-1152: the allowlist key still validates and is stored, but it no longer gates Autoloops.
     assert.deepEqual(config["providerAllowlist.autoloops"], [100, 200]);
-    assert.deepEqual(providerAllowlist(config, "autoloops"), []);
+    assert.deepEqual(providerAllowlist(config, "autoloops"), [100, 200]);
+    assert.equal(providerAllows(config, "autoloops", 100), true);
+    assert.equal(providerAllows(config, "autoloops", 300), false);
   });
 
   it("serves Standard DeepSeek 1214, and is a first-choice upstream right before Inferact", () => {
@@ -91,7 +93,7 @@ describe("Autoloops: settings", () => {
 
 describe("Autoloops: routing", () => {
   it("serves a caller at 100% share first, under its wire id, with thinking disabled", async () => {
-    const { service, token } = await member(ENABLED);
+    const { service, token } = await member({ ...ENABLED, AUTOLOOPS_ALLOWLIST: "100" });
     // ENG-385: a share above 10% routes as written only once the upstream has served recently.
     servedRecently(service, "autoloops");
     const response = await chat(service, token, MODEL);
@@ -109,7 +111,7 @@ describe("Autoloops: routing", () => {
   it("retries on Inferact when Autoloops fails before any bytes", async () => {
     const { service, token } = await member({
       ...ENABLED,
-      INFERACT_API_KEY: "in_test_secret",
+      INFERACT_API_KEY: "sk_test_dummy",
       INFERACT_STATUS: "on",
       INFERACT_MODELS: MODEL,
       INFERACT_CREDIT_USD: "400",
@@ -142,10 +144,11 @@ describe("Autoloops: routing", () => {
     assert.equal(zero.service.calls.autoloops.length, 0);
   });
 
-  it("follows the tiered priority list: first in tierPriority.free gets Autoloops first (ENG-1152)", async () => {
+  it("follows the tiered priority list for an allowlisted caller (ENG-1152)", async () => {
     const { service, token, admin } = await member({
       ...ENABLED,
-      OPENRELAY_API_KEY: "or_test_secret",
+      AUTOLOOPS_ALLOWLIST: "100",
+      OPENRELAY_API_KEY: "sk_test_dummy",
       OPENRELAY_STATUS: "on",
       OPENRELAY_MODELS: MODEL,
       OPENRELAY_CREDIT_USD: "1000",

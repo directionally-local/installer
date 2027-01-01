@@ -403,7 +403,7 @@ export const RUNTIME_SETTINGS = {
   "providerCredit.autoloops": { kind: "amount", env: "AUTOLOOPS_CREDIT_USD" },
   /** The most Autoloops credit everyone but admins may use a week, USD; past it the next upstream serves until Monday. "none" for no weekly budget. */
   "providerWeeklyCredit.autoloops": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_USD" },
-  /** One person's weekly Autoloops spend at most, USD, on every plan. "none" for no cap. */
+  /** Existing per-person Autoloops cap setting, USD; NOT enforced on the first-choice upstream path. */
   "providerPersonWeeklyUsd.autoloops": { kind: "usd", env: "AUTOLOOPS_PERSON_WEEKLY_USD" },
   /** Autoloops opt-in (default false: it is a first-choice upstream, not a pick of its own). */
   "providerOptIn.autoloops": { kind: "flag", env: "AUTOLOOPS_OPT_IN" },
@@ -411,7 +411,7 @@ export const RUNTIME_SETTINGS = {
   "providerPlans.autoloops": { kind: "providerPlans", env: "AUTOLOOPS_PLANS" },
   /** The Autoloops models that are on, by id; [] (the default) for none. */
   "providerModels.autoloops": { kind: "models", env: "AUTOLOOPS_MODELS" },
-  /** ENG-1152: no longer gates Autoloops (an ordinary first-choice upstream now); kept so saved config keeps validating. */
+  /** ENG-1152 rollout gate: nonempty retains pilot-only eligibility on all paths; [] explicitly opens everyone. */
   "providerAllowlist.autoloops": { kind: "githubIds", env: "AUTOLOOPS_ALLOWLIST" },
   /** ENG-1089: these old 1017-named keys are kept only so saved config keeps validating (Autoloops now serves Standard DeepSeek only via the allowlisted internal pilot). The most of Autoloops' weekly budget DeepSeek may use (everyone but admins), USD; past it Luminal serves. "none": no share of its own. */
   "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": { kind: "usd", env: "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH" },

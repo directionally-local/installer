@@ -87,7 +87,10 @@ describe("stripeEvent builder", () => {
 
   it("subscription lifecycle: started, changed, cancel scheduled, ended", async () => {
     const sub = { id: "sub_9", customer: "cus_1", currency: "usd", items: { data: [{ price: { id: PRICES.plus } }] } };
-    assert.equal((await stripeEvent(IDS, ev("customer.subscription.created", "evt_s1", sub)))?.event, "stripe_subscription_started");
+    const started = await stripeEvent(IDS, ev("customer.subscription.created", "evt_s1", sub));
+    assert.equal(started?.event, "stripe_subscription_started");
+    // ENG-1249: subscription events carry the subscription id so the churn views can join them.
+    assert.equal(started?.properties.stripe_subscription, "sub_9");
     const changed = await stripeEvent(IDS, ev("customer.subscription.updated", "evt_s2", { ...sub, items: { data: [{ price: { id: PRICES.max } }] } }, { items: { data: [{ price: { id: PRICES.plus } }] } }));
     assert.equal(changed?.event, "stripe_subscription_changed");
     assert.equal(changed?.properties.from_plan, "plus");
