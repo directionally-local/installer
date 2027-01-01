@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import type { LaptopIO } from "./commands.js";
 import { dlKeyPath, readDlKey } from "./dl-key.js";
 import { palette } from "../ui.js";
+import { cliVersion, harnessHeaders } from "./harness-launch.js";
 
 /** The extension's file name in Pi's extensions directory. */
 export const EXTENSION_FILE = "dl-limit-switch.ts";
@@ -70,6 +71,8 @@ const PROVIDER_ID = ${JSON.stringify(PROVIDER_ID)}
 const MODEL_ID = ${JSON.stringify(DEFAULT_MODEL)}
 const MODEL_NAME = ${JSON.stringify(MODEL_NAME)}
 const LIMIT_STATUSES = ${statuses}
+// The headers dl asks of every agent it launches, for the dl version that installed this hook.
+const DL_HEADERS = ${JSON.stringify(harnessHeaders("pi", cliVersion()))}
 const LIMIT_LINE = ${JSON.stringify(LIMIT_LINE)}
 const COMPAT = { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: true, supportsUsageInStreaming: true, maxTokensField: "max_tokens", sendSessionAffinityHeaders: true, sessionAffinityFormat: "openrouter", promptCacheKeyMode: "disabled" }
 
@@ -95,7 +98,7 @@ export default function (pi) {
         baseUrl: saved.baseUrl + "/v1",
         apiKey: saved.key,
         api: "openai-completions",
-        headers: { "x-dl-harness": "pi" },
+        headers: DL_HEADERS,
         models: [{
           type: "chat",
           id: MODEL_ID,

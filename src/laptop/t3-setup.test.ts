@@ -22,6 +22,7 @@ import {
   type T3SetupDeps,
 } from "./t3-setup.js";
 import { SAME_AS_OPUS_PREFIX } from "./claude.js";
+import { claudeCustomHeaders } from "./harness-launch.js";
 import { planModelLabel } from "./plan-models.js";
 import { main } from "../cli.js";
 
@@ -66,6 +67,8 @@ function expectedInstance(key: string, kimi: boolean, plan: string | null = kimi
       { name: "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", value: name(DEEPSEEK, "other"), sensitive: false },
       { name: "ANTHROPIC_SMALL_FAST_MODEL", value: DEEPSEEK, sensitive: false },
       { name: "CLAUDE_CODE_MAX_CONTEXT_TOKENS", value: "1048576", sensitive: false },
+      // Claude Code sends these on every request: Claude Code on this instance, and the dl version.
+      { name: "ANTHROPIC_CUSTOM_HEADERS", value: claudeCustomHeaders(), sensitive: false },
     ],
   };
 }
@@ -82,6 +85,10 @@ describe("dl claude's T3 setup with the legacy Hy4 alias", () => {
     assert.equal(hy4.name, "Hy4.1 Flash");
     const env = instance.environment as Array<{ name: string; value: string }>;
     assert.equal(env.find((entry) => entry.name === "ANTHROPIC_DEFAULT_HAIKU_MODEL")?.value, "tencent/hy4.1-flash");
+    // The instance names the agent and the dl version that set it up, one header a line.
+    const headers = dlClaudeInstance({ key: KEY, origin: "https://api.dl.new", models: [{ id: DEEPSEEK }], version: "0.100.0" });
+    const envOf = headers.environment as Array<{ name: string; value: string }>;
+    assert.equal(envOf.find((entry) => entry.name === "ANTHROPIC_CUSTOM_HEADERS")?.value, "x-dl-harness: claude-code\nx-dl-cli-version: 0.100.0");
     const prefs = dlClaudePreferences([{ id: DEEPSEEK }, legacy]);
     assert.ok((prefs.modelOrder as string[]).includes("tencent/hy4.1-flash"));
   });

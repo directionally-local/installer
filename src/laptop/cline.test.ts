@@ -22,6 +22,7 @@ import {
   withDlProvider,
   type ClineDeps,
 } from "./cline.js";
+import { dlVersion } from "../versions.js";
 
 const ORIGIN = "https://free.test";
 const KEY = `dlh_100_abcdefabcdef_${"s".repeat(43)}`;
@@ -109,6 +110,8 @@ describe("dl cline", () => {
       apiKey: "X",
       model: DEEPSEEK,
       baseUrl: "X",
+      // Cline sends these on every request: it is Cline, launched by this dl.
+      headers: { "x-dl-harness": "cline", "x-dl-cli-version": dlVersion() },
     });
     assert.ok(!spawned.started[0]!.settingsText!.includes(KEY), "the harness key never reaches Cline's settings");
     assert.equal(text.providers["openai-compatible"].tokenSource, "manual");
@@ -193,7 +196,7 @@ describe("dl cline", () => {
     assert.equal(parsed.lastUsedProvider, PROVIDER_ID);
     assert.deepEqual(parsed.modes, {});
     assert.deepEqual(parsed.providers[PROVIDER_ID], {
-      settings: { provider: PROVIDER_ID, apiKey: KEY, model: DEEPSEEK, baseUrl: `${ORIGIN}/v1` },
+      settings: { provider: PROVIDER_ID, apiKey: KEY, model: DEEPSEEK, baseUrl: `${ORIGIN}/v1`, headers: { "x-dl-harness": "cline", "x-dl-cli-version": dlVersion() } },
       updatedAt: "2026-12-31T00:00:00.000Z",
       tokenSource: "manual",
     });

@@ -5,11 +5,12 @@ import type { ChildProcess } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchHarness, type HarnessLaunch } from "./harness-launch.js";
+import { CLI_VERSION_HEADER, HARNESS_HEADER, claudeCustomHeaders, harnessHeaders, launchHarness, type HarnessLaunch } from "./harness-launch.js";
 import type { DlKey } from "./dl-key.js";
 import { tryKeyLine } from "./try-key.js";
 import { FREE_SPEED_LINE, freeSpeedLine } from "./free-speed.js";
 import { readAgentHistory } from "./router.js";
+import { dlVersion } from "../versions.js";
 
 /** A fake agent process: records nothing, exits with `code` on the next tick. */
 function fakeChild(code = 0): ChildProcess {
@@ -52,6 +53,16 @@ async function run(weekStatus: ((key: typeof DL_KEY) => Promise<string | undefin
   });
   return { code, out, err };
 }
+
+describe("the dl headers every launched agent sends", () => {
+  it("pairs the agent's name with the dl version, and Claude Code gets them one a line", () => {
+    assert.equal(HARNESS_HEADER, "x-dl-harness");
+    assert.equal(CLI_VERSION_HEADER, "x-dl-cli-version");
+    assert.deepEqual(harnessHeaders("codex", "1.2.3"), { "x-dl-harness": "codex", "x-dl-cli-version": "1.2.3" });
+    assert.equal(claudeCustomHeaders("1.2.3"), "x-dl-harness: claude-code\nx-dl-cli-version: 1.2.3");
+    assert.equal(claudeCustomHeaders().split("\n")[1], `x-dl-cli-version: ${dlVersion()}`);
+  });
+});
 
 describe("launchHarness: variables left out", () => {
   it("on a dl key it says the agent runs on your dl plan, never the free tier", async () => {

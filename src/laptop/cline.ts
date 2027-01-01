@@ -2,7 +2,7 @@ import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { harnessHeaders, launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DL_API_URL } from "./dl-key.js";
 import { FREE_TIER_DEFAULT_URL } from "./free-tier.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
@@ -73,6 +73,8 @@ export interface ClineSettingsInput {
   models: readonly FreeTierModel[];
   /** The account's plan, for the display names; null is Free. */
   plan?: string | null;
+  /** The dl version for the CLI version header; the running one unless replaced (tests). */
+  version?: string;
 }
 
 /** The `settings` object dl writes for the `openai-compatible` provider entry. */
@@ -83,6 +85,8 @@ export function dlClineProviderSettings(input: ClineSettingsInput): Record<strin
     apiKey: input.key,
     ...(main ? { model: canonicalModelId(main.id) } : {}),
     baseUrl: `${input.origin}/v1`,
+    // Who is calling and which dl launched this run, on every request made on this entry.
+    headers: harnessHeaders(HARNESS, input.version),
   };
 }
 

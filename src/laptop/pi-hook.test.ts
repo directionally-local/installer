@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { main } from "../cli.js";
+import { dlVersion } from "../versions.js";
 import {
   CONTEXT_LIMIT,
   DEFAULT_MODEL,
@@ -96,6 +97,9 @@ describe("dl pi hook: the extension source", () => {
     // The key is read at Pi start from dl's own key file; no key value is written here.
     assert.match(source, /directionallylocal", "dl-key\.json"/);
     assert.match(source, /apiKey: saved\.key/);
+    // It names itself and the dl that wrote it, on every request.
+    assert.ok(source.includes(`const DL_HEADERS = ${JSON.stringify({ "x-dl-harness": "pi", "x-dl-cli-version": dlVersion() })}`), "the dl headers, with this dl's version");
+    assert.match(source, /headers: DL_HEADERS/);
     assert.doesNotMatch(source, /dl_sk_|dlh_|sk_test/);
   });
 });

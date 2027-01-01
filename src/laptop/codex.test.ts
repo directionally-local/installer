@@ -9,6 +9,7 @@ import { FREE_TIER_MODELS } from "./opencode.js";
 import { GLM_MODEL, HY4_MODEL } from "./plan-models.js";
 import { bundledInstructions, CODEX_INSTALL, choices, codexArgs, codexCatalog, codexCommand, codexConfigToml, KEY_ENV, providerOverrides } from "./codex.js";
 import type { CodexDeps } from "./codex.js";
+import { dlVersion } from "../versions.js";
 import { main } from "../cli.js";
 import { snapshotTree } from "../test-support/config-snapshot.js";
 
@@ -117,7 +118,7 @@ describe("dl codex", () => {
       "model_providers.dl.env_key": '"DL_API_KEY"',
       "model_providers.dl.env_key_instructions": '"Run Codex through dl (dl codex), or set DL_API_KEY to your key from dl.new/keys."',
       "model_providers.dl.wire_api": '"responses"',
-      "model_providers.dl.http_headers": '{ "x-dl-harness" = "codex" }',
+      "model_providers.dl.http_headers": `{ "x-dl-harness" = "codex", "x-dl-cli-version" = "${dlVersion()}" }`,
       model_provider: '"dl"',
       model: `"${DEEPSEEK}"`,
       model_catalog_json: '"/tmp/dl-codex-models-test.json"',
