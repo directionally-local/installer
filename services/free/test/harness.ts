@@ -46,7 +46,26 @@ class FakeSql {
   }
 
   exec<T = Row>(query: string, ...bindings: unknown[]) {
-    const rows = this.db.prepare(query).all(...(bindings.map((value) => (value === undefined ? null : value)) as never[])) as T[];
+    const statement = this.db.prepare(query);
+    const bound = bindings.map((value) => (value === undefined ? null : value)) as never[];
+    // A plain INSERT/UPDATE/DELETE returns no rows: run it and report the rowid like Workers' sql
+    // does. RETURNING and WITH queries still return rows through all().
+    const head = query.replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*/, "");
+    if (!/^(select|with|explain|pragma)\b/i.test(head) && !/\breturning\b/i.test(query)) {
+      const info = statement.run(...bound) as { lastInsertRowid?: number | bigint; changes?: number | bigint };
+      const rows: T[] = [];
+      return {
+        toArray: () => rows,
+        one: () => {
+          throw new Error("expected one row, got 0");
+        },
+        rowsRead: 0,
+        rowsWritten: Number(info.changes ?? 0),
+        lastInsertRowid: info.lastInsertRowid === undefined ? 0 : Number(info.lastInsertRowid),
+        [Symbol.iterator]: () => rows[Symbol.iterator](),
+      };
+    }
+    const rows = statement.all(...bound) as T[];
     return {
       toArray: () => rows,
       one: () => {
@@ -54,6 +73,8 @@ class FakeSql {
         return rows[0]!;
       },
       rowsRead: rows.length,
+      rowsWritten: 0,
+      lastInsertRowid: 0,
       [Symbol.iterator]: () => rows[Symbol.iterator](),
     };
   }
@@ -271,6 +292,8 @@ export interface Service {
   directory(): any;
   account(githubId: number): any;
   stopLoss(): any;
+  /** ENG-1230: the fraud classification ledger, its own DO (fraud-levels-object.ts). */
+  fraudLevels(): any;
   /** ENG-514: activates the stop-loss window at this clock's Monday 00:00 UTC (required for uncapped). */
   activateStopLoss(): Promise<void>;
   namespaces: Record<string, FakeNamespace<unknown>>;
@@ -427,7 +450,7 @@ export function servedRecently(service: Service, upstream: string, model: string
   dropGateMemo(dir);
 }
 
-export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown; progressHeartbeatMs?: number } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }, { VitalsObject }] = await Promise.all([
+export async function createService(vars: Record<string, string> = {}, options: { email?: boolean; userEmail?: boolean; executionContext?: boolean; runtimeCache?: unknown; progressHeartbeatMs?: number } = {}): Promise<Service> {  const [{ createHandler }, { accountObjectName }, { AuthObject }, { DirectoryObject }, { AccountObject }, { RateLimiterObject }, { StatusObject }, { StopLossObject }, { HeartbeatObject }, { VitalsObject }, { FraudLevelObject }] = await Promise.all([
     import("../src/app.js"),
     import("../src/accounts.js"),
     import("../src/auth-object.js"),
@@ -438,6 +461,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     import("../src/stop-loss-object.js"),
     import("../src/heartbeat-object.js"),
     import("../src/vitals-object.js"),
+    import("../src/fraud-levels-object.js"),
   ]);
   const envRef: { env: Record<string, unknown> } = { env: {} };
   const namespaces = {
@@ -449,6 +473,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     STOPLOSS: new FakeNamespace(StopLossObject as never, envRef),
     HEARTBEAT: new FakeNamespace(HeartbeatObject as never, envRef),
     VITALS: new FakeNamespace(VitalsObject as never, envRef),
+    FRAUD_LEVELS: new FakeNamespace(FraudLevelObject as never, envRef),
   };
   envRef.env = {
     OPENROUTER_API_KEY: "sk-or-test",
@@ -769,6 +794,7 @@ export async function createService(vars: Record<string, string> = {}, options: 
     directory: () => namespaces.DIRECTORY.getByName("directory"),
     account: (githubId) => namespaces.ACCOUNT.getByName(accountObjectName(githubId)),
     stopLoss: () => namespaces.STOPLOSS!.getByName("deepseek-test"),
+    fraudLevels: () => namespaces.FRAUD_LEVELS!.getByName("classification"),
     activateStopLoss: async () => {
       const { weekStart } = await import("../src/week.js");
       const stopLoss = namespaces.STOPLOSS!.getByName("deepseek-test") as { activate(input: { at: number; now: number }): Promise<unknown> };

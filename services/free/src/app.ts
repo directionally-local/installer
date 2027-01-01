@@ -24,7 +24,7 @@ import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYN
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { analyticsAccountOf, enqueueStripeAnalytics } from "./stripe-analytics.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, recordEarlyFraudWarning, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
@@ -56,6 +56,7 @@ import { VITALS_OBJECT_NAME } from "./vitals-usage.js";
 import type { VitalsObject } from "./vitals-object.js";
 import { refreshRollupUsage } from "./rollup-usage.js";
 import { refreshRollupErrors } from "./rollup-errors.js";
+import type { FraudLevelObject } from "./fraud-levels-object.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -473,6 +474,8 @@ export interface Env {
   HEARTBEAT?: DurableObjectNamespace<HeartbeatObject>;
   /** ENG-1131: the light usage rollup's state, its own DO (vitals-object.ts), off the Directory. */
   VITALS?: DurableObjectNamespace<VitalsObject>;
+  /** ENG-1230: the append-only fraud classification ledger (fraud-levels-object.ts), a new DO. Never blocks anyone. */
+  FRAUD_LEVELS?: DurableObjectNamespace<FraudLevelObject>;
   /** ENG-1204: the secret the dl-test heartbeat presents as a bearer to POST /admin/heartbeat. */
   HEARTBEAT_KEY?: string;
   /** ENG-1210: read-only key for GET /v1/health/dl-test (the uptime dashboard's freshness monitor). Never logged. */
@@ -1058,6 +1061,13 @@ export function createHandler(options: HandlerOptions = {}): {
           await runStatusProbes(env as unknown as Record<string, unknown>, fetcher, now);
         } catch (error) {
           console.error("status probe: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1230: the 5-minute fraud alert tick (one alert per kind per window bucket).
+        try {
+          const { runFraudAlertTick } = await import("./fraud-signals.js");
+          await runFraudAlertTick({ env, now: now(), fetch: fetcher });
+        } catch (error) {
+          console.error("fraud alert tick: run failed", error instanceof Error ? error.name : "error");
         }
         return;
       }
@@ -2249,14 +2259,16 @@ export function failoverBudgetMs(primaryTimeoutMs: number, backupTimeoutMs: numb
 }
 
 /** The failover budget for one request, scaled to its primary and next-hop first-byte timeouts. */
-function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext): number {
+function requestFailoverBudgetMs(model: FreeModel, provider: Upstream, backups: readonly Upstream[] | undefined, config: FreeConfig, promptEstimate: number, stream = true, context?: FirstByteTimeoutContext, fallbackProvider?: Upstream): number {
   const primaryTimeoutMs = firstByteTimeoutMsFor(provider, model, config, promptEstimate, stream, context);
   const nextProvider = backups?.[0];
-  const fallback = nextProvider === undefined ? fallbackOf(model.id) : undefined;
+  // ENG-1164: a fallback model can be served by its live route (DeepSeek's first-choice
+  // upstreams) when its own provider is not ready; the caller passes that provider's timeout.
+  const fallback = nextProvider === undefined ? (fallbackProvider ?? fallbackOf(model.id)?.provider) : undefined;
   const backupTimeoutMs = nextProvider !== undefined
     ? firstByteTimeoutMsFor(nextProvider, model, config, promptEstimate, stream, context)
     : fallback !== undefined
-      ? firstByteTimeoutMsFor(fallback.provider, fallback, config, promptEstimate, stream, context)
+      ? firstByteTimeoutMsFor(fallback, model, config, promptEstimate, stream, context)
       : 0;
   return failoverBudgetMs(primaryTimeoutMs, backupTimeoutMs);
 }
@@ -6430,7 +6442,8 @@ async function billingPortal(c: Ctx): Promise<Response> {
  * once per event id. Handled: checkout.session.completed,
  * checkout.session.async_payment_succeeded (a delayed payment method settling), invoice.paid,
  * invoice.payment_failed, customer.subscription.updated, customer.subscription.deleted,
- * charge.refunded, charge.dispute.created and charge.dispute.closed; anything else is
+ * charge.refunded, charge.dispute.created, charge.dispute.closed and
+ * radar.early_fraud_warning.created (ENG-1230 fraud classification); anything else is
  * acknowledged and ignored.
  */
 async function billingWebhook(c: Ctx): Promise<Response> {
@@ -6651,6 +6664,9 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
     case "charge.dispute.created":
     case "charge.dispute.closed":
       return applyChargeDispute(c, event);
+    case "radar.early_fraud_warning.created":
+      // ENG-1230: a Stripe early fraud warning classifies the account (confirmed-level, read-only).
+      return recordEarlyFraudWarning(c, event);
     default:
       return "ignored";
   }
@@ -8878,7 +8894,28 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   const cooldownMs = gate.config.openRouterHostCooldownMinutes * 60_000;
   const failingHosts = cooldownMs > 0 && serving.provider === "openrouter" ? await hosts(c).failingHosts(c.now() - cooldownMs) : [];
   const started = c.now();
-  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) });
+  /**
+   * ENG-1164: the step to the model's fallback model (GLM/Hy4/GPT-6 -> DeepSeek) after a failure
+   * before any bytes reach the client. The fallback model's own provider when it can serve now,
+   * as before; otherwise the fallback model's live serving route (DeepSeek's first-choice
+   * upstreams while Luminal is out of credit), never the provider that just failed when another
+   * can serve it. Undefined when no other provider can serve the fallback model.
+   */
+  const fallbackStep = (model: FreeModel, avoid: Upstream | undefined): Step | undefined => {
+    const backup = fallbackOf(model.id);
+    if (!backup) return undefined;
+    if (providerReady(backup.provider, gate.config, gate)) return { model: backup, provider: backup.provider, fallback: true };
+    const routed = servingModel(backup, gate, gate.config, identity.githubId, false, planState?.team !== undefined, promptTokens, speedTier, null, recordedClient);
+    if (!routed) return undefined;
+    // Only a live first-choice upstream of the fallback model is a route for it; the legacy
+    // OpenRouter compatibility route (when Luminal has no key at all) is not one.
+    const ready: readonly Upstream[] = firstChoiceUpstreams(gate.config, backup, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, identity.githubId, false);
+    const provider = [routed.provider, ...(routed.backups ?? [])].find((candidate) => candidate !== avoid && ready.includes(candidate));
+    if (provider === undefined) return undefined;
+    return { model: onUpstream(backup, provider), provider, fallback: true };
+  };
+  const failoverFallback = fallbackStep(serving.model, serving.provider);
+  const budgetMs = requestFailoverBudgetMs(serving.model, serving.provider, serving.backups, gate.config, promptEstimate, upstreamStream, { tier: speedTier, cachedShare: conversation?.cachedShare ?? null, ...(conversation?.home !== undefined ? { home: conversation.home } : {}) }, failoverFallback?.provider);
   let warmRetried = false;
   const trustSession = sessionId ?? (identity.harnessKeyId ? `harness:${identity.harnessKeyId}` : undefined);
 
@@ -9080,15 +9117,16 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
 
   /**
    * What to try next when an attempt fails before anything reaches the client (429, 5xx, a
-   * timeout): a model's other upstreams that can serve, in order (GLM 5.3 Flash: Open Relay after
-   * DeepInfra; DeepSeek: Luminal after its first choices), then the model's fallback (DeepSeek)
-   * when its provider is ready. OpenAI's models have only the fallback.
+   * timeout, an empty answer): a model's other upstreams that can serve, in order (GLM 5.3 Flash:
+   * Open Relay after DeepInfra; DeepSeek: Luminal after its first choices), then the model's
+   * fallback (DeepSeek) on its ready route (see fallbackStep). OpenAI's models have only the
+   * fallback.
    */
   const nextSteps = (model: FreeModel, backups: readonly Upstream[]): Step[] => {
     const requestedModel = modelById(model.id)!;
     const steps: Step[] = backups.map((provider) => ({ model: onUpstream(requestedModel, provider), provider, fallback: false }));
-    const backup = fallbackOf(model.id);
-    if (backup && providerReady(backup.provider, gate.config, gate)) steps.push({ model: backup, provider: backup.provider, fallback: true });
+    const fallback = fallbackStep(model, serving.provider);
+    if (fallback) steps.push(fallback);
     return steps;
   };
 
@@ -11375,6 +11413,13 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   const actor = { githubId: identity.githubId, login: identity.login, now };
   // Team plans (ENG-189): the team object and the manual set-up path in /admin.
   if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
+  // ENG-1230: the fraud classification ledger (read-only view: counts, recent changes, alerts).
+  if (method === "GET" && rest === "fraud-levels") {
+    const { fraudLevelsAdmin } = await import("./fraud-signals.js");
+    const view = await fraudLevelsAdmin(c, c.url.searchParams.get("account"));
+    if (!view) return apiError(503, "fraud_levels_unavailable", "The fraud ledger isn't available in this environment.");
+    return json(view);
+  }
   // ENG-1135: subscriptions held for payment review at their first paid invoice.
   if ((method === "GET" && rest === "payment-review") || (method === "POST" && rest === "payment-review/release")) {
     return paidAdmin(c, rest.endsWith("/release") ? "payment-review/release" : "payment-review", method);
