@@ -10,7 +10,7 @@
  * the login, email, IP, user agent or session.
  */
 
-import { accountIdOf } from "./accounts.js";
+import { accountIdOf, parseAccountId } from "./accounts.js";
 import { VISIT_PATH } from "./telemetry.js";
 
 export const POSTHOG_CAPTURE_URL = "https://us.i.posthog.com/capture/";
@@ -248,6 +248,77 @@ export function capturesForRow(row: FunnelRow, opts: { historical?: boolean } = 
   const identify = buildIdentify(row, opts);
   if (identify) out.push(identify);
   return out;
+}
+
+/** One NDJSON line from the R2 funnel archive (ENG-1259): our schema, no PostHog-only fields. */
+export interface FunnelArchiveRecord {
+  uuid: string;
+  event: string;
+  source?: string;
+  distinct_id: string;
+  ts_ms: number;
+  props?: Record<string, unknown> | null;
+}
+
+function validArchiveBase(record: FunnelArchiveRecord): boolean {
+  if (!record || typeof record !== "object") return false;
+  if (typeof record.uuid !== "string" || record.uuid.length === 0) return false;
+  if (typeof record.event !== "string" || record.event.length === 0) return false;
+  if (typeof record.distinct_id !== "string" || record.distinct_id.length === 0) return false;
+  if (typeof record.ts_ms !== "number" || !Number.isFinite(record.ts_ms) || !Number.isSafeInteger(record.ts_ms) || record.ts_ms < 0) return false;
+  // A safe integer can still be outside Date's range (8.64e15 ms); toISOString would throw.
+  if (record.ts_ms > 8_640_000_000_000_000) return false;
+  return true;
+}
+
+/**
+ * Rebuild the PostHog capture event for one R2 archive record (ENG-1231 one-off replay). The
+ * archive keeps our vendor-neutral schema only, so the PostHog-only fields are added back here:
+ * $lib, $geoip_disable and (for a historical replay) historical_migration. Never mutates the
+ * record or its props. Undefined when the record cannot be attached to a person or has no time.
+ */
+export function buildCaptureFromArchive(record: FunnelArchiveRecord, opts: { historical?: boolean } = {}): CaptureEvent | undefined {
+  if (!validArchiveBase(record)) return undefined;
+  const properties: Record<string, unknown> = { ...(record.props ?? {}), $lib: "dl-server", $geoip_disable: true };
+  if (opts.historical) properties.historical_migration = true;
+  return {
+    uuid: record.uuid,
+    event: record.event,
+    distinct_id: record.distinct_id,
+    timestamp: new Date(record.ts_ms).toISOString(),
+    properties,
+  };
+}
+
+/**
+ * Rebuild the $identify for an archived account_created record: the anonymous v:<visitor> person
+ * is stitched to the acct_<id> person, exactly like buildIdentify. The archive does not keep the
+ * funnel row id, so the original uuid (uuidV5("funnel:<id>:identify")) cannot be rebuilt; derive
+ * a deterministic uuid from the capture uuid instead, so replays stay idempotent.
+ */
+export function buildIdentifyFromArchive(record: FunnelArchiveRecord, opts: { historical?: boolean } = {}): CaptureEvent | undefined {
+  if (!validArchiveBase(record)) return undefined;
+  if (record.event !== "funnel_account_created") return undefined;
+  if (parseAccountId(record.distinct_id) === undefined) return undefined;
+  const props = record.props ?? {};
+  const visitor = props.visitor;
+  if (typeof visitor !== "string" || visitor.length === 0) return undefined;
+  const timestamp = new Date(record.ts_ms).toISOString();
+  const properties: Record<string, unknown> = {
+    $anon_distinct_id: `v:${visitor}`,
+    $set: { signup_at: timestamp },
+    $lib: "dl-server",
+    $geoip_disable: true,
+  };
+  if (typeof props.utm_source === "string" && props.utm_source) properties.$set_once = { first_touch_channel: props.utm_source };
+  if (opts.historical) properties.historical_migration = true;
+  return {
+    uuid: uuidV5("funnel-archive-identify:" + record.uuid),
+    event: "$identify",
+    distinct_id: record.distinct_id,
+    timestamp,
+    properties,
+  };
 }
 
 export interface ForwardResult {
