@@ -225,14 +225,15 @@ describe("ENG-172: the referral page's joined friends, credit earned and named l
     const joined = await referral();
     assert.equal(joined.joined.length, 1);
     assert.equal(joined.joined[0].login, "pagepal");
-    assert.equal(joined.joined[0].rewarded, false, "the reward is paid on the friend's first request");
+    assert.equal(joined.joined[0].rewarded, false, "ENG-1147: the reward waits for the friend's first successful subscription payment, not a request");
     assert.ok(!Number.isNaN(Date.parse(joined.joined[0].joinedAt)));
     assert.equal(joined.earnedRealTokens, 0);
 
+    // A request from the Free account no longer earns it; the status stays unrewarded.
     assert.equal((await chat(service, friend.token)).status, 200);
-    const credited = await referral();
-    assert.equal(credited.joined[0].rewarded, true);
-    assert.equal(credited.earnedRealTokens, REWARD);
+    const afterRequest = await referral();
+    assert.equal(afterRequest.joined[0].rewarded, false);
+    assert.equal(afterRequest.earnedRealTokens, 0);
   });
 
   it("an email pilot sign-up's referral link is neutral and leaks no part of the address", async () => {
