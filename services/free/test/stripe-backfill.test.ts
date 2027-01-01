@@ -219,6 +219,31 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.equal(posts.length, 1);
     assert.equal(BACKFILL_BATCH_MAX, 100);
   });
+
+  it("expand is sent as expand[]=… (live Stripe 400s 'Invalid array' on a bare expand=)", async () => {
+    const urls: string[] = [];
+    const fetcher = (async (url: string) => {
+      urls.push(url);
+      const q = new URL(url).searchParams;
+      // Live Stripe: `expand=data.charge` -> 400; only the bracketed array form is accepted.
+      if (q.has("expand") || /[?&]expand=/.test(url)) return new Response(JSON.stringify({ error: { message: "Invalid array" } }), { status: 400 });
+      return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const deps = {
+      fetcher,
+      key: "rk_test_x",
+      now: () => 1_000_000,
+      sleep: async () => {},
+      accountOf: () => undefined,
+      postBatch: async () => {},
+    };
+    await runBackfill(deps, { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER });
+    assert.equal(urls.length, 5);
+    for (const path of ["/v1/refunds?", "/v1/radar/early_fraud_warnings?"]) {
+      const url = urls.find((u) => u.includes(path)) ?? "";
+      assert.ok(url.includes("expand[]=data.charge"), `${path} must send expand[]: ${url}`);
+    }
+  });
 });
 
 function ev(type: string, id: string, object: Record<string, unknown>): StripeEvent {

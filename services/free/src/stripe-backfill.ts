@@ -219,7 +219,10 @@ async function listAll(
   let cursor: string | undefined;
   for (;;) {
     await pace();
-    const qs = new URLSearchParams({ limit: "100", ...query, ...(cursor ? { starting_after: cursor } : {}) });
+    // URLSearchParams percent-encodes the brackets in `expand[]`, and Stripe answers 400 "Invalid
+    // array" to a bare `expand=`; a bracketed key is emitted as-is (its value is still encoded).
+    const params: Array<[string, string]> = [["limit", "100"], ...Object.entries(query), ...(cursor ? [["starting_after", cursor] as [string, string]] : [])];
+    const qs = params.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
     const response = await fetcher(`${STRIPE_API}${path}?${qs}`, { headers: { authorization: `Bearer ${key}` } });
     if (!response.ok) throw new Error(`Stripe ${path} answered ${response.status}`);
     const page = (await response.json()) as { data?: Record<string, any>[]; has_more?: boolean };
@@ -264,9 +267,9 @@ export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "ke
   // charge is expanded because that is where the customer lives; EFWs carry charge.expandable.
   const subscriptions = await listAll(deps.fetcher, deps.key, "/v1/subscriptions", { status: "all" }, pace);
   const invoices = await listAll(deps.fetcher, deps.key, "/v1/invoices", {}, pace);
-  const refunds = await listAll(deps.fetcher, deps.key, "/v1/refunds", { expand: "data.charge" }, pace);
+  const refunds = await listAll(deps.fetcher, deps.key, "/v1/refunds", { "expand[]": "data.charge" }, pace);
   const disputes = await listAll(deps.fetcher, deps.key, "/v1/disputes", {}, pace);
-  const earlyFraudWarnings = await listAll(deps.fetcher, deps.key, "/v1/radar/early_fraud_warnings", { expand: "data.charge" }, pace);
+  const earlyFraudWarnings = await listAll(deps.fetcher, deps.key, "/v1/radar/early_fraud_warnings", { "expand[]": "data.charge" }, pace);
   return { subscriptions, invoices, refunds, disputes, earlyFraudWarnings };
 }
 
