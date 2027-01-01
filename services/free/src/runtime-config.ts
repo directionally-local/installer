@@ -388,6 +388,8 @@ export const RUNTIME_SETTINGS = {
   "providerOptIn.openrouter": { kind: "flag", env: "OPENROUTER_OPT_IN" },
   "providerPlans.openrouter": { kind: "providerPlans", env: "OPENROUTER_PLANS" },
   "providerModels.openrouter": { kind: "models", env: "OPENROUTER_MODELS" },
+  /** ENG-1223: the account numbers (personId) the OpenRouter per-person pilot serves, and only they; [] (the default) serves nobody. */
+  "providerAllowlist.openrouter": { kind: "githubIds", env: "OPENROUTER_ALLOWLIST" },
   /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */
   "providerStatus.autoloops": { kind: "providerStatus", env: "AUTOLOOPS_STATUS" },
   /** Prepaid Autoloops credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */

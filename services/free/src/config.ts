@@ -1315,6 +1315,7 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerOptIn.openrouter": flag(env.OPENROUTER_OPT_IN, d["providerOptIn.openrouter"], "OPENROUTER_OPT_IN"),
     "providerPlans.openrouter": plans("OPENROUTER_PLANS", d["providerPlans.openrouter"]),
     "providerModels.openrouter": list("OPENROUTER_MODELS", d["providerModels.openrouter"], isRegistryModelList, "a comma-separated list of OpenRouter model ids"),
+    "providerAllowlist.openrouter": idList("OPENROUTER_ALLOWLIST", d["providerAllowlist.openrouter"]),
     performanceRouting: flag(env.PERFORMANCE_ROUTING, d.performanceRouting, "PERFORMANCE_ROUTING"),
     tieredSpeedRouting: flag(env.TIERED_SPEED_ROUTING, d.tieredSpeedRouting, "TIERED_SPEED_ROUTING"),
     "tierMinTokensPerSecond.internal": whole(env.TIER_MIN_TOKENS_PER_SECOND_INTERNAL, d["tierMinTokensPerSecond.internal"], "TIER_MIN_TOKENS_PER_SECOND_INTERNAL"),

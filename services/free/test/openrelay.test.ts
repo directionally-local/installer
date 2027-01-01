@@ -72,8 +72,8 @@ describe("Open Relay: settings and defaults", () => {
     assert.deepEqual(providerSettings(config, "openrelay"), { status: "paused", creditUsd: 200, weeklyCreditUsd: 25, optIn: false, personWeeklyUsd: 0.5, plans: "all", models: [KIMI, GLM_FLASH] });
     const glm = modelById(GLM_FLASH)!;
     assert.deepEqual({ family: glm.family, pool: glm.pool, line: glm.line, context: glm.contextWindow, fallback: glm.fallback }, { family: "deepseek", pool: "deepseek", line: "glm", context: 1_048_576, fallback: MODEL });
-    // DeepInfra first (ENG-287), then Open Relay.
-    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"]]);
+    // DeepInfra first (ENG-287), then Open Relay; ENG-1223: OpenRouter last, an allowlisted pilot only.
+    assert.deepEqual(upstreamsOf(glm).map((upstream) => [upstream.provider, upstream.upstreamModel]), [["deepinfra", "zai-org/GLM-5.3-Flash"], ["openrelay", "openrelay/glm-5.3-flash"], ["openrouter", "z-ai/glm-5.3-flash"]]);
     // $0.50 a person a week, its own cap across both upstreams.
     assert.equal(config["modelPersonWeeklyUsd.glm-5.3-flash"], 0.5);
     // About 15M tokens a week at the ration mix (mostly cache reads).

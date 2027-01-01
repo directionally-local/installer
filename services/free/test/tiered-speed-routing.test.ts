@@ -388,13 +388,18 @@ describe("Tiered speed routing: routeServing", () => {
       },
     };
     const gate = gateWith(view);
-    // Internal and paid both pick Inferact, Relace next (qualifying for paid, emergency for internal), then DeepInfra, Open Relay, Luminal, OpenRouter.
-    assert.deepEqual(route(config, gate, "internal"), { provider: "inferact", backups: ["relace", "deepinfra", "openrelay", "luminal", "openrouter"] });
-    assert.deepEqual(route(config, gate, "paid"), { provider: "inferact", backups: ["relace", "deepinfra", "openrelay", "luminal", "openrouter"] });
+    // ENG-1223: OpenRouter is an allowlistedOnly pilot: a caller not on its allowlist never gets it.
+    // Internal and paid both pick Inferact, Relace next (qualifying for paid, emergency for internal), then DeepInfra, Open Relay, Luminal.
+    assert.deepEqual(route(config, gate, "internal"), { provider: "inferact", backups: ["relace", "deepinfra", "openrelay", "luminal"] });
+    assert.deepEqual(route(config, gate, "paid"), { provider: "inferact", backups: ["relace", "deepinfra", "openrelay", "luminal"] });
     // Free: Open Relay first, DeepInfra, then the cash providers as emergency backups only.
-    assert.deepEqual(route(config, gate, "free"), { provider: "openrelay", backups: ["deepinfra", "inferact", "relace", "luminal", "openrouter"] });
+    assert.deepEqual(route(config, gate, "free"), { provider: "openrelay", backups: ["deepinfra", "inferact", "relace", "luminal"] });
     // Unknown tier defaults to free (no paid routing without a known paying caller).
-    assert.deepEqual(route(config, gate), { provider: "openrelay", backups: ["deepinfra", "inferact", "relace", "luminal", "openrouter"] });
+    assert.deepEqual(route(config, gate), { provider: "openrelay", backups: ["deepinfra", "inferact", "relace", "luminal"] });
+    // With the allowlist set (an allowlisted caller is person 100 here) the pilot is a ready
+    // first-choice upstream, so tiered routing is off for them and OpenRouter is first (ENG-1198).
+    const allowed = readFreeConfig({ ...TIERED_ON, OPENROUTER_STATUS: "on", OPENROUTER_MODELS: MODEL, OPENROUTER_CREDIT_USD: "10", OPENROUTER_WEEKLY_CREDIT_USD: "10", OPENROUTER_ALLOWLIST: "100" });
+    assert.equal(route(allowed, gate, "paid")?.provider, "openrouter");
   });
 
   it("paid picks Relace when Inferact is below its floor or unmeasured; free picks DeepInfra when Open Relay is paused", () => {

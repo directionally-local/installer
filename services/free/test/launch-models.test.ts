@@ -43,8 +43,9 @@ describe("ENG-287: the catalogue entries", () => {
     assert.deepEqual([glm.contextWindow, glm.maxOutputTokens, glm.vision, glm.reasoning], [1_048_576, 32_768, false, true]);
     assert.equal(glm.plans, "all");
     assert.equal(glm.ownCaps, true);
-    // Open Relay as backup; skipped while not listed or off.
-    assert.deepEqual(glm.backups?.map((entry) => entry.provider), ["openrelay"]);
+    // Open Relay as backup; skipped while not listed or off. ENG-1223: OpenRouter is the last
+    // backup, an allowlisted pilot only.
+    assert.deepEqual(glm.backups?.map((entry) => entry.provider), ["openrelay", "openrouter"]);
   });
 
   it("offers the DeepInfra models only while its key is set and it is on", () => {

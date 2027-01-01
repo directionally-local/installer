@@ -138,7 +138,7 @@ import { collectChatStream, meterStream, outputChars, outputText } from "./sse.j
 import { parseInferactUsage } from "./inferact-usage.js";
 import { degenerate, DEGENERATE_ERROR_MESSAGE, type DegenerateInfo, guardStream, logDegenerate, logStreamTimeout } from "./degenerate.js";
 import type { ProviderId, RegistryProviderId, RegistryRoute, RegistrySettingsConfig } from "./providers.js";
-import { accessOf, approxTokens, cacheKeyOf, chatPayload, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
+import { accessOf, approxTokens, cacheKeyOf, chatPayload, contextTooLong, firstChoiceServing, firstChoiceUpstreams, FIRST_CHOICE_CANARY_PERCENT, offeredModels, FALLBACK_BLOCKS, isProviderId, isRegistryProvider, formatRationTokens, listedUpstream, luminalShortPromptFor, modelPlans, openRouterPayload, openRelayRequest, personCapUsd, personSpendKey, proOnly, providerAllows, providerFallbackNotice, providerKey, providerLimitMessage, providerModels, providerSettings, providerSpec, PROVIDERS, publicUpstreams, rationOf, registryRoute, reportedCharge, resetDay, takesPromptCacheKey, ultrafastBlock, upstreamBlock, type ProviderBlock, type ProviderSpend } from "./providers.js";
 import { rankPerformance, type PerformanceRoutingView } from "./performance-routing.js";
 import { publicSpeedFromPolicy, speedTierFor, tieredSpeedRules, tierOrder, tierStateKey, type PublicSpeed, type SpeedTier, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { conversationKeyFor, type ConversationServe } from "./conversation-affinity.js";
@@ -2311,8 +2311,8 @@ function noRouteBlocks(
  * Why a registry provider's model can't serve this caller now (providers.ts registryBlock), or
  * undefined. Admins skip the opt-in cap; nothing else.
  */
-function blockFor(model: FreeModel, config: FreeConfig, gate: Pick<Runtime, "providerSpend" | "personProviderWeekUsd">, isAdmin: boolean, plan?: Plan): ProviderBlock | undefined {
-  return routeFor(model, config, gate, isAdmin, plan).block;
+function blockFor(model: FreeModel, config: FreeConfig, gate: Pick<Runtime, "providerSpend" | "personProviderWeekUsd">, isAdmin: boolean, plan?: Plan, personId?: number): ProviderBlock | undefined {
+  return routeFor(model, config, gate, isAdmin, plan, personId).block;
 }
 
 /**
@@ -2320,9 +2320,9 @@ function blockFor(model: FreeModel, config: FreeConfig, gate: Pick<Runtime, "pro
  * can or the caller can't use it (providers.ts registryRoute). The person's spend is the one their
  * cap counts (personSpendKey: the model's own across upstreams, or the provider's).
  */
-function routeFor(model: FreeModel, config: FreeConfig, gate: Pick<Runtime, "providerSpend" | "personProviderWeekUsd">, isAdmin: boolean, plan?: Plan): RegistryRoute {
+function routeFor(model: FreeModel, config: FreeConfig, gate: Pick<Runtime, "providerSpend" | "personProviderWeekUsd">, isAdmin: boolean, plan?: Plan, personId?: number): RegistryRoute {
   if (!isRegistryProvider(model.provider)) return { upstreams: [] };
-  return registryRoute(config, model, gate.providerSpend, isAdmin ? undefined : (gate.personProviderWeekUsd?.[personSpendKey(model)] ?? 0), isAdmin ? undefined : plan);
+  return registryRoute(config, model, gate.providerSpend, isAdmin ? undefined : (gate.personProviderWeekUsd?.[personSpendKey(model)] ?? 0), isAdmin ? undefined : plan, personId);
 }
 
 /**
@@ -2442,9 +2442,12 @@ export function isCooledDown(cooled: readonly string[], provider: string, modelI
 export function routeServing(
   ...args: Parameters<typeof routeServingCore>
 ): ReturnType<typeof routeServingCore> {
-  const [requested, gate, config, , fast = false] = args;
+  const [requested, gate, config, personId, fast = false] = args;
   const serving = routeServingCore(...args);
+  // ENG-1223: OpenRouter is an allowlistedOnly pilot: only a caller on `providerAllowlist.openrouter`
+  // gets it as the cash-backed tail; everyone else routes as if it had no credit.
   if (requested.id !== DEEPSEEK_MODEL || fast || config.primaryUpstream === "openrouter" ||
+      !providerAllows(config, "openrouter", personId, fast) ||
       upstreamBlock(config, requested, "openrouter", gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }) !== undefined) return serving;
   if (serving?.provider === "openrouter") return serving;
   if (!serving) return { model: onUpstream(requested, "openrouter"), provider: "openrouter", fallback: false };
@@ -2531,7 +2534,7 @@ function routeServingCore(
     // budgets), split into the ones this person is sent to first and the rest. A Fast plan
     // (`fast`) reaches the gated Ultra-fast upstream; a standard plan never does.
     const ready = firstChoiceUpstreams(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, personId, fast);
-    const usual = usualServing(requested, gate, config);
+    const usual = usualServing(requested, gate, config, personId);
     // ENG-904: with `tieredSpeedRouting` on, Standard DeepSeek's first choice is picked per caller
     // tier from each ready first-choice upstream's recent measured speed against the tier's floor,
     // with hysteresis held by the Directory object. Below-floor or unmeasured upstreams stay as
@@ -2625,7 +2628,7 @@ function routeServingCore(
     if (next) return { model: onUpstream(requested, next), provider: next, fallback: false, backups: after };
     return usual;
   }
-  return usualServing(requested, gate, config);
+  return usualServing(requested, gate, config, personId);
 }
 
 /** servingModel without `firstChoice` upstreams for a model whose own provider isn't a registry one. */
@@ -2633,10 +2636,11 @@ function usualServing(
   requested: FreeModel,
   gate: ProviderGate,
   config: FreeConfig,
+  personId?: number,
 ): { model: FreeModel; provider: Upstream; fallback: boolean; backups?: Upstream[] } | undefined {
   const primary = config.primaryUpstream;
   if (isRegistryProvider(requested.provider)) {
-    const [first, ...backups] = registryRoute(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }).upstreams;
+    const [first, ...backups] = registryRoute(config, requested, gate.providerSpend ?? { usedUsd: {}, weekUsd: {} }, undefined, undefined, personId).upstreams;
     return first ? { model: onUpstream(requested, first), provider: first, fallback: false, backups } : undefined;
   }
   // The owner's explicit switch wins when that provider can serve this model.
@@ -5472,7 +5476,8 @@ export function modelAvailability(config: FreeConfig, gate: ProviderGate): Model
     if (model.ultraFastOnly) return true; // Fast-plan product, checked as a Fast route below.
     if (!isRegistryProvider(model.provider)) return model.enabledByDefault !== false;
     // Missing keys and pauses must not hide enabled models from the check.
-    return upstreamsOf(model).some(({ provider }) => isRegistryProvider(provider) && providerSettings(config, provider).models.includes(model.id));
+    // ENG-1223: the allowlisted OpenRouter pilot does not make a model enabled.
+    return upstreamsOf(model).some(({ provider }) => isRegistryProvider(provider) && provider !== "openrouter" && providerSettings(config, provider).models.includes(model.id));
   }).map((model) => {
     const spend = gate.providerSpend ?? { usedUsd: {}, weekUsd: {} };
     let route = routeServing(model, gate, config, undefined, model.ultraFastOnly === true);
@@ -6624,7 +6629,7 @@ async function modelsFor(c: Ctx, config: FreeConfig, githubId: number, person: R
   const personProviderWeekUsd = gate.personProviderWeekUsd ?? (isAdmin || !listed.some((model) => isRegistryProvider(model.provider)) ? undefined : await directory(c).personProviderWeek(githubId, c.now()));
   // A Pro-only provider's models (providers.ts `plans`) aren't listed for a free account.
   const plan = await planForProviders(c, config, githubId, listed);
-  return listed.filter((model) => blockFor(model, config, { providerSpend: gate.providerSpend, ...(personProviderWeekUsd ? { personProviderWeekUsd } : {}) }, isAdmin, plan) === undefined);
+  return listed.filter((model) => blockFor(model, config, { providerSpend: gate.providerSpend, ...(personProviderWeekUsd ? { personProviderWeekUsd } : {}) }, isAdmin, plan, githubId) === undefined);
 }
 
 async function modelsByBudget(c: Ctx, config: FreeConfig, githubId: number, person: Runtime["person"], ultraFast = false): Promise<readonly FreeModel[]> {
@@ -8263,7 +8268,7 @@ async function chat(c: Ctx, input: { identity: Caller; body?: Record<string, unk
   // GLM 5.3 Flash has two upstreams (DeepInfra, then Open Relay): it's blocked only when neither
   // can serve; the block names the upstream it is about. Its Pro-only rule and person cap are its own.
   const providerPlan = planServe ? "pro" : await planForProviders(c, gate.config, identity.githubId, [requested]);
-  const route = routeFor(requested, gate.config, planServe ? { ...gate, personProviderWeekUsd: {} } : gate, unmetered, providerPlan);
+  const route = routeFor(requested, gate.config, planServe ? { ...gate, personProviderWeekUsd: {} } : gate, unmetered, providerPlan, identity.githubId);
   const block = route.block;
   let effective = requested;
   let fallbackNotice: string | undefined;
@@ -10241,8 +10246,10 @@ export function upstreamRequestId(upstream: string, response: Response): string 
 
 /** A registry wire model is distinct from the explicit or implicit legacy OpenRouter route. */
 function registryOpenRouterModel(model: FreeModel, config: FreeConfig): boolean {
+  // ENG-1223: the registry wire id is the model's OpenRouter upstream entry (`onUpstream`), not the
+  // model's own provider's wire id (`providerModels` keeps the model's own upstreamModel).
   return config.primaryUpstream !== "openrouter" && config["providerStatus.openrouter"] === "on" &&
-    model.upstreamModel === "deepseek/deepseek-v4.1-flash-1214";
+    providerModels("openrouter").some((entry) => onUpstream(entry, "openrouter").upstreamModel === model.upstreamModel);
 }
 
 /** The registry route is pinned; never accept caller-supplied routing or privacy overrides. */

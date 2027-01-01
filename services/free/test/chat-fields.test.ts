@@ -181,7 +181,8 @@ describe("ENG-440: upstream payloads drop unsupported client fields", () => {
   });
 
   it("openrouter (registry route)", async () => {
-    const { service, token } = await member({ OPENROUTER_STATUS: "on", OPENROUTER_CREDIT_USD: "100", OPENROUTER_WEEKLY_CREDIT_USD: "10" });
+    // ENG-1223: the registry OpenRouter route is an allowlistedOnly pilot (person 100 is alice below).
+    const { service, token } = await member({ OPENROUTER_STATUS: "on", OPENROUTER_CREDIT_USD: "100", OPENROUTER_WEEKLY_CREDIT_USD: "10", OPENROUTER_ALLOWLIST: "100" });
     service.setLuminal(() => new Response("unavailable", { status: 503 }));
     // The registry route refuses client routing/privacy overrides up front (400); send the rest.
     const { provider: _provider, route: _route, models: _models, transforms: _transforms, ...clientBody } = CLIENT_BODY;

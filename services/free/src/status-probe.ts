@@ -160,8 +160,9 @@ export function servingProviders(config: FreeConfig, model: FreeModel, spend: Pr
   if (isRegistryProvider(model.provider)) {
     // ENG-604: a backup upstream is a route people get too (Hy4.1 Flash's Fireworks), so the page
     // probes it: with DeepInfra paused, Hy4 is served by Fireworks, not dark.
+    // ENG-1223: the allowlisted OpenRouter pilot backup is not a route everyone gets.
     const own = ready(model.provider) ? [model.provider] : [];
-    const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => ready(provider));
+    const backups = (model.backups ?? []).map((upstream) => upstream.provider as string).filter((provider) => provider !== "openrouter" && ready(provider));
     return [...new Set([...own, ...backups])];
   }
   const usual = usualServing(config, model, spend);

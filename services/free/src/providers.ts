@@ -165,7 +165,21 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     // live share and tier priority decide who it serves.
     capsEveryone: true,
   },
-  { id: "openrouter", name: "OpenRouter", website: "https://openrouter.ai/", baseUrl: "https://openrouter.ai/api/v1", apiStyle: "openai-chat", keyEnv: "OPENROUTER_API_KEY", kind: "registry" },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    website: "https://openrouter.ai/",
+    baseUrl: "https://openrouter.ai/api/v1",
+    apiStyle: "openai-chat",
+    keyEnv: "OPENROUTER_API_KEY",
+    kind: "registry",
+    // ENG-1223: a per-person pilot (Standard DeepSeek, GLM 5.3 Flash, Hy4.1 Flash); only the GitHub
+    // ids in `providerAllowlist.openrouter` reach it, never a default, first choice or backup for
+    // anyone else and never named publicly. Its cash accounting (usage.cost) and privacy pin
+    // (data_collection "deny", zdr true, allow_fallbacks false) are unchanged.
+    allowlistedOnly: true,
+    hidden: true,
+  },
 ];
 
 /** The registry-style providers: the ones with `provider<Setting>.<id>` settings. */
@@ -388,6 +402,12 @@ export type RegistrySettingsConfig = {
    * and the tiered `tierPriority` lists decide who it serves.
    */
   "providerAllowlist.autoloops": readonly number[];
+  /**
+   * ENG-1223: the GitHub ids this per-person pilot serves (`allowlistedOnly`), and only they.
+   * Empty: nobody. Not a public setting and never a fallback: a person not on the list keeps the
+   * model's normal upstreams with no error.
+   */
+  "providerAllowlist.openrouter": readonly number[];
   "providerStatus.autoloops": ProviderStatus;
   "providerCredit.autoloops": number;
   "providerWeeklyCredit.autoloops": number | undefined;
@@ -445,7 +465,11 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
   "providerPersonWeeklyUsd.openrouter": undefined,
   "providerOptIn.openrouter": false,
   "providerPlans.openrouter": "all",
-  "providerModels.openrouter": [DEEPSEEK_MODEL],
+  // ENG-1223: the three models it is a pilot upstream of (DeepSeek, GLM 5.3 Flash, Hy4.1 Flash).
+  "providerModels.openrouter": providerModels("openrouter")
+    .filter((model) => model.enabledByDefault !== false)
+    .map((model) => model.id),
+  "providerAllowlist.openrouter": [],
   // ENG-781: performance routing off: today's firstChoicePercent routing applies.
   performanceRouting: false,
   // ENG-904: tiered minimum-speed routing off: today's routing applies byte for byte.
@@ -699,8 +723,9 @@ export function registryBlock(
   spend: ProviderSpend,
   personWeekUsd?: number,
   plan?: "free" | "pro",
+  personId?: number,
 ): ProviderBlock | undefined {
-  return registryRoute(config, model, spend, personWeekUsd, plan).block;
+  return registryRoute(config, model, spend, personWeekUsd, plan, personId).block;
 }
 
 /**
@@ -751,14 +776,19 @@ export interface RegistryRoute {
  * Which of a registry model's upstreams can serve it now, and why it can't when none can (or
  * the person can't use it). In order: every upstream's own block (upstreamBlock), then a free
  * account asking for a Pro-only model (`plan` "free"; modelPlans), then the person's weekly cap
- * (`personWeekUsd`, the spend personSpendKey counts; admins pass undefined for both). When no
- * upstream can serve, the block is the first upstream's that a fallback may follow
- * (FALLBACK_BLOCKS: its credit or budget), else the first one with a key, else "no_key".
+ * (`personWeekUsd`, the spend personSpendKey counts; admins pass undefined for both). An
+ * `allowlistedOnly` pilot upstream (OpenRouter, ENG-1223) is left out unless `personId` is on its
+ * allowlist. When no upstream can serve, the block is the first upstream's that a fallback may
+ * follow (FALLBACK_BLOCKS: its credit or budget), else the first one with a key, else "no_key".
  */
-export function registryRoute(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personWeekUsd?: number, plan?: "free" | "pro"): RegistryRoute {
+export function registryRoute(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personWeekUsd?: number, plan?: "free" | "pro", personId?: number): RegistryRoute {
   if (!isRegistryProvider(model.provider)) return { upstreams: [] };
   const blocks = upstreamsOf(model)
     .filter((upstream): upstream is typeof upstream & { provider: RegistryProviderId } => isRegistryProvider(upstream.provider))
+    // ENG-1223: the allowlisted OpenRouter pilot is left out for every caller not on its allowlist,
+    // so it is never a default, first choice or backup for them. Fireworks' Hy4.1 Flash backup stays
+    // ungated (ENG-604): its allowlist only gates its first-choice routes.
+    .filter((upstream) => upstream.provider !== "openrouter" || providerAllows(config, "openrouter", personId))
     .map((upstream) => ({ provider: upstream.provider, block: upstreamBlock(config, model, upstream.provider, spend) }));
   const upstreams = blocks.filter((entry) => entry.block === undefined).map((entry) => entry.provider);
   if (upstreams.length === 0) {
@@ -829,8 +859,8 @@ export function routeCallers(config: Partial<RegistrySettingsConfig>): RouteCall
  * ENG-880: whether `provider` is a usable upstream of `model` for a caller of this class right
  * now, by the same rules the request path uses: `upstreamBlock` (key, pause, model listed, credit
  * and weekly budgets), `providerAllows` for a first-choice pilot and the Ultra Fast entry,
- * pro-only models for a free caller, and OpenRouter's Standard-only last resort. Person-level
- * caps, cooldowns and measured routing order are not part of this check.
+ * pro-only models for a free caller. Person-level caps, cooldowns and measured routing order are
+ * not part of this check.
  */
 export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeModel, provider: string, spend: ProviderSpend, caller: RouteCaller): boolean {
   if (!upstreamsOf(model).some((entry) => entry.provider === provider)) return false;
@@ -839,20 +869,16 @@ export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeMo
   }
   if (isRegistryProvider(model.provider)) {
     // registryRoute: own provider and backups through upstreamBlock; a pro-only model refuses a free caller.
+    // ENG-1223: the allowlisted OpenRouter pilot serves its allowlist only (Fireworks' Hy4 backup stays ungated, ENG-604).
     if (caller.plan === "free" && modelPlans(config, model) === "pro") return false;
+    if (provider === "openrouter" && !providerAllows(config, provider, caller.personId, caller.fast)) return false;
     return isProviderId(provider) && upstreamBlock(config, model, provider, spend) === undefined;
   }
   if (provider === "openai") return config.openaiApiKey !== undefined && (spend.usedUsd.openai ?? 0) < config.openaiCreditUsd;
   if (provider === "luminal") return config.luminalApiKey !== undefined && (spend.usedUsd.luminal ?? 0) < config.luminalCreditUsd;
   if (!isProviderId(provider)) return false;
-  if (!isFirstChoice(model, provider) && provider === "openrouter") {
-    // routeServing appends the cash-backed OpenRouter backup for Standard DeepSeek only; a pinned
-    // primaryUpstream="openrouter" reaches it on the Fast route too.
-    const primary = (config as { primaryUpstream?: string }).primaryUpstream;
-    if (model.id !== DEEPSEEK_MODEL || (caller.fast && primary !== "openrouter")) return false;
-    return providerAllows(config, provider, caller.personId, caller.fast) && upstreamBlock(config, model, provider, spend) === undefined;
-  }
-  // A firstChoice upstream: a gated pilot serves only its allowlist or a Fast plan.
+  // A firstChoice upstream (or an allowlistedOnly pilot backup, ENG-1223): a gated pilot serves
+  // only its allowlist or a Fast plan.
   return providerAllows(config, provider, caller.personId, caller.fast) && upstreamBlock(config, model, provider, spend) === undefined;
 }
 
@@ -866,6 +892,9 @@ export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeMo
 export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personId?: number, fast = false): RegistryProviderId[] {
   return (model.firstChoice ?? [])
     .map((upstream) => upstream.provider)
+    // ENG-1223: OpenRouter is a cash pilot for the Standard route only; a Fast-plan route
+    // (`fast`) stays on its gated ultra-fast upstream and its backups.
+    .filter((provider) => !(fast && provider === "openrouter"))
     .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerAllows(config, provider, personId, fast) && upstreamBlock(config, model, provider, spend) === undefined);
 }
 
@@ -1351,7 +1380,8 @@ export function openRouterPayload(body: Record<string, unknown>, input: { model:
   for (const field of OPENRELAY_FIELDS) if (body[field] !== undefined) payload[field] = body[field];
   return { ...payload, model: input.model.upstreamModel, max_tokens: input.maxTokens, stream: input.stream,
     usage: { include: true }, ...(input.stream ? { stream_options: { include_usage: true } } : {}),
-    provider: { order: ["DeepInfra"], only: ["DeepInfra"], allow_fallbacks: false, data_collection: "deny", zdr: true } };
+    // ENG-1223: no host pin; zdr + data_collection "deny" keep every model on a zero-retention host.
+    provider: { data_collection: "deny", allow_fallbacks: false, zdr: true } };
 }
 
 /** Actual provider cash cost, never the person's token-price allowance. */

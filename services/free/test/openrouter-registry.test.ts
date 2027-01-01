@@ -14,7 +14,9 @@ const { routeServing } = await import("../src/app.js");
 const BASE = { OPENROUTER_API_KEY: "sk_test_dummy", GITHUB_CLIENT_ID: "c", GITHUB_CLIENT_SECRET: "s", TOKEN_SIGNING_KEY: "x".repeat(32), LUMINAL_API_KEY: "sk_test_dummy" };
 const ENABLED = { OPENROUTER_STATUS: "on", OPENROUTER_CREDIT_USD: "100", OPENROUTER_WEEKLY_CREDIT_USD: "10" };
 const EXISTING = { OPENRELAY_API_KEY: "sk_test_dummy", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL, DEEPINFRA_API_KEY: "sk_test_dummy", DEEPINFRA_STATUS: "on" };
-const PIN = { only: ["DeepInfra"], order: ["DeepInfra"], allow_fallbacks: false, data_collection: "deny", zdr: true };
+// ENG-1223: no host pin; zdr + data_collection "deny" keep every model on a zero-retention host.
+const PIN = { data_collection: "deny", allow_fallbacks: false, zdr: true };
+const ALLOWED = { OPENROUTER_ALLOWLIST: "100" };
 const model = modelById(MODEL)!;
 const registryModel = onUpstream(model, "openrouter");
 const spend = { usedUsd: {}, weekUsd: {} };
@@ -41,18 +43,21 @@ function streamed(cost: number): Response {
 }
 
 describe("OpenRouter registry settings and privacy", () => {
-  it("is registered only for Standard DeepSeek, paused and zero-budget by default, reusing the runtime key", () => {
+  it("is registered for Standard DeepSeek, GLM 5.3 Flash and Hy4.1 Flash, paused and zero-budget by default, reusing the runtime key", () => {
     const config = readFreeConfig(BASE);
     assert.equal(providerSpec("openrouter").kind, "registry");
     assert.equal(providerSpec("openrouter").keyEnv, "OPENROUTER_API_KEY");
+    assert.equal(providerSpec("openrouter").allowlistedOnly, true);
+    assert.equal(providerSpec("openrouter").hidden, true);
     assert.equal(providerKey(config, "openrouter"), BASE.OPENROUTER_API_KEY);
-    assert.deepEqual(providerModels("openrouter").map((entry) => entry.id), [MODEL]);
+    assert.deepEqual(providerModels("openrouter").map((entry) => entry.id), [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4.1-flash"]);
     const settings = providerSettings(config, "openrouter");
     assert.equal(settings.status, "paused");
     assert.equal(settings.creditUsd, 0);
     assert.equal(settings.weeklyCreditUsd, 0);
     assert.equal(settings.plans, "all");
     assert.equal(settings.optIn, false);
+    assert.deepEqual(settings.models, [MODEL, "z-ai/glm-5.3-flash", "tencent/hy4.1-flash"]);
     assert.deepEqual(routeServing(model, gate, config, 100)?.backups ?? [], []);
     assert.equal(probeTargets(config, spend, NOW).some((entry) => entry.provider.id === "openrouter"), false);
   });
@@ -60,7 +65,7 @@ describe("OpenRouter registry settings and privacy", () => {
   it("reads env and live runtime settings, including resets", async () => {
     const config = readFreeConfig({ ...BASE, ...ENABLED });
     assert.equal(providerSettings(config, "openrouter").creditUsd, 100);
-    const update = { "providerStatus.openrouter": "on", "providerCredit.openrouter": 75, "providerWeeklyCredit.openrouter": 3, "providerModels.openrouter": [MODEL] };
+    const update = { "providerStatus.openrouter": "on", "providerCredit.openrouter": 75, "providerWeeklyCredit.openrouter": 3, "providerModels.openrouter": [MODEL], "providerAllowlist.openrouter": [100] };
     assert.ok("changes" in parseSettingsUpdate(update));
     const overrides = readOverrides(Object.entries(update).map(([key, value]) => ({ key: `override:${key}`, value: JSON.stringify(value) })));
     const live = applyOverrides(readFreeConfig(BASE), overrides);
@@ -77,7 +82,7 @@ describe("OpenRouter registry settings and privacy", () => {
     assert.equal(service.calls.openRouter.length, 1);
   });
 
-  it("pins both host lists and privacy and omits all client identifiers, metadata and routing fields", () => {
+  it("pins privacy without a host pin and omits all client identifiers, metadata and routing fields", () => {
     for (const stream of [false, true]) {
       const payload = openRouterPayload({ messages: [{ role: "user", content: "hello" }], user: "client", metadata: { user_id: "client" }, session_id: "session", safety_identifier: "safe", prompt_cache_key: "cache", provider: { only: ["other"], zdr: false }, models: ["other"], route: "fallback", max_completion_tokens: 99 }, { model: registryModel, maxTokens: 20, stream });
       assert.equal(payload.model, "deepseek/deepseek-v4.1-flash-1214");
@@ -91,7 +96,7 @@ describe("OpenRouter registry settings and privacy", () => {
 
   it("rejects routing/privacy overrides without sending an OpenRouter request or charging", async () => {
     for (const field of ["provider", "route", "models", "transforms", "allow_fallbacks", "data_collection", "zdr"]) {
-      const { service, token } = await member();
+      const { service, token } = await member(ALLOWED);
       const response = await chat(service, token, { [field]: field === "provider" ? { only: ["other"], zdr: false } : false });
       assert.equal(response.status, 400, field);
       assert.equal(service.calls.openRouter.length, 0);
@@ -100,7 +105,7 @@ describe("OpenRouter registry settings and privacy", () => {
     }
   });
 
-  it("probes use the same pin, no identifiers, and obey paused/credit/weekly gates", async () => {
+  it("probes use the same privacy pin, no identifiers, and obey paused/credit/weekly gates", async () => {
     const config = readFreeConfig({ ...BASE, ...ENABLED });
     const target = probeTargets(config, spend, NOW).find((entry) => entry.provider.id === "openrouter")!;
     assert.ok(target);
@@ -139,36 +144,37 @@ describe("OpenRouter registry settings and privacy", () => {
 
 describe("OpenRouter last-resort ranking", () => {
   const measure = (tps: number): ModelMeasure => ({ tokensPerSecond: tps, ttftMs: 1, successRate24h: 1, measuredAt: NOW, sampleCount: 30, source: "traffic" });
+  // ENG-1223: OpenRouter is an allowlistedOnly pilot. A caller NOT on `providerAllowlist.openrouter`
+  // keeps the old last-resort ranking; an allowlisted caller may get it (ENG-1198 ranks a ready
+  // allowlisted pilot ahead of the firstChoicePercent split).
   for (const performance of [false, true]) for (const team of [false, true]) {
-    it(`stays last with performance=${performance}, team=${team}, fastest measurement and active hysteresis`, () => {
+    it(`stays last for a non-allowlisted caller with performance=${performance}, team=${team}, fastest measurement and active hysteresis`, () => {
       const config = readFreeConfig({ ...BASE, ...ENABLED, ...EXISTING, PERFORMANCE_ROUTING: String(performance) });
       const measures = { [measureKey(MODEL, "openrouter", "luminal")]: measure(10000), [measureKey(MODEL, "luminal", "luminal")]: measure(100), [measureKey(MODEL, "openrelay", "luminal")]: measure(120), [measureKey(MODEL, "deepinfra", "luminal")]: measure(150) };
-      const served = routeServing(model, { ...gate, performance: { measures, active: { [MODEL]: "openrouter" } } }, config, 100, false, ["luminal", "openrelay", "deepinfra", "openrouter"], team)!;
+      const served = routeServing(model, { ...gate, performance: { measures, active: { [MODEL]: "openrouter" } } }, config, 200, false, ["luminal", "openrelay", "deepinfra", "openrouter"], team)!;
       const order = [served.provider, ...(served.backups ?? [])];
-      assert.equal(order.at(-1), "openrouter");
-      assert.deepEqual(new Set(order.slice(0, -1)), new Set(["luminal", "openrelay", "deepinfra"]));
-      assert.equal(order.filter((id) => id === "openrouter").length, 1);
-      assert.notEqual(served.provider, "openrouter");
+      assert.equal(order.includes("openrouter"), false, "not on the allowlist: never routed");
+      assert.deepEqual(new Set(order), new Set(["luminal", "openrelay", "deepinfra"]));
+      assert.equal(order.filter((id) => id === "openrouter").length, 0);
     });
   }
 
-  it("stays behind an enabled Relace with measured routing both off and on", () => {
+  it("stays behind an enabled Relace with measured routing both off and on, for a non-allowlisted caller", () => {
     for (const performance of [false, true]) {
       const config = readFreeConfig({ ...BASE, ...ENABLED, ...EXISTING,
         RELACE_API_KEY: "rl_test", RELACE_STATUS: "on", RELACE_MODELS: MODEL,
         RELACE_CREDIT_USD: "100", RELACE_WEEKLY_CREDIT_USD: "10",
         PERFORMANCE_ROUTING: String(performance),
       });
-      const served = routeServing(model, gate, config, 100)!;
+      const served = routeServing(model, gate, config, 200)!;
       const order = [served.provider, ...(served.backups ?? [])];
-      assert.equal(order.at(-1), "openrouter");
-      assert.deepEqual(new Set(order.slice(0, -1)), new Set(["luminal", "openrelay", "deepinfra", "relace"]));
-      assert.equal(order.filter((provider) => provider === "openrouter").length, 1);
+      assert.equal(order.includes("openrouter"), false);
+      assert.deepEqual(new Set(order), new Set(["luminal", "openrelay", "deepinfra", "relace"]));
     }
   });
 
   it("is used alone only when all existing upstreams are unavailable and it has credit", () => {
-    const config = readFreeConfig({ ...BASE, ...ENABLED, LUMINAL_CREDIT_USD: "0" });
+    const config = readFreeConfig({ ...BASE, ...ENABLED, ...ALLOWED, LUMINAL_CREDIT_USD: "0" });
     const served = routeServing(model, gate, config, 100)!;
     assert.equal(served.provider, "openrouter");
     assert.equal(served.model.upstreamModel, registryModel.upstreamModel);
@@ -178,19 +184,22 @@ describe("OpenRouter last-resort ranking", () => {
   });
 
   it("does not bypass registry credit gating through the implicit legacy path when Luminal has no key", () => {
-    const config = readFreeConfig({ ...BASE, ...ENABLED, LUMINAL_API_KEY: "" });
+    const config = readFreeConfig({ ...BASE, ...ENABLED, ...ALLOWED, LUMINAL_API_KEY: "" });
     assert.equal(routeServing(model, gate, config, 100)?.model.upstreamModel, registryModel.upstreamModel);
     assert.equal(routeServing(model, { ...gate, providerSpend: { usedUsd: { openrouter: 100 }, weekUsd: {} } }, config, 100), undefined);
   });
 
   it("never adds OpenRouter to Ultra Fast or the standard id on a Fast route", () => {
     for (const vars of [{ FIREWORKS_API_KEY: "" }, { FIREWORKS_API_KEY: "sk_test_dummy", FIREWORKS_STATUS: "paused" }]) {
-      const config = readFreeConfig({ ...BASE, ...ENABLED, ...vars, LUMINAL_API_KEY: "", LUMINAL_CREDIT_USD: "0" });
+      const config = readFreeConfig({ ...BASE, ...ENABLED, ...ALLOWED, ...vars, LUMINAL_API_KEY: "", LUMINAL_CREDIT_USD: "0" });
       assert.equal(routeServing(modelById(ULTRAFAST_MODEL)!, gate, config, 100, true), undefined);
-      assert.equal(routeServing(model, gate, config, 100, true), undefined);
-      assert.equal(routeServing(model, gate, config, 100, false)?.provider, "openrouter", "Standard still has its last resort");
+      // ENG-1223: for an allowlisted caller on the Standard route OpenRouter is a first choice now.
+      assert.equal(routeServing(model, gate, config, 100, false)?.provider, "openrouter", "Standard route: allowlisted pilot");
+      // A non-allowlisted caller (200) never sees it, on any route.
+      assert.equal(routeServing(model, gate, config, 200, true), undefined);
+      assert.equal(routeServing(model, gate, config, 200, false), undefined);
     }
-    const config = readFreeConfig({ ...BASE, ...ENABLED, FIREWORKS_API_KEY: "sk_test_dummy" });
+    const config = readFreeConfig({ ...BASE, ...ENABLED, ...ALLOWED, FIREWORKS_API_KEY: "sk_test_dummy" });
     for (const requested of [modelById(ULTRAFAST_MODEL)!, model]) {
       const served = routeServing(requested, gate, config, 100, true)!;
       assert.equal(served.provider, "fireworks");
@@ -199,7 +208,7 @@ describe("OpenRouter last-resort ranking", () => {
   });
 
   it("keeps an enabled registry unavailable without its API key", async () => {
-    const config = readFreeConfig({ ...BASE, ...ENABLED, OPENROUTER_API_KEY: "", LUMINAL_API_KEY: "" });
+    const config = readFreeConfig({ ...BASE, ...ENABLED, ...ALLOWED, OPENROUTER_API_KEY: "", LUMINAL_API_KEY: "" });
     assert.equal(routeServing(model, gate, config, 100), undefined);
     assert.equal(probeTargets(config, spend, NOW).some((entry) => entry.provider.id === "openrouter"), false);
     const { service, token } = await member({ OPENROUTER_API_KEY: "", LUMINAL_API_KEY: "" });
@@ -215,23 +224,23 @@ describe("OpenRouter last-resort ranking", () => {
     }
   });
 
-  it("tries all existing ready upstreams before OpenRouter on real failover", async () => {
-    const { service, token } = await member(EXISTING);
+  it("is never a failover target for a non-allowlisted caller", async () => {
+    const { service, token } = await member({ ...EXISTING });
     const order: string[] = [];
     service.setLuminal(() => { order.push("luminal"); return failed(); });
     service.setOpenRelay(() => { order.push("openrelay"); return failed(); });
     service.setDeepInfra(() => { order.push("deepinfra"); return failed(); });
     service.setOpenRouter(() => { order.push("openrouter"); return completion(usage(100, 10)); });
-    assert.equal((await chat(service, token)).status, 200);
-    assert.equal(order.at(-1), "openrouter");
-    assert.deepEqual(new Set(order.slice(0, -1)), new Set(["luminal", "openrelay", "deepinfra"]));
+    assert.equal((await chat(service, token)).status, 503);
+    assert.deepEqual(new Set(order), new Set(["luminal", "openrelay", "deepinfra"]));
+    assert.equal(order.includes("openrouter"), false);
   });
 });
 
 describe("OpenRouter cash accounting", () => {
   for (const stream of [false, true]) for (const cost of [0, 0.125]) {
     it(`records actual cash ${cost}, streaming=${stream}, in requests, ledger and weekly credit`, async () => {
-      const { service, token } = await member();
+      const { service, token } = await member(ALLOWED);
       service.setOpenRouter(() => stream ? streamed(cost) : completion(usage(1000, 50, 200, cost)));
       const response = await chat(service, token, { stream, user: "client", metadata: { user_id: "client" }, session_id: "client-session", safety_identifier: "client-safe", prompt_cache_key: "client-cache" });
       assert.equal(response.status, 200, stream ? undefined : await response.clone().text());
@@ -254,25 +263,24 @@ describe("OpenRouter cash accounting", () => {
   }
 
   for (const stream of [false, true]) for (const cost of [0, 0.125]) {
-    it(`records actual try-key cash ${cost}, streaming=${stream}, instead of allowance prices`, async () => {
-      const service = await createService({ ...BASE, ...ENABLED, TRY_KEY_ON: "true", LUMINAL_API_KEY: "" });
+    it(`never sends try-key cash ${cost}, streaming=${stream}, to the allowlisted pilot`, async () => {
+      // ENG-1223: try keys have no GitHub account (no person id), so the allowlisted OpenRouter pilot
+      // never serves them; with no other upstream they get 503, never an OpenRouter call.
+      const service = await createService({ ...BASE, ...ENABLED, ...ALLOWED, TRY_KEY_ON: "true", LUMINAL_API_KEY: "" });
       const issued = await service.request("POST", "/v1/try-keys", { body: { deviceId: "device-eng816-test" } });
       assert.equal(issued.status, 200, await issued.clone().text());
-      const { key, keyId } = await issued.json() as { key: string; keyId: string };
+      const { key } = await issued.json() as { key: string; keyId: string };
       service.setOpenRouter(() => stream ? streamed(cost) : completion(usage(1000, 50, 200, cost)));
       const response = await chat(service, key, { stream });
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 503);
       await response.text();
       await service.settle();
-      assert.deepEqual(service.calls.openRouter[0]!.body.provider, PIN);
-      assert.equal(service.calls.openRouter.length, 1);
-      const row = await service.directory().tryKey(keyId);
-      assert.equal(row?.usd, cost);
+      assert.equal(service.calls.openRouter.length, 0);
     });
   }
 
   it("charges the weekly credit cap and does not fall through to legacy once exhausted", async () => {
-    const { service, token } = await member({ OPENROUTER_WEEKLY_CREDIT_USD: "0.1" });
+    const { service, token } = await member({ ...ALLOWED, OPENROUTER_WEEKLY_CREDIT_USD: "0.1" });
     service.setOpenRouter(() => completion(usage(1000, 50, 0, 0.125)));
     assert.equal((await chat(service, token)).status, 200);
     // ENG-1180: gate() memoises the provider spend for 2 s (GATE_MEMO_TTL_MS).
@@ -282,7 +290,7 @@ describe("OpenRouter cash accounting", () => {
   });
 
   it("does not double-count registry cash toward spend milestones", async () => {
-    const { service, token } = await member();
+    const { service, token } = await member(ALLOWED);
     service.setOpenRouter(() => completion(usage(1000, 50, 0, 30)));
     assert.equal((await chat(service, token)).status, 200);
     const row = db(service).prepare("SELECT COUNT(*) AS count FROM alerts_sent WHERE key LIKE 'spend-milestone:%'").get() as { count: number };
@@ -299,3 +307,6 @@ describe("OpenRouter cash accounting", () => {
     assert.equal((service.calls.openRouter[0]!.body.provider as Record<string, unknown>).allow_fallbacks, true);
   });
 });
+
+
+

@@ -98,7 +98,8 @@ describe("Hy4.1 Flash upstreams: settings", () => {
     assert.deepEqual([hy4.provider, hy4.upstreamModel], ["deepinfra", HY4_WIRE]);
     assert.deepEqual(hy4.prices, { input: 0.056, cached: 0.0024, output: 0.2248 });
     const upstreams = upstreamsOf(hy4);
-    assert.deepEqual(upstreams.map((upstream) => upstream.provider), ["deepinfra", "fireworks"]);
+    // ENG-1223: OpenRouter is the last backup, an allowlisted pilot only.
+    assert.deepEqual(upstreams.map((upstream) => upstream.provider), ["deepinfra", "fireworks", "openrouter"]);
     const fireworks = upstreams[1]!;
     assert.equal(fireworks.upstreamModel, FIREWORKS_HY4_WIRE);
     assert.deepEqual(fireworks.creditPrices, { input: 0.07, cached: 0.003, output: 0.281 });
