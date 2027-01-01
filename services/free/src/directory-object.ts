@@ -8303,7 +8303,7 @@ export class DirectoryObject extends DurableObject {
         return;
       }
       if (record.trustSession && !record.isAdmin && record.status !== "upstream_error") noteTrustSession(this.ctx.storage.sql, record.githubId, record.trustSession, record.at);
-      const requestId = this.ctx.storage.sql.exec(
+      const insertedRequest = this.ctx.storage.sql.exec<{ id: number }>(
         `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, paid,
                                upstream, credit_usd, ttfb_ms, ttft_ms, upstream_error, upstream_outcome, via_key, harness, session_key, failover, upstream_id, upstream_status, asked_model,
                                received_at_ms, settle_at_ms, stream_end_at_ms, attempt_index, attempt_start_ms, headers_ms, first_content_ms, last_content_ms, attempt_end_ms, speed_tier, cache_signal, key_id, plan_tier)
@@ -8347,7 +8347,10 @@ export class DirectoryObject extends DurableObject {
         record.cacheSignal ?? null,
         record.keyId ?? null,
         record.planTier ?? null,
-      ).toArray()[0]?.id as number;
+      ).toArray()[0];
+      // Ash review: an explicit guard, so a missing id fails loudly instead of becoming `undefined`.
+      if (!insertedRequest || typeof insertedRequest.id !== "number") throw new Error("requests insert returned no id");
+      const requestId = insertedRequest.id;
       // ENG-815 cache-aware routing: keep the conversation on the provider that last served it.
       if (record.conversation) this.#recordConversationServe(record.conversation, record.at);
       // ENG-902: content-free financial detail, kept beyond the raw log's pruning. INSERT OR IGNORE
