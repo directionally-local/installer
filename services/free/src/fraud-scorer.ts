@@ -132,13 +132,25 @@ export const FALLBACK_RULES: FraudRules = {
   alert: { failedPaymentSpike: Number.POSITIVE_INFINITY, cvcFailSpike: Number.POSITIVE_INFINITY, smallChargeBurst: Number.POSITIVE_INFINITY, cardAcrossAccounts: Number.POSITIVE_INFINITY, signupBurstNetwork: Number.POSITIVE_INFINITY, suspectedJump: Number.POSITIVE_INFINITY, windowMin: 0 },
 };
 
-/** Where the private rules live on dl-test; never committed, never printed. */
+/**
+ * Where the private rules live on dl-test; never committed, never printed. The Worker reads
+ * them from the `FRAUD_RULES` env var (JSON, set as a Worker secret by Mateo from this file
+ * with the deploy); the repo holds no threshold numbers.
+ */
 export const FRAUD_RULES_PATH = "/root/work/private-fraud-rules.json";
 
-/** Parse the private rules file into FraudRules; anything missing falls back to FALLBACK_RULES. */
+/** Parse the private rules file into FraudRules; a JSON string (a Worker secret) is parsed first; anything missing falls back to FALLBACK_RULES. */
 export function parseFraudRules(raw: unknown): FraudRules {
-  if (!raw || typeof raw !== "object") return FALLBACK_RULES;
-  const obj = raw as Record<string, unknown>;
+  let value = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return FALLBACK_RULES;
+    }
+  }
+  if (!value || typeof value !== "object") return FALLBACK_RULES;
+  const obj = value as Record<string, unknown>;
   const num = (v: unknown, fallback: number): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback);
   const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length === 2).map((x) => x.toUpperCase()) : []);
   const weights: Partial<Record<FraudReason, number>> = { ...FALLBACK_RULES.weights };
