@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ADMIN_ID, createInvite, createService, errorCode } from "./harness.js";
 import { adminCookie } from "./admin-web.js";
 import { accountIdOf } from "../src/accounts.js";
-import { parseRequestDays, REQUEST_DAYS_SQL, REQUEST_DAYS_SUBSCRIPTION_SQL } from "../src/request-days.js";
+import { parseRequestDays, REQUEST_DAYS_SQL, REQUEST_DAYS_COVERAGE_SQL, REQUEST_DAYS_SUBSCRIPTION_SQL } from "../src/request-days.js";
 import { DAY_MS } from "../src/week.js";
 
 const PATH = "/v1/admin/analytics/request-days";
@@ -11,6 +11,7 @@ const RANGE = "from=2026-12-21&to=2027-01-01";
 const ACCOUNT = 100;
 const QUERY = "account=" + accountIdOf(ACCOUNT) + "&" + RANGE;
 const AT = Date.parse("2027-01-01T12:34:56Z");
+const ADMITTED_AT = Date.parse("2026-11-01T10:00:00Z");
 const dayOf = (date: string) => Date.parse(date + "T00:00:00Z") / DAY_MS;
 
 async function fixture(now = AT) {
@@ -22,7 +23,7 @@ async function fixture(now = AT) {
   await state.settle();
   const sql = state.storage.sql;
   for (const id of [ACCOUNT, 200]) {
-    sql.exec("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (?, ?, 'active', ?, 'test')", id, "synthetic" + id, now);
+    sql.exec("INSERT INTO people (github_id, login, status, admitted_at, admitted_via) VALUES (?, ?, 'active', ?, 'test')", id, "synthetic" + id, ADMITTED_AT);
   }
   const get = (query = QUERY) => service.request("GET", PATH + "?" + query, { headers: { cookie } });
   const row = (date: string, requests: number, account = ACCOUNT, admin = 0) => sql.exec(
@@ -59,7 +60,7 @@ describe("ENG-1270 bounded daily request counts", () => {
     }
   });
 
-  it("uses exact UTC half-open bounds, sums admin variants, and distinguishes observed zero from unknown", async () => {
+  it("uses exact UTC half-open bounds, sums admin variants, and proves covered missing days are zero", async () => {
     const { row, get } = await fixture();
     row("2026-12-20", 9000);
     row("2026-12-21", 2);
@@ -74,26 +75,83 @@ describe("ENG-1270 bounded daily request counts", () => {
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.deepEqual(await response.json(), {
       source: "person_daily", accountId: accountIdOf(ACCOUNT), from: "2026-12-21", to: "2027-01-01",
-      fetchedAt: new Date(AT).toISOString(), coverage: "observed_rows_only",
+      fetchedAt: new Date(AT).toISOString(), definition: "request_attempts", coverage: "retained_daily_rollup",
+      coverageFrom: "2026-12-20", admittedAt: new Date(ADMITTED_AT).toISOString(),
       days: Array.from({ length: 11 }, (_, offset) => {
         const date = new Date((dayOf("2026-12-21") + offset) * DAY_MS).toISOString().slice(0, 10);
-        const requests = offset === 0 ? 5 : offset === 1 ? 0 : offset === 10 ? 7 : null;
-        return { date, requests, status: requests === null ? "unknown" : "observed" };
+        const requests = offset === 0 ? 5 : offset === 10 ? 7 : 0;
+        return { date, requests, status: "observed" };
       }),
-      knownRequests: 12, unknownDays: 8,
+      knownRequests: 12, unknownDays: 0,
     });
   });
 
-  it("returns unknown days for an existing person with no rows and 404 for an unknown person", async () => {
+  it("returns unknown days with null coverage when the rollup is entirely empty, and 404 for an unknown person", async () => {
     const { get } = await fixture();
     const response = await get();
     assert.equal(response.status, 200);
-    const body = await response.json() as { days: Array<{ requests: number | null; status: string }>; knownRequests: number; unknownDays: number };
+    const body = await response.json() as { coverageFrom: string | null; admittedAt: string; days: Array<{ requests: number | null; status: string }>; knownRequests: number; unknownDays: number };
+    assert.equal(body.coverageFrom, null);
+    assert.equal(body.admittedAt, new Date(ADMITTED_AT).toISOString());
     assert.equal(body.days.length, 11);
     assert.ok(body.days.every((day) => day.requests === null && day.status === "unknown"));
     assert.equal(body.knownRequests, 0);
     assert.equal(body.unknownDays, 11);
     assert.equal((await get("account=acct_zzz&" + RANGE)).status, 404);
+  });
+
+  it("uses global coverage from another account before the requested range to prove missing days are zero", async () => {
+    const { row, get } = await fixture();
+    row("2026-12-20", 10, 200);
+    const response = await get();
+    assert.equal(response.status, 200);
+    const body = await response.json() as { coverageFrom: string; days: Array<{ requests: number; status: string }>; knownRequests: number; unknownDays: number };
+    assert.equal(body.coverageFrom, "2026-12-20");
+    assert.equal(body.days.length, 11);
+    assert.ok(body.days.every((day) => day.requests === 0 && day.status === "observed"));
+    assert.equal(body.knownRequests, 0);
+    assert.equal(body.unknownDays, 0);
+  });
+
+  it("keeps days before global coverage unknown, even before account admission", async () => {
+    const { sql, row, get } = await fixture();
+    sql.exec("UPDATE people SET admitted_at = ? WHERE github_id = ?", Date.parse("2026-12-25T12:00:00Z"), ACCOUNT);
+    row("2026-12-23", 10, 200);
+    const response = await get("account=acct_2s&from=2026-12-21&to=2026-12-25");
+    assert.equal(response.status, 200);
+    const body = await response.json() as { coverageFrom: string; days: unknown[]; knownRequests: number; unknownDays: number };
+    assert.equal(body.coverageFrom, "2026-12-23");
+    assert.deepEqual(body.days, [
+      { date: "2026-12-21", requests: null, status: "unknown" },
+      { date: "2026-12-22", requests: null, status: "unknown" },
+      { date: "2026-12-23", requests: 0, status: "before_account" },
+      { date: "2026-12-24", requests: 0, status: "before_account" },
+    ]);
+    assert.equal(body.knownRequests, 0);
+    assert.equal(body.unknownDays, 2);
+  });
+
+  it("uses the UTC admission day for before_account zeros, with actual observed evidence taking precedence", async () => {
+    const { sql, row, get } = await fixture();
+    const admittedAt = "2026-12-24T23:59:59.999Z";
+    sql.exec("UPDATE people SET admitted_at = ? WHERE github_id = ?", Date.parse(admittedAt), ACCOUNT);
+    row("2026-12-20", 10, 200);
+    row("2026-12-21", 4); // Real activity can predate the recorded admission timestamp.
+    row("2026-12-22", 0); // Even an explicit zero row remains observed before admission.
+    const response = await get("account=acct_2s&from=2026-12-21&to=2026-12-26");
+    assert.equal(response.status, 200);
+    const body = await response.json() as { coverageFrom: string; admittedAt: string; days: unknown[]; knownRequests: number; unknownDays: number };
+    assert.equal(body.coverageFrom, "2026-12-20");
+    assert.equal(body.admittedAt, admittedAt);
+    assert.deepEqual(body.days, [
+      { date: "2026-12-21", requests: 4, status: "observed" },
+      { date: "2026-12-22", requests: 0, status: "observed" },
+      { date: "2026-12-23", requests: 0, status: "before_account" },
+      { date: "2026-12-24", requests: 0, status: "observed" },
+      { date: "2026-12-25", requests: 0, status: "observed" },
+    ]);
+    assert.equal(body.knownRequests, 4);
+    assert.equal(body.unknownDays, 0);
   });
 
   it("resolves only indexed checkout claims, ignoring nulls and duplicate claims, rejecting ambiguity", async () => {
@@ -183,6 +241,9 @@ describe("ENG-1270 bounded daily request counts", () => {
     const sourcePlan = sql.exec<{ detail: string }>("EXPLAIN QUERY PLAN " + REQUEST_DAYS_SQL, ACCOUNT, dayOf("2026-12-01"), dayOf("2027-01-01")).toArray();
     assert.ok(sourcePlan.some((row) => /SEARCH person_daily USING INDEX person_daily_person .*github_id=.*day>.*day</.test(row.detail)), JSON.stringify(sourcePlan));
     assert.ok(sourcePlan.every((row) => !/SCAN person_daily/.test(row.detail)), JSON.stringify(sourcePlan));
+    const coveragePlan = sql.exec<{ detail: string }>("EXPLAIN QUERY PLAN " + REQUEST_DAYS_COVERAGE_SQL).toArray();
+    assert.ok(coveragePlan.some((row) => /SEARCH person_daily USING PRIMARY KEY/.test(row.detail)), JSON.stringify(coveragePlan));
+    assert.ok(coveragePlan.every((row) => !/SCAN person_daily/.test(row.detail)), JSON.stringify(coveragePlan));
     const subPlan = sql.exec<{ detail: string }>("EXPLAIN QUERY PLAN " + REQUEST_DAYS_SUBSCRIPTION_SQL, "sub_test").toArray();
     assert.ok(subPlan.some((row) => /SEARCH paid_checkouts USING INDEX paid_checkouts_subscription/.test(row.detail)), JSON.stringify(subPlan));
     assert.ok(subPlan.every((row) => !/SCAN paid_checkouts/.test(row.detail)), JSON.stringify(subPlan));
@@ -212,13 +273,32 @@ describe("ENG-1270 bounded daily request counts", () => {
     try {
       const response = await get("subscription=sub_readonly&" + RANGE);
       assert.equal(response.status, 200, await response.clone().text());
-      assert.deepEqual(queries, [REQUEST_DAYS_SUBSCRIPTION_SQL, "SELECT github_id FROM people WHERE github_id = ?", REQUEST_DAYS_SQL]);
+      assert.deepEqual(queries, [REQUEST_DAYS_SUBSCRIPTION_SQL, "SELECT github_id, admitted_at FROM people WHERE github_id = ?", REQUEST_DAYS_COVERAGE_SQL, REQUEST_DAYS_SQL]);
+      assert.equal(queries.filter((query) => query === REQUEST_DAYS_COVERAGE_SQL).length, 1);
       assert.equal(sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n, changes);
       assert.equal(state.alarm, alarm);
       assert.equal(service.namespaces.ACCOUNT!.instances.size, accounts);
       assert.deepEqual(service.calls.stripe, []);
       assert.deepEqual(service.calls.posthog, []);
     } finally { sql.exec("PRAGMA query_only = OFF"); }
+  });
+
+  it("propagates failed selector, person, coverage and range reads rather than reporting zero", async () => {
+    const { service, sql, claim, row } = await fixture();
+    claim("sub_readfailure", ACCOUNT);
+    row("2026-12-20", 10, 200);
+    const input = parseRequestDays(new URLSearchParams("subscription=sub_readfailure&" + RANGE), AT)!;
+    assert.ok(input);
+    const exec = sql.exec.bind(sql);
+    for (const failedQuery of [REQUEST_DAYS_SUBSCRIPTION_SQL, "SELECT github_id, admitted_at FROM people WHERE github_id = ?", REQUEST_DAYS_COVERAGE_SQL, REQUEST_DAYS_SQL]) {
+      sql.exec = ((query: string, ...bindings: unknown[]) => {
+        if (query === failedQuery) throw new Error("synthetic read failure");
+        return exec(query, ...bindings);
+      }) as typeof sql.exec;
+      try {
+        await assert.rejects(service.directory().requestDays(input, AT), /synthetic read failure/);
+      } finally { sql.exec = exec; }
+    }
   });
 
   it("keeps the existing per-session admin rate limiter", async () => {

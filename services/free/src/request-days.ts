@@ -40,9 +40,10 @@ export function parseRequestDays(params: URLSearchParams, now: number): RequestD
 
 // Existing indexes: person_daily_person(github_id, day), paid_checkouts_subscription(subscription_id).
 export const REQUEST_DAYS_SQL = "SELECT day, requests FROM person_daily WHERE github_id = ? AND day >= ? AND day < ? ORDER BY day LIMIT 63";
+export const REQUEST_DAYS_COVERAGE_SQL = "SELECT MIN(day) AS day FROM person_daily";
 export const REQUEST_DAYS_SUBSCRIPTION_SQL = "SELECT DISTINCT claimed_by FROM paid_checkouts WHERE subscription_id = ? AND claimed_by IS NOT NULL LIMIT 2";
 
-/** No getPerson/personDetail: those paths can write. Missing rollup rows do not prove inactivity. */
+/** No getPerson/personDetail: those paths can write. Retained rollup coverage proves absent days are zero. */
 export function readRequestDays(sql: Sql, input: RequestDaysInput, now: number) {
   let account = input.account;
   if (account === undefined) {
@@ -50,21 +51,27 @@ export function readRequestDays(sql: Sql, input: RequestDaysInput, now: number) 
     if (claims.length > 1) return { error: "ambiguous_subscription" } as const;
     account = claims[0]?.claimed_by;
   }
-  if (account === undefined || sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE github_id = ?", account).toArray().length === 0) {
-    return { error: "not_found" } as const;
-  }
+  if (account === undefined) return { error: "not_found" } as const;
+  const person = sql.exec<{ github_id: number; admitted_at: number }>("SELECT github_id, admitted_at FROM people WHERE github_id = ?", account).toArray()[0];
+  if (!person) return { error: "not_found" } as const;
+  const admittedDay = Math.floor(person.admitted_at / DAY_MS);
+  // person_daily is transactionally upserted with requests, backfilled and never pruned.
+  // Its day-first primary key makes this global coverage lookup cheap.
+  const coverageDay = sql.exec<{ day: number | null }>(REQUEST_DAYS_COVERAGE_SQL).toArray()[0]?.day ?? null;
   const observed = new Map<number, number>();
   for (const row of sql.exec<{ day: number; requests: number }>(REQUEST_DAYS_SQL, account, input.fromDay, input.toDay).toArray()) {
     observed.set(row.day, (observed.get(row.day) ?? 0) + row.requests);
   }
-  const days: Array<{ date: string; requests: number | null; status: "observed" | "unknown" }> = [];
+  const days: Array<{ date: string; requests: number | null; status: "observed" | "before_account" | "unknown" }> = [];
   let knownRequests = 0;
   let unknownDays = 0;
   for (let day = input.fromDay; day < input.toDay; day++) {
-    const requests = observed.get(day) ?? null;
+    // Actual rows win even when admission metadata is later than observed activity.
+    const requests = observed.get(day) ?? (coverageDay !== null && day >= coverageDay ? 0 : null);
+    const status = requests === null ? "unknown" : !observed.has(day) && day < admittedDay ? "before_account" : "observed";
     if (requests === null) unknownDays++;
     else knownRequests += requests;
-    days.push({ date: new Date(day * DAY_MS).toISOString().slice(0, 10), requests, status: requests === null ? "unknown" : "observed" });
+    days.push({ date: new Date(day * DAY_MS).toISOString().slice(0, 10), requests, status });
   }
   return {
     source: "person_daily" as const,
@@ -72,7 +79,10 @@ export function readRequestDays(sql: Sql, input: RequestDaysInput, now: number) 
     from: input.from,
     to: input.to,
     fetchedAt: new Date(now).toISOString(),
-    coverage: "observed_rows_only" as const,
+    definition: "request_attempts" as const,
+    coverage: "retained_daily_rollup" as const,
+    coverageFrom: coverageDay === null ? null : new Date(coverageDay * DAY_MS).toISOString().slice(0, 10),
+    admittedAt: new Date(person.admitted_at).toISOString(),
     days,
     knownRequests,
     unknownDays,
