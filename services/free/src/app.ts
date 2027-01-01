@@ -6377,23 +6377,31 @@ async function billingWebhook(c: Ctx): Promise<Response> {
   // payment we may not have granted.
   await sendGrowthPaymentNotice(c, event, outcome);
   await directory(c).markBillingEvent(event.id, event.type, c.now());
-  // ENG-1228: one outbox row per live stripe_* event (ids and amounts only). Catch, log and
-  // continue: an analytics failure never fails the webhook or rolls back the billing write.
+  // ENG-1228: one outbox row per live stripe_* event (ids and amounts only), behind the
+  // stripeAnalyticsLive runtime setting: off until the new code is at 100%, then switched on once
+  // (the config-log time of that switch is the backfill cutover). Catch, log and continue: an
+  // analytics failure never fails the webhook or rolls back the billing write.
   try {
     const dir = directory(c);
-    // Resolve the customer once through the existing Directory mapping (one indexed row, no scan);
-    // events whose payload has no account_id are the only ones that need it.
-    const object = event.data?.object as Record<string, any> | undefined;
-    const chargeCustomer = typeof object?.charge === "object" && object?.charge && typeof object.charge.customer === "string" ? object.charge.customer : undefined;
-    const customerId = typeof object?.customer === "string" ? object.customer : chargeCustomer;
-    let owner: number | undefined;
-    if (customerId && !analyticsAccountOf(event)) owner = await dir.customerOwner(customerId);
-    const accountId = analyticsAccountOf(event, () => owner);
-    await enqueueStripeAnalytics(
-      (args) => dir.analyticsEnqueue(args),
-      { prices: c.config.stripe.prices ?? {}, ...(accountId ? { accountId } : {}) },
-      event,
-    );
+    const live = applyOverrides(c.config, await dir.overrides()).stripeAnalyticsLive === true;
+    if (live) {
+      // Resolve the customer once through the existing Directory mapping (one indexed row, no
+      // scan); events whose payload has no account_id are the only ones that need it.
+      const object = event.data?.object as Record<string, any> | undefined;
+      const chargeCustomer = typeof object?.charge === "object" && object?.charge && typeof object.charge.customer === "string" ? object.charge.customer : undefined;
+      const customerId = typeof object?.customer === "string" ? object.customer : chargeCustomer;
+      let owner: number | undefined;
+      let accountId = analyticsAccountOf(event);
+      if (!accountId && customerId) {
+        owner = await dir.customerOwner(customerId);
+        accountId = analyticsAccountOf(event, () => owner);
+      }
+      await enqueueStripeAnalytics(
+        (args) => dir.analyticsEnqueue(args),
+        { prices: c.config.stripe.prices ?? {}, ...(accountId ? { accountId } : {}) },
+        event,
+      );
+    }
   } catch (error) {
     console.error("stripe analytics enqueue failed", error instanceof Error ? error.message : "error");
   }

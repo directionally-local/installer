@@ -236,6 +236,8 @@ describe("runtime settings (units)", () => {
       renewalEmails: false,
       // ENG-1213: early-fraud-warning auto-refund, on by default.
       efwAutoRefund: true,
+      // ENG-1228: live stripe_* analytics rows, dark until switched on after the deploy.
+      stripeAnalyticsLive: false,
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

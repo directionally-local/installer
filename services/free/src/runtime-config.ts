@@ -437,6 +437,8 @@ export const RUNTIME_SETTINGS = {
   renewalEmails: { kind: "flag", env: "RENEWAL_EMAILS" },
   /** ENG-1213: auto-refund a charge on an actionable Stripe early fraud warning and cancel its subscription; off = log + Slack only (efw-refund.ts). */
   efwAutoRefund: { kind: "flag", env: "EFW_AUTO_REFUND" },
+  /** ENG-1228: the live stripe_* analytics rows from the webhook (analytics outbox); off by default. Switch it on once the new code is at 100%, and the config-log time is the backfill cutover (live rows start then; the backfill takes objects created strictly before it). */
+  stripeAnalyticsLive: { kind: "flag", env: "STRIPE_ANALYTICS_LIVE" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 1500). */
   userEmailsDailyMax: { kind: "count", env: "USER_EMAILS_DAILY_MAX" },
   /** Of userEmailsDailyMax, kept for transactional mail (claim, paid welcome, plan_80): bulk and lifecycle mail stop short of it (default 100). */

@@ -198,10 +198,24 @@ describe("webhook makes no direct analytics send (Ash, 30 Dec: outbox only)", ()
 });
 
 describe("webhook writes one outbox row per live stripe_* event (ENG-1228)", () => {
+  it("stripeAnalyticsLive is off by default: the billing event is recorded, no outbox row", async () => {
+    const service = await createService({ ...PAID_VARS });
+    const dir = service.directory();
+    const { signatureHeader } = await import("../src/stripe.js");
+    const created = Math.floor(service.clock.now / 1000);
+    const body = JSON.stringify({ id: "evt_out_dark", object: "event", type: "invoice.paid", created, data: { object: invoice() } });
+    const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) } });
+    assert.equal(response.status, 200);
+    assert.equal(await dir.billingEventSeen("evt_out_dark"), true, "billing event not marked");
+    const outbox = dir.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM analytics_outbox WHERE source = 'stripe'").toArray() as Array<{ n: number }>;
+    assert.equal(outbox[0]!.n, 0);
+  });
+
   it("an invoice.paid lands one analytics_outbox row with the event-id uuid and the account from the mapping; a retry adds none", async () => {
     const service = await createService({ ...PAID_VARS });
     const dir = service.directory();
     await dir.mapCustomer("cus_1", 42);
+    await dir.updateOverrides([{ key: "stripeAnalyticsLive", value: true }], { githubId: 1, login: "omar", now: service.clock.now });
     const { signatureHeader } = await import("../src/stripe.js");
     const created = Math.floor(service.clock.now / 1000);
     const body = JSON.stringify({ id: "evt_out_1", object: "event", type: "invoice.paid", created, data: { object: invoice({ parent: { subscription_details: { subscription: "sub_1", metadata: {} } } }) } });
@@ -227,6 +241,7 @@ describe("webhook writes one outbox row per live stripe_* event (ENG-1228)", () 
   it("a throwing enqueue never fails the webhook: 2xx and the billing rows are still written", async () => {
     const service = await createService({ ...PAID_VARS });
     const dir = service.directory();
+    await dir.updateOverrides([{ key: "stripeAnalyticsLive", value: true }], { githubId: 1, login: "omar", now: service.clock.now });
     const original = dir.analyticsEnqueue.bind(dir);
     dir.analyticsEnqueue = () => {
       throw new Error("outbox down");
