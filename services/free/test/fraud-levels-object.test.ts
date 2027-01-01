@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { createService, NOW, type Service } from "./harness.js";
 import { buy, emailSignIn, FakeStripe, PAID_VARS, webhook } from "./paid-fixtures.js";
-import { claimFraudAlert, currentFraudLevel, fraudLevelHistory, FRAUD_LEVELS_SCHEMA } from "../src/fraud-levels-store.js";
-import { classifyAccount, fraudRulesFor } from "../src/fraud-signals.js";
+import { currentFraudLevel, fraudLevelHistory, FRAUD_ALERT_LEASE_MS, FRAUD_LEVELS_SCHEMA } from "../src/fraud-levels-store.js";
+import { classifyAccount, fraudRulesFor, runFraudAlertTick, FRAUD_ALERT_WINDOW_MS } from "../src/fraud-signals.js";
 import { FALLBACK_RULES, parseFraudRules, scoreFraud } from "../src/fraud-scorer.js";
 
 /**
@@ -70,15 +70,29 @@ describe("ENG-1230 FraudLevelObject: append-only ledger", () => {
     }
   });
 
-  it("claims one alert key once (a second claim of the same window bucket is false)", async () => {
+  it("reserves a key without posting, then dedupes only after acknowledgment", async () => {
     const { service } = await world();
     const ledger = service.fraudLevels();
-    const input = { key: "failed_payment_spike:1-2", kind: "failed_payment_spike", count: 9, ids: ["acct_x"], windowStart: 1, windowEnd: 2, at: NOW };
-    assert.equal(await ledger.claimAlert(input), true);
-    assert.equal(await ledger.claimAlert(input), false);
+    await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+    const alert = { key: "failed_payment_spike:1-2", kind: "failed_payment_spike", count: 9, ids: ["acct_x"], windowStart: 1, windowEnd: 2 };
+    await ledger.enqueueAlerts([alert]);
+    const input = { key: alert.key, at: NOW, cooldownMs: 0 };
+    const token = await ledger.claimAlert(input);
+    assert.equal(typeof token, "string");
+    assert.equal(await ledger.claimAlert(input), null);
+    assert.deepEqual(await ledger.recentAlerts(), []);
+    assert.equal(await ledger.lastAlertAt(alert.kind), 0);
+    assert.equal(await ledger.acknowledgeAlert({ key: alert.key, token, at: NOW + 1 }), true);
+    await ledger.enqueueAlerts([alert]);
+    assert.equal(await ledger.claimAlert(input), null);
+    assert.deepEqual(await ledger.pendingAlerts(), []);
+    const [posted] = await ledger.recentAlerts();
+    assert.deepEqual({ ...posted }, { key: alert.key, kind: alert.kind, count: 9, window_start: 1, window_end: 2, posted_at: NOW + 1 });
+    assert.equal(await ledger.lastAlertAt(alert.kind), NOW + 1);
   });
 
-  it("the schema is the append-only table plus the alert dedupe table", () => {
+  it("the schema keeps posted history separate from pending delivery", () => {
+    assert.ok(FRAUD_LEVELS_SCHEMA.some((s) => s.includes("CREATE TABLE IF NOT EXISTS fraud_level_pending_alerts")));
     assert.ok(FRAUD_LEVELS_SCHEMA.some((s) => s.includes("CREATE TABLE IF NOT EXISTS fraud_level_changes")));
     assert.ok(FRAUD_LEVELS_SCHEMA.some((s) => s.includes("CREATE TABLE IF NOT EXISTS fraud_level_alerts")));
   });
@@ -200,6 +214,15 @@ describe("ENG-1230 fraud alerts: 5-minute tick", () => {
     const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: undefined, FRAUD_RULES: TUNED_ALERT_RULES }, now: NOW + 1000, fetch: fetchIt });
     assert.deepEqual(posted, []);
     assert.equal(called, 0, "no webhook called with PRODUCT_ENG unset (the ops webhook is never a fallback)");
+    assert.deepEqual(await ledger.recentAlerts(), []);
+    assert.equal(await ledger.lastAlertAt("failed_payment_spike"), 0);
+    const pending = await ledger.pendingAlerts();
+    assert.equal(pending.length, 1);
+    const reservation = ledgerDb(service).prepare("SELECT token, lease_until FROM fraud_level_pending_alerts").get();
+    assert.deepEqual({ ...reservation }, { token: null, lease_until: 0 });
+    const retried = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: SLACK, FRAUD_RULES: TUNED_ALERT_RULES }, now: NOW + 1000 + FRAUD_ALERT_WINDOW_MS, fetch: fetchIt });
+    assert.deepEqual(retried, pending, "setting the webhook later delivers the original window");
+    assert.equal(called, 1);
   });
 
   it("a clean window posts nothing", async () => {
@@ -210,6 +233,175 @@ describe("ENG-1230 fraud alerts: 5-minute tick", () => {
     const posted = await runFraudAlertTick({ env: { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: "https://hooks.slack.com/services/T000/B000/product-eng", FRAUD_RULES: TUNED_ALERT_RULES }, now: NOW, fetch: fetchIt });
     assert.deepEqual(posted, []);
     assert.equal(called, 0);
+  });
+});
+
+/** All fetches below are injected mocks; no real Slack requests are made. */
+async function alertWorld() {
+  const { service } = await world();
+  const ledger = service.fraudLevels();
+  await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
+  for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: ["cus_" + i], at: NOW });
+  const env = { FRAUD_LEVELS: service.namespaces.FRAUD_LEVELS as never, PRODUCT_ENG_WEBHOOK_URL: SLACK, FRAUD_RULES: { ...TUNED_ALERT_RULES, alert: { ...TUNED_ALERT_RULES.alert, cooldownMin: 60 } } };
+  return { service, ledger, env, now: NOW + 1000 };
+}
+
+describe("fraud alert durable delivery retries", () => {
+  for (const failure of ["HTTP 500", "network rejection"] as const) {
+    it("retries " + failure + " without posted history or cooldown, then dedupes success", async () => {
+      const { service, ledger, env, now } = await alertWorld();
+      let calls = 0;
+      const bodies: string[] = [];
+      const fetchIt = (async (_url: string, init?: RequestInit) => {
+        bodies.push(String(init?.body));
+        calls++;
+        if (calls === 1) {
+          if (failure === "network rejection") throw new TypeError("mock network failure");
+          return new Response("retry", { status: 500 });
+        }
+        return new Response("ok");
+      }) as never;
+      assert.deepEqual(await runFraudAlertTick({ env, now, fetch: fetchIt }), []);
+      assert.equal(calls, 1);
+      assert.deepEqual(await ledger.recentAlerts(), []);
+      assert.equal(await ledger.lastAlertAt("failed_payment_spike"), 0);
+      const pending = await ledger.pendingAlerts();
+      assert.equal(pending.length, 1);
+      const reservation = ledgerDb(service).prepare("SELECT token, lease_until FROM fraud_level_pending_alerts").get();
+      assert.deepEqual({ ...reservation }, { token: null, lease_until: 0 }, "failure releases ownership, not the payload");
+      assert.deepEqual(await runFraudAlertTick({ env, now: now + 1000, fetch: fetchIt }), pending);
+      assert.equal(calls, 2);
+      assert.equal(bodies[0], bodies[1], "retry retains the original payload");
+      assert.equal((await ledger.recentAlerts()).length, 1);
+      assert.ok(await ledger.lastAlertAt("failed_payment_spike") >= now + 1000);
+      assert.deepEqual(await ledger.pendingAlerts(), []);
+      assert.deepEqual(await runFraudAlertTick({ env, now: now + 2000, fetch: fetchIt }), []);
+      assert.equal(calls, 2);
+    });
+  }
+
+  it("retries in the next cron window even after the original signals are pruned", async () => {
+    const { service, ledger, env, now } = await alertWorld();
+    assert.deepEqual(await runFraudAlertTick({ env, now, fetch: (async () => new Response("retry", { status: 500 })) as never }), []);
+    const pending = await ledger.pendingAlerts();
+    // Pending delivery must not depend on retaining any signal rows.
+    ledgerDb(service).prepare("DELETE FROM fraud_level_signals").run();
+    const next = now + FRAUD_ALERT_WINDOW_MS;
+    assert.equal((await ledger.signalCounts(next - FRAUD_ALERT_WINDOW_MS, next)).failedPayments, 0);
+    const posted = await runFraudAlertTick({ env, now: next, fetch: (async () => new Response("ok")) as never });
+    assert.deepEqual(posted, pending);
+    assert.equal(posted[0]?.windowEnd, now);
+    assert.equal((await ledger.recentAlerts()).length, 1);
+  });
+
+  it("discards due windows during successful-delivery cooldown without sending stale alerts later", async () => {
+    const { ledger, env, now } = await alertWorld();
+    let calls = 0;
+    const fetchIt = (async () => { calls++; return new Response("ok"); }) as never;
+    assert.equal((await runFraudAlertTick({ env, now, fetch: fetchIt })).length, 1);
+    const history = await ledger.recentAlerts();
+    for (let window = 1; window <= 3; window++) {
+      const at = now + window * FRAUD_ALERT_WINDOW_MS;
+      for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: ["cus_suppressed_" + i], at: at - 1000 });
+      assert.deepEqual(await runFraudAlertTick({ env, now: at, fetch: fetchIt }), []);
+      assert.deepEqual(await ledger.pendingAlerts(), [], "cooldown intentionally suppresses each due window, not defers it");
+      assert.deepEqual(await ledger.recentAlerts(), history, "suppression preserves successful posted history");
+      assert.equal(calls, 1);
+    }
+    const afterCooldown = now + 61 * 60_000;
+    assert.deepEqual(await runFraudAlertTick({ env, now: afterCooldown, fetch: fetchIt }), []);
+    assert.deepEqual(await ledger.pendingAlerts(), []);
+    assert.equal(calls, 1, "no stale send after cooldown when activity has stopped");
+    for (let i = 0; i < 13; i++) await ledger.recordSignal({ kind: "failed_payment", ids: ["cus_new_" + i], at: afterCooldown });
+    const posted = await runFraudAlertTick({ env, now: afterCooldown + 1000, fetch: fetchIt });
+    assert.equal(posted.length, 1, "new signals after cooldown still send");
+    assert.equal(posted[0]?.windowEnd, afterCooldown + 1000);
+    assert.equal(calls, 2);
+    assert.deepEqual(await ledger.pendingAlerts(), []);
+    assert.equal((await ledger.recentAlerts()).length, 2);
+  });
+
+  it("never discards a live lease even when successful-delivery cooldown is active", async () => {
+    const { ledger, now } = await alertWorld();
+    const first = { key: "failed_payment_spike:first", kind: "failed_payment_spike", count: 13, ids: ["cus_first"], windowStart: now - FRAUD_ALERT_WINDOW_MS, windowEnd: now };
+    const leased = { ...first, key: "failed_payment_spike:leased" };
+    await ledger.enqueueAlerts([first, leased]);
+    const firstToken = await ledger.claimAlert({ key: first.key, at: now, cooldownMs: 0 });
+    const leasedToken = await ledger.claimAlert({ key: leased.key, at: now, cooldownMs: 0 });
+    assert.equal(typeof firstToken, "string");
+    assert.equal(typeof leasedToken, "string");
+    assert.equal(await ledger.acknowledgeAlert({ key: first.key, token: firstToken, at: now + 1 }), true);
+    assert.equal(await ledger.claimAlert({ key: leased.key, at: now + 2, cooldownMs: 60 * 60_000 }), null);
+    assert.deepEqual(await ledger.pendingAlerts(), [leased], "cooldown must not delete a live owner's pending payload");
+    assert.equal(await ledger.acknowledgeAlert({ key: leased.key, token: leasedToken, at: now + 3 }), true);
+    assert.equal((await ledger.recentAlerts()).length, 2);
+    assert.deepEqual(await ledger.pendingAlerts(), []);
+  });
+
+  it("concurrent ticks cannot deliver the same alert or bypass per-kind cooldown", async () => {
+    const { ledger, env, now } = await alertWorld();
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    let complete!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => { complete = resolve; });
+    let calls = 0;
+    const fetchIt = (async () => { calls++; enter(); return response; }) as never;
+    const first = runFraudAlertTick({ env, now, fetch: fetchIt });
+    try {
+      await entered;
+      assert.deepEqual(await runFraudAlertTick({ env, now, fetch: fetchIt }), []);
+      assert.equal(calls, 1);
+      assert.deepEqual(await ledger.recentAlerts(), []);
+      assert.equal(await ledger.lastAlertAt("failed_payment_spike"), 0);
+      const [original] = await ledger.pendingAlerts();
+      await ledger.enqueueAlerts([{ ...original, key: original.key + ":other", windowEnd: now + 1 }]);
+      assert.deepEqual(await runFraudAlertTick({ env, now, fetch: fetchIt }), []);
+      assert.equal(calls, 1, "a different key of the same kind cannot race the in-flight cooldown");
+    } finally {
+      complete(new Response("ok"));
+      assert.equal((await first).length, 1);
+    }
+    assert.deepEqual(await runFraudAlertTick({ env, now: now + 1000, fetch: fetchIt }), []);
+    assert.equal(calls, 1);
+  });
+
+  it("expired leases recover with a new token and stale owners cannot acknowledge or release", async () => {
+    const { ledger, env, now } = await alertWorld();
+    await runFraudAlertTick({ env: { ...env, PRODUCT_ENG_WEBHOOK_URL: undefined }, now, fetch: (async () => { assert.fail("unset webhook"); }) as never });
+    const [alert] = await ledger.pendingAlerts();
+    const claim = { key: alert.key, at: now, cooldownMs: 60 * 60_000 };
+    const old = await ledger.claimAlert(claim);
+    assert.equal(typeof old, "string");
+    assert.equal(await ledger.claimAlert({ ...claim, at: now + FRAUD_ALERT_LEASE_MS - 1 }), null);
+    assert.equal(await ledger.acknowledgeAlert({ key: alert.key, token: old, at: now + FRAUD_ALERT_LEASE_MS }), false);
+    const at = now + FRAUD_ALERT_LEASE_MS;
+    const token = await ledger.claimAlert({ ...claim, at });
+    assert.equal(typeof token, "string");
+    assert.notEqual(token, old);
+    assert.equal(await ledger.acknowledgeAlert({ key: alert.key, token: old, at }), false);
+    await ledger.releaseAlert({ key: alert.key, token: old });
+    assert.equal(await ledger.claimAlert({ ...claim, at }), null, "stale release leaves the new lease intact");
+    assert.deepEqual(await ledger.recentAlerts(), []);
+    assert.equal(await ledger.lastAlertAt(alert.kind), 0);
+    assert.equal(await ledger.acknowledgeAlert({ key: alert.key, token, at }), true);
+    assert.equal(await ledger.acknowledgeAlert({ key: alert.key, token, at }), false);
+    assert.equal((await ledger.recentAlerts()).length, 1);
+    assert.deepEqual(await ledger.pendingAlerts(), []);
+  });
+
+  it("a later cron tick recovers an abandoned lease outside the signal window", async () => {
+    const { ledger, env, now } = await alertWorld();
+    await runFraudAlertTick({ env: { ...env, PRODUCT_ENG_WEBHOOK_URL: undefined }, now, fetch: (async () => { assert.fail("unset webhook"); }) as never });
+    const pending = await ledger.pendingAlerts();
+    const token = await ledger.claimAlert({ key: pending[0].key, at: now, cooldownMs: 0 });
+    assert.equal(typeof token, "string");
+    let calls = 0;
+    const fetchIt = (async () => { calls++; return new Response("ok"); }) as never;
+    assert.deepEqual(await runFraudAlertTick({ env, now: now + FRAUD_ALERT_LEASE_MS - 1000, fetch: fetchIt }), []);
+    assert.equal(calls, 0);
+    assert.deepEqual(await runFraudAlertTick({ env, now: now + FRAUD_ALERT_WINDOW_MS, fetch: fetchIt }), pending);
+    assert.equal(calls, 1);
+    assert.equal((await ledger.recentAlerts()).length, 1);
   });
 });
 
