@@ -11387,6 +11387,11 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   // Team plans (ENG-189): the team object and the manual set-up path in /admin.
   if (rest === "teams" || rest.startsWith("teams/")) return adminTeams(c, rest === "teams" ? "" : rest.slice("teams/".length), method, actor, config);
   // ENG-1230: the fraud classification ledger (read-only view: counts, recent changes, alerts).
+  // Its one-off seed: POST /admin/fraud-levels/seed {accountId, level, reasons, setBy}.
+  if (method === "POST" && rest === "fraud-levels/seed") {
+    const { seedFraudLevelAdmin } = await import("./fraud-signals.js");
+    return seedFraudLevelAdmin(c, (await readJson(c)) ?? {});
+  }
   if (method === "GET" && rest === "fraud-levels") {
     const { fraudLevelsAdmin } = await import("./fraud-signals.js");
     const view = await fraudLevelsAdmin(c, c.url.searchParams.get("account"));
