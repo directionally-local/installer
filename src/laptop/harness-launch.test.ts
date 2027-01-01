@@ -338,6 +338,39 @@ describe("launchHarness on win32", () => {
     assert.equal(call!.options.windowsVerbatimArguments, true);
     assert.deepEqual(signals, ["SIGINT"]);
   });
+
+  // ENG-318: cmd.exe would expand %VAR% in a prepared argument, so the agent is not started.
+  it("refuses to start when a prepared argument contains %, and cleans up", async () => {
+    const calls: Array<{ command: string; args: string[] }> = [];
+    let err = "";
+    let cleaned = 0;
+    let ended = 0;
+    const code = await launchHarness({ ...SPEC, prepare: async () => ({ env: { PATH: "/x" }, args: ["fix the 100% bug"], removed: [], cleanup: async () => { cleaned++; } }) }, [], { out: () => {}, err: (text) => { err += text; } }, {
+      env: { PATH: "/x" },
+      platform: "win32",
+      find: async () => "C:\\tools\\stub.cmd",
+      dlKey: async () => DL_KEY,
+      fetch: async (url, init) => {
+        if (String(url).endsWith("/v1/events") && typeof init?.body === "string" && init.body.includes('"session.end"')) ended++;
+        return new Response(null, { status: 200 });
+      },
+      spawn: (command, args) => {
+        calls.push({ command, args });
+        return fakeChild();
+      },
+      onSignal: () => () => {},
+      setInterval: () => ({ unref: () => {} }),
+      clearInterval: () => {},
+      terminal: false,
+      stdoutIsTerminal: false,
+    });
+    assert.equal(code, 1);
+    assert.equal(calls.length, 0, "the .cmd shim was never started");
+    assert.equal(cleaned, 1, "prepared temp files are cleaned up");
+    assert.match(err, /%VAR%/);
+    assert.match(err, /fix the 100% bug/);
+    assert.doesNotMatch(err, /ExpandedPath|C:\\Windows\\/);
+  });
 });
 
 describe("launchHarness: the Free speed line (ENG-940)", () => {

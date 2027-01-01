@@ -290,6 +290,10 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   // Diagnostics do not need an account or provider configuration.
   if (args.length === 1 && ["--help", "-h", "--version", "-v"].includes(args[0]!)) {
     const plan = agentSpawn(binary, args, hostPlatform, env);
+    if (plan.refused) {
+      io.err(`  ${plan.refused}\n`);
+      return 1;
+    }
     const child = spawnAgent(plan.command, plan.args, { stdio: "inherit", env: env as NodeJS.ProcessEnv, cwd: deps.cwd ?? process.cwd(), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
     return new Promise<number>((resolve) => {
       child.on("error", () => resolve(1));
@@ -537,6 +541,15 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const divert = diagnostics?.when(prepared.args, deps.stdoutIsTerminal ?? process.stdout.isTTY === true) === true;
   // DL_HARNESS tells dl doctor this process's provider variables were set by dl for this run, not left behind by hand.
   const spawnPlan = agentSpawn(binary, prepared.args, hostPlatform, prepared.env as Env);
+  if (spawnPlan.refused) {
+    // Nothing started: hand back the temp files, the key and the proxy the same way a failed start does.
+    io.err(`  ${spawnPlan.refused}\n`);
+    if (refresher) stop(refresher);
+    stop(heartbeat);
+    await prepared.cleanup?.().catch(() => undefined);
+    await cleanup(runProxy ? runProxy.close("spawn_failed") : Promise.allSettled([sendEvents("session.end", { durationMs: Math.max(0, now() - started), exitReason: "spawn_failed" }), revokeAll()]));
+    return 1;
+  }
   const child = spawnAgent(spawnPlan.command, spawnPlan.args, { cwd: deps.cwd ?? process.cwd(), stdio: divert ? ["inherit", "pipe", "inherit"] : "inherit", env: { ...prepared.env, DL_HARNESS: spec.harness } as NodeJS.ProcessEnv, ...(spawnPlan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
   let drained: Promise<void> = Promise.resolve();
   if (divert && diagnostics && child.stdout) {

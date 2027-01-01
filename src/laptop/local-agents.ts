@@ -390,13 +390,27 @@ export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, mod
   if (spec.removed.length) io.err(`  dl: not passing ${spec.removed.join(", ")} to ${info.label} for this session (it runs on this box's model).\n`);
   let dir: string | undefined;
   try {
+    // Check the command line before writing any temp file. When dl owns the prompt argument it
+    // becomes the temp file's path below; anything with % is refused, since cmd.exe (a .cmd shim)
+    // would expand it instead of passing the text through.
+    // Check every argument that isn't a dl-owned temp path before writing the temp file.
+    const before = spec.file ? spec.args.filter((arg) => !arg.includes("{dir}")) : spec.args;
+    const early = agentSpawn(binary, before, hostPlatform, spec.env as Env);
+    if (early.refused) {
+      io.err(`  ${early.refused}\n`);
+      return 1;
+    }
     if (spec.file) {
       dir = await mkdtemp(join(deps.tmp ?? tmpdir(), "dl-agent-"));
       await writeFile(join(dir, spec.file.name), spec.file.contents, { mode: 0o600 });
     }
     const args = spec.args.map((arg) => dir ? arg.replace("{dir}", dir) : arg);
-    const plan = agentSpawn(binary, args, hostPlatform, spec.env as Env);
-    const child = spawnAgent(plan.command, plan.args, { stdio: "inherit", env: spec.env as NodeJS.ProcessEnv, ...(deps.cwd ? { cwd: deps.cwd } : {}), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
+    const spawnPlan = agentSpawn(binary, args, hostPlatform, spec.env as Env);
+    if (spawnPlan.refused) {
+      io.err(`  ${spawnPlan.refused}\n`);
+      return 1;
+    }
+    const child = spawnAgent(spawnPlan.command, spawnPlan.args, { stdio: "inherit", env: spec.env as NodeJS.ProcessEnv, ...(deps.cwd ? { cwd: deps.cwd } : {}), ...(spawnPlan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }, deps.spawn ?? nodeSpawn, deps.terminalProbe);
     // Ctrl-C reaches the agent from the terminal itself; dl just mustn't die of it. On win32 only
     // SIGINT exists, so dl attaches no handlers for signals Node can never raise there.
     const onSignal = deps.onSignal ?? ((signal: NodeJS.Signals, handler: () => void) => {
@@ -420,6 +434,7 @@ export async function launchLocalAgent(agent: Exclude<AgentId, "autopilot">, mod
 
 async function realVersion(binary: string, platform: NodeJS.Platform = process.platform): Promise<string | undefined> {
   const plan = agentSpawn(binary, ["--version"], platform, process.env);
+  if (plan.refused) return undefined;
   const { stdout } = await execFileAsync(plan.command, plan.args, { timeout: 10_000, ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) }).catch(() => ({ stdout: "" }));
   return stdout || undefined;
 }
