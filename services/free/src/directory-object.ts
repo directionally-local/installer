@@ -10873,8 +10873,10 @@ export class DirectoryObject extends DurableObject {
    *
    *   first request same day: external new sign-ups (not blocked, not admin, not internal, not
    *   synthetic: the same population as the sign-ups count) whose people.first_request_at
-   *   falls inside their sign-up UTC day. firstRequestRecorded=false when no sign-up of that
-   *   day has first_request_at yet (the column started 13 Dec, ENG-88).
+   *   falls inside their sign-up UTC day. firstRequestRecorded=false on days before ENG-88's
+   *   first full day (3 Dec 2026 UTC; the funnel event log ENG-138 landed 05:56 UTC on 2 Dec);
+   *   from then on it is true whatever the count, so a day with sign-ups and no first requests
+   *   reads as a real 0.
    *   experiment reach: per experiment event an external account was assigned to that UTC day,
    *   deduped to the first row per account and arm (a1/d1 props.variant, r1 props.arm, c1
    *   props.variant), so an account assigned twice counts once, on the day it was first assigned.
@@ -10901,19 +10903,16 @@ export class DirectoryObject extends DurableObject {
     // blocked id (people are never deleted, so a blocked sign-up is still a row some day).
     const externalRows = idSet(new Set<number>([...excluded, ...blockedIds]));
 
-    // Sign-ups by UTC day of admitted_at: total, not blocked, same-day first request, and how
-    // many carry first_request_at at all. External = not in externalRows (admins, internal,
-    // synthetic, is_admin, admitted via admin, blocked).
+    // Sign-ups by UTC day of admitted_at: external (not blocked, admin, internal, synthetic) and
+    // same-day first request. External = not in externalRows.
     const signupByDay = new Map(
       sql
-        .exec<{ day: number; signups: number; notBlocked: number; firstSameDay: number; recorded: number }>(
+        .exec<{ day: number; notBlocked: number; firstSameDay: number }>(
           `SELECT p.admitted_at / ${DAY_MS} AS day,
                   SUM(CASE WHEN p.github_id NOT IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END) AS notBlocked,
                   SUM(CASE WHEN p.github_id NOT IN (SELECT value FROM json_each(?))
                             AND p.first_request_at >= (p.admitted_at / ${DAY_MS}) * ${DAY_MS}
-                            AND p.first_request_at < ((p.admitted_at / ${DAY_MS}) + 1) * ${DAY_MS} THEN 1 ELSE 0 END) AS firstSameDay,
-                  COUNT(*) AS signups,
-                  SUM(CASE WHEN p.first_request_at IS NOT NULL THEN 1 ELSE 0 END) AS recorded
+                            AND p.first_request_at < ((p.admitted_at / ${DAY_MS}) + 1) * ${DAY_MS} THEN 1 ELSE 0 END) AS firstSameDay
            FROM people p
            WHERE p.github_id NOT IN (SELECT value FROM json_each(?))
              AND p.admitted_at >= ? AND p.admitted_at < ?
@@ -10927,6 +10926,13 @@ export class DirectoryObject extends DurableObject {
         .toArray()
         .map((row) => [row.day, row] as const),
     );
+
+    // ENG-88 / ENG-138: people.first_request_at is only recorded for accounts whose `first_request`
+    // funnel row exists, and the funnel event log (ENG-138) merged 2 Dec 2026 05:56 UTC, so only
+    // part of 2 Dec UTC is covered. 3 Dec UTC is the first full day: earlier days report
+    // firstRequestRecorded=false whatever their sign-ups did, and from 3 Dec on a day with
+    // sign-ups but no first requests is a real zero (recorded=true).
+    const firstRecordedFromDay = Math.floor(Date.parse("2026-12-03T00:00:00.000Z") / DAY_MS);
 
     // Experiment assignment rows by UTC day of `at`, one (day, event, arm, account) row per
     // first assignment: the earliest row of each event + arm + account, then counted per day.
@@ -10985,7 +10991,7 @@ export class DirectoryObject extends DurableObject {
         newSignupsNotBlocked,
         firstRequestSameDay,
         firstRequestSameDayRate: newSignupsNotBlocked > 0 ? round(firstRequestSameDay / newSignupsNotBlocked, 4) : 0,
-        firstRequestRecorded: (signups?.recorded ?? 0) > 0,
+        firstRequestRecorded: day >= firstRecordedFromDay,
         experiments,
       });
     }
