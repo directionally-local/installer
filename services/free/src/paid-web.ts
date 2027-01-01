@@ -3704,14 +3704,46 @@ export async function recordEarlyFraudWarning(c: Ctx, event: StripeEvent): Promi
   return "fraud_efw_recorded";
 }
 
+/**
+ * ENG-1230: one failed Checkout attempt (`payment_intent.payment_failed`, description
+ * "Subscription creation") feeds the 5-minute fraud alert window and the card-fingerprint
+ * record whether or not Stripe gave it a customer: a card-testing wave is mostly failed
+ * checkouts that never get a customer. Only the per-account level change needs an account.
+ * Opaque ids only: `stripe:<cus>` when there is a customer, else `pi:<intent id>`.
+ * Runs off the request path (c.background, one total budget) and never throws.
+ */
+function noteFailedCheckoutSignals(c: Ctx, intent: Record<string, any>, customerId: string | null | undefined): void {
+  const error = (intent.last_payment_error ?? {}) as Record<string, any>;
+  const cvcDecline = error.decline_code === "incorrect_cvc" || error.code === "incorrect_cvc";
+  const fingerprint = typeof error.payment_method?.card?.fingerprint === "string" ? error.payment_method.card.fingerprint : null;
+  const attemptId = customerId ? `stripe:${customerId}` : `pi:${String(intent.id ?? "unknown")}`;
+  void (async () => {
+    try {
+      const { noteFraudSignal, noteCardFingerprint, fraudInBackground } = await import("./fraud-signals.js");
+      await fraudInBackground(c, async () => {
+        await noteFraudSignal(c, "failed_payment", [attemptId]);
+        // A CVC decline is its own signal (a burst of them is the card-testing signature); the
+        // card fingerprint (when Stripe included it) feeds the reuse-across-accounts counter.
+        if (cvcDecline) await noteFraudSignal(c, "cvc_fail", [attemptId]);
+        if (fingerprint) await noteCardFingerprint(c, { fingerprint, accountId: attemptId });
+      });
+    } catch (error) {
+      console.error("fraud failed-payment note failed", error instanceof Error ? error.name : "error");
+    }
+  })();
+}
+
 async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string> {
   const intent = event.data.object;
   const key = c.config.stripe.secretKey;
   const customerId = idOf(intent.customer);
-  if (!key || !customerId) return "ignored";
   // Only the first payment of a new subscription (at Checkout): a renewal ("Subscription cycle")
   // or an update is not card testing. Fails closed: anything else is not counted.
   if (intent.description !== "Subscription creation") return "ignored";
+  // ENG-1230: every failed Checkout attempt counts towards the fraud alert window and the
+  // card-fingerprint record, customer or not (only the per-account level change needs an account).
+  noteFailedCheckoutSignals(c, intent, customerId);
+  if (!key || !customerId) return "ignored";
   const sessions = await stripeRequest(c.fetch, key, "GET", "/v1/checkout/sessions", { customer: customerId, limit: 10 }).catch(() => undefined);
   const list = Array.isArray(sessions?.data) ? (sessions.data as Array<Record<string, any>>) : [];
   // The customer's most recent plan Checkout (metadata.product === "plan"); not one of ours -> ignore.
@@ -3722,29 +3754,6 @@ async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string
   const keys = checkoutFailKeys({ customerId, email, visitorId: cleanVisitorId(metadata.visitor_id) }).fail;
   if (keys.length === 0) return "ignored";
   const tripped = await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
-  // ENG-1230: a failed payment counts toward the 5-minute fraud alert windows (no Directory
-  // read). Runs off the request path (c.background, one total budget) and never throws.
-  {
-    const error = (intent.last_payment_error ?? {}) as Record<string, any>;
-    const cvcDecline = error.decline_code === "incorrect_cvc" || error.code === "incorrect_cvc";
-    const fingerprint = typeof error.payment_method?.card?.fingerprint === "string" ? error.payment_method.card.fingerprint : null;
-    void (async () => {
-      try {
-        const { noteFraudSignal, noteCardFingerprint, fraudInBackground } = await import("./fraud-signals.js");
-        await fraudInBackground(c, async () => {
-          // The account is not known at a failed Checkout (no claim yet): the signal names the
-          // Stripe customer (`stripe:<cus>`), the same fallback the webhook path uses.
-          await noteFraudSignal(c, "failed_payment", [`stripe:${customerId}`]);
-          // A CVC decline is its own signal (a burst of them is the card-testing signature); the
-          // card fingerprint (when Stripe included it) feeds the reuse-across-accounts counter.
-          if (cvcDecline) await noteFraudSignal(c, "cvc_fail", [`stripe:${customerId}`]);
-          if (fingerprint) await noteCardFingerprint(c, { fingerprint, accountId: `stripe:${customerId}` });
-        });
-      } catch (error) {
-        console.error("fraud failed-payment note failed", error instanceof Error ? error.name : "error");
-      }
-    })();
-  }
   if (tripped.length === 0) return "checkout_failure_counted";
   await expireOpenCheckoutSessions(c, customerId);
   return "plan_card_testing_blocked";

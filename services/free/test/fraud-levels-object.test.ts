@@ -486,7 +486,7 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
   });
 
   for (const customer of ["null", "omitted"] as const) {
-    it(`a failed Checkout attempt with ${customer} customer is acknowledged without fraud signals or ledger rows`, async () => {
+    it(`a failed Checkout attempt with ${customer} customer still counts towards the fraud window and fingerprint record, with no per-account ledger row`, async () => {
       const { service, stripe } = await world();
       const session = await buy(service, stripe, "plus", "victim@example.com");
       const pi = stripe.decline(session.id);
@@ -504,11 +504,16 @@ describe("ENG-1230 outbox and failed-checkout signals", () => {
       const ledger = service.fraudLevels();
       await service.namespaces.FRAUD_LEVELS!.instances.get("classification")!.state.pending;
       const counts = await ledger.signalCounts(NOW - 60_000, NOW + 60_000);
-      assert.equal(counts.failedPayments, 0);
-      assert.equal(counts.cvcFails, 0);
+      assert.equal(counts.failedPayments, 1);
+      assert.equal(counts.cvcFails, 1);
+      const attemptId = `pi:${String(pi.id)}`;
+      assert.ok(counts.idsByKind.failed_payment_spike.some((id: string) => id === attemptId), JSON.stringify(counts.idsByKind));
+      assert.ok(counts.idsByKind.cvc_fail_spike.some((id: string) => id === attemptId));
       const db = ledgerDb(service);
-      assert.deepEqual(db.prepare("SELECT * FROM fraud_card_fingerprints").all(), []);
-      assert.deepEqual(db.prepare("SELECT * FROM fraud_level_changes").all(), []);
+      const fps = db.prepare("SELECT account_id FROM fraud_card_fingerprints").all() as Array<Record<string, any>>;
+      assert.equal(fps.length, 1);
+      assert.equal(fps[0]!.account_id, attemptId);
+      assert.deepEqual(db.prepare("SELECT * FROM fraud_level_changes").all(), [], "no account -> no per-account level change");
     });
   }
 });
