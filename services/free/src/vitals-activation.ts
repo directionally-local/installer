@@ -15,7 +15,7 @@
  * RPC (rollupActivationSummary: SQL aggregates only, no per-account rows over the wire).
  */
 
-export const ACTIVATION_ROLLUP_VERSION = 2;
+export const ACTIVATION_ROLLUP_VERSION = 3;
 
 /**
  * ENG-1237 (Ash 09:05 SGT, 1 Jan): referred sign-ups bucketed by the FRIEND'S sign-up day, so
@@ -44,6 +44,13 @@ export interface ActivationReferredDay {
   ok: number;
   /** Of those, the ones with a referral_rewards row (reward paid; capped per referrer). */
   rewarded: number;
+  /**
+   * ENG-1237 (Amos 12:46 SGT): of the day's ok referred friends, how many made their first
+   * request within 24h of sign-up (people.first_request_at between referrals.at and
+   * referrals.at + 24h), split by whether the reward was paid. A referred friend with no first
+   * request in that window did not activate.
+   */
+  firstRequest24h: { rewarded: number; notRewarded: number };
 }
 
 /** Funnel event that records an experiment arm assignment, and the props key holding the arm. */
