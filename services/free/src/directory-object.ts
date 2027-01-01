@@ -10687,6 +10687,20 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
+   * ENG-1228: the Stripe customer -> account map from the Directory's own customers table only
+   * (customer_id -> github_id -> acct_<base36>), for the one-off customer-to-account PostHog
+   * merge. One read of a few hundred rows; allowed while adminReportsOff is on.
+   */
+  async analyticsCustomerMap(): Promise<Record<string, string>> {
+    const rows = this.ctx.storage.sql
+      .exec<{ customer_id: string; github_id: number }>("SELECT customer_id, github_id FROM customers ORDER BY customer_id")
+      .toArray();
+    const out: Record<string, string> = {};
+    for (const row of rows) out[row.customer_id] = accountIdOf(row.github_id);
+    return out;
+  }
+
+  /**
    * The daily digest for the UTC day before `now` (the cron runs at 01:00 UTC), or undefined
    * when that day's digest was already sent: a retried or doubled cron run never sends twice.
    * The numbers come from the dashboard's queries (as of the end of that day), the weekly spend
