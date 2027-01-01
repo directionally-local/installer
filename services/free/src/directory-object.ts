@@ -11076,15 +11076,26 @@ export class DirectoryObject extends DurableObject {
     // NOT filtered through the external list on purpose: the dashboard's ok count and the feed's
     // referred_signups_all_time count every ok row; filtering here would make the two numbers
     // disagree.
+    // ENG-1237 (Amos 12:46 SGT, 1 Jan): how many of each day's ok referred friends made their
+    // first request within 24h of sign-up (people.first_request_at between referrals.at and
+    // referrals.at + 24h), split rewarded vs not rewarded — so the 24-26 Dec spike can be told
+    // apart from real users: a referred friend who never made a first request was not an
+    // activated user. Same single aggregate (LEFT JOIN people on the friend).
     const referredStartDay = REFERRED_SIGNUPS_START_DAY;
+    const FIRST_REQUEST_WINDOW_MS = 24 * 60 * 60 * 1000;
     const referredByDay = new Map(
       sql
-        .exec<{ day: number; ok: number; rewarded: number }>(
+        .exec<{ day: number; ok: number; rewarded: number; fr24Rewarded: number; fr24NotRewarded: number }>(
           `SELECT r.at / ${DAY_MS} AS day,
                   COUNT(*) AS ok,
-                  SUM(CASE WHEN rr.referred_id IS NOT NULL THEN 1 ELSE 0 END) AS rewarded
+                  SUM(CASE WHEN rr.referred_id IS NOT NULL THEN 1 ELSE 0 END) AS rewarded,
+                  SUM(CASE WHEN rr.referred_id IS NOT NULL AND p.first_request_at IS NOT NULL
+                            AND p.first_request_at >= r.at AND p.first_request_at <= r.at + ${FIRST_REQUEST_WINDOW_MS} THEN 1 ELSE 0 END) AS fr24Rewarded,
+                  SUM(CASE WHEN rr.referred_id IS NULL AND p.first_request_at IS NOT NULL
+                            AND p.first_request_at >= r.at AND p.first_request_at <= r.at + ${FIRST_REQUEST_WINDOW_MS} THEN 1 ELSE 0 END) AS fr24NotRewarded
            FROM referrals r
            LEFT JOIN referral_rewards rr ON rr.referred_id = r.referred_id
+           LEFT JOIN people p ON p.github_id = r.referred_id
            WHERE r.outcome = 'ok' AND r.at >= ? AND r.at < ?
            GROUP BY day`,
           referredStartDay * DAY_MS,
@@ -11096,7 +11107,12 @@ export class DirectoryObject extends DurableObject {
     const referredSignupsBySignupDay: ActivationReferredDay[] = [];
     for (let day = referredStartDay; day < untilDay; day += 1) {
       const counts = referredByDay.get(day);
-      referredSignupsBySignupDay.push({ date: isoDay(day * DAY_MS), ok: counts?.ok ?? 0, rewarded: counts?.rewarded ?? 0 });
+      referredSignupsBySignupDay.push({
+        date: isoDay(day * DAY_MS),
+        ok: counts?.ok ?? 0,
+        rewarded: counts?.rewarded ?? 0,
+        firstRequest24h: { rewarded: counts?.fr24Rewarded ?? 0, notRewarded: counts?.fr24NotRewarded ?? 0 },
+      });
     }
 
     return {
@@ -11112,7 +11128,7 @@ export class DirectoryObject extends DurableObject {
         firstRequest: "people.first_request_at within the sign-up's UTC day",
         experimentReach: "distinct external accounts per arm per UTC day, first assignment row per account",
         referredSignupsBySignupDay:
-          "by the friend's sign-up UTC day (date(referrals.at)); ok = referrals outcome ok (current outcome, the dashboard/referrals.csv count); rewarded = ok rows with a referral_rewards row (capped per referrer: 3 rewarded friends each since 26 Dec, 10 before)",
+          "by the friend's sign-up UTC day (date(referrals.at)); ok = referrals outcome ok (current outcome, the dashboard/referrals.csv count); rewarded = ok rows with a referral_rewards row (capped per referrer: 3 rewarded friends each since 26 Dec, 10 before); firstRequest24h = ok friends whose people.first_request_at falls within 24h of referrals.at (between referrals.at and referrals.at + 24h), split rewarded vs notRewarded",
       },
     };
   }
