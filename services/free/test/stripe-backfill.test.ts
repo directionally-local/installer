@@ -5,7 +5,7 @@ import { PAID_VARS, PRICES } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the modules reach app.ts, which needs its cloudflare: stubs.
-const { buildBackfill, beforeCutover, invoiceBackfillTime, subscriptionBackfillTime, listStripeHistory, runBackfill, StripeListHttpError, BACKFILL_BATCH_MAX } = await import("../src/stripe-backfill.js");
+const { buildBackfill, beforeCutover, invoiceBackfillTime, subscriptionBackfillTime, listStripeHistory, runBackfill, StripeListHttpError, BACKFILL_BATCH_MAX, BACKFILL_UUID_RULE } = await import("../src/stripe-backfill.js");
 const { stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
 
 const CUTOVER = Date.parse("2027-01-01T02:30:00Z");
@@ -193,6 +193,53 @@ describe("stripe backfill (ENG-1228)", () => {
     );
     const text = JSON.stringify(rows);
     for (const forbidden of ["leak@example.com", "Leak Person", "Leak Street"]) assert.ok(!text.includes(forbidden), forbidden);
+  });
+
+  it("guards (Ash, 1 Jan): a state written under another uuid rule is refused before any Stripe read; a resend reuses the uuid and only adds resend_reason", async () => {
+    const pages: Record<string, unknown> = {
+      "/v1/subscriptions": { data: [sub({ customer: "cus_1" })], has_more: false },
+      "/v1/invoices": { data: [inv({ customer: "cus_1" })], has_more: false },
+      "/v1/refunds": { data: [], has_more: false },
+      "/v1/disputes": { data: [], has_more: false },
+      "/v1/radar/early_fraud_warnings": { data: [], has_more: false },
+    };
+    const fetches: string[] = [];
+    const posts: Array<Array<{ event: string; uuid: string; properties: Record<string, unknown> }>> = [];
+    let clock = 1_000_000;
+    const deps = {
+      fetcher: (async (url: string) => {
+        fetches.push(url);
+        const path = new URL(url).pathname;
+        return new Response(JSON.stringify(pages[path] ?? { data: [], has_more: false }), { status: 200 });
+      }) as unknown as typeof fetch,
+      key: "rk_test_x",
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms;
+      },
+      accountOf: () => "acct_abc",
+      postBatch: async (batch: Array<{ event: string; uuid: string; properties: Record<string, unknown> }>) => void posts.push(batch),
+    };
+    // A different rule in the state file refuses the run before any read or post.
+    const wrongRule = { cutoverMs: CUTOVER, uuidRule: "stripe-v5-event:eng1249-resend", sent: { uuids: [] } };
+    await assert.rejects(runBackfill(deps, { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, state: wrongRule }), /uuidRule/);
+    assert.equal(fetches.length, 0);
+    // The one rule: every row's uuid is v5(stripe:<object id>:<event name>).
+    const first = await runBackfill(deps, { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER });
+    assert.equal(BACKFILL_UUID_RULE, "stripe-v5-object");
+    for (const row of first.rows) assert.equal(row.uuid, await stripeAnalyticsUuid(row.objectId, row.event));
+    const original = posts.flat();
+    // A deliberate resend keeps the same uuids (PostHog folds it) and only tags resend_reason.
+    posts.length = 0;
+    const resendState = { cutoverMs: CUTOVER, uuidRule: BACKFILL_UUID_RULE, sent: { uuids: [] as string[] }, resendReason: "ENG-1249" };
+    const resend = await runBackfill(deps, { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, state: resendState });
+    const resent = posts.flat();
+    assert.equal(resent.length, original.length);
+    for (let i = 0; i < resent.length; i++) {
+      assert.equal(resent[i]?.uuid, original[i]?.uuid, "a resend must reuse the uuid");
+      assert.equal(resent[i]?.properties.resend_reason, "ENG-1249");
+    }
+    assert.equal(resend.sentNow, resent.length);
   });
 
   it("runBackfill is idempotent and batched with historical_migration=true; ≤1 req/s pacing", async () => {
@@ -411,3 +458,58 @@ describe("stripe backfill (ENG-1228)", () => {
 function ev(type: string, id: string, object: Record<string, unknown>): StripeEvent {
   return { id, type, created: before, data: { object } } as StripeEvent;
 }
+
+describe("ENG-1228 re-run preconditions (Ash, 1 Jan)", () => {
+  it("live webhook event and backfill produce the same uuid for the same invoice (object-keyed backstop)", async () => {
+    // After 09fd3957 the live uuid is v5(stripe:<Stripe event id>) and the backfill is
+    // v5(stripe:<object id>:<event name>): they do NOT collapse, so the cutover is the only guard.
+    const ids = { prices: PRICES as Record<string, string>, accountId: "acct_abc" };
+    const live = await enqueueStripeAnalytics((args) => ({ uuid: String(args.uuid), inserted: true }), ids, ev("invoice.paid", "evt_live_9", inv()));
+    const rows = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv()], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
+    const backfill = rows.find((r) => r.event === "stripe_invoice_paid");
+    assert.equal(backfill?.uuid, await stripeAnalyticsUuid("in_1", "stripe_invoice_paid"));
+    assert.notEqual(live?.uuid, backfill?.uuid);
+    // Both are deterministic v5: a second buildBackfill over the same object gives the same uuid.
+    const again = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv()], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
+    assert.equal(again.find((r) => r.event === "stripe_invoice_paid")?.uuid, backfill?.uuid);
+  });
+
+  it("a cancel-scheduled subscription never produces stripe_subscription_ended in any run", async () => {
+    const subScheduled = sub({ id: "sub_c", created: before, cancel_at_period_end: true, cancel_at: before + 100, canceled_at: before - 10, status: "active" });
+    const rows = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [subScheduled], invoices: [], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
+    assert.ok(rows.some((r) => r.event === "stripe_subscription_cancel_scheduled"));
+    assert.equal(rows.some((r) => r.event === "stripe_subscription_ended"), false, "active cancel-scheduled sub must not emit ended");
+    assert.equal(subscriptionBackfillTime(subScheduled).ended, undefined);
+  });
+
+  it("account from the customer mapping: resolved id when mapped, account_unresolved only when unmapped", async () => {
+    const map: Record<string, string> = { cus_1: "acct_16" };
+    const rows = await buildBackfill(
+      { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [sub({ id: "sub_m", customer: "cus_1", metadata: {} })], invoices: [inv({ parent: { subscription_details: { subscription: "sub_1", metadata: {} } } })], refunds: [], disputes: [], earlyFraudWarnings: [] },
+      (customerId) => (customerId ? map[customerId] : undefined),
+    );
+    for (const row of rows) {
+      assert.equal(row.distinctId, "acct_16");
+      assert.equal(row.properties.account_unresolved, undefined);
+    }
+    const unmapped = await buildBackfill({ prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [], invoices: [inv({ parent: { subscription_details: { subscription: "sub_1", metadata: {} } } })], refunds: [], disputes: [], earlyFraudWarnings: [] }, () => undefined);
+    assert.equal(unmapped[0]?.distinctId, "stripe:cus_1");
+    assert.equal(unmapped[0]?.properties.account_unresolved, true);
+  });
+});
+
+describe("ENG-1228 metadata join (Ash, 1 Jan): no Directory read", () => {
+  it("invoice and refund resolve their account from the subscription's metadata.account_id via parent.subscription_details.subscription", async () => {
+    const subscription = sub({ id: "sub_meta", customer: "cus_meta", metadata: { account_id: "acct_meta" } });
+    const invoice = inv({ id: "in_meta", customer: "cus_meta", parent: { subscription_details: { subscription: "sub_meta", metadata: {} } } });
+    const refund = { id: "re_meta", charge: { id: "ch_meta", customer: "cus_meta" }, amount: 2000, currency: "usd", created: before, reason: "requested_by_customer" };
+    const rows = await buildBackfill(
+      { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER, subscriptions: [subscription], invoices: [invoice], refunds: [refund], disputes: [], earlyFraudWarnings: [] },
+      () => undefined,
+    );
+    for (const row of rows) {
+      assert.equal(row.distinctId, "acct_meta", `${row.event} unresolved`);
+      assert.equal(row.properties.account_unresolved, undefined);
+    }
+  });
+});
