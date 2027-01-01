@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { PAID_VARS, PRICES } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the modules reach app.ts, which needs its cloudflare: stubs.
-const { buildBackfill, beforeCutover, invoiceBackfillTime, runBackfill, BACKFILL_BATCH_MAX } = await import("../src/stripe-backfill.js");
+const { buildBackfill, beforeCutover, invoiceBackfillTime, listStripeHistory, runBackfill, StripeListHttpError, BACKFILL_BATCH_MAX } = await import("../src/stripe-backfill.js");
 const { stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
 
 const CUTOVER = Date.parse("2027-01-01T02:30:00Z");
@@ -218,6 +219,174 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.equal(second.sentNow, 0);
     assert.equal(posts.length, 1);
     assert.equal(BACKFILL_BATCH_MAX, 100);
+  });
+
+  it("automatically omits only disputes HTTP 403, preserves earlier pages and continues EFWs in dry and real runs", async () => {
+    for (const dryRun of [true, false]) for (const readFirstPage of [false, true]) {
+      const paths: string[] = [];
+      const posted: Array<{ event: string }>[] = [];
+      const dispute = { id: "dp_1", charge: "ch_1", amount: 2000, status: "lost", created: before, currency: "usd" };
+      const fetcher = (async (url: string) => {
+        const { pathname: path, searchParams } = new URL(url);
+        paths.push(path);
+        if (path === "/v1/disputes") {
+          if (readFirstPage && !searchParams.has("starting_after")) return Response.json({ data: [dispute], has_more: true });
+          assert.equal(searchParams.get("starting_after"), readFirstPage ? "dp_1" : null);
+          return new Response("Forbidden (not JSON)", { status: 403 });
+        }
+        const data = path === "/v1/subscriptions" ? [sub()] : path === "/v1/invoices" ? [inv()] : path === "/v1/radar/early_fraud_warnings"
+          ? [{ id: "issfr_1", created: before, charge: { id: "ch_1", amount: 2000, currency: "usd" }, fraud_type: "unauthorized_card_use" }] : [];
+        return Response.json({ data, has_more: false });
+      }) as unknown as typeof fetch;
+      const deps = {
+        fetcher, key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined,
+        postBatch: async (batch: Array<{ event: string }>) => { posted.push(batch); },
+      };
+      const omissions = {
+        skippedEndpointCount: 1,
+        skippedEndpoints: [{ path: "/v1/disputes", reason: "http_403", status: 403, recordsRead: readFirstPage ? 1 : 0 }],
+        disputesSkippedRecordCount: null,
+      };
+      const history = await listStripeHistory(deps);
+      assert.deepEqual(history.omissions, omissions);
+      assert.deepEqual(history.disputes, readFirstPage ? [dispute] : []);
+      assert.equal(history.earlyFraudWarnings.length, 1);
+      paths.length = 0;
+      const result = await runBackfill(deps, { prices: PRICES, cutoverMs: CUTOVER, dryRun });
+      assert.deepEqual(result.omissions, omissions);
+      assert.equal(paths.at(-1), "/v1/radar/early_fraud_warnings");
+      assert.equal(paths.filter((path) => path === "/v1/disputes").length, readFirstPage ? 2 : 1);
+      const events = ["stripe_efw", "stripe_invoice_paid", "stripe_subscription_started", ...(readFirstPage ? ["stripe_dispute"] : [])].sort();
+      assert.deepEqual(result.rows.map((row) => row.event).sort(), events);
+      assert.equal(result.skipped, 0, "omissions are not state deduplication skips");
+      assert.equal(result.sentNow, dryRun ? 0 : events.length);
+      assert.deepEqual(posted.flat().map((row) => row.event).sort(), dryRun ? [] : events);
+    }
+  });
+
+  it("skipDisputes explicitly omits only dispute history in dry and real runs", async () => {
+    for (const dryRun of [true, false]) {
+      const paths: string[] = [];
+      const posted: unknown[][] = [];
+      const fetcher = (async (url: string) => {
+        const path = new URL(url).pathname;
+        paths.push(path);
+        if (path === "/v1/disputes") return new Response("Forbidden", { status: 403 });
+        const data = path === "/v1/subscriptions" ? [sub()] : path === "/v1/invoices" ? [inv()] : [];
+        return Response.json({ data, has_more: false });
+      }) as unknown as typeof fetch;
+      const result = await runBackfill({
+        fetcher, key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined,
+        postBatch: async (batch) => { posted.push(batch); },
+      }, { prices: PRICES, cutoverMs: CUTOVER, skipDisputes: true, dryRun });
+      assert.deepEqual(paths, ["/v1/subscriptions", "/v1/invoices", "/v1/refunds", "/v1/radar/early_fraud_warnings"]);
+      assert.deepEqual(result.rows.map((r) => r.event).sort(), ["stripe_invoice_paid", "stripe_subscription_started"]);
+      assert.deepEqual(result.omissions, {
+        skippedEndpointCount: 1,
+        skippedEndpoints: [{ path: "/v1/disputes", reason: "explicit_skip", status: null, recordsRead: 0 }],
+        disputesSkippedRecordCount: null,
+      });
+      assert.equal(result.sentNow, dryRun ? 0 : 2);
+      assert.equal(posted.length, dryRun ? 0 : 1);
+    }
+  });
+
+  it("rejects disputes non-403 and every other endpoint 403 even with explicit skip", async () => {
+    const failures: Array<[string, number]> = [
+      ...[400, 401, 404, 429, 500].map((status): [string, number] => ["/v1/disputes", status]),
+      ...["/v1/subscriptions", "/v1/invoices", "/v1/refunds", "/v1/radar/early_fraud_warnings"].map((path): [string, number] => [path, 403]),
+    ];
+    for (const [path, status] of failures) for (const skipDisputes of path === "/v1/disputes" ? [false] : [false, true]) {
+      const fetcher = (async (url: string) => new URL(url).pathname === path
+        ? new Response("HTTP failure", { status })
+        : Response.json({ data: [], has_more: false })) as unknown as typeof fetch;
+      await assert.rejects(runBackfill({
+        fetcher, key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined,
+        postBatch: async () => { assert.fail("must not send on a list failure"); },
+      }, { prices: PRICES, cutoverMs: CUTOVER, skipDisputes }), (error: unknown) => {
+        assert.ok(error instanceof StripeListHttpError);
+        assert.equal(error.path, path);
+        assert.equal(error.status, status);
+        return true;
+      });
+    }
+  });
+
+  it("never suppresses network or JSON errors, even messages resembling disputes HTTP 403", async () => {
+    for (const path of ["/v1/disputes", "/v1/radar/early_fraud_warnings"]) for (const failure of ["network", "json"]) {
+      const networkError = new Error("Stripe /v1/disputes answered 403");
+      const fetcher = (async (url: string) => {
+        if (new URL(url).pathname !== path) return Response.json({ data: [], has_more: false });
+        if (failure === "network") throw networkError;
+        return new Response("Stripe /v1/disputes answered 403", { status: 200 });
+      }) as unknown as typeof fetch;
+      await assert.rejects(runBackfill({
+        fetcher, key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined,
+        postBatch: async () => { assert.fail("must not send on a list failure"); },
+      }, { prices: PRICES, cutoverMs: CUTOVER }), (error: unknown) => {
+        if (failure === "network") assert.equal(error, networkError);
+        else assert.ok(error instanceof SyntaxError);
+        return true;
+      });
+    }
+  });
+
+  it("reports zero omissions only when dispute history is fully read, including nonempty history", async () => {
+    for (const disputes of [[], [{ id: "dp_1", charge: "ch_1", amount: 2000, status: "lost", created: before, currency: "usd" }]]) {
+      const deps = {
+        fetcher: (async (url: string) => Response.json({ data: new URL(url).pathname === "/v1/disputes" ? disputes : [], has_more: false })) as unknown as typeof fetch,
+        key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined, postBatch: async () => {},
+      };
+      const omissions = { skippedEndpointCount: 0, skippedEndpoints: [], disputesSkippedRecordCount: 0 };
+      const history = await listStripeHistory(deps);
+      assert.deepEqual(history.omissions, omissions);
+      assert.deepEqual(history.disputes, disputes);
+      for (const dryRun of [true, false]) {
+        const result = await runBackfill(deps, { prices: PRICES, cutoverMs: CUTOVER, dryRun });
+        assert.deepEqual(result.omissions, omissions);
+        assert.equal(result.rows.length, disputes.length);
+      }
+    }
+  });
+
+  it("CLI documents automatic fallback, preserves --skip-disputes and emits structured omissions in JSON", () => {
+    const source = readFileSync(new URL("../scripts/stripe-backfill.mjs", import.meta.url), "utf8");
+    assert.ok(source.includes('Disputes-list HTTP 403 automatically skips unread dispute history; earlier pages are retained.'));
+    assert.ok(source.includes('disputesSkippedRecordCount is null when unknown, 0 when fully read.'));
+    assert.ok(source.includes('const skipDisputes = process.argv.includes("--skip-disputes")'));
+    assert.ok(source.includes('dryRun, skipDisputes }'));
+    assert.ok(source.split("\n").some((line) => line.startsWith("console.log(JSON.stringify(") && line.includes("omissions: result.omissions")));
+    assert.ok(!source.includes('console.log("disputes skipped")'), "stdout stays machine-readable JSON");
+  });
+
+  it("expand is sent as expand[]=… (live Stripe 400s 'Invalid array' on a bare expand=)", async () => {
+    const urls: string[] = [];
+    const fetcher = (async (url: string) => {
+      urls.push(url);
+      const q = new URL(url).searchParams;
+      // Live Stripe: `expand=data.charge` -> 400; only the bracketed array form is accepted.
+      if (q.has("expand") || /[?&]expand=/.test(url)) return new Response(JSON.stringify({ error: { message: "Invalid array" } }), { status: 400 });
+      return new Response(JSON.stringify({ data: [], has_more: false }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const deps = {
+      fetcher,
+      key: "rk_test_x",
+      now: () => 1_000_000,
+      sleep: async () => {},
+      accountOf: () => undefined,
+      postBatch: async () => {},
+    };
+    await runBackfill(deps, { prices: PRICES as Record<string, string>, cutoverMs: CUTOVER });
+    assert.equal(urls.length, 5);
+    for (const path of ["/v1/refunds?", "/v1/radar/early_fraud_warnings?"]) {
+      const url = urls.find((u) => u.includes(path)) ?? "";
+      assert.ok(url.includes("expand[]=data.charge"), `${path} must send expand[]: ${url}`);
+    }
   });
 });
 

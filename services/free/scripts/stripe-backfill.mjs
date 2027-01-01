@@ -5,10 +5,15 @@
  *
  *   STRIPE_SECRET_KEY=... POSTHOG_TOKEN=... npx tsx services/free/scripts/stripe-backfill.mjs \
  *     --prices=/root/work/secrets/stripe-plan-prices.json \
- *     --cutover=2027-01-01T02:30:00Z --state=/root/work/secrets/stripe-backfill-state.json [--dry-run]
+ *     --cutover=2027-01-01T02:30:00Z --state=/root/work/secrets/stripe-backfill-state.json [--dry-run] [--skip-disputes]
  *
  * `--cutover` is the moment the outbox went live; only objects whose event time is before it are
  * included. `--state` records what was sent so a re-run posts 0 new events. Never prints the keys.
+ * Disputes-list HTTP 403 automatically skips unread dispute history; earlier pages are retained.
+ * `--skip-disputes` explicitly omits all dispute history without requesting it. All other HTTP,
+ * network and JSON errors fail. JSON `omissions` reports skipped endpoint count/reason and recordsRead;
+ * disputesSkippedRecordCount is null when unknown, 0 when fully read. No denied totals are inferred;
+ * Reconcile the inaccessible dispute total separately with an authorized read-only key.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { runBackfill } from "../src/stripe-backfill.ts";
@@ -19,6 +24,7 @@ const arg = (name) => {
   return hit ? hit.slice(prefix.length) : undefined;
 };
 const dryRun = process.argv.includes("--dry-run");
+const skipDisputes = process.argv.includes("--skip-disputes");
 const cutover = Date.parse(arg("cutover") ?? "");
 const pricesFile = arg("prices");
 const stateFile = arg("state");
@@ -46,10 +52,10 @@ const result = await runBackfill(
       posts++;
     },
     // dl-test has no Directory handle for the backfill: rows whose metadata names no account fall
-    // back to `stripe_customer:<cus>` (account_unresolved) and the live webhook resolves the rest.
+    // back to `stripe:<cus>` (account_unresolved) and the live webhook resolves the rest.
     accountOf: () => undefined,
   },
-  { prices, cutoverMs: cutover, ...(state ? { state } : {}), dryRun },
+  { prices, cutoverMs: cutover, ...(state ? { state } : {}), dryRun, skipDisputes },
 );
 if (!dryRun && stateFile) {
   const merged = { cutoverMs: cutover, sent: { uuids: [...new Set([...(state?.sent.uuids ?? []), ...result.rows.map((r) => r.uuid)])] } };
@@ -57,4 +63,4 @@ if (!dryRun && stateFile) {
 }
 const byEvent = {};
 for (const row of result.rows) byEvent[row.event] = (byEvent[row.event] ?? 0) + 1;
-console.log(JSON.stringify({ cutover: new Date(cutover).toISOString(), dryRun, rows: result.rows.length, skippedFromState: result.skipped, sentNow: result.sentNow, posts, byEvent: Object.fromEntries(Object.entries(byEvent).sort()) }, null, 2));
+console.log(JSON.stringify({ cutover: new Date(cutover).toISOString(), dryRun, rows: result.rows.length, skippedFromState: result.skipped, sentNow: result.sentNow, posts, omissions: result.omissions, byEvent: Object.fromEntries(Object.entries(byEvent).sort()) }, null, 2));
