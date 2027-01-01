@@ -17,7 +17,7 @@
  *  - claimAlert({ key, kind, count, ids, windowStart, windowEnd, at }): dedupe for one alert post.
  */
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { appendFraudLevel, cardFingerprintAccounts, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, lastFraudAlertAt, pruneFraudSignals, recordCardFingerprint, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
+import { appendFraudLevel, cardFingerprintAccounts, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, lastFraudAlertAt, pruneFraudSignals, recentFraudAlerts, recentFraudChanges, recordCardFingerprint, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
 import type { FraudLevel } from "./fraud-scorer.js";
 
 export interface FraudLevelsEnv {
@@ -78,6 +78,16 @@ export class FraudLevelObject extends DurableObject<FraudLevelsEnv> {
   /** Claims an alert key; true the first time only (so one alert per window bucket posts once). */
   async claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean> {
     return claimFraudAlert(this.ctx.storage.sql, input);
+  }
+
+  /** The most recent classification changes (newest first; admin view, read-only). */
+  async recentChanges(limit = 50): Promise<FraudLevelChangeRow[]> {
+    return recentFraudChanges(this.ctx.storage.sql, limit);
+  }
+
+  /** The most recent alerts posted (newest first; admin view, read-only). */
+  async recentAlerts(limit = 20): Promise<Array<{ key: string; kind: string; count: number; window_start: number; window_end: number; posted_at: number }>> {
+    return recentFraudAlerts(this.ctx.storage.sql, limit);
   }
 
   /** How many accounts are currently at each level (admin view). */

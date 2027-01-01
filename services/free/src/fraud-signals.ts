@@ -254,6 +254,24 @@ export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number;
   }
 }
 
+/**
+ * GET /admin/fraud-levels: a read-only view of the ledger — current counts per level, the
+ * most recent classification changes, and the alerts posted. `account=acct_…` returns that
+ * account's full append-only history instead of the recent list. Bounded (fraudLevelCall);
+ * returns null when the ledger isn't bound.
+ */
+export async function fraudLevelsAdmin(c: Ctx, account?: string | null): Promise<{ counts: Record<string, number>; changes: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>> } | null> {
+  const object = fraudLevels(c);
+  if (!object) return null;
+  const counts = await fraudLevelCall(c, (o) => o.levelCounts(), {});
+  if (account) {
+    const history = await fraudLevelCall(c, (o) => o.fraudLevelHistory(account), []);
+    return { counts, changes: history as unknown as Array<Record<string, unknown>>, alerts: [] };
+  }
+  const [changes, alerts] = await Promise.all([fraudLevelCall(c, (o) => o.recentChanges(50), []), fraudLevelCall(c, (o) => o.recentAlerts(20), [])]);
+  return { counts, changes: changes as unknown as Array<Record<string, unknown>>, alerts: alerts as unknown as Array<Record<string, unknown>> };
+}
+
 /** Record one alert-window signal in the ledger (best effort, never throws). */
 export async function noteFraudSignal(c: Ctx, kind: "failed_payment" | "cvc_fail" | "small_first_charge" | "card_across_accounts" | "suspected", ids: readonly string[], amountUsd?: number | null): Promise<void> {
   await fraudLevelCall(c, (object) => object.recordSignal({ kind, ids, amountUsd: amountUsd ?? null, at: c.now() }), undefined);
