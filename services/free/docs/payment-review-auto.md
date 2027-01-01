@@ -9,14 +9,14 @@ Invalid values are rejected. No Durable Object method or migration is added.
 Only existing payment-review holds are candidates. Stripe evidence is checked in order:
 
 1. Early fraud warning or dispute on the held charge (`charge=` filter on both lists): hold.
-2. Existing checkout blocklist entry for the customer/card fingerprint, or at least 2 distinct failed PaymentIntents for the customer or the card fingerprint in the last 24 hours: hold.
+2. Existing checkout blocklist entry for the customer/card fingerprint, at least 2 distinct failed PaymentIntents for the customer or the card fingerprint in the last 24 hours, or at least 2 distinct failed card fingerprints for the customer in the last 24 hours (card cycling on one PaymentIntent): hold.
 3. CVC check other than `pass`, including missing: hold.
 4. Risk score at least 75: hold. Missing, non-finite, or out-of-range scores also hold.
 5. Otherwise, release is eligible only for supported `country_mismatch`/`elevated` signals, complete clean history, a paid/captured/unrefunded charge, an active matching subscription, and a matching paid invoice.
 
 Rule 1 and the PaymentIntent history are read per payment: the early-fraud-warning and dispute lists are filtered by `charge=`, and the 24h failure scan only judges events attributable to this customer (its failures still fail closed when unreadable) or carrying this card's fingerprint. A failure for another customer or another card is skipped without a Stripe read; it never turns a verdict into a hold. A card-testing wave therefore neither skews nor exhausts the evaluation.
 
-Failure history uses `payment_intent.payment_failed` **event timestamps**, not PaymentIntent creation timestamps. Multiple failure events for the same PaymentIntent count once per identity. This includes recent failures on old intents and failures followed by a successful retry.
+Failure history uses `payment_intent.payment_failed` **event timestamps**, not PaymentIntent creation timestamps. Multiple failure events for the same PaymentIntent count once per identity; different card fingerprints on that same PaymentIntent count separately for the customer (card cycling). This includes recent failures on old intents and failures followed by a successful retry.
 
 Malformed or truncated evidence (missing/repeated ids, non-integer event times, missing payment-method or card fingerprint on this customer's failure) never counts as clean history; such outcomes remain held with a fixed diagnostic in the log/alert and can still be reviewed manually. Unreadable Stripe evidence (errors, timeouts, exhausted bounds) also holds. Stripe access must permit reading charges, early fraud warnings, disputes, events, payment methods, subscriptions and invoices; permission errors fail closed rather than being skipped.
 
