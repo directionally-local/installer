@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { harnessHeaders, launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { opencodeLimitPlugin } from "./opencode-hook.js";
 import { canonicalModelId, isHy4Model, planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
@@ -143,6 +143,9 @@ export function opencodeConfig(input: { origin: string; models: readonly FreeTie
           apiKey: `{env:${KEY_ENV}}`,
           includeUsage: true,
         },
+        // Who is calling and which dl launched this run, on every request (OpenCode's provider
+        // headers; the AI SDK call is not earlier).
+        headers: harnessHeaders(HARNESS),
         models: Object.fromEntries(
           input.models.map((model) => [
             canonicalModelId(model.id),

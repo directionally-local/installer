@@ -1,5 +1,5 @@
 import { claudeSettingsRefusal } from "./claude-settings.js";
-import { launchHarness, onPath, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { claudeCustomHeaders, launchHarness, onPath, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { claudePlanRoles, DEEPSEEK_MODEL, GLM_MODEL, HY4_MODEL, KIMI_MODEL, ULTRAFAST_MODEL, hasModel, hasUltrafast, planModelLabel, planModelsLine, type ClaudeRole } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
@@ -79,7 +79,7 @@ export const CONFLICTING_ENV = [
   "CLAUDE_CODE_USE_FOUNDRY",
 ] as const;
 
-export { REFRESH_EVERY_MS, SESSION_EVENT_EVERY_MS } from "./harness-launch.js";
+export { CLI_VERSION_HEADER, HARNESS_HEADER, REFRESH_EVERY_MS, SESSION_EVENT_EVERY_MS, claudeCustomHeaders, harnessHeaders } from "./harness-launch.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -206,6 +206,10 @@ export function claudeEnv(parent: Env, input: { origin: string; key: string; mod
     DISABLE_TELEMETRY: "1",
     DISABLE_ERROR_REPORTING: "1",
     CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+    // Who is calling, and which dl launched this session: Claude Code sends these on every
+    // request (ANTHROPIC_CUSTOM_HEADERS, one `Name: value` a line; the person's own set was
+    // removed above).
+    ANTHROPIC_CUSTOM_HEADERS: claudeCustomHeaders(),
   });
   // ENG-751: an account that lists both Standard DeepSeek and Ultra Fast gets Ultra Fast as its
   // own /model row (Claude Code's custom model option row, read by 2.1.332+); the four family

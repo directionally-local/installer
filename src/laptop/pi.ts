@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
+import { harnessHeaders, launchHarness, type HarnessLaunch, type LaunchDeps, type LaunchIO } from "./harness-launch.js";
 import { DEFAULT_MODEL, FREE_TIER_MODELS, freeTierModels, type FreeTierModel } from "./opencode.js";
 import { canonicalModelId, planModelLabel, planModelsLine, planOrder, planProviderName } from "./plan-models.js";
 import { deepseekOnly } from "./try-key.js";
@@ -73,7 +73,7 @@ export const PI_COMPAT = {
 } as const;
 
 /** The provider Pi gets (Pi's legacy `ProviderConfig` shape for `pi.registerProvider`). */
-export function piProvider(input: { origin: string; models: readonly FreeTierModel[]; plan?: string | null }): Record<string, unknown> {
+export function piProvider(input: { origin: string; models: readonly FreeTierModel[]; plan?: string | null; version?: string }): Record<string, unknown> {
   return {
     // The same heading as OpenCode's, without its leading-space sort trick: "dl" on Free,
     // "dl (Plus)" on a paid plan.
@@ -81,7 +81,7 @@ export function piProvider(input: { origin: string; models: readonly FreeTierMod
     baseUrl: `${input.origin}/v1`,
     apiKey: `$${KEY_ENV}`,
     api: "openai-completions",
-    headers: { "x-dl-harness": HARNESS },
+    headers: harnessHeaders(HARNESS, input.version),
     models: input.models.map((model) => ({
       type: "chat",
       id: canonicalModelId(model.id),

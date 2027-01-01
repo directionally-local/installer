@@ -4,6 +4,7 @@ import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { CLAUDE_CONTEXT_WINDOW, CLAUDE_MODEL, SAME_AS_OPUS_PREFIX } from "./claude.js";
+import { claudeCustomHeaders } from "./harness-launch.js";
 import { launchDlKey, type LaunchAuthDeps } from "./launch-auth.js";
 import { browserSignIn, dlKeyPath, readDlKey, type DlKey, type SignInIO } from "./dl-key.js";
 import { FREE_TIER_MODELS, freeTierModels } from "./opencode.js";
@@ -134,7 +135,7 @@ export function t3SetupStatePath(env: Env): string {
 }
 
 /** The provider instance dl writes: T3 Code's Claude agent on dl's Anthropic endpoint. */
-export function dlClaudeInstance(input: { key: string; origin: string; models: readonly { id: string }[]; plan?: string | null }): Record<string, unknown> {
+export function dlClaudeInstance(input: { key: string; origin: string; models: readonly { id: string }[]; plan?: string | null; version?: string }): Record<string, unknown> {
   const env = (name: string, value: string, sensitive = false) => ({ name, value, sensitive });
   const plan = input.plan ?? null;
   const roles = claudePlanRoles(input.models);
@@ -172,6 +173,9 @@ export function dlClaudeInstance(input: { key: string; origin: string; models: r
       env("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", rowName("fable")),
       env("ANTHROPIC_SMALL_FAST_MODEL", CLAUDE_MODEL),
       env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(CLAUDE_CONTEXT_WINDOW)),
+      // Who is calling and which dl set this instance up: the T3 Code Claude driver sends these
+      // on every request (ANTHROPIC_CUSTOM_HEADERS, one `Name: value` a line).
+      env("ANTHROPIC_CUSTOM_HEADERS", claudeCustomHeaders(input.version)),
     ],
   };
 }
