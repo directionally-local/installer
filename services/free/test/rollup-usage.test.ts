@@ -380,7 +380,7 @@ describe("Directory rollupActivationSummary (ENG-1237)", () => {
     assert.equal(today.newSignupsNotBlocked, 4);
     assert.equal(today.firstRequestSameDay, 2); // 100, 101
     assert.equal(today.firstRequestSameDayRate, 0.5);
-    // 4 Nov 2026 is before ENG-88's 2 Dec 2026 start date, so the day is not marked recorded.
+    // 4 Nov 2026 is before ENG-88's 3 Dec 2026 first full day, so today is not marked recorded.
     assert.equal(today.firstRequestRecorded, false);
 
     const yesterday = act.daily[5]!;
@@ -399,37 +399,38 @@ describe("Directory rollupActivationSummary (ENG-1237)", () => {
     }
   });
 
-  it("marks days before ENG-88's start as not recorded and days from 2 Dec 2026 as recorded even with no first requests", async () => {
-    // ENG-88: first_request_at was recorded from 2 Dec 2026 UTC on. Two days of sign-ups with
-    // no first request: 1 Dec is not recorded, 2 Dec is a real zero.
-    const now = Date.parse("2026-12-02T12:00:00.000Z");
-    const day2 = Math.floor(now / DAY_MS);
-    const day1 = day2 - 1;
+  it("marks days before ENG-88's first full day as not recorded and days from 3 Dec 2026 as recorded even with no first requests", async () => {
+    // ENG-88 / ENG-138: first_request_at was recorded from the funnel event log (merged 05:56 UTC
+    // on 2 Dec 2026), so 3 Dec UTC is the first full day. Two days of sign-ups with no first
+    // request: 2 Dec is not recorded, 3 Dec is a real zero.
+    const now = Date.parse("2026-12-03T12:00:00.000Z");
+    const day3 = Math.floor(now / DAY_MS);
+    const day2 = day3 - 1;
     const service = await createService();
     const db = directoryDb(service);
-    seedPerson(db, 200, { admittedAt: day1 * DAY_MS + 1000 });
-    seedPerson(db, 201, { admittedAt: day2 * DAY_MS + 1000 });
+    seedPerson(db, 200, { admittedAt: day2 * DAY_MS + 1000 });
+    seedPerson(db, 201, { admittedAt: day3 * DAY_MS + 1000 });
     const act = await directory(service).rollupActivationSummary({ now, days: 2, adminIds: [] });
     const before = act.daily[0]!;
-    assert.equal(before.date, "2026-12-01");
+    assert.equal(before.date, "2026-12-02");
     assert.equal(before.newSignupsNotBlocked, 1);
     assert.equal(before.firstRequestSameDay, 0);
     assert.equal(before.firstRequestRecorded, false);
     const started = act.daily[1]!;
-    assert.equal(started.date, "2026-12-02");
+    assert.equal(started.date, "2026-12-03");
     assert.equal(started.newSignupsNotBlocked, 1);
     assert.equal(started.firstRequestSameDay, 0);
     assert.equal(started.firstRequestRecorded, true);
   });
 
-  it("marks a day with no sign-ups as recorded once it is after ENG-88's start (empty is 0, not missing)", async () => {
-    const now = Date.parse("2026-12-05T12:00:00.000Z");
+  it("marks a day with no sign-ups as recorded once it is after ENG-88's first full day (empty is 0, not missing)", async () => {
+    const now = Date.parse("2026-12-06T12:00:00.000Z");
     const service = await createService();
     const act = await directory(service).rollupActivationSummary({ now, days: 4, adminIds: [ADMIN_ID] });
     assert.deepEqual(act.daily.slice(0, 3).map((day) => [day.date, day.firstRequestRecorded]), [
-      ["2026-12-02", true],
       ["2026-12-03", true],
       ["2026-12-04", true],
+      ["2026-12-05", true],
     ]);
   });
 

@@ -81,9 +81,9 @@ export interface ActivationRollupDaily {
   /** firstRequestSameDay / newSignupsNotBlocked, 4 places; 0 when no sign-ups. */
   firstRequestSameDayRate: number;
   /**
-   * false on UTC days before ENG-88 started recording people.first_request_at (2 Dec 2026 UTC);
-   * true from that day on, so a day with sign-ups and no first requests (firstRequestSameDay 0)
-   * is a real zero, not a missing record.
+   * false on UTC days before ENG-88's first full day (3 Dec 2026 UTC; the funnel event log ENG-138
+   * merged 05:56 UTC on 2 Dec); true from then on, so a day with sign-ups and no first requests
+   * (firstRequestSameDay 0) is a real zero, not a missing record.
    */
   firstRequestRecorded: boolean;
   /** Arm reach per experiment; [] when no assignment rows fall on this day. */

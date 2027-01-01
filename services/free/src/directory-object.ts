@@ -10704,8 +10704,9 @@ export class DirectoryObject extends DurableObject {
    *   first request same day: external new sign-ups (not blocked, not admin, not internal, not
    *   synthetic: the same population as the sign-ups count) whose people.first_request_at
    *   falls inside their sign-up UTC day. firstRequestRecorded=false on days before ENG-88's
-   *   start (2 Dec 2026 UTC, when first_request_at began being recorded); from then on it is
-   *   true whatever the count, so a day with sign-ups and no first requests reads as a real 0.
+   *   first full day (3 Dec 2026 UTC; the funnel event log ENG-138 landed 05:56 UTC on 2 Dec);
+   *   from then on it is true whatever the count, so a day with sign-ups and no first requests
+   *   reads as a real 0.
    *   experiment reach: per experiment event an external account was assigned to that UTC day,
    *   deduped to the first row per account and arm (a1/d1 props.variant, r1 props.arm, c1
    *   props.variant), so an account assigned twice counts once, on the day it was first assigned.
@@ -10756,11 +10757,12 @@ export class DirectoryObject extends DurableObject {
         .map((row) => [row.day, row] as const),
     );
 
-    // ENG-88: people.first_request_at is only recorded for accounts that signed up from the day
-    // the column shipped (2 Dec 2026 UTC, the funnel rows the start-up backfill reads; deployed
-    // 4 Dec). Earlier days report firstRequestRecorded=false whatever their sign-ups did. From
-    // that day on, a day with sign-ups but no first requests is a real zero (recorded=true).
-    const firstRecordedFromDay = Math.floor(Date.parse("2026-12-02T00:00:00.000Z") / DAY_MS);
+    // ENG-88 / ENG-138: people.first_request_at is only recorded for accounts whose `first_request`
+    // funnel row exists, and the funnel event log (ENG-138) merged 2 Dec 2026 05:56 UTC, so only
+    // part of 2 Dec UTC is covered. 3 Dec UTC is the first full day: earlier days report
+    // firstRequestRecorded=false whatever their sign-ups did, and from 3 Dec on a day with
+    // sign-ups but no first requests is a real zero (recorded=true).
+    const firstRecordedFromDay = Math.floor(Date.parse("2026-12-03T00:00:00.000Z") / DAY_MS);
 
     // Experiment assignment rows by UTC day of `at`, one (day, event, arm, account) row per
     // first assignment: the earliest row of each event + arm + account, then counted per day.
