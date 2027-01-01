@@ -35,8 +35,9 @@ import { createRunProxy, isRunHarness, type RunHarness, type RunProxy } from "./
  *    its key at start (`spec.runProxy`: Claude Code, Codex, Cline, Grok Build) the key stays in a
  *    per-run loopback proxy (proxy.ts createRunProxy) and the agent gets that proxy's URL and a
  *    random local token: when the service refuses the key (the 24-hour cap, or revoked) the
- *    proxy makes a new one on the sign-in and retries, with no restart. The other agents
- *    (OpenCode, Pi; `dl t3`) keep the key directly and print one line when a refresh is refused.
+ *    proxy makes a new one on the sign-in and retries, with no restart. The other harness
+ *    launches (OpenCode, Pi; any future `alsoHarnesses` spec) keep the key directly and print
+ *    one line when a refresh is refused. (`dl t3` uses a dl key, not a harness key.)
  * 4. Session events, as Autopilot sends them (POST /v1/events): session.start before the agent
  *    starts (so the dl-only check covers its requests), again every few hours for long sessions,
  *    and session.end when it exits. Counts only. With DL_NO_TELEMETRY, DO_NOT_TRACK or CI
@@ -487,9 +488,9 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const every = deps.setInterval ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
   const stop = deps.clearInterval ?? ((timer: unknown) => clearInterval(timer as NodeJS.Timeout));
   // With a run proxy the proxy refreshes and re-mints the key on its own timer; none here.
-  // Without one (opencode, pi; `alsoHarnesses` like dl t3), the key can't be replaced in the
-  // running agent: a refused refresh (401/403/404: gone, or past its lifetime cap) says so once,
-  // so the person knows to restart it (ENG-1090).
+  // Without one (opencode, pi), the key can't be replaced in the running agent: a refused
+  // refresh (401/403/404: gone, or past its lifetime cap) says so once, so the person knows
+  // to restart it (ENG-1090).
   const refresher = runProxy
     ? undefined
     : every(() => {
