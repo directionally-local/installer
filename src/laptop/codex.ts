@@ -152,6 +152,11 @@ const BUNDLED_CATALOG_MAX_BYTES = 8 * 1024 * 1024;
 function codexOutput(binary: string, args: string[], env: Env, hostPlatform: NodeJS.Platform): Promise<string> {
   return new Promise((resolve) => {
     const plan = agentSpawn(binary, args, hostPlatform, env);
+    if (plan.refused) {
+      // A fixed probe ("--version", "debug models -c") never carries %, so a shim can't be probed safely here: no catalog.
+      resolve("");
+      return;
+    }
     const child = nodeSpawn(plan.command, plan.args, {
       stdio: ["ignore", "pipe", "ignore"],
       env: env as NodeJS.ProcessEnv,

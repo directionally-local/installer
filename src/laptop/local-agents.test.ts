@@ -316,6 +316,29 @@ describe("launchLocalAgent", () => {
     assert.deepEqual(signals, ["SIGINT"]);
   });
 
+  // ENG-318: cmd.exe would expand %VAR% in the agent's arguments, so the .cmd shim is not started.
+  it("win32: a % argument through a .cmd shim is refused before anything is written or spawned", async () => {
+    const fake = fakeSpawn();
+    const out = io();
+    const code = await launchLocalAgent("pi", MODEL, { args: ["fix the 100% bug"] }, out.io, {
+      env: { PATH: "/x" }, cwd: "/work/repo", platform: "win32", find: async () => "C:\\tools\\pi.cmd", fetch: answering, spawn: fake.spawn, onSignal: noSignals, tmp,
+    });
+    assert.equal(code, 1);
+    assert.equal(fake.calls.length, 0, "the .cmd shim was never started");
+    assert.match(out.err(), /%VAR%/);
+    assert.match(out.err(), /fix the 100% bug/);
+    assert.deepEqual(await readdir(tmp), [], "no temp files were left behind");
+  });
+
+  it("win32: a plain prompt through a .cmd shim still starts", async () => {
+    const fake = fakeSpawn();
+    const code = await launchLocalAgent("pi", MODEL, { args: ["fix the bug"] }, io().io, {
+      env: { PATH: "/x" }, cwd: "/work/repo", platform: "win32", find: async () => "C:\\tools\\pi.cmd", fetch: answering, spawn: fake.spawn, onSignal: noSignals, tmp,
+    });
+    assert.equal(code, 0);
+    assert.equal(fake.calls.length, 1);
+  });
+
   it("which CLIs are installed", async () => {
     const installed = await installedAgents({}, async (name) => (name === "pi" ? "/opt/bin/pi" : undefined));
     assert.deepEqual(installed, { autopilot: true, "claude-code": false, opencode: false, pi: true });

@@ -65,4 +65,34 @@ describe("agentSpawn", () => {
   it("win32 .exe: the command and arguments unchanged", () => {
     assert.deepEqual(agentSpawn("C:\\x\\claude.exe", ["--flag"], "win32"), { command: "C:\\x\\claude.exe", args: ["--flag"] });
   });
+
+  // ENG-318: cmd.exe expands %VAR% inside quotes, so an argument with % is refused, never altered.
+  it("win32 .cmd: an argument with % (e.g. 100% or %PATH%) is refused instead of expanded by cmd", () => {
+    const plan = agentSpawn("C:\\x\\claude.cmd", ["--flag", "fix the 100% bug"], "win32", {});
+    assert.match(plan.refused ?? "", /%VAR%/, plan.refused);
+    assert.match(plan.refused!, /fix the 100% bug/);
+    assert.equal(plan.windowsVerbatimArguments, true);
+  });
+
+  it("win32 .cmd: a %PATH%-looking argument is refused too", () => {
+    const plan = agentSpawn("C:\\x\\claude.cmd", ["echo %PATH%"], "win32", {});
+    assert.match(plan.refused ?? "", /%VAR%/);
+  });
+
+  it("win32 .cmd: only a % triggers the refusal; ordinary arguments go through", () => {
+    const plan = agentSpawn("C:\\x\\claude.cmd", ["--flag", "fix the \"100\" bug", "a & b"], "win32", {});
+    assert.equal(plan.refused, undefined);
+  });
+
+  it("win32 .exe and POSIX: a % argument is passed through unchanged", () => {
+    assert.deepEqual(agentSpawn("C:\\x\\claude.exe", ["100%"], "win32"), { command: "C:\\x\\claude.exe", args: ["100%"] });
+    assert.deepEqual(agentSpawn("claude", ["100%"], "linux"), { command: "claude", args: ["100%"] });
+  });
+
+  it("win32 .cmd: embedded quotes and trailing backslashes are escaped for the C runtime", () => {
+    const plan = agentSpawn("C:\\x\\claude.cmd", ['say "hi"', "end\\a", 'a "b"', 'x\\"y'], "win32", {});
+    // Backslashes before a quote double and the quote is escaped; backslashes elsewhere stay literal.
+    // (A trailing bare backslash is not quoted at all: it passes through as-is, as the C runtime reads it literally.)
+    assert.equal(plan.args[3], '"C:\\x\\claude.cmd "say \\"hi\\"" end\\a "a \\"b\\"" "x\\\\\\"y""');
+  });
 });
