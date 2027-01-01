@@ -120,6 +120,15 @@ async function postSlack(webhookUrl, text, fetchImpl = fetch) {
   }
 }
 
+/** Post a staging rollback message to #product-eng unless --no-slack, appending the run URL. */
+async function postSlackMessage(config, { fetchImpl, env, log }, text) {
+  if (config.noSlack) return;
+  const runUrl = runUrlFromEnv(env);
+  const posted = await postSlack(config.slackWebhook, `${text}${runUrl ? ` Run: ${runUrl}` : ""}`, fetchImpl);
+  if (!posted.posted) log(`staging rollback: Slack post failed: ${posted.error}`);
+  else log("staging rollback: Slack post sent to #product-eng");
+}
+
 /** Record the live staging version before a plain deploy. */
 export async function recordStagingBaseline(config, deps = {}) {
   const log = deps.log ?? ((line) => console.log(line));
@@ -190,6 +199,13 @@ export async function runStagingRollback(config, deps = {}) {
   const status = await readDeploymentStatus(config, d);
   if (!status.ok) {
     log(`staging rollback: FAILED to read the deployment status (${status.error}); cannot tell which version is live, check the Worker by hand`);
+    if (state.forwardFixOnly === true) {
+      const tags = Array.isArray(state.migrationCheck?.tags) ? state.migrationCheck.tags.filter((tag) => present(tag)) : [];
+      const tagsText = tags.length > 0 ? tags.join(", ") : "a migration the live code does not have";
+      await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING): FORWARD-FIX ONLY — the deploy applies pending migration(s) ${tagsText} the live code does not have, so no rollback is attempted. The live deployment could not be read back; check staging by hand and roll forward with a fix.`);
+    } else {
+      await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING): ROLLBACK FAILED — the live deployment could not be read back; a failed staging deploy may be live. Check staging by hand.`);
+    }
     return { ok: false, rolledBack: false, error: status.error };
   }
   const live = liveVersions(status.raw);
@@ -201,12 +217,15 @@ export async function runStagingRollback(config, deps = {}) {
   }
   if (!present(previous)) {
     log(`staging rollback: live ${liveSummary} is not the previous version, but the state file has no previous version id; roll back by hand`);
+    await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING): ROLLBACK FAILED — live is \`${liveSummary}\`, and the state file has no previous version id; roll back by hand.`);
     return { ok: false, rolledBack: false };
   }
   if (state.forwardFixOnly === true) {
     const tags = Array.isArray(state.migrationCheck?.tags) ? state.migrationCheck.tags.filter((tag) => present(tag)) : [];
+    const tagsText = tags.length > 0 ? tags.join(", ") : "a migration the live code does not have";
     log(`staging rollback: FORWARD-FIX ONLY — this deploy adds pending migration(s) ${tags.length > 0 ? tags.join(", ") : "(see the record step log)"}; NOT attempting a rollback to ${previous}@100%. Live is ${liveSummary}; roll forward with a fix`);
-    return { ok: true, rolledBack: false, forwardFixOnly: true };
+    await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING): FORWARD-FIX ONLY — the deploy applies pending migration(s) ${tagsText} the live code does not have, so a rollback to \`${previous}@100%\` was not attempted (Cloudflare cannot deploy it across the migration). Live is \`${liveSummary}\`; roll forward with a fix.`);
+    return { ok: false, rolledBack: false, forwardFixOnly: true };
   }
   const command = rollbackCommand(config, previous);
   log(`staging rollback: live ${liveSummary} is not the previous version ${previous}; putting ${previous}@100% back`);
@@ -237,6 +256,7 @@ export async function runStagingRollback(config, deps = {}) {
   const after = await readDeploymentStatus(config, d);
   if (!after.ok) {
     log(`staging rollback: could not read the live deployment back after the rollback attempt (${after.error}); not claiming a rollback`);
+    await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING): ROLLBACK FAILED — the rollback to \`${previous}@100%\` did not take effect. Live is \`unknown\` (the live deployment could not be read back); forward fix required or restore by hand.`);
     return { ok: false, rolledBack: false };
   }
   const afterLive = liveVersions(after.raw);
@@ -244,16 +264,11 @@ export async function runStagingRollback(config, deps = {}) {
   const rolledBack = afterLive.length === 1 && afterLive[0].versionId === previous && afterLive[0].percentage >= 100;
   if (!rolledBack) {
     log(`staging rollback: ROLLBACK NOT CONFIRMED: live reads back as ${afterSummary}, expected ${previous}@100%`);
+    await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING): ROLLBACK FAILED — the rollback to \`${previous}@100%\` did not take effect. Live is \`${afterSummary}\`; forward fix required or restore by hand.`);
     return { ok: false, rolledBack: false, liveSummary: afterSummary };
   }
   log(`staging rollback: rolled back to ${previous}@100% (live verified: ${afterSummary})`);
-  if (!config.noSlack) {
-    const runUrl = runUrlFromEnv(env);
-    const text = `${ASH_MENTION} staging (api-staging.dl.new / STAGING) was rolled back automatically from the failed version (${liveSummary}) to \`${previous}@100%\` (live verified: \`${afterSummary}\`). The staging deploy job failed after deploying a new version; the cleanup step ran \`wrangler versions deploy ${previous}@100% -y --message "staging rollback"\` and restored the previous version.${runUrl ? ` Run: ${runUrl}` : ""}`;
-    const posted = await postSlack(config.slackWebhook, text, fetchImpl);
-    if (!posted.posted) log(`staging rollback: Slack post failed: ${posted.error}`);
-    else log("staging rollback: Slack rollback post sent to #product-eng");
-  }
+  await postSlackMessage(config, { fetchImpl, env, log }, `${ASH_MENTION} staging (api-staging.dl.new / STAGING) was rolled back automatically from the failed version (${liveSummary}) to \`${previous}@100%\` (live verified: \`${afterSummary}\`). The staging deploy job failed after deploying a new version; the cleanup step ran \`wrangler versions deploy ${previous}@100% -y --message "staging rollback"\` and restored the previous version.`);
   return { ok: true, rolledBack: true };
 }
 

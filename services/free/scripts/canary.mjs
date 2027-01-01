@@ -2588,7 +2588,28 @@ export async function runCleanup(config, deps = {}) {
   if (state.forwardFixOnly === true) {
     const tags = Array.isArray(state.migrationCheck?.tags) ? state.migrationCheck.tags.filter((tag) => present(tag)) : [];
     log(`canary cleanup: FORWARD-FIX ONLY — the run applies pending migration(s) ${tags.length > 0 ? tags.join(", ") : "(see the canary log)"}; NOT attempting a rollback to ${target}@100%. Live is ${liveSummary}; roll forward with a fix`);
-    return { ok: true, rolledBack: false, forwardFixOnly: true };
+    if (!config.noSlack && state.phase !== "forward_fix_only") {
+      const text = buildSlackText({
+        outcome: "rolled_back",
+        environment: config.environment,
+        mode: "split",
+        gateSeconds: config.gateSeconds,
+        currentVersionId: target,
+        newVersionId: state.newVersionId ?? null,
+        failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) before the canary finished while another version was live" }],
+        summary: "The canary job did not finish; the cleanup step could not roll back because the deploy applies a pending Durable Object migration.",
+        rollback: rollbackCommand(config, target),
+        rollbackOutcome: "forward_fix_only",
+        liveSummary,
+        migrationTags: tags,
+        liveCodeSha: state.migrationCheck?.liveCodeSha,
+        runUrl,
+      });
+      const posted = await postSlack(config.slackWebhook, text, fetchImpl);
+      if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
+      else log("canary cleanup: Slack forward-fix post sent to #product-eng");
+    }
+    return { ok: false, rolledBack: false, forwardFixOnly: true };
   }
   log(`canary cleanup: live ${liveSummary} (phase ${state.phase ?? "unknown"}) is not the previous version ${target}; putting ${target}@100% back`);
   const command = rollbackCommand(config, target);
@@ -2636,6 +2657,26 @@ export async function runCleanup(config, deps = {}) {
     const posted = await postSlack(config.slackWebhook, text, fetchImpl);
     if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
     else log("canary cleanup: Slack rollback post sent to #product-eng");
+  }
+  if (!rolledBack && !config.noSlack && state.phase !== "rollback_failed" && state.phase !== "rollback_unverified") {
+    const text = buildSlackText({
+      outcome: "rolled_back",
+      environment: config.environment,
+      mode: "split",
+      gateSeconds: config.gateSeconds,
+      currentVersionId: target,
+      newVersionId: state.newVersionId ?? null,
+      failures: [{ check: "cleanup", detail: "the job ended (cancelled, timed out or failed) before the canary finished while another version was live" }],
+      summary: "The canary job did not finish; the automatic rollback did not take effect.",
+      rollback: command,
+      rollbackOutcome: "failed",
+      liveSummary: afterSummary ?? "unknown",
+      liveReadOk: after.ok,
+      runUrl,
+    });
+    const posted = await postSlack(config.slackWebhook, text, fetchImpl);
+    if (!posted.posted) log(`canary cleanup: Slack post failed: ${posted.error}`);
+    else log("canary cleanup: Slack rollback-failed post sent to #product-eng");
   }
   return { ok: rolledBack, rolledBack };
 }

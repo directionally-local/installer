@@ -20,7 +20,8 @@
 //   - every plan model answers through api.*: DeepSeek, Kimi, Hy4, GLM with SMOKE_API_KEY and
 //     Ultra Fast with SMOKE_FAST_API_KEY (checked to be on a Fast plan), each without an
 //     x-dl-fallback header (ENG-1275: a 200 served by a fallback model is a provider-side
-//     WARNING, not a failed check — it does not fail the smoke or trigger a rollback).
+//     WARNING, not a failed check — except a fallback on the DeepSeek probe itself or two or
+//     more distinct models falling back in one smoke run, which fail the smoke).
 //   - every model id /v1/plans lists answers a 1-token request on BOTH routes: OpenAI
 //     (POST /v1/chat/completions) and Anthropic (POST /anthropic/v1/messages), with max_tokens: 1
 //     (GLM uses max_tokens: 256, ENG-1106), 200 and no x-dl-fallback (empty content is expected at
@@ -31,13 +32,16 @@
 //     failure on a plan-model probe (HTTP status >= 500, error code/type upstream_unavailable, or
 //     a thrown fetch) is retried up to 2 times (3 attempts total, 250ms then 500ms backoff);
 //     4xx responses and invalid 200 bodies fail immediately. A 200 with x-dl-fallback is a
-//     provider-side WARNING (ENG-1275), never a failed check. Retried checks append
-//     " retried <N>x" to the detail and report retried (ENG-878).
+//     provider-side WARNING (ENG-1275), never a failed check — unless the DeepSeek probe itself
+//     fell back or two or more distinct models fell back in one smoke run, which fail the smoke.
+//     Retried checks append " retried <N>x" to the detail and report retried (ENG-878).
 //   - one Anthropic-route content check (models:anthropic:content): POST /anthropic/v1/messages
 //     with DEEPSEEK and max_tokens: 256 (enough for reasoning models to return content, ENG-764),
-//     200, no x-dl-fallback (a fallback 200 is a WARNING), and at least one non-empty text block
-//     in content. Reports model, route, status and latency_ms like the plan probes (detail:
-//     "<model> route=anthropic status=<status> latency=<latency_ms>ms" plus any failure reason).
+//     200, no x-dl-fallback (a fallback 200 is a WARNING unless the DeepSeek probe fell back or
+//     two or more distinct models fell back in one smoke run, which fail the smoke), and at least
+//     one non-empty text block in content. Reports model, route, status and latency_ms like the
+//     plan probes (detail: "<model> route=anthropic status=<status> latency=<latency_ms>ms" plus
+//     any failure reason).
 //   - --wait-probes=SECONDS waits before the checks until the status probes are fresh (a fresh
 //     staging Worker gets its first probes from the 5-minute cron trigger).
 //   - admin config reads: GET /v1/admin/config with an admin bearer (SMOKE_ADMIN_TOKEN) or a
@@ -53,7 +57,9 @@
 //     the global weekly Free pool legitimately fills during the week, while a missing freePlan,
 //     a non-boolean or a non-200 fails). free-plan:deepseek sends a 1-token chat completion on
 //     DEEPSEEK with SMOKE_FREE_API_KEY (200, non-empty choices; an x-dl-fallback 200 is a
-//     provider-side WARNING, ENG-1275; any 4xx including 402 free_capacity_full fails at once).
+//     provider-side WARNING, ENG-1275, unless the DeepSeek probe fell back or two or more
+//     distinct models fell back in one smoke run, which fail the smoke; any 4xx including 402
+//     free_capacity_full fails at once).
 //     Staging requires SMOKE_FREE_API_KEY; on prod a missing key skips the chat probe with a
 //     WARNING (the freePlan.available read still runs).
 //   - --staging only: POST /web/checkout/plan creates a Stripe TEST-mode Checkout Session
@@ -446,6 +452,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
   const sleepFn = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const checks = [];
   const skipped = [];
+  const fallbacks = [];
   const record = (name, ok, detail, extra = {}) => {
     checks.push({ name, ok, detail, ...extra });
     return ok;
@@ -454,9 +461,12 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     try {
       const { ok, detail, warn, ...extra } = await fn();
       // ENG-1275: a provider-side signal (x-dl-fallback 200) is a WARNING in `skipped`, never a
-      // failed check: it does not fail the smoke and does not trigger a deploy rollback.
+      // failed check: it does not fail the smoke and does not trigger a deploy rollback. A fallback
+      // on the DeepSeek probe itself, or two or more distinct models falling back in one run, is
+      // evaluated after all checks and fails the smoke.
       if (warn === true) {
         skipped.push({ name, detail: `WARNING: ${detail}` });
+        fallbacks.push({ name, model: extra.model, detail, extra });
         return true;
       }
       return record(name, ok, detail, extra);
@@ -596,7 +606,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
       return { ok: false, detail: `${model}: ${statusLine(response.status)} ${error}` };
     }
     if (typeof content !== "string" || !content.trim()) return { ok: false, detail: `${model}: 200 but empty content` };
-    if (fallback) return { warn: true, detail: `${model}: fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
+    if (fallback) return { warn: true, model, detail: `${model}: fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
     return { ok: true, detail: `${model}: 200` };
   };
   for (const [name, model] of [
@@ -695,7 +705,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
               } else if (fallback) {
                 // ENG-1275: provider-side fallback (the model's own provider failed and the router
                 // served another model) is a WARNING, not a code regression or rollback trigger.
-                return { warn: true, detail: `${detailBase()} fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
+                return { ...result(true, `fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure`), warn: true };
               } else {
                 const validBody = route === "openai" ? Array.isArray(body?.choices) && body.choices.length > 0 : Array.isArray(body?.content);
                 if (!validBody) return result(false, route === "openai" ? "response has no choices" : "response has no content array");
@@ -741,7 +751,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
         const error = body?.error?.message ? `${body.error.code || "error"}: ${firstLine(body.error.message, 100)}` : firstLine(text, 100);
         return result(false, error);
       }
-      if (fallback) return { warn: true, detail: `${detailBase()} fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
+      if (fallback) return { ...result(true, `fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure`), warn: true };
       const hasText = Array.isArray(body?.content) && body.content.some((block) => block && block.type === "text" && typeof block.text === "string" && block.text.trim() !== "");
       if (!hasText) return result(false, "200 but empty content");
       return result(true);
@@ -803,7 +813,7 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
           // 4xx (incl. 402 free_capacity_full) is a real Free-plan breakage: fail at once.
           transient = status >= 500;
         } else if (fallback) {
-          return { warn: true, detail: `${DEEPSEEK}: fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
+          return { warn: true, model: DEEPSEEK, detail: `${DEEPSEEK}: fell back to ${fallback} (x-dl-fallback); provider-side fallback, not a deploy failure` };
         } else if (!Array.isArray(body?.choices) || body.choices.length === 0) {
           return { ok: false, detail: `${DEEPSEEK}: 200 but response has no choices` };
         } else {
@@ -990,6 +1000,28 @@ export async function runSmoke(config, { fetchImpl = fetch, now = Date.now(), cl
     skipped.push({ name: "checkout-test-mode", detail: "read-only prod mode; pass --staging to create a test-mode Checkout Session" });
   }
 
+  // ENG-1275: a single provider-side fallback is a WARNING, but a fallback on the DeepSeek probe
+  // itself or two or more distinct models falling back in one smoke run fails the smoke.
+  const fallbackModels = [...new Set(fallbacks.map((f) => f.model).filter((model) => typeof model === "string" && model.length > 0))];
+  const deepseekFallback = fallbacks.some((f) => f.model === DEEPSEEK);
+  if (deepseekFallback || fallbackModels.length >= 2) {
+    const reason = deepseekFallback ? "DeepSeek probe fell back" : `${fallbackModels.length} distinct models fell back in one smoke run (${fallbackModels.join(", ")})`;
+    for (const fallback of fallbacks) {
+      const index = skipped.findIndex((s) => s.name === fallback.name && String(s.detail).startsWith("WARNING:"));
+      if (index >= 0) skipped.splice(index, 1);
+      const { model, route, status, latency_ms, retried } = fallback.extra;
+      checks.push({
+        name: fallback.name,
+        ok: false,
+        detail: `${fallback.detail}; ${reason}`,
+        ...(model !== undefined ? { model } : {}),
+        ...(route !== undefined ? { route } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(latency_ms !== undefined ? { latency_ms } : {}),
+        ...(retried !== undefined ? { retried } : {}),
+      });
+    }
+  }
   return { ok: checks.length > 0 && checks.every((c) => c.ok), checks, skipped };
 }
 

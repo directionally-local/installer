@@ -1254,11 +1254,19 @@ describe("runSmoke: Free-plan checks (ENG-982)", () => {
     }
     const fallbackSite = fakeSite({ freePlanChatFallback: DEEPSEEK });
     const fallbackResult = await runSmoke(fallbackSite.cfg, { fetchImpl: fallbackSite.fetchImpl, now: NOW, sleep: async () => {} });
-    assert.equal(fallbackResult.ok, true);
-    assert.equal(fallbackResult.checks.some((c) => c.name === "free-plan:deepseek"), false);
-    const warning = fallbackResult.skipped.find((s) => s.name === "free-plan:deepseek")!;
-    assert.ok(warning);
-    assert.match(warning.detail, /^WARNING: .*x-dl-fallback/);
+    assert.equal(fallbackResult.ok, false, "a fallback on the DeepSeek probe fails the smoke");
+    const fallbackCheck = fallbackResult.checks.find((c) => c.name === "free-plan:deepseek")!;
+    assert.ok(fallbackCheck, "free-plan:deepseek is recorded as a failed check");
+    assert.equal(fallbackCheck.ok, false);
+    assert.equal(fallbackCheck.model, DEEPSEEK);
+    assert.match(fallbackCheck.detail, /x-dl-fallback/);
+    assert.match(fallbackCheck.detail, /DeepSeek probe fell back/);
+    assert.equal(fallbackResult.skipped.some((s) => s.name === "free-plan:deepseek"), false);
+    assert.equal(
+      fallbackSite.calls.filter((c) => c.url === "/v1/chat/completions" && c.body?.max_tokens === 1 && c.body?.model === DEEPSEEK && c.headers.authorization === `Bearer ${fallbackSite.cfg.freeApiKey}`).length,
+      1,
+      "no retry on a fallback",
+    );
   });
 
   it("skips free-plan:deepseek on prod with a WARNING while SMOKE_FREE_API_KEY is absent, and still reads freePlan.available", async () => {
@@ -1332,18 +1340,45 @@ describe("runSmoke: plan-model probe retries (ENG-878)", () => {
     }
   });
 
-  it("does not retry a 200 with x-dl-fallback (reported once as a WARNING, ENG-1275)", async () => {
+  it("does not retry a 200 with x-dl-fallback on the DeepSeek probe and fails the smoke (ENG-1275)", async () => {
     const site = fakeSite({ fallbackPlanModel: DEEPSEEK });
     const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, false, "a fallback on the DeepSeek probe fails the smoke");
     for (const route of ["openai", "anthropic"] as const) {
       const name = `models:plan:${route}:${DEEPSEEK}`;
-      assert.equal(result.checks.some((c) => c.name === name), false);
-      const warning = result.skipped.find((s) => s.name === name)!;
-      assert.ok(warning);
-      assert.match(warning.detail, /^WARNING: /);
-      assert.match(warning.detail, /x-dl-fallback/);
-      assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 1);
+      const check = result.checks.find((c) => c.name === name)!;
+      assert.ok(check, `${name} is recorded as a failed check`);
+      assert.equal(check.ok, false);
+      assert.equal(check.model, DEEPSEEK);
+      assert.equal(check.route, route);
+      assert.equal(check.status, 200);
+      assert.equal(typeof check.latency_ms === "number" && check.latency_ms >= 0, true);
+      assert.match(check.detail, /x-dl-fallback/);
+      assert.match(check.detail, /DeepSeek probe fell back/);
+      assert.equal(result.skipped.some((s) => s.name === name), false, `${name} is not left as a WARNING`);
+      assert.equal(planCalls(site.calls, route, DEEPSEEK).length, 1, "no retry on a fallback");
     }
+  });
+
+  it("fails the smoke when two or more distinct models fall back in one run (ENG-1275)", async () => {
+    const site = fakeSite({ fallbackModel: GLM, fallbackPlanModel: ULTRAFAST });
+    const result = await runSmoke(site.cfg, { fetchImpl: site.fetchImpl, now: NOW, sleep: async () => {} });
+    assert.equal(result.ok, false);
+    const names = [
+      "models:glm",
+      `models:plan:openai:${GLM}`,
+      `models:plan:anthropic:${GLM}`,
+      `models:plan:openai:${ULTRAFAST}`,
+      `models:plan:anthropic:${ULTRAFAST}`,
+    ];
+    for (const name of names) {
+      const check = result.checks.find((c) => c.name === name)!;
+      assert.ok(check, `${name} is recorded as a failed check`);
+      assert.equal(check.ok, false);
+      assert.match(check.detail, /2 distinct models fell back in one smoke run/);
+      assert.ok(check.detail.includes(GLM) && check.detail.includes(ULTRAFAST));
+      assert.equal(result.skipped.some((s) => s.name === name), false, `${name} is not left as a WARNING`);
+    }
+    assert.equal(result.checks.find((c) => c.name === "models:deepseek")?.ok, true, "a non-fallback check still passes");
   });
 });
