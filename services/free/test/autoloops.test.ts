@@ -9,10 +9,10 @@ import { probeRequest, probeTargets } from "../src/probes.js";
 import { adminCookie } from "./admin-web.js";
 
 /**
- * Autoloops (providers.ts, kind "registry", ENG-1089): an internal-only per-person pilot of
- * Standard DeepSeek. Only the account numbers in `providerAllowlist.autoloops` reach it, as a
- * first-choice upstream before Inferact; everyone else keeps the normal DeepSeek route, and it is
- * never in a public provider list.
+ * Autoloops (providers.ts, kind "registry", ENG-1152; was the internal-only pilot of ENG-1089): a
+ * hidden first-choice upstream of Standard DeepSeek, before Inferact, reached like the other
+ * first-choice upstreams through its `firstChoicePercent` share and the tiered `tierPriority`
+ * lists. It is never in a public provider list.
  */
 
 const KEY = "al_test_secret";
@@ -27,8 +27,6 @@ const ENABLED = {
   AUTOLOOPS_WEEKLY_CREDIT_USD: "1000",
   AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
 };
-/** Autoloops on and allowlisted for GitHub id 100 only. */
-const ALLOWED = { ...ENABLED, AUTOLOOPS_ALLOWLIST: "100" };
 const spend = { usedUsd: {}, weekUsd: {} };
 
 let ips = 0;
@@ -68,14 +66,16 @@ describe("Autoloops: settings", () => {
     assert.deepEqual(providerAllowlist(defaults, "autoloops"), []);
   });
 
-  it("reads its env names and the allowlist as numeric GitHub ids", () => {
+  it("reads its env names; its allowlist no longer gates it (it is an ordinary first-choice upstream now)", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...ENABLED, AUTOLOOPS_CREDIT_USD: "500", AUTOLOOPS_PERSON_WEEKLY_USD: "none", AUTOLOOPS_ALLOWLIST: "100, 200" });
     const settings = providerSettings(config, "autoloops");
     assert.equal(settings.status, "on");
     assert.equal(settings.creditUsd, 500);
     assert.equal(settings.personWeeklyUsd, undefined);
     assert.equal(config.autoloopsApiKey, KEY);
-    assert.deepEqual(providerAllowlist(config, "autoloops"), [100, 200]);
+    // ENG-1152: the allowlist key still validates and is stored, but it no longer gates Autoloops.
+    assert.deepEqual(config["providerAllowlist.autoloops"], [100, 200]);
+    assert.deepEqual(providerAllowlist(config, "autoloops"), []);
   });
 
   it("serves Standard DeepSeek 1214, and is a first-choice upstream right before Inferact", () => {
@@ -90,8 +90,10 @@ describe("Autoloops: settings", () => {
 });
 
 describe("Autoloops: routing", () => {
-  it("serves an allowlisted account first, under its wire id, with thinking disabled", async () => {
-    const { service, token } = await member(ALLOWED);
+  it("serves a caller at 100% share first, under its wire id, with thinking disabled", async () => {
+    const { service, token } = await member(ENABLED);
+    // ENG-385: a share above 10% routes as written only once the upstream has served recently.
+    servedRecently(service, "autoloops");
     const response = await chat(service, token, MODEL);
     assert.equal(response.status, 200);
     assert.equal(service.calls.autoloops.length, 1);
@@ -106,7 +108,7 @@ describe("Autoloops: routing", () => {
 
   it("retries on Inferact when Autoloops fails before any bytes", async () => {
     const { service, token } = await member({
-      ...ALLOWED,
+      ...ENABLED,
       INFERACT_API_KEY: "in_test_secret",
       INFERACT_STATUS: "on",
       INFERACT_MODELS: MODEL,
@@ -114,6 +116,8 @@ describe("Autoloops: routing", () => {
       INFERACT_WEEKLY_CREDIT_USD: "400",
       INFERACT_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
     });
+    servedRecently(service, "autoloops");
+    servedRecently(service, "inferact");
     service.setAutoloops(() => rateLimited());
     const response = await chat(service, token, MODEL);
     assert.equal(response.status, 200);
@@ -122,55 +126,71 @@ describe("Autoloops: routing", () => {
     assert.deepEqual(rows(service).map((row) => [row.upstream, row.status]), [["autoloops", "upstream_busy"], ["inferact", "ok"]]);
   });
 
-  it("ranks the allowlisted pilot ahead of a 100% firstChoicePercent share on Open Relay (ENG-1198)", async () => {
-    const openrelayFirst = {
-      ...ALLOWED,
+  it("keeps the firstChoicePercent split: at 0% share Autoloops is not first, at 100% it is", async () => {
+    // The share decides, like for Open Relay and DeepInfra. At 0% it is not a first choice for
+    // anyone and the route falls to the usual provider (Luminal, itself not a first-choice share).
+    const off = readFreeConfig({ ...BASE_ENV, ...ENABLED, AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "0" });
+    assert.equal(firstChoiceFor(off, modelById(MODEL)!, "autoloops", 100), false);
+    const on = readFreeConfig({ ...BASE_ENV, ...ENABLED });
+    assert.equal(firstChoiceFor(on, modelById(MODEL)!, "autoloops", 100), true);
+    assert.equal(firstChoiceFor(on, modelById(MODEL)!, "autoloops", undefined), true);
+    assert.equal(firstChoiceUpstreams(on, modelById(MODEL)!, spend, 100).includes("autoloops"), true);
+
+    // At 0% the request does not go to Autoloops either.
+    const zero = await member({ ...ENABLED, AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "0" });
+    assert.equal((await chat(zero.service, zero.token, MODEL)).status, 200);
+    assert.equal(zero.service.calls.autoloops.length, 0);
+  });
+
+  it("follows the tiered priority list: first in tierPriority.free gets Autoloops first (ENG-1152)", async () => {
+    const { service, token, admin } = await member({
+      ...ENABLED,
       OPENRELAY_API_KEY: "or_test_secret",
       OPENRELAY_STATUS: "on",
       OPENRELAY_MODELS: MODEL,
       OPENRELAY_CREDIT_USD: "1000",
       OPENRELAY_WEEKLY_CREDIT_USD: "1000",
-      OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100",
-    };
-    const listed = await member(openrelayFirst);
-    servedRecently(listed.service, "openrelay");
-    assert.equal((await chat(listed.service, listed.token, MODEL)).status, 200);
-    assert.equal(listed.service.calls.autoloops.length, 1);
-    assert.equal(listed.service.calls.openrelay.length, 0);
-    assert.deepEqual(rows(listed.service).map((row) => [row.upstream, row.status]), [["autoloops", "ok"]]);
-
-    // Everyone off the allowlist keeps the Open Relay split first, with Autoloops still out of reach.
-    const unlisted = await member({ ...openrelayFirst, AUTOLOOPS_ALLOWLIST: "200" });
-    servedRecently(unlisted.service, "openrelay");
-    assert.equal((await chat(unlisted.service, unlisted.token, MODEL)).status, 200);
-    assert.equal(unlisted.service.calls.autoloops.length, 0);
-    assert.equal(unlisted.service.calls.openrelay.length, 1);
-    assert.deepEqual(rows(unlisted.service).map((row) => [row.upstream, row.status]), [["openrelay", "ok"]]);
-  });
-
-  it("never sends a non-allowlisted account to Autoloops, even when it is on, listed and first for everyone", async () => {
-    const { service, token } = await member({ ...ENABLED, AUTOLOOPS_ALLOWLIST: "200" });
+      OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "0",
+      TIERED_SPEED_ROUTING: "true",
+    });
+    servedRecently(service, "openrelay");
+    servedRecently(service, "autoloops");
+    // tieredSpeedRouting on: the tier order picks among measured first-choice upstreams. Both
+    // Open Relay and Autoloops measure 150 tok/s above the free floor (60). With the default
+    // tierPriority.free [openrelay, deepinfra], Open Relay is first and Autoloops is not.
+    const db = service.namespaces.DIRECTORY!.instances.get("directory")!.state as unknown as { db: DatabaseSync };
+    const insertProbe = db.db.prepare("INSERT INTO provider_probes (at, provider, model, ok, ttft_ms, tokens_per_second, completion_tokens, cost_usd, error) VALUES (?, ?, ?, 1, 200, ?, 50, 0, NULL)");
+    for (const provider of ["openrelay", "autoloops"]) for (let i = 0; i < 3; i++) insertProbe.run(service.clock.now - i * 60_000, provider, MODEL, 150);
+    // ENG-1180: the gate memoises its reads for 2 s; drop it so the probes inserted straight into
+    // storage are seen by the next request (servedRecently drops it). The measure cache lasts 60 s
+    // and the sign-in above primed it with none: move past it so the inserted probes are read.
+    servedRecently(service, "autoloops");
+    service.clock.now += 61_000;
     assert.equal((await chat(service, token, MODEL)).status, 200);
+    assert.equal(service.calls.openrelay.length, 1);
     assert.equal(service.calls.autoloops.length, 0);
-    assert.deepEqual(rows(service).map((row) => row.upstream), ["luminal"]);
+    // Put Autoloops first in the free tier's priority: the tiered path now picks it first.
+    assert.equal((await service.request("POST", "/admin/config", { headers: { cookie: admin }, body: { "tierPriority.free": ["autoloops", "openrelay"] } })).status, 200);
+    // The tiered order is re-evaluated at most every tierEvaluationIntervalMs (5 min) and the
+    // gate memoises for 2 s: move past both windows so the new priority takes effect.
+    service.clock.now += 6 * 60_000;
+    // A new conversation (different prompt): the first one's home (Open Relay) is kept by
+    // conversation affinity (ENG-815), which would otherwise hold it ahead of the new priority.
+    assert.equal((await chat(service, token, MODEL, { messages: [{ role: "user", content: "a different prompt" }] })).status, 200);
+    assert.equal(service.calls.autoloops.length, 1);
   });
 
-  it("serves an allowlisted account on the normal route while paused or with an empty allowlist", async () => {
-    const paused = await member({ ...ALLOWED, AUTOLOOPS_STATUS: "paused" });
+  it("serves the normal route while paused", async () => {
+    const paused = await member({ ...ENABLED, AUTOLOOPS_STATUS: "paused" });
     assert.equal((await chat(paused.service, paused.token, MODEL)).status, 200);
     assert.equal(paused.service.calls.autoloops.length, 0);
     assert.deepEqual(rows(paused.service).map((row) => row.upstream), ["luminal"]);
-
-    const empty = await member({ ...ENABLED, AUTOLOOPS_ALLOWLIST: "" });
-    assert.equal((await chat(empty.service, empty.token, MODEL)).status, 200);
-    assert.equal(empty.service.calls.autoloops.length, 0);
-    assert.deepEqual(rows(empty.service).map((row) => row.upstream), ["luminal"]);
   });
 });
 
 describe("Autoloops: invisible", () => {
   it("is never in the public provider list, nor named among DeepSeek's providers", async () => {
-    const { service } = await member(ALLOWED);
+    const { service } = await member(ENABLED);
     const view = (await (await service.request("GET", "/v1/providers", { ip: ip() })).json()) as { providers: Array<{ id: string; models: Array<{ id: string; providers: Array<{ provider: string; name: string; website: string }> }> }> };
     assert.equal(view.providers.some((provider) => provider.id === "autoloops"), false);
     const deepseek = view.providers.flatMap((provider) => provider.models).find((model) => model.id === MODEL);
@@ -193,19 +213,5 @@ describe("Autoloops: probes", () => {
 
     const paused = readFreeConfig({ ...BASE_ENV, ...ENABLED, AUTOLOOPS_STATUS: "paused" });
     assert.equal(probeTargets(paused, spend, NOW).some((entry) => entry.provider.id === "autoloops"), false);
-  });
-});
-
-describe("Autoloops: paid traffic unchanged", () => {
-  it("is not a first choice without an allowlist, and is first only for the listed account", () => {
-    const deepseek = modelById(MODEL)!;
-    const unlisted = readFreeConfig({ ...BASE_ENV, ...ENABLED });
-    assert.equal(firstChoiceUpstreams(unlisted, deepseek, spend, 100).includes("autoloops"), false);
-
-    const listed = readFreeConfig({ ...BASE_ENV, ...ALLOWED });
-    assert.equal(firstChoiceUpstreams(listed, deepseek, spend, 100).includes("autoloops"), true);
-    assert.equal(firstChoiceFor(listed, deepseek, "autoloops", 100), true);
-    assert.equal(firstChoiceFor(listed, deepseek, "autoloops", 200), false);
-    assert.equal(firstChoiceFor(listed, deepseek, "autoloops", undefined), false);
   });
 });

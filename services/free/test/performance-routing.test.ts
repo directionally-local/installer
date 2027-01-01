@@ -215,9 +215,9 @@ describe("Performance routing: routeServing", () => {
       { provider: "luminal", success: 0.99, tps: 150, ttft: 150 }, // 130.43
     ]);
     // Luminal (the model's own provider) has the best measured score and is first.
-    for (const id of ids(50)) assert.deepEqual(route(config, gateWith(measures), id), { provider: "luminal", backups: ["deepinfra", "openrelay"] });
+    for (const id of ids(50)) assert.deepEqual(route(config, gateWith(measures), id), { provider: "luminal", backups: ["deepinfra", "openrelay", "autoloops"] });
     // Even a caller without an id (availability checks) gets the same ranking.
-    assert.deepEqual(route(config, gateWith(measures)), { provider: "luminal", backups: ["deepinfra", "openrelay"] });
+    assert.deepEqual(route(config, gateWith(measures)), { provider: "luminal", backups: ["deepinfra", "openrelay", "autoloops"] });
     // The hardcoded share no longer applies: 100% Open Relay still routes to the best measured upstream.
     const split = applyOverrides(readFreeConfig({ ...PERF_ON, OPENRELAY_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH: "100" }), { "percent.force.openrelay.deepseek-v4.1-flash-1214": true });
     assert.equal(route(split, gateWith(measures), 7)!.provider, "luminal");
@@ -230,14 +230,14 @@ describe("Performance routing: routeServing", () => {
       { provider: "luminal", success: 1, tps: 100, ttft: 200 }, // 83.33
       { provider: "deepinfra", success: 1, tps: 100, ttft: 400 }, // 71.43
     ]);
-    assert.deepEqual(route(config, gateWith(measures), 1), { provider: "openrelay", backups: ["luminal", "deepinfra"] });
+    assert.deepEqual(route(config, gateWith(measures), 1), { provider: "openrelay", backups: ["luminal", "deepinfra", "autoloops"] });
     // A different rank order puts DeepInfra ahead of Luminal.
     const swapped = measuresFor([
       { provider: "openrelay", success: 1, tps: 200, ttft: 100 },
       { provider: "luminal", success: 1, tps: 100, ttft: 400 },
       { provider: "deepinfra", success: 1, tps: 100, ttft: 200 },
     ]);
-    assert.deepEqual(route(config, gateWith(swapped), 1), { provider: "openrelay", backups: ["deepinfra", "luminal"] });
+    assert.deepEqual(route(config, gateWith(swapped), 1), { provider: "openrelay", backups: ["deepinfra", "luminal", "autoloops"] });
   });
 
   it("flag on: a more reliable upstream beats a faster one", () => {
@@ -247,7 +247,7 @@ describe("Performance routing: routeServing", () => {
       { provider: "deepinfra", success: 0.99, tps: 60, ttft: 300 },
     ]);
     // Luminal is ready but unmeasured: after the measured ones.
-    assert.deepEqual(route(config, gateWith(measures), 1), { provider: "deepinfra", backups: ["openrelay", "luminal"] });
+    assert.deepEqual(route(config, gateWith(measures), 1), { provider: "deepinfra", backups: ["openrelay", "autoloops", "luminal"] });
   });
 
   it("flag on: holds the active first choice from the Directory object while the ranking shifts (no flap)", () => {
@@ -258,24 +258,24 @@ describe("Performance routing: routeServing", () => {
       { provider: "openrelay", success: 0.99, tps: 90, ttft: 300 }, // 69.23
     ]);
     // deepinfra is the held active choice: it stays first; backups are the rest in score order.
-    assert.deepEqual(route(config, gateWith(measures, { [MODEL]: "deepinfra" }), 1), { provider: "deepinfra", backups: ["luminal", "openrelay"] });
+    assert.deepEqual(route(config, gateWith(measures, { [MODEL]: "deepinfra" }), 1), { provider: "deepinfra", backups: ["luminal", "openrelay", "autoloops"] });
     // An active choice that lost its measure is never first: the best measured one is.
-    assert.deepEqual(route(config, gateWith(measures, { [MODEL]: "fireworks" }), 1), { provider: "luminal", backups: ["deepinfra", "openrelay"] });
+    assert.deepEqual(route(config, gateWith(measures, { [MODEL]: "fireworks" }), 1), { provider: "luminal", backups: ["deepinfra", "openrelay", "autoloops"] });
   });
 
   it("flag on: no eligible measure never puts a first-choice upstream first", () => {
     const config = readFreeConfig(PERF_ON);
     // No measure at all: Luminal first, every ready first-choice upstream as backup.
-    assert.deepEqual(route(config, gateWith({}), 1), { provider: "luminal", backups: ["openrelay", "deepinfra"] });
+    assert.deepEqual(route(config, gateWith({}), 1), { provider: "luminal", backups: ["openrelay", "deepinfra", "autoloops"] });
     // Under-sampled probes (2) are not eligible either.
     const thin = measuresFor([
       { provider: "openrelay", count: 2, source: "probes", tps: 500, ttft: 50 },
       { provider: "deepinfra", count: 2, source: "probes", tps: 500, ttft: 50 },
       { provider: "luminal", count: 2, source: "probes", tps: 500, ttft: 50 },
     ]);
-    assert.deepEqual(route(config, gateWith(thin), 1), { provider: "luminal", backups: ["openrelay", "deepinfra"] });
+    assert.deepEqual(route(config, gateWith(thin), 1), { provider: "luminal", backups: ["openrelay", "deepinfra", "autoloops"] });
     // An active choice is not used either when nothing is eligible.
-    assert.deepEqual(route(config, gateWith({}, { [MODEL]: "deepinfra" }), 1), { provider: "luminal", backups: ["openrelay", "deepinfra"] });
+    assert.deepEqual(route(config, gateWith({}, { [MODEL]: "deepinfra" }), 1), { provider: "luminal", backups: ["openrelay", "deepinfra", "autoloops"] });
   });
 
   it("flag on: keeps credit, pause, weekly and per-model weekly limits", () => {
@@ -285,17 +285,17 @@ describe("Performance routing: routeServing", () => {
     ]);
     // Paused: not ready, never first even with the best measure.
     const paused = readFreeConfig({ ...PERF_ON, DEEPINFRA_STATUS: "paused" });
-    assert.deepEqual(route(paused, gateWith(measures, { [MODEL]: "deepinfra" }), 1), { provider: "luminal", backups: ["openrelay"] });
+    assert.deepEqual(route(paused, gateWith(measures, { [MODEL]: "deepinfra" }), 1), { provider: "luminal", backups: ["openrelay", "autoloops"] });
     // Out of credit: not ready; a held active deepinfra gives way to the next.
     const broke: ProviderSpend = { usedUsd: { deepinfra: 1000 }, weekUsd: {} };
-    assert.deepEqual(route(readFreeConfig(PERF_ON), gateWith(measures, { [MODEL]: "deepinfra" }, broke), 1), { provider: "luminal", backups: ["openrelay"] });
+    assert.deepEqual(route(readFreeConfig(PERF_ON), gateWith(measures, { [MODEL]: "deepinfra" }, broke), 1), { provider: "luminal", backups: ["openrelay", "autoloops"] });
     // Weekly budget used: not ready.
     const spentWeek: ProviderSpend = { usedUsd: {}, weekUsd: { deepinfra: 25 } };
-    assert.deepEqual(route(readFreeConfig(PERF_ON), gateWith(measures, {}, spentWeek), 1), { provider: "luminal", backups: ["openrelay"] });
+    assert.deepEqual(route(readFreeConfig(PERF_ON), gateWith(measures, {}, spentWeek), 1), { provider: "luminal", backups: ["openrelay", "autoloops"] });
     // DeepSeek's own weekly share of DeepInfra used up: not ready.
     const spentShare: ProviderSpend = { usedUsd: {}, weekUsd: {}, modelWeekUsd: { [`deepinfra:${MODEL}`]: 10 } };
     const share = applyOverrides(readFreeConfig(PERF_ON), { "modelWeeklyCredit.deepinfra.deepseek-v4.1-flash-1214": 10 });
-    assert.deepEqual(route(share, gateWith(measures, {}, spentShare), 1), { provider: "luminal", backups: ["openrelay"] });
+    assert.deepEqual(route(share, gateWith(measures, {}, spentShare), 1), { provider: "luminal", backups: ["openrelay", "autoloops"] });
   });
 
   it("flag on: allowlisted pilot and Fast plans keep Fireworks first; other callers rank as usual", () => {
@@ -312,7 +312,7 @@ describe("Performance routing: routeServing", () => {
     assert.equal(pilotOn.provider, "fireworks");
     assert.deepEqual(pilotOn, route(off, gateWith({}), 123, false));
     // Everyone else ranks by performance: Fireworks is not even a backup for them.
-    assert.deepEqual(route(on, gateWith(measures), 999, false), { provider: "luminal", backups: ["openrelay", "deepinfra"] });
+    assert.deepEqual(route(on, gateWith(measures), 999, false), { provider: "luminal", backups: ["openrelay", "deepinfra", "autoloops"] });
   });
 
   it("flag on: keeps cooldown failover and the context-length failover order (Open Relay first, DeepInfra next)", () => {
@@ -322,7 +322,7 @@ describe("Performance routing: routeServing", () => {
       { provider: "deepinfra", success: 1, tps: 100, ttft: 400 }, // 71.43
       { provider: "luminal", success: 0.9, tps: 100, ttft: 400 },
     ]);
-    assert.deepEqual(route(config, gateWith(measures), 1), { provider: "openrelay", backups: ["deepinfra", "luminal"] });
+    assert.deepEqual(route(config, gateWith(measures), 1), { provider: "openrelay", backups: ["deepinfra", "luminal", "autoloops"] });
   });
 });
 
@@ -492,7 +492,7 @@ describe("Performance routing: Directory evaluation (integration)", () => {
     assert.equal(service.calls.luminal.length, 0);
   });
 
-  it("flag on: Open Relay first fails over a too-long prompt to Luminal when DeepInfra is paused", async () => {
+  it("flag on: Open Relay first fails over a too-long prompt to the next ready upstream (Autoloops unmeasured, then Luminal) when DeepInfra is paused", async () => {
     const { service, token } = await member({ DEEPINFRA_STATUS: "paused" });
     setProbes(service, [
       { provider: "openrelay", tps: 200, ttft: 100 }, // 181.82: best
@@ -505,8 +505,10 @@ describe("Performance routing: Directory evaluation (integration)", () => {
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-dl-fallback"), null);
     const rows = dbOf(service).prepare("SELECT upstream, status FROM requests ORDER BY id").all() as Array<Record<string, any>>;
-    assert.deepEqual(rows.map((entry) => [entry.upstream, entry.status]), [["openrelay", "upstream_context"], ["luminal", "ok"]]);
+    // ENG-1152: Autoloops is an ordinary hidden first-choice upstream now (before Inferact, after
+    // Relace in DeepSeek's firstChoice order), so it is the next unmeasured backup after the
+    // measured Open Relay, ahead of Luminal.
+    assert.deepEqual(rows.map((entry) => [entry.upstream, entry.status]), [["openrelay", "upstream_context"], ["autoloops", "ok"]]);
     assert.equal(service.calls.deepinfra.length, 0);
-    assert.equal(service.calls.autoloops.length, 0);
   });
 });

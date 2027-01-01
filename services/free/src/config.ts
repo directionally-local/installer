@@ -1413,6 +1413,8 @@ function registrySettings(env: Record<string, unknown>): RegistrySettingsConfig 
     "providerModels.autoloops": list("AUTOLOOPS_MODELS", d["providerModels.autoloops"], isRegistryModelList, "a comma-separated list of Autoloops model ids"),
     "providerAllowlist.autoloops": idList("AUTOLOOPS_ALLOWLIST", d["providerAllowlist.autoloops"]),
     "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": usd(env.AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH, d["modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017"]!, "AUTOLOOPS_WEEKLY_CREDIT_DEEPSEEK_V4_1_FLASH"),
+    "firstChoicePercent.autoloops.deepseek-v4.1-flash-1214": share("AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.autoloops.deepseek-v4.1-flash-1214"]),
+    "percent.force.autoloops.deepseek-v4.1-flash-1214": d["percent.force.autoloops.deepseek-v4.1-flash-1214"],
     "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": share("AUTOLOOPS_FIRST_CHOICE_PERCENT_DEEPSEEK_V4_1_FLASH", d["firstChoicePercent.autoloops.deepseek-v4.1-flash-1017"]),
     "percent.force.autoloops.deepseek-v4.1-flash-1017": d["percent.force.autoloops.deepseek-v4.1-flash-1017"],
   };

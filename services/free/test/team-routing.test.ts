@@ -8,9 +8,10 @@ import { adminCookie } from "./admin-web.js";
  * ENG-189 slice 3: a team seat's DeepSeek traffic is served by Luminal first, whatever the global
  * split (`firstChoicePercent.openrelay.deepseek-v4.1-flash-1214`) or the owner's `primaryUpstream`
  * pin says. The team price is costed on Luminal DeepSeek, so a seat's traffic must not ride the
- * split to Open Relay or DeepInfra. Autoloops no longer serves DeepSeek (ENG-785), so when Luminal
- * can't serve the team branch falls through to the normal split. Everyone else keeps the split,
- * and Kimi (same family, its own provider) is unchanged.
+ * split to Open Relay or DeepInfra. When Luminal can't serve, the team branch falls to Autoloops
+ * when it is ready (the second upstream the team price is costed on) — it is an ordinary
+ * first-choice upstream since ENG-1152 — and otherwise to the normal split. Everyone else keeps
+ * the split, and Kimi (same family, its own provider) is unchanged.
  */
 
 const KIMI = "moonshotai/kimi-k3.1-pro";
@@ -88,17 +89,17 @@ describe("team routing: DeepSeek on Luminal (ENG-189)", () => {
     assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]), [[MODEL, "openrelay", "ok"]]);
   });
 
-  it("does not use Autoloops when Luminal has no key: the team seat falls through to the split's Open Relay", async () => {
+  it("uses Autoloops when Luminal has no key: a team seat is costed on Luminal then Autoloops (ENG-1152)", async () => {
     const { service, admin, alice } = await world({ ...RELAY, ...AUTOLOOPS, LUMINAL_API_KEY: "" });
     await teamSeat(service, admin);
     const response = await chat(service, alice, MODEL);
     assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(service.calls.autoloops.length, 0);
-    assert.equal(service.calls.openrelay.length, 1);
-    assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]), [[MODEL, "openrelay", "ok"]]);
+    assert.equal(service.calls.autoloops.length, 1);
+    assert.equal(service.calls.openrelay.length, 0);
+    assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]), [[MODEL, "autoloops", "ok"]]);
   });
 
-  it("does not use Autoloops once Luminal's weekly budget is spent: the team seat falls through to Open Relay", async () => {
+  it("uses Autoloops once Luminal's weekly budget is spent: a team seat falls through to Autoloops (ENG-1152)", async () => {
     // Real spend, not a zero budget: a free account's DeepSeek request on Luminal settles a
     // Luminal cost, and that free credit is what the weekly budget counts (spend_weeks
     // free_credit_usd, read as providerSpend.weekUsd.luminal). The split is turned off for that
@@ -116,9 +117,9 @@ describe("team routing: DeepSeek on Luminal (ENG-189)", () => {
     service.clock.now += 2_000;
     const response = await chat(service, alice, MODEL);
     assert.equal(response.status, 200, await response.clone().text());
-    assert.equal(service.calls.autoloops.length, 0);
-    assert.equal(service.calls.openrelay.length, 1);
-    assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]).at(-1), [MODEL, "openrelay", "ok"]);
+    assert.equal(service.calls.autoloops.length, 1);
+    assert.equal(service.calls.openrelay.length, 0);
+    assert.deepEqual(rows(service).map((row) => [row.model, row.upstream, row.status]).at(-1), [MODEL, "autoloops", "ok"]);
   });
 
   it("falls through to the normal split when Luminal can't serve", async () => {

@@ -223,6 +223,8 @@ describe("runtime settings (units)", () => {
       "modelWeeklyCredit.autoloops.deepseek-v4.1-flash-1017": null,
       "firstChoicePercent.autoloops.deepseek-v4.1-flash-1017": 0,
       "percent.force.autoloops.deepseek-v4.1-flash-1017": null,
+      "firstChoicePercent.autoloops.deepseek-v4.1-flash-1214": 0,
+      "percent.force.autoloops.deepseek-v4.1-flash-1214": null,
       speedProbes: true,
       userEmails: true,
       weeklyResetEmail: true,
