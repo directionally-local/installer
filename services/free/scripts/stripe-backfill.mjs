@@ -5,10 +5,11 @@
  *
  *   STRIPE_SECRET_KEY=... POSTHOG_TOKEN=... npx tsx services/free/scripts/stripe-backfill.mjs \
  *     --prices=/root/work/secrets/stripe-plan-prices.json \
- *     --cutover=2027-01-01T02:30:00Z --state=/root/work/secrets/stripe-backfill-state.json [--dry-run]
+ *     --cutover=2027-01-01T02:30:00Z --state=/root/work/secrets/stripe-backfill-state.json [--dry-run] [--skip-disputes]
  *
  * `--cutover` is the moment the outbox went live; only objects whose event time is before it are
  * included. `--state` records what was sent so a re-run posts 0 new events. Never prints the keys.
+ * `--skip-disputes` explicitly omits dispute history for a key without dispute_read; other errors fail.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { runBackfill } from "../src/stripe-backfill.ts";
@@ -19,6 +20,7 @@ const arg = (name) => {
   return hit ? hit.slice(prefix.length) : undefined;
 };
 const dryRun = process.argv.includes("--dry-run");
+const skipDisputes = process.argv.includes("--skip-disputes");
 const cutover = Date.parse(arg("cutover") ?? "");
 const pricesFile = arg("prices");
 const stateFile = arg("state");
@@ -31,6 +33,7 @@ if (!dryRun && !posthogKey) throw new Error("POSTHOG_TOKEN must be set (or pass 
 const prices = JSON.parse(readFileSync(pricesFile, "utf8"));
 const state = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : undefined;
 if (state && state.cutoverMs !== cutover) throw new Error("state file cutover differs from --cutover; refusing to mix runs");
+if (skipDisputes) console.log("disputes skipped");
 let posts = 0;
 const result = await runBackfill(
   {
@@ -49,7 +52,7 @@ const result = await runBackfill(
     // back to `stripe_customer:<cus>` (account_unresolved) and the live webhook resolves the rest.
     accountOf: () => undefined,
   },
-  { prices, cutoverMs: cutover, ...(state ? { state } : {}), dryRun },
+  { prices, cutoverMs: cutover, ...(state ? { state } : {}), dryRun, skipDisputes },
 );
 if (!dryRun && stateFile) {
   const merged = { cutoverMs: cutover, sent: { uuids: [...new Set([...(state?.sent.uuids ?? []), ...result.rows.map((r) => r.uuid)])] } };

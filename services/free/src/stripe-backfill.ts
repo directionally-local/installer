@@ -254,7 +254,7 @@ export interface BackfillState {
 type Listed = Omit<Parameters<typeof buildBackfill>[0], "prices" | "cutoverMs">;
 
 /** Lists the objects the backfill rebuilds from, paging at most 1 request per second. */
-export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "key" | "sleep" | "now">): Promise<Listed> {
+export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "key" | "sleep" | "now">, options: { skipDisputes?: boolean } = {}): Promise<Listed> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   let last = 0;
@@ -268,14 +268,14 @@ export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "ke
   const subscriptions = await listAll(deps.fetcher, deps.key, "/v1/subscriptions", { status: "all" }, pace);
   const invoices = await listAll(deps.fetcher, deps.key, "/v1/invoices", {}, pace);
   const refunds = await listAll(deps.fetcher, deps.key, "/v1/refunds", { "expand[]": "data.charge" }, pace);
-  const disputes = await listAll(deps.fetcher, deps.key, "/v1/disputes", {}, pace);
+  const disputes = options.skipDisputes ? [] : await listAll(deps.fetcher, deps.key, "/v1/disputes", {}, pace);
   const earlyFraudWarnings = await listAll(deps.fetcher, deps.key, "/v1/radar/early_fraud_warnings", { "expand[]": "data.charge" }, pace);
   return { subscriptions, invoices, refunds, disputes, earlyFraudWarnings };
 }
 
 /** Rows not yet sent in a previous run (state), and sends the new ones in batches for the PostHog `/batch` endpoint. */
-export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<Record<PlanId, string>>; cutoverMs: number; state?: BackfillState; dryRun?: boolean }): Promise<{ rows: BackfillRow[]; sentNow: number; skipped: number }> {
-  const history = await listStripeHistory(deps);
+export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<Record<PlanId, string>>; cutoverMs: number; state?: BackfillState; dryRun?: boolean; skipDisputes?: boolean }): Promise<{ rows: BackfillRow[]; sentNow: number; skipped: number }> {
+  const history = await listStripeHistory(deps, { skipDisputes: input.skipDisputes });
   // Resolve every customer once up front, so buildBackfill gets a synchronous lookup.
   const customers = new Set<string>();
   const addCustomer = (value: unknown) => {

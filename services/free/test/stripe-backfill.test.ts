@@ -1,4 +1,5 @@
 import { describe, it } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { PAID_VARS, PRICES } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
@@ -218,6 +219,49 @@ describe("stripe backfill (ENG-1228)", () => {
     assert.equal(second.sentNow, 0);
     assert.equal(posts.length, 1);
     assert.equal(BACKFILL_BATCH_MAX, 100);
+  });
+
+  it("skipDisputes explicitly omits only dispute history in dry and real runs", async () => {
+    for (const dryRun of [true, false]) {
+      const paths: string[] = [];
+      const posted: unknown[][] = [];
+      const fetcher = (async (url: string) => {
+        const path = new URL(url).pathname;
+        paths.push(path);
+        if (path === "/v1/disputes") return new Response("Forbidden", { status: 403 });
+        const data = path === "/v1/subscriptions" ? [sub()] : path === "/v1/invoices" ? [inv()] : [];
+        return Response.json({ data, has_more: false });
+      }) as unknown as typeof fetch;
+      const result = await runBackfill({
+        fetcher, key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined,
+        postBatch: async (batch) => { posted.push(batch); },
+      }, { prices: PRICES, cutoverMs: CUTOVER, skipDisputes: true, dryRun });
+      assert.deepEqual(paths, ["/v1/subscriptions", "/v1/invoices", "/v1/refunds", "/v1/radar/early_fraud_warnings"]);
+      assert.deepEqual(result.rows.map((r) => r.event).sort(), ["stripe_invoice_paid", "stripe_subscription_started"]);
+      assert.equal(result.sentNow, dryRun ? 0 : 2);
+      assert.equal(posted.length, dryRun ? 0 : 1);
+    }
+  });
+
+  it("dispute errors fail by default and skipDisputes never hides other endpoint errors", async () => {
+    for (const [skipDisputes, deniedPath] of [[false, "/v1/disputes"], [true, "/v1/refunds"], [true, "/v1/radar/early_fraud_warnings"]] as const) {
+      const fetcher = (async (url: string) => new URL(url).pathname === deniedPath
+        ? new Response("Forbidden", { status: 403 })
+        : Response.json({ data: [], has_more: false })) as unknown as typeof fetch;
+      await assert.rejects(runBackfill({
+        fetcher, key: "rk_test_x", now: () => 1_000_000, sleep: async () => {},
+        accountOf: () => undefined,
+        postBatch: async () => { assert.fail("must not send on a list failure"); },
+      }, { prices: PRICES, cutoverMs: CUTOVER, skipDisputes }), { message: `Stripe ${deniedPath} answered 403` });
+    }
+  });
+
+  it("CLI exposes --skip-disputes and logs the explicit omission", () => {
+    const source = readFileSync(new URL("../scripts/stripe-backfill.mjs", import.meta.url), "utf8");
+    assert.ok(source.includes('const skipDisputes = process.argv.includes("--skip-disputes")'));
+    assert.ok(source.includes('if (skipDisputes) console.log("disputes skipped")'));
+    assert.ok(source.includes('dryRun, skipDisputes }'));
   });
 
   it("expand is sent as expand[]=… (live Stripe 400s 'Invalid array' on a bare expand=)", async () => {
