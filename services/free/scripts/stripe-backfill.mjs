@@ -37,6 +37,11 @@ if (!dryRun && !posthogKey) throw new Error("POSTHOG_TOKEN must be set (or pass 
 const prices = JSON.parse(readFileSync(pricesFile, "utf8"));
 const state = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : undefined;
 if (state && state.cutoverMs !== cutover) throw new Error("state file cutover differs from --cutover; refusing to mix runs");
+// Ash, 1 Jan: the state file pins the one uuid rule (stripe:<object id>:<event name>). A resend
+// reuses the same uuid and only adds --resend-reason; it never gets a namespace of its own.
+const UUID_RULE = "stripe-v5-object";
+if (state && state.uuidRule !== undefined && state.uuidRule !== UUID_RULE) throw new Error(`state file uuidRule ${state.uuidRule} differs from ${UUID_RULE}; refusing to mix rules`);
+const resendReason = arg("resend-reason");
 let posts = 0;
 const result = await runBackfill(
   {
@@ -55,12 +60,20 @@ const result = await runBackfill(
     // back to `stripe:<cus>` (account_unresolved) and the live webhook resolves the rest.
     accountOf: () => undefined,
   },
-  { prices, cutoverMs: cutover, ...(state ? { state } : {}), dryRun, skipDisputes },
+  { prices, cutoverMs: cutover, ...(state ? { state: { ...state, ...(resendReason ? { resendReason } : {}) } } : {}), dryRun, skipDisputes },
 );
 if (!dryRun && stateFile) {
-  const merged = { cutoverMs: cutover, sent: { uuids: [...new Set([...(state?.sent.uuids ?? []), ...result.rows.map((r) => r.uuid)])] } };
+  const merged = { cutoverMs: cutover, uuidRule: UUID_RULE, sent: { uuids: [...new Set([...(state?.sent.uuids ?? []), ...result.rows.map((r) => r.uuid)])] } };
   writeFileSync(stateFile, JSON.stringify(merged), { mode: 0o600 });
 }
 const byEvent = {};
-for (const row of result.rows) byEvent[row.event] = (byEvent[row.event] ?? 0) + 1;
-console.log(JSON.stringify({ cutover: new Date(cutover).toISOString(), dryRun, rows: result.rows.length, skippedFromState: result.skipped, sentNow: result.sentNow, posts, omissions: result.omissions, byEvent: Object.fromEntries(Object.entries(byEvent).sort()) }, null, 2));
+// Per event and whether the row carries its subscription id: what the dry run would send, for the counts-against-Stripe
+// check before any real send (Ash, 1 Jan). Never prints properties (no customer ids).
+const byKind = {};
+for (const row of result.rows) {
+  byEvent[row.event] = (byEvent[row.event] ?? 0) + 1;
+  const sub = row.properties.stripe_subscription ? "with_subscription" : "no_subscription";
+  const key = `${row.event}:${sub}`;
+  byKind[key] = (byKind[key] ?? 0) + 1;
+}
+console.log(JSON.stringify({ cutover: new Date(cutover).toISOString(), dryRun, uuidRule: UUID_RULE, rows: result.rows.length, skippedFromState: result.skipped, sentNow: result.sentNow, posts, omissions: result.omissions, byEvent: Object.fromEntries(Object.entries(byEvent).sort()), byKind: Object.fromEntries(Object.entries(byKind).sort()) }, null, 2));

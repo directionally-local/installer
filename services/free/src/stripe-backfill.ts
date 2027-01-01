@@ -23,6 +23,14 @@ import { invoiceSubscription, STRIPE_API, type StripeEvent } from "./stripe.js";
 
 export const BACKFILL_BATCH_MAX = 100;
 
+/**
+ * The one uuid rule every backfill row follows (Ash, 1 Jan): v5 of `stripe:<object id>:<event name>`,
+ * the same rule the live webhook's backfill path uses. No resend may mint a new namespace: a
+ * deliberate re-send carries `resend_reason` and reuses the uuid, so PostHog collapses it. The
+ * state file records this rule and a run with another one is refused.
+ */
+export const BACKFILL_UUID_RULE = "stripe-v5-object";
+
 export interface BackfillObject {
   /** Stripe object id (in_…, sub_…, re_…, dp_…, issfr_…). */
   id: string;
@@ -260,6 +268,10 @@ export interface BackfillDeps {
 
 export interface BackfillState {
   cutoverMs: number;
+  /** The uuid rule that produced `sent.uuids` (BACKFILL_UUID_RULE); a mismatch refuses the run. */
+  uuidRule?: string;
+  /** A deliberate re-send's reason, recorded with the rows (never a new uuid). */
+  resendReason?: string;
   sent: { uuids: string[] };
 }
 
@@ -309,6 +321,11 @@ export async function listStripeHistory(deps: Pick<BackfillDeps, "fetcher" | "ke
 
 /** Rows not yet sent in a previous run (state), and sends the new ones in batches for the PostHog `/batch` endpoint. */
 export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<Record<PlanId, string>>; cutoverMs: number; state?: BackfillState; dryRun?: boolean; skipDisputes?: boolean }): Promise<{ rows: BackfillRow[]; sentNow: number; skipped: number; omissions: BackfillOmissions }> {
+  // Ash, 1 Jan: the state file pins the uuid rule; a state written under another rule (or none)
+  // refuses the run before any read, so a second namespace can never go out on a resumed state.
+  if (input.state && input.state.uuidRule !== undefined && input.state.uuidRule !== BACKFILL_UUID_RULE) {
+    throw new Error(`state file uuidRule ${String(input.state.uuidRule)} differs from ${BACKFILL_UUID_RULE}; refusing to mix rules`);
+  }
   const history = await listStripeHistory(deps, { skipDisputes: input.skipDisputes });
   // Resolve every customer once up front, so buildBackfill gets a synchronous lookup.
   const customers = new Set<string>();
@@ -324,7 +341,10 @@ export async function runBackfill(deps: BackfillDeps, input: { prices: Partial<R
   }
   const accounts = new Map<string, string | undefined>();
   for (const customerId of customers) accounts.set(customerId, await deps.accountOf(customerId));
-  const rows = await buildBackfill({ prices: input.prices, cutoverMs: input.cutoverMs, ...history }, (customerId) => (customerId ? accounts.get(customerId) : undefined));
+  const built = await buildBackfill({ prices: input.prices, cutoverMs: input.cutoverMs, ...history }, (customerId) => (customerId ? accounts.get(customerId) : undefined));
+  // Every row keeps the one object-keyed uuid rule; a deliberate re-send reuses that uuid and only
+  // adds `resend_reason`, so PostHog folds it onto the original row (Ash, 1 Jan).
+  const rows = built.map((row) => (input.state?.resendReason ? { ...row, properties: { ...row.properties, resend_reason: input.state.resendReason } } : row));
   const already = new Set(input.state?.sent.uuids ?? []);
   const fresh = rows.filter((row) => !already.has(row.uuid));
   if (input.dryRun) return { rows: fresh, sentNow: 0, skipped: rows.length - fresh.length, omissions: history.omissions };
