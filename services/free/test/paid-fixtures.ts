@@ -107,6 +107,19 @@ export interface FakeInvoice {
   liveShape?: boolean;
 }
 
+/** Immutable Stripe event payload, deliberately separate from current PaymentIntents. */
+export interface FakeFailureEvent {
+  id: string;
+  object: "event";
+  type: "payment_intent.payment_failed";
+  created: number;
+  data: { object: {
+    id: string; object: "payment_intent"; customer: string | null; created: number;
+    status: "requires_payment_method"; latest_charge: string | null;
+    last_payment_error: { payment_method?: string | { id: string; object: "payment_method"; type: string; card?: { fingerprint?: string } } | null } | null;
+  } };
+}
+
 export class FakeStripe {
   sessions = new Map<string, FakeSession>();
   subscriptions = new Map<string, FakeSubscription>();
@@ -117,9 +130,13 @@ export class FakeStripe {
   paymentIntents = new Map<string, { id: string; object: string; customer: string | null; charge: string; invoice: string }>();
   /** ENG-1135: charge id -> invoice id, so the invoice lookup finds the charge (`pay()` fills it). */
   chargeInvoices = new Map<string, string>();
-  charges = new Map<string, Record<string, any>>();
+  charges = new Map<string, Record<string, unknown>>();
   /** ENG-1213: early fraud warnings the list endpoint returns (newest first as Stripe sorts). */
   efws: Array<Record<string, any>> = [];
+  /** ENG-1256: explicit failure events, not a projection of current PI state. */
+  disputes: Array<{ id: string; charge: string; created: number }> = [];
+  failureEvents: FakeFailureEvent[] = [];
+  paymentMethods = new Map<string, { id: string; object: "payment_method"; type: string; card?: { fingerprint?: string } }>();
   customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
   /** The customer id each billing portal session was opened for (ENG-753). */
@@ -409,12 +426,39 @@ export class FakeStripe {
       if (invoiceId && this.invoices.has(invoiceId)) return Response.json({ object: "list", data: [{ id: `inpay_${invoiceId}`, object: "invoice_payment", invoice: invoiceId, status: "paid", payment: { type: "customer_balance", payment_intent: null, charge: null } }], has_more: false });
       return Response.json({ object: "list", data: [], has_more: false });
     }
+    if (method === "GET" && (path === "/v1/events" || path === "/v1/disputes")) {
+      if ([...form.keys()].some((key) => key.startsWith("expand") || key === "customer")) throw new Error("fake Stripe: unsupported history filter/expansion");
+      let rows: Array<FakeFailureEvent | { id: string; charge: string; created: number }> = path === "/v1/disputes" ? [...this.disputes] : this.failureEvents.filter((event) => event.type === form.get("type"));
+      // ENG-1256: Stripe's dispute list accepts a `charge` filter (and paginates the filtered list).
+      const chargeFilter = path === "/v1/disputes" ? form.get("charge") : null;
+      if (chargeFilter) rows = rows.filter((row) => (row as { charge?: string }).charge === chargeFilter);
+      rows = rows.sort((a, b) => b.created - a.created);
+      const gte = Number(form.get("created[gte]") ?? Number.NaN);
+      const lte = Number(form.get("created[lte]") ?? Number.NaN);
+      if (Number.isFinite(gte)) rows = rows.filter((row) => row.created >= gte);
+      if (Number.isFinite(lte)) rows = rows.filter((row) => row.created <= lte);
+      const after = form.get("starting_after");
+      if (after) {
+        const cursor = rows.findIndex((row) => row.id === after);
+        if (cursor < 0) return Response.json({ error: { type: "invalid_request_error", param: "starting_after", message: "No such cursor" } }, { status: 400 });
+        rows = rows.slice(cursor + 1);
+      }
+      const limit = Number(form.get("limit") ?? 100);
+      return Response.json({ object: "list", data: rows.slice(0, limit), has_more: rows.length > limit });
+    }
+    match = /^\/v1\/payment_methods\/([^/]+)$/.exec(path);
+    if (method === "GET" && match) {
+      const pm = this.paymentMethods.get(match[1]!);
+      return pm ? Response.json(pm) : Response.json({ error: { code: "resource_missing", message: "No such payment_method" } }, { status: 404 });
+    }
     match = /^\/v1\/payment_intents\/(.+)$/.exec(path);
     if (method === "GET" && match) {
       const intent = this.paymentIntents.get(match[1]!);
       if (!intent) return Response.json({ error: { message: "No such payment_intent", code: "resource_missing" } }, { status: 404 });
       const charge = this.charges.get(intent.charge);
-      return Response.json({ id: intent.id, object: "payment_intent", customer: intent.customer, latest_charge: charge ?? intent.charge });
+      const expand = [...form.entries()].filter(([key]) => key.startsWith("expand[")).map(([, value]) => value);
+      if (expand.some((value) => value !== "latest_charge")) throw new Error("fake Stripe: unsupported PaymentIntent expansion");
+      return Response.json({ id: intent.id, object: "payment_intent", customer: intent.customer, created: this.invoices.get(intent.invoice)?.created ?? this.now, status: "succeeded", last_payment_error: null, latest_charge: expand.includes("latest_charge") ? charge ?? intent.charge : intent.charge });
     }
     match = /^\/v1\/charges\/(.+)$/.exec(path);
     if (method === "GET" && match) {
@@ -427,6 +471,9 @@ export class FakeStripe {
       const createdGte = Number(form.get("created[gte]") ?? Number.NaN);
       let efws = [...this.efws].sort((a, b) => Number(b.created ?? 0) - Number(a.created ?? 0));
       if (Number.isFinite(createdGte)) efws = efws.filter((efw) => Number(efw.created ?? 0) >= createdGte);
+      // ENG-1256: Stripe's early fraud warning list accepts a `charge` filter.
+      const chargeFilter = form.get("charge");
+      if (chargeFilter) efws = efws.filter((efw) => efw.charge === chargeFilter);
       const startingAfter = form.get("starting_after");
       if (startingAfter) {
         const index = efws.findIndex((efw) => efw.id === startingAfter);

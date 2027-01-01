@@ -12,14 +12,14 @@ import { adminCookie } from "./admin-web.js";
 
 type Db = { prepare(sql: string): { all(...args: unknown[]): Array<Record<string, unknown>>; get(...args: unknown[]): Record<string, unknown> | undefined } };
 
-interface FakeCharge {
+type FakeCharge = {
   id: string;
   customer: string;
   amount: number;
   amount_refunded: number;
   refunded: boolean;
   status: string;
-}
+};
 
 /** FakeStripe plus what the reset reads and writes: lists, charges, refunds by charge, customer deletion. */
 class ResetStripe extends FakeStripe {

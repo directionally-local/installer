@@ -151,6 +151,7 @@ import { PROBE_CRON, probeOnce, probeTargets } from "./probes.js";
 import { usageDayDueDay } from "./usage-analytics.js";
 import { expireUnclaimedCheckouts, sendDueClaimEmails } from "./claim-backfill.js";
 import { runEfwAutoRefundCron } from "./efw-refund.js";
+import { runPaymentReviewAutoCron } from "./payment-review-auto.js";
 import { STATUS_CRON, publicUptimeJson, runStatusProbes, statusUptime, statusVoid, uptimeJson } from "./status-probe.js";
 import { measureKey } from "./provider-store.js";
 import { isResponse, toChatCompletion, toChatStream, toResponsesRequest } from "./openai-responses.js";
@@ -898,6 +899,12 @@ export function createHandler(options: HandlerOptions = {}): {
           await runEfwAutoRefundCron(env, fetcher, now);
         } catch (error) {
           console.error("efw auto refund: run failed", error instanceof Error ? error.name : "error");
+        }
+        // ENG-1256: evaluate existing review holds; shadow by default, admin release path only.
+        try {
+          await runPaymentReviewAutoCron(env, fetcher, now);
+        } catch (error) {
+          console.error("payment review auto: run failed", error instanceof Error ? error.name : "error");
         }
         // The same 10-minute tick prunes the raw log in small steps.
         try {

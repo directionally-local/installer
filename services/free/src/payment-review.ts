@@ -462,10 +462,18 @@ export async function releaseReviewHold(
     }
     if (!invoice) return { released: false, subscriptionId, error: `The invoice ${row.invoice_id} couldn't be read (${lookupError}); nothing was released. Try again.` };
   }
-  // The plan grant turns back on, then the steps the hold skipped run, then the row is marked
-  // released last: a step that fails leaves the evidence row held so the release can be retried.
-  await account(c, row.github_id).applyReviewHold(subscriptionId, false, c.now());
-  if (invoice !== undefined) await completeRelease(c, { owner: row.github_id, subscriptionId, invoice, paidAt: row.at });
-  const released = await dir.releasePaymentReview(subscriptionId, c.now());
-  return { released, subscriptionId };
+  // Activation steps are idempotent. Restore the Account gate too if completion or the
+  // Directory release fails; leaving only the Directory held would still grant paid access.
+  const owner = account(c, row.github_id);
+  try {
+    await owner.applyReviewHold(subscriptionId, false, c.now());
+    if (invoice !== undefined) await completeRelease(c, { owner: row.github_id, subscriptionId, invoice, paidAt: row.at });
+    const released = await dir.releasePaymentReview(subscriptionId, c.now());
+    // A concurrent manual/automatic release may have committed first. Do not re-hold it.
+    if (!released && (await dir.paymentReviewRow(subscriptionId))?.held !== 0) throw new Error("Payment review Directory release incomplete");
+    return { released, subscriptionId };
+  } catch (error) {
+    if ((await dir.paymentReviewRow(subscriptionId))?.held !== 0) await owner.applyReviewHold(subscriptionId, true, c.now());
+    throw error;
+  }
 }
