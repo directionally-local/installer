@@ -72,7 +72,8 @@ export interface ProviderSpec {
   /**
    * A per-person pilot (ENG-266): only the GitHub ids in `providerAllowlist.<id>` are served by
    * it, and nobody else ever is — not as a default, a first choice or a backup. An empty list
-   * serves nobody. It is never a general fallback for a model.
+   * serves nobody. It is never a general fallback for a model. OpenRouter's list can be turned
+   * off at runtime with `providerAllowlistOnly.openrouter` (ENG-1223); it still has no `fastTier`.
    */
   allowlistedOnly?: boolean;
   /**
@@ -408,6 +409,17 @@ export type RegistrySettingsConfig = {
    * model's normal upstreams with no error.
    */
   "providerAllowlist.openrouter": readonly number[];
+  /**
+   * ENG-1223: whether `providerAllowlist.openrouter` limits who OpenRouter serves (default true).
+   * False: the limit is off and every caller may be routed to OpenRouter by the ordinary rules
+   * (its status, credit and weekly budget; the tiered `tierPriority` order for Standard DeepSeek,
+   * its last backup for GLM 5.3 Flash and Hy4.1 Flash). The allowlist list itself is left as it
+   * is, so turning the limit back on restores it. While the limit is off and tiered speed routing
+   * is on, OpenRouter is a ready allowlistedOnly pilot, so tiered routing stays off for Standard
+   * DeepSeek and it is served first (the ENG-1198 pilot rule); back to true restores the pilot
+   * exactly. Still never a Fast route, a public list or a status target (`hidden`).
+   */
+  "providerAllowlistOnly.openrouter": boolean;
   "providerStatus.autoloops": ProviderStatus;
   "providerCredit.autoloops": number;
   "providerWeeklyCredit.autoloops": number | undefined;
@@ -470,6 +482,8 @@ export const REGISTRY_DEFAULTS: RegistrySettingsConfig = {
     .filter((model) => model.enabledByDefault !== false)
     .map((model) => model.id),
   "providerAllowlist.openrouter": [],
+  // ENG-1223: only the allowlisted ids reach OpenRouter until this is turned off in live config.
+  "providerAllowlistOnly.openrouter": true,
   // ENG-781: performance routing off: today's firstChoicePercent routing applies.
   performanceRouting: false,
   // ENG-904: tiered minimum-speed routing off: today's routing applies byte for byte.
@@ -786,8 +800,10 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
   const blocks = upstreamsOf(model)
     .filter((upstream): upstream is typeof upstream & { provider: RegistryProviderId } => isRegistryProvider(upstream.provider))
     // ENG-1223: the allowlisted OpenRouter pilot is left out for every caller not on its allowlist,
-    // so it is never a default, first choice or backup for them. Fireworks' Hy4.1 Flash backup stays
-    // ungated (ENG-604): its allowlist only gates its first-choice routes.
+    // so it is never a default, first choice or backup for them (ENG-1223: unless
+    // `providerAllowlistOnly.openrouter` is false, when every caller gets it as the last
+    // backup). Fireworks' Hy4.1 Flash backup stays ungated (ENG-604): its allowlist only gates its
+    // first-choice routes.
     .filter((upstream) => upstream.provider !== "openrouter" || providerAllows(config, "openrouter", personId))
     .map((upstream) => ({ provider: upstream.provider, block: upstreamBlock(config, model, upstream.provider, spend) }));
   const upstreams = blocks.filter((entry) => entry.block === undefined).map((entry) => entry.provider);
@@ -806,7 +822,8 @@ export function registryRoute(config: ProviderConfig & ProviderKeys, model: Free
 /**
  * The account numbers (personId) in a provider's eligibility gate. Fireworks' allowlistedOnly
  * pilot serves nobody on an empty list (except Fast plans); Autoloops' rollout gate opens to
- * everyone on an empty list. Other providers have no allowlist gate.
+ * everyone on an empty list. OpenRouter retains its pilot list even when its runtime flag
+ * opens last-resort access to unlisted callers. Other providers have no allowlist gate.
  */
 export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: ProviderId): readonly number[] {
   if (id !== "autoloops" && providerSpec(id).allowlistedOnly !== true) return [];
@@ -815,9 +832,23 @@ export function providerAllowlist(config: Partial<RegistrySettingsConfig>, id: P
 }
 
 /**
+ * ENG-1223: whether `providerAllowlist.<id>` currently limits who an `allowlistedOnly` provider
+ * serves: `providerAllowlistOnly.<id>` when the provider has that setting (OpenRouter, default
+ * true), else always true for every other gated provider (Fireworks). False: the allowlist still
+ * names the pilot callers (providerAllowlist); everyone else may use it only as a last resort.
+ */
+function allowlistGates(config: Partial<RegistrySettingsConfig>, id: ProviderId): boolean {
+  if (providerSpec(id).allowlistedOnly !== true) return false;
+  if (id !== "openrouter") return true;
+  return config["providerAllowlistOnly.openrouter"] !== false;
+}
+
+/**
  * Whether `provider` may serve this caller at all, before shares, ranking, backups or affinity.
  * Autoloops: a nonempty list admits only its pilot ids (not unknown callers or other Fast plans);
  * empty explicitly opens everyone. Fireworks keeps its closed-empty pilot and Fast-plan access.
+ * OpenRouter: its list admits pilot callers; when providerAllowlistOnly.openrouter is false,
+ * unlisted callers may use the last resort. Fast exclusion is enforced by the routing helpers.
  */
 export function providerAllows(config: Partial<RegistrySettingsConfig>, id: ProviderId, personId: number | undefined, fast = false): boolean {
   if (id === "autoloops") {
@@ -825,6 +856,7 @@ export function providerAllows(config: Partial<RegistrySettingsConfig>, id: Prov
     return allowlist.length === 0 || (typeof personId === "number" && allowlist.includes(personId));
   }
   if (providerSpec(id).allowlistedOnly !== true) return true;
+  if (!allowlistGates(config, id)) return true;
   if (fast && providerSpec(id).fastTier === true) return true;
   return typeof personId === "number" && providerAllowlist(config, id).includes(personId);
 }
@@ -873,15 +905,20 @@ export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeMo
   if (isRegistryProvider(model.provider)) {
     // registryRoute: own provider and backups through upstreamBlock; a pro-only model refuses a free caller.
     // ENG-1223: the allowlisted OpenRouter pilot serves its allowlist only (Fireworks' Hy4 backup stays ungated, ENG-604).
+    // ENG-1223: and never a Fast caller: routeServing never sends Fast traffic to OpenRouter
+    // (registry backups and tiered routing are Standard only), whatever the allowlist limit says.
     if (caller.plan === "free" && modelPlans(config, model) === "pro") return false;
-    if (provider === "openrouter" && !providerAllows(config, provider, caller.personId, caller.fast)) return false;
+    if (provider === "openrouter" && (caller.fast || !providerAllows(config, provider, caller.personId))) return false;
     return isProviderId(provider) && upstreamBlock(config, model, provider, spend) === undefined;
   }
   if (provider === "openai") return config.openaiApiKey !== undefined && (spend.usedUsd.openai ?? 0) < config.openaiCreditUsd;
   if (provider === "luminal") return config.luminalApiKey !== undefined && (spend.usedUsd.luminal ?? 0) < config.luminalCreditUsd;
   if (!isProviderId(provider)) return false;
   // A firstChoice upstream (or an allowlistedOnly pilot backup, ENG-1223): a gated pilot serves
-  // only its allowlist or a Fast plan.
+  // only its allowlist or a Fast plan. ENG-1223: OpenRouter is a Standard-route upstream only
+  // (firstChoiceUpstreams and routeServing keep Fast routes off it), so a Fast caller never
+  // counts it, limit on or off and whether or not tiered routing ranks it.
+  if (provider === "openrouter" && caller.fast) return false;
   return providerAllows(config, provider, caller.personId, caller.fast) && upstreamBlock(config, model, provider, spend) === undefined;
 }
 
@@ -895,9 +932,10 @@ export function routeUsable(config: ProviderConfig & ProviderKeys, model: FreeMo
 export function firstChoiceUpstreams(config: ProviderConfig & ProviderKeys, model: FreeModel, spend: ProviderSpend, personId?: number, fast = false): RegistryProviderId[] {
   return (model.firstChoice ?? [])
     .map((upstream) => upstream.provider)
-    // ENG-1223: OpenRouter is a cash pilot for the Standard route only; a Fast-plan route
-    // (`fast`) stays on its gated ultra-fast upstream and its backups.
-    .filter((provider) => !(fast && provider === "openrouter"))
+    // ENG-1223: only actual allowlisted Standard callers get pilot selection. Opening the
+    // fallback globally must not disable tiered/performance routing or enter the split;
+    // routeServing appends OpenRouter after every ordinary DeepSeek upstream instead.
+    .filter((provider) => provider !== "openrouter" || (!fast && personId !== undefined && providerAllowlist(config, "openrouter").includes(personId)))
     .filter((provider): provider is RegistryProviderId => isRegistryProvider(provider) && providerAllows(config, provider, personId, fast) && upstreamBlock(config, model, provider, spend) === undefined);
 }
 

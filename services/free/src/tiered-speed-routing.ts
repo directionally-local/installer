@@ -445,7 +445,7 @@ export function tierOrder(input: {
   return { candidates, qualifying, emergency, first, backups, status };
 }
 
-/** The first-choice providers the tiered router ranks for a model (registry providers in `firstChoice`, never allowlisted pilots like Fireworks). */
+/** The first-choice providers the tiered router ranks for a model (registry providers in `firstChoice`, never allowlisted pilots like Fireworks or the OpenRouter pilot). */
 export function tierFirstChoiceProviders(model: FreeModel): Array<{ provider: ProviderId; order: number }> {
   const out: Array<{ provider: ProviderId; order: number }> = [];
   (model.firstChoice ?? []).forEach((upstream, order) => {

@@ -213,6 +213,7 @@ describe("runtime settings (units)", () => {
       "providerPlans.openrouter": "all",
       "providerModels.openrouter": ["deepseek/deepseek-v4.1-flash-1214", "z-ai/glm-5.3-flash", "tencent/hy4.1-flash"],
       "providerAllowlist.openrouter": [],
+      "providerAllowlistOnly.openrouter": true,
       "providerStatus.autoloops": "paused",
       "providerCredit.autoloops": 0,
       "providerWeeklyCredit.autoloops": 0,
