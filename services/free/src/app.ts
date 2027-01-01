@@ -6,6 +6,7 @@ import { adminCampaigns } from "./campaign-readout.js";
 import { adminFoundUs } from "./found-us.js";
 import { adminAccountEmailHashes } from "./account-email-hashes.js";
 import { parseRequestDays } from "./request-days.js";
+import { ACCOUNT_TOKENS_MAX_ROWS, parseAccountTokens } from "./account-tokens.js";
 import { EXPORT_PATH, exportDurableObjects } from "./export.js";
 import { randomToken, sha256Hex, timingSafeEqual } from "../../shared/src/auth.js";
 import { githubAuthorizeUrl, githubPrimaryEmail, githubPublicProfile, githubSignInFromCode, githubUserByLogin, githubUserFromCode, type Fetch, type GitHubAppCredentials } from "../../shared/src/github.js";
@@ -11443,6 +11444,18 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
         ? apiError(409, "ambiguous_subscription", "Subscription maps to multiple accounts.")
         : apiError(404, "not_found", "Account or claimed subscription not found.");
     }
+    return json(result, 200, { "cache-control": "no-store" });
+  }
+  // ENG-1277: bounded per-account token totals (top N with internal flags, plus every-row and
+  // non-admin totals) over whole UTC days from person_daily. Deliberately not in
+  // HEAVY_ADMIN_REPORT_READS so it stays readable while adminReportsOff is on: at most 7 whole UTC days,
+  // capped source rows, SQL aggregates inside the Directory, no raw-log scan, no account fanout.
+  if (rest === "analytics/account-tokens") {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "Use GET /v1/admin/analytics/account-tokens.");
+    const input = parseAccountTokens(c.url.searchParams, now);
+    if (!input) return apiError(400, "invalid_request", "Use integer epoch ms since/until: since at a UTC day boundary, since < until <= now, at most 7 UTC days (until may split only today's UTC day), optional limit 1-50.");
+    const result = await directory(c).accountTokenTotals(input, [...c.config.adminGithubIds], now);
+    if ("error" in result) return apiError(413, "window_too_large", `More than ${ACCOUNT_TOKENS_MAX_ROWS} person_daily rows in this window; narrow it.`);
     return json(result, 200, { "cache-control": "no-store" });
   }
   if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);

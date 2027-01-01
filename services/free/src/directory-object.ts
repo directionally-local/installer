@@ -127,6 +127,7 @@ import {
 import { bindPaymentReviewAccount, listPaymentReview, paymentReviewRow, putPaymentReview, releasePaymentReview, reviewHeld, PAYMENT_REVIEW_SCHEMA, type PaymentReviewRow } from "./payment-review-store.js";
 import { accountIdOf, paidLogin, randomAccountNumber, type IdentityKind } from "./accounts.js";
 import { readRequestDays, type RequestDaysInput } from "./request-days.js";
+import { readAccountTokens, type AccountTokensInput } from "./account-tokens.js";
 import { INTERNAL_ACCOUNT_SCHEMA, InternalAccountError, internalAmong, internalByName, syntheticAccounts, type SyntheticAccountRow } from "./internal-accounts.js";
 import type { PlanId } from "./plan-prices.js";
 import { BONUS_SCHEMA, bonusHolders, canGrantOneMore, grantBonus, type BonusProjectionInput } from "./gpt6-bonus.js";
@@ -11701,6 +11702,11 @@ export class DirectoryObject extends DurableObject {
   /** ENG-1270: one account, validated completed UTC bounds; SELECT only, no referral/state work. */
   async requestDays(input: RequestDaysInput, now: number) {
     return readRequestDays(this.ctx.storage.sql, input, now);
+  }
+
+  /** ENG-1277: bounded account token totals over whole UTC days (top N + two totals); SELECT only. */
+  async accountTokenTotals(input: AccountTokensInput, adminIds: readonly number[], now: number) {
+    return readAccountTokens(this.ctx.storage.sql, input, adminIds, now);
   }
 
   /** One person's weekly usage (last `weeks` weeks), sessions and events. */
