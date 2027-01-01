@@ -5,7 +5,7 @@ import { DL, githubRoundTrip, PAGE_STATE, PAID_VARS, TEST_PKCE_BODY, TEST_PKCE_Q
 import { adminCookie } from "./admin-web.js";
 import { backfillRows } from "../src/funnel-events.js";
 import { accountIdOf, parseAccountId } from "../src/accounts.js";
-import { buildCapture, buildIdentify, capturesForRow, distinctId, forwardFunnelRows, POSTHOG_BATCH_URL, safePath, sanitizeFunnelProps, sha1, uuidV5, FUNNEL_UUID_NAMESPACE, type FunnelRow } from "../src/funnel-posthog.js";
+import { buildCapture, buildIdentify, capturesForRow, cleanCountry, distinctId, forwardFunnelRows, POSTHOG_BATCH_URL, safePath, sanitizeFunnelProps, sha1, uuidV5, FUNNEL_UUID_NAMESPACE, type FunnelRow } from "../src/funnel-posthog.js";
 
 /**
  * ENG-1231: the server-side funnel → PostHog mirror. Unit tests for the deterministic ids, the
@@ -97,9 +97,17 @@ describe("funnel-posthog: deterministic ids and payload", () => {
     assert.equal(event.distinct_id, accountIdOf(42));
     assert.equal(event.uuid, uuidV5("funnel:acct:42"));
     assert.equal(event.timestamp, new Date(1_700_000_000_000).toISOString());
-    assert.deepEqual(event.properties, { via: "free_plan", utm_source: "producthunt", $lib: "dl-server", visitor: VID });
+    assert.deepEqual(event.properties, { via: "free_plan", utm_source: "producthunt", $lib: "dl-server", $geoip_disable: true, visitor: VID });
     const body = JSON.stringify(event);
     assert.ok(!body.includes("free_plan@") && !body.includes("curl/8") && !body.includes("login"));
+  });
+
+  it("cleanCountry keeps a 2-letter ISO code and drops Cloudflare's non-ISO markers (T1, T2, XK, XX) and junk", () => {
+    assert.equal(cleanCountry("de"), "DE");
+    assert.equal(cleanCountry("US"), "US");
+    for (const bad of ["T1", "T2", "XK", "XX", "USA", "", "U1", null, 42]) assert.equal(cleanCountry(bad), undefined, String(bad));
+    assert.deepEqual(sanitizeFunnelProps({ country: "T1", path: "/" }), { path: "/" });
+    assert.deepEqual(sanitizeFunnelProps({ country: "fr" }), { country: "FR" });
   });
 
   it("buildCapture on an anonymous web_visit uses v:<visitor> and historical_migration when asked", () => {
@@ -169,7 +177,7 @@ describe("funnel-posthog: Worker path", () => {
       throw new Error(`unexpected fetch ${url}`);
     }) as typeof fetch;
 
-    const visit = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VID, path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/x", variant: "a" }, ip: "192.0.2.30" });
+    const visit = await service.request("POST", "/v1/telemetry/visit", { body: { visitorId: VID, path: "/pricing", utm_source: "producthunt", utm_campaign: "launch", referrer: "https://www.producthunt.com/posts/x", variant: "a" }, ip: "192.0.2.30", cf: { country: "DE" } });
     assert.equal(visit.status, 204);
     await service.settle();
     // The proxy caches the DO per request Ctx; the DO instance's seam must be set before the
@@ -211,6 +219,13 @@ describe("funnel-posthog: Worker path", () => {
     assert.equal(identify.body.properties.$anon_distinct_id, `v:${VID}`);
     assert.equal(identify.body.properties.$set.signup_at, new Date(NOW).toISOString());
     assert.equal(posthog.filter((p) => p.body.event === "$identify").length, 1);
+
+    // ENG-1231 follow-up: the coarse country from Cloudflare's cf.country, and $geoip_disable on every event.
+    const visitCapture = posthog.find((p) => p.body.event === "funnel_web_visit")!;
+    assert.equal(visitCapture.body.properties.country, "DE");
+    assert.equal(visitCapture.body.properties.$geoip_disable, true);
+    for (const p of posthog) assert.equal(p.body.properties.$geoip_disable, true, `$geoip_disable on ${p.body.event}`);
+    assert.equal(identify.body.properties.$geoip_disable, true);
 
     // Every forwarded call is identifiable (an account, a visitor or an install); none has the login, email, IP or a ua prop.
     const all = JSON.stringify(posthog);
