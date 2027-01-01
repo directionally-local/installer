@@ -11471,6 +11471,12 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json(result, 200, { "cache-control": "no-store" });
   }
   if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);
+  // ENG-1228: the Stripe customer -> acct_<base36> map from the Directory customers table only
+  // (a few hundred rows; not a heavy report read, so it stays up while adminReportsOff is on).
+  if (rest === "analytics/customer-map.json") {
+    if (method !== "GET") return apiError(405, "method_not_allowed", "Use GET /admin/analytics/customer-map.json.");
+    return json(await directory(c).analyticsCustomerMap(), 200, { "cache-control": "no-store" });
+  }
   if (method === "GET" && rest === "experiments/outcomes") return adminExperimentOutcomes(c);
   if (method === "GET" && rest === "try-keys") return adminTryKeys(c);
   if (method === "GET" && rest === "referrals") {
