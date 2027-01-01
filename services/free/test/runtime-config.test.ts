@@ -242,6 +242,7 @@ describe("runtime settings (units)", () => {
       efwAutoRefund: true,
       // ENG-1228: live stripe_* analytics rows, dark until switched on after the deploy.
       stripeAnalyticsLive: false,
+      paymentReviewAuto: "shadow",
       dlOnly: false,
       allowOtherHarnesses: true,
       otherHarnessShare: 1,

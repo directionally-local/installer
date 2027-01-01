@@ -451,6 +451,7 @@ export const RUNTIME_SETTINGS = {
   efwAutoRefund: { kind: "flag", env: "EFW_AUTO_REFUND" },
   /** ENG-1228: the live stripe_* analytics rows from the webhook (analytics outbox); off by default. Switch it on once the new code is at 100%, and the config-log time is the backfill cutover (live rows start then; the backfill takes objects created strictly before it). */
   stripeAnalyticsLive: { kind: "flag", env: "STRIPE_ANALYTICS_LIVE" },
+  paymentReviewAuto: { kind: "paymentReviewAuto", env: "PAYMENT_REVIEW_AUTO" },
   /** Emails to users a UTC day at most, every kind but codes (email-budget.ts; default 1500). */
   userEmailsDailyMax: { kind: "count", env: "USER_EMAILS_DAILY_MAX" },
   /** Of userEmailsDailyMax, kept for transactional mail (claim, paid welcome, plan_80): bulk and lifecycle mail stop short of it (default 100). */
@@ -757,6 +758,8 @@ export function validateValue(setting: Pick<Setting, "kind">, value: unknown): O
       return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_USD ? value : "invalid";
     case "flag":
       return typeof value === "boolean" ? value : "invalid";
+    case "paymentReviewAuto":
+      return value === "off" || value === "shadow" || value === "on" ? value : "invalid";
     case "weight":
       return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : "invalid";
     case "packs":
@@ -894,6 +897,7 @@ const RULES: Record<Kind, string> = {
   keepDays: `a whole number of days, ${RAW_LOG_MIN_KEEP_DAYS} to ${RAW_LOG_MAX_KEEP_DAYS}`,
   usd: `a number of dollars, 0 to ${MAX_USD}, or "none" for no cap`,
   flag: "true or false",
+  paymentReviewAuto: '"off", "shadow" or "on"',
   packs: "a JSON array of {id, usd, realDeepseekTokens, days} with unique ids, or [] for none",
   weight: "a number from 0 to 1",
   emails: 'a list of up to 500 inboxes or domains, e.g. ["name@gmail.com", "@example.com"], or [] for none',

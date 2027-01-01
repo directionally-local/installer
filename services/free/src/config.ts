@@ -484,6 +484,8 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    * runtime setting. Off keeps the log and Slacks and does not refund or cancel.
    */
   efwAutoRefund: boolean;
+  /** ENG-1256: observe by default; only "on" may release an existing payment-review hold. */
+  paymentReviewAuto: "off" | "shadow" | "on";
   /**
    * ENG-1228: write the live stripe_* analytics rows from the billing webhook (analytics outbox;
    * stripe-analytics.ts) on or off (STRIPE_ANALYTICS_LIVE, default off); also a runtime setting.
@@ -1200,6 +1202,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     renewalEmails: flag(env.RENEWAL_EMAILS, false, "RENEWAL_EMAILS"),
     efwAutoRefund: flag(env.EFW_AUTO_REFUND, true, "EFW_AUTO_REFUND"),
     stripeAnalyticsLive: flag(env.STRIPE_ANALYTICS_LIVE, false, "STRIPE_ANALYTICS_LIVE"),
+    paymentReviewAuto: paymentReviewAuto(env.PAYMENT_REVIEW_AUTO),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),
@@ -1757,6 +1760,12 @@ function alertMode(value: unknown, fallback: AccessRequestAlerts, name: string):
   if (raw === undefined) return fallback;
   if ((ACCESS_REQUEST_ALERT_MODES as readonly string[]).includes(raw)) return raw as AccessRequestAlerts;
   throw new ConfigError(`${name} must be "each", "daily" or "off" (got "${raw}").`);
+}
+
+function paymentReviewAuto(value: unknown): FreeConfig["paymentReviewAuto"] {
+  const raw = text(value)?.toLowerCase() ?? "shadow";
+  if (raw === "off" || raw === "shadow" || raw === "on") return raw;
+  throw new ConfigError('PAYMENT_REVIEW_AUTO must be "off", "shadow" or "on".');
 }
 
 function guardMode(value: unknown): GuardMode {
