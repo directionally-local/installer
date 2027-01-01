@@ -40,6 +40,7 @@ export const ANALYTICS_OUTBOX_SCHEMA = [
   "CREATE INDEX IF NOT EXISTS analytics_outbox_due ON analytics_outbox (acked_ms, next_try_ms)",
   "CREATE INDEX IF NOT EXISTS analytics_outbox_r2 ON analytics_outbox (r2_ms, seq)",
   "CREATE INDEX IF NOT EXISTS analytics_outbox_acked ON analytics_outbox (acked_ms)",
+  "CREATE INDEX IF NOT EXISTS analytics_outbox_ts ON analytics_outbox (ts_ms)",
 ];
 
 /** UUIDv5 namespace for the outbox ids (UUIDv5 over "<source>:<record id>"). */
@@ -48,8 +49,8 @@ export const ANALYTICS_UUID_NAMESPACE = "25a4e1f4-d0d1-5b5c-b838-deaf13060ad3";
 /** Rows acked more than this long ago are deleted by the drain. */
 export const ANALYTICS_KEEP_AFTER_ACK_MS = 14 * 24 * 60 * 60 * 1000;
 
-/** Days an R2 copy is kept (the R2 bucket's lifecycle rule should match; the drain never deletes). */
-export const ANALYTICS_R2_KEEP_DAYS = 400;
+/** Kept forever: the bucket dl-analytics-raw has no lifecycle delete rule (ENG-1259). */
+export const ANALYTICS_R2_KEEP_DAYS = Number.POSITIVE_INFINITY;
 
 /** Rows per drain request. */
 export const ANALYTICS_BATCH_SIZE = 200;
@@ -244,15 +245,17 @@ export interface OutboxStore {
   due(limit: number, at?: number): OutboxRow[];
   /** Unacked rows whose R2 copy is not written yet (crash between PostHog accept and R2), oldest first. */
   r2Pending(limit: number): OutboxRow[];
-  /** Old rows acked beyond the keep window, by seq (the rows are captured before delete). */
+  /** Old rows acked and R2-copied beyond the keep window, by seq (never a row whose R2 copy is missing). */
   ackedBefore(ms: number, limit: number): OutboxRow[];
   /** Whether an unacked row is waiting (to arm the alarm after a failed drain). */
   hasUnacked(): boolean;
+  /** Whether any row still needs work: unacked, or acked without its R2 copy (ENG-1259). */
+  hasPending(): boolean;
   markR2(uuids: string[], at: number): void;
   markAcked(uuids: string[], at: number): void;
   markFailed(uuids: string[], at: number, attempts: Array<{ uuid: string; attempts: number }>, error: string): void;
   deleteAcked(seqs: number[]): void;
-  /** The ledger for the daily check: per source and event, count + summed fields of rows acked in [fromMs, toMs]. */
+  /** The ledger for the daily check: per source and event, count + summed fields of rows acked in [fromMs, toMs], windowed by event time (ts_ms). */
   ledger(fromMs: number, toMs: number): Array<{ source: string; event: string; count: number; sums: Record<string, number> }>;
 }
 
@@ -273,6 +276,9 @@ export function sqlOutboxStore(sql: SqlLike): OutboxStore {
     hasUnacked() {
       return sql.exec("SELECT 1 AS x FROM analytics_outbox WHERE acked_ms IS NULL LIMIT 1").toArray().length > 0;
     },
+    hasPending() {
+      return sql.exec("SELECT 1 AS x FROM analytics_outbox WHERE acked_ms IS NULL OR r2_ms IS NULL LIMIT 1").toArray().length > 0;
+    },
     r2Pending(limit) {
       return sql
         .exec<OutboxRow>(
@@ -283,9 +289,10 @@ export function sqlOutboxStore(sql: SqlLike): OutboxStore {
         .map(row);
     },
     ackedBefore(ms, limit) {
+      // Never prune a row whose R2 copy is missing (ENG-1259): the archive is the durable record.
       return sql
         .exec<OutboxRow>(
-          `SELECT * FROM analytics_outbox WHERE acked_ms IS NOT NULL AND acked_ms <= ? ORDER BY seq LIMIT ?`,
+          `SELECT * FROM analytics_outbox WHERE acked_ms IS NOT NULL AND r2_ms IS NOT NULL AND acked_ms <= ? ORDER BY seq LIMIT ?`,
           ms,
           limit,
         )
@@ -322,7 +329,7 @@ export function sqlOutboxStore(sql: SqlLike): OutboxStore {
       return sql
         .exec<{ source: string; event: string; n: number; props_json: string }>(
           `SELECT source, event, COUNT(*) AS n, json_group_array(props) AS props_json
-             FROM analytics_outbox WHERE acked_ms IS NOT NULL AND acked_ms >= ? AND acked_ms < ?
+             FROM analytics_outbox WHERE acked_ms IS NOT NULL AND ts_ms >= ? AND ts_ms < ?
             GROUP BY source, event ORDER BY source, event`,
           fromMs,
           toMs,
@@ -375,16 +382,130 @@ export function posthogEventFor(row: Pick<OutboxRow, "uuid" | "event" | "distinc
  * binding satisfies this shape).
  */
 export interface AnalyticsBucket {
-  put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
-  get(key: string): Promise<{ text(): Promise<string> } | null>;
+  put(key: string, value: string | ArrayBuffer | Uint8Array, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; text?(): Promise<string> } | null>;
   list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{ objects: Array<{ key: string; size: number }>; truncated: boolean; cursor?: string }>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// R2 archive format (ENG-1259): vendor-neutral NDJSON.gz in our own schema, kept forever.
+// ---------------------------------------------------------------------------------------------
+
+/** Sources the daily count+sum check compares (funnel rows are archived separately, ENG-1259). */
+export const ANALYTICS_CHECK_SOURCES = ["req", "stripe", "day", "fraud", "funnel"] as const;
+
+/** One NDJSON line in the raw archive. Field order is the line schema. */
+export interface AnalyticsR2Record {
+  uuid: string;
+  event: string;
+  source: string;
+  distinct_id: string;
+  ts_ms: number;
+  props: Record<string, unknown>;
+}
+
+/** The UTC day (YYYY-MM-DD) of an event time. */
+export function utcDayOf(tsMs: number): string {
+  return new Date(tsMs).toISOString().slice(0, 10);
+}
+
+/** Outbox props for the archive: parsed JSON object, every "$" key dropped (never PostHog-only fields). */
+export function r2RecordProps(rawProps: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawProps);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (key.startsWith("$")) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** The archive record for one outbox row: our schema only, never PostHog-only fields. */
+export function outboxR2Record(row: Pick<OutboxRow, "uuid" | "event" | "source" | "distinct_id" | "ts_ms" | "props">): AnalyticsR2Record {
+  return {
+    uuid: row.uuid,
+    event: row.event,
+    source: row.source,
+    distinct_id: row.distinct_id,
+    ts_ms: row.ts_ms,
+    props: r2RecordProps(row.props),
+  };
+}
+
+/** Deterministic batch id over the sorted row uuids, so a retry overwrites the same object. */
+export function outboxR2BatchName(rows: Array<Pick<OutboxRow, "uuid">>): string {
+  return uuidv5("r2-batch:" + rows.map((r) => r.uuid).sort().join(":"));
+}
+
+/** The archive key: events/dt=<UTC day>/source=<source>/<batch>.ndjson.gz. */
+export function outboxR2Key(dt: string, source: string, batch: string): string {
+  return `events/dt=${dt}/source=${source}/${batch}.ndjson.gz`;
+}
+
+/** NDJSON: one JSON object per line, trailing newline; empty input is "". */
+export function ndjsonLines(records: AnalyticsR2Record[]): string {
+  if (records.length === 0) return "";
+  return records.map((record) => JSON.stringify(record)).join("\n") + "\n";
+}
+
+/** gzip via CompressionStream (Workers and Node 22 both have it; no node built-ins). */
+export async function gzipText(text: string): Promise<Uint8Array> {
+  const stream = new Response(text).body!.pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** gunzip via DecompressionStream. */
+export async function gunzipText(bytes: ArrayBuffer | Uint8Array): Promise<string> {
+  const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(input);
+      controller.close();
+    },
+  }).pipeThrough(new DecompressionStream("gzip") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>);
+  return new Response(stream).text();
+}
+
+/**
+ * Writes the rows to R2 as NDJSON.gz, split by (UTC day, source) and sorted by uuid. The key is
+ * deterministic, so a retry overwrites the same object (no duplicates). Never throws.
+ */
+export async function writeOutboxR2(bucket: AnalyticsBucket, rows: OutboxRow[]): Promise<{ ok: true; keys: string[] } | { ok: false; error: string }> {
+  try {
+    const groups = new Map<string, OutboxRow[]>();
+    for (const row of rows) {
+      const groupKey = `${utcDayOf(row.ts_ms)}\u0000${row.source}`;
+      const list = groups.get(groupKey) ?? [];
+      list.push(row);
+      groups.set(groupKey, list);
+    }
+    const keys: string[] = [];
+    for (const group of groups.values()) {
+      group.sort((a, b) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0));
+      const key = outboxR2Key(utcDayOf(group[0]!.ts_ms), group[0]!.source, outboxR2BatchName(group));
+      const bytes = await gzipText(ndjsonLines(group.map(outboxR2Record)));
+      await bucket.put(key, bytes, { httpMetadata: { contentType: "application/gzip" } });
+      keys.push(key);
+    }
+    return { ok: true, keys };
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "error";
+    console.error("analytics outbox: R2 write failed", name);
+    return { ok: false, error: name };
+  }
 }
 
 export interface DrainDeps {
   store: OutboxStore;
   /** Ingest token (Worker secret POSTHOG_TOKEN). Unset: the drain does nothing and arms no alarm. */
   token: string | undefined;
-  /** R2 bucket binding (env.ANALYTICS_R2). Unset: events go to PostHog only (the daily check reports R2 as not checked). */
+  /** R2 bucket binding (env.ANALYTICS_R2). Required for the ack (ENG-1259): no ack unless PostHog AND R2 both have the row. */
   bucket: AnalyticsBucket | undefined;
   /** fetch for the PostHog POST. */
   fetch: AnalyticsFetch;
@@ -400,11 +521,15 @@ export interface DrainResult {
   backoffMs?: number;
 }
 
-const R2_BATCH_PREFIX = "posthog-batch";
+function backoffFor(attempts: Array<{ uuid: string; attempts: number }>): number {
+  const maxAttempts = Math.max(...attempts.map((a) => a.attempts));
+  return ANALYTICS_BACKOFF_MS[Math.min(Math.max(0, maxAttempts - 1), ANALYTICS_BACKOFF_MS.length - 1)]!;
+}
 
 /**
- * One drain pass: due unacked rows -> POSTHOG_TOKEN's /batch -> R2 copy -> ack; then the R2
- * retry pass for rows that were accepted but not copied; then prune rows acked > 14 days ago.
+ * One drain pass: due unacked rows -> POSTHOG_TOKEN's /batch -> R2 copy -> ack (R2 is required:
+ * no ack unless both have the row); then the R2 retry pass for rows that were accepted but not
+ * copied; then prune rows acked + R2-copied > 14 days ago.
  */
 export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult> {
   const { store, token, bucket, fetch: fetcher, now } = deps;
@@ -417,9 +542,6 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
   const dueRows = store.due(limit, at);
   if (dueRows.length > 0) {
     const payload = dueRows.map((row) => posthogEventFor(row));
-    const first = dueRows[0]!;
-    const last = dueRows[dueRows.length - 1]!;
-    const batchUuid = uuidv5(`batch:${first.uuid}:${last.uuid}:${at}`);
     const response = await fetcher(POSTHOG_BATCH_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", "User-Agent": "dl-analytics-outbox/1" },
@@ -430,84 +552,60 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
       }),
       signal: AbortSignal.timeout(10_000),
     }).catch((error: unknown) => ({ ok: false, status: 0, text: async () => String(error) }) as unknown as Response);
-    if (response.ok) {
-      // The batch was accepted. Copy to R2 first, then ack (an R2 failure leaves acked set and
-      // r2_ms NULL so the retry pass below copies it later; nothing is lost).
-      if (bucket) {
-        const r2ok = await writeR2Batch(bucket, batchUuid, at, dueRows);
-        if (r2ok) {
-          store.markR2(dueRows.map((r) => r.uuid), at);
-          result.r2 += dueRows.length;
-        }
-      }
-      store.markAcked(dueRows.map((r) => r.uuid), at);
-      result.sent = dueRows.length;
-    } else {
+    if (!response.ok) {
       const text = await response.text().catch(() => "");
       const message = `posthog ${response.status}: ${text.slice(0, 300)}`;
       const attempts = dueRows.map((r) => ({ uuid: r.uuid, attempts: r.attempts + 1 }));
       store.markFailed(dueRows.map((r) => r.uuid), at, attempts, message);
       result.failed = true;
-      const maxAttempts = Math.max(...attempts.map((a) => a.attempts));
-      result.backoffMs = ANALYTICS_BACKOFF_MS[Math.min(Math.max(0, maxAttempts - 1), ANALYTICS_BACKOFF_MS.length - 1)];
+      result.backoffMs = backoffFor(attempts);
       return result;
     }
+    // PostHog accepted the batch. R2 MUST succeed before ack (ENG-1259): no ack unless both
+    // stores have the row. A failure backs the whole batch off; PostHog dedupes by uuid and the
+    // deterministic R2 key overwrites, so a retry duplicates nothing.
+    if (!bucket) {
+      const attempts = dueRows.map((r) => ({ uuid: r.uuid, attempts: r.attempts + 1 }));
+      store.markFailed(dueRows.map((r) => r.uuid), at, attempts, "r2: ANALYTICS_R2 binding missing");
+      result.failed = true;
+      result.backoffMs = backoffFor(attempts);
+      return result;
+    }
+    const r2 = await writeOutboxR2(bucket, dueRows);
+    if (!r2.ok) {
+      const attempts = dueRows.map((r) => ({ uuid: r.uuid, attempts: r.attempts + 1 }));
+      store.markFailed(dueRows.map((r) => r.uuid), at, attempts, `r2: ${r2.error}`);
+      result.failed = true;
+      result.backoffMs = backoffFor(attempts);
+      return result;
+    }
+    const uuids = dueRows.map((r) => r.uuid);
+    store.markR2(uuids, at);
+    store.markAcked(uuids, at);
+    result.r2 += dueRows.length;
+    result.sent = dueRows.length;
   }
 
   // 2. Rows accepted by PostHog whose R2 copy is still missing (a crash or R2 error on the
-  //    previous pass). Group them by a synthetic batch uuid and copy each group.
+  //    previous pass). They are not re-sent to PostHog; copy them in the archive format.
   if (bucket) {
     const pending = store.r2Pending(limit);
-    const groups = new Map<string, OutboxRow[]>();
-    for (const row of pending) {
-      // The R2 key is derived from the rows' own uuids (stable): the pass that accepted the
-      // batch wrote it under a key the retry cannot know, so write the retry key once and mark.
-      const key = r2KeyForRow(row);
-      const list = groups.get(key) ?? [];
-      list.push(row);
-      groups.set(key, list);
-    }
-    for (const [key, rows] of groups) {
-      const ok = await putR2Object(bucket, key, rows.map((r) => posthogEventFor(r)));
-      if (ok) {
-        store.markR2(rows.map((r) => r.uuid), now());
-        result.r2 += rows.length;
+    if (pending.length > 0) {
+      const r2 = await writeOutboxR2(bucket, pending);
+      if (r2.ok) {
+        store.markR2(pending.map((r) => r.uuid), now());
+        result.r2 += pending.length;
       }
     }
   }
 
-  // 3. Prune rows acked longer than the keep window ago.
+  // 3. Prune rows acked + R2-copied longer than the keep window ago.
   const old = store.ackedBefore(at - ANALYTICS_KEEP_AFTER_ACK_MS, 500);
   if (old.length > 0) {
     store.deleteAcked(old.map((r) => r.seq));
     result.deleted = old.length;
   }
   return result;
-}
-
-function r2KeyForRow(row: Pick<OutboxRow, "source" | "ts_ms" | "uuid">): string {
-  return `posthog-batch/retry/${row.uuid}.json`;
-}
-
-function r2BatchKey(batchUuid: string): string {
-  return `posthog-batch/${batchUuid}.json`;
-}
-
-/** Writes one R2 object for a batch of PostHog events. Returns false on any R2 error. */
-export async function writeR2Batch(bucket: AnalyticsBucket, batchUuid: string, at: number, rows: OutboxRow[]): Promise<boolean> {
-  return putR2Object(bucket, r2BatchKey(batchUuid), rows.map((r) => posthogEventFor(r)), at);
-}
-
-async function putR2Object(bucket: AnalyticsBucket, key: string, events: unknown[], at = Date.now()): Promise<boolean> {
-  try {
-    await bucket.put(key, JSON.stringify({ at, events }), {
-      httpMetadata: { contentType: "application/json" },
-    });
-    return true;
-  } catch (error) {
-    console.error("analytics outbox: R2 write failed", error instanceof Error ? error.name : "error");
-    return false;
-  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -587,9 +685,11 @@ export async function runAnalyticsOutboxCheck(args: {
   r2Side?: (ledger: Record<string, { count: number; sums: Record<string, number> }>) => Promise<Record<string, { count: number; sums: Record<string, number> }> | null>;
   range: CheckRange;
   post: (text: string) => Promise<boolean>;
+  /** Funnel rows are archived separately (funnel_events -> R2); their ledger count is added to the funnel source. */
+  funnelLedger?: { count: number; sums: Record<string, number> };
 }): Promise<{ posted: boolean; checks: Record<string, CheckView> }> {
   const { store, range, post } = args;
-  const sources = ["req", "stripe", "day", "fraud"] as const;
+  const sources = ANALYTICS_CHECK_SOURCES;
   // The ledger side is per source and event; sum every event in the source together.
   const ledgerAll = store.ledger(range.fromMs, range.toMs);
   const checks: Record<string, CheckView> = {};
@@ -598,6 +698,11 @@ export async function runAnalyticsOutboxCheck(args: {
     const v = checks[group.source] ?? (checks[group.source] = { ledger: { count: 0, sums: {} }, posthog: { count: 0, sums: {} }, r2: null });
     v.ledger.count += group.count;
     for (const [k, val] of Object.entries(group.sums)) v.ledger.sums[k] = (v.ledger.sums[k] ?? 0) + val;
+  }
+  if (args.funnelLedger && args.funnelLedger.count > 0) {
+    const v = checks.funnel!;
+    v.ledger.count += args.funnelLedger.count;
+    for (const [k, val] of Object.entries(args.funnelLedger.sums)) v.ledger.sums[k] = (v.ledger.sums[k] ?? 0) + val;
   }
 
   // PostHog: the same window and the same per-source definition (sourceOfEvent). A failed query
@@ -688,8 +793,12 @@ export function posthogSourceQuery(env: { POSTHOG_API_KEY?: string; POSTHOG_PROJ
           ? "event = 'usage_day'"
           : source === "fraud"
             ? "event = 'fraud_level_changed'"
-            : "event LIKE 'stripe_%'";
-    const query = `SELECT count() AS n, ${sums} FROM events WHERE timestamp >= '${range.fromIso}' AND timestamp < '${range.toIso}' AND properties.$lib = 'dl-analytics-outbox' AND ${sourceCond}`;
+            : source === "funnel"
+              ? "event LIKE 'funnel_%'"
+              : "event LIKE 'stripe_%'";
+    // Funnel events are mirrored server-side (no $lib outbox marker); the other sources are outbox-only.
+    const libCond = source === "funnel" ? "" : "properties.$lib = 'dl-analytics-outbox' AND ";
+    const query = `SELECT count() AS n, ${sums} FROM events WHERE timestamp >= '${range.fromIso}' AND timestamp < '${range.toIso}' AND ${libCond}${sourceCond}`;
     try {
       const res = await fetcher(url, {
         method: "POST",
@@ -728,41 +837,55 @@ export async function analyticsOutboxCronFor(
 ): Promise<void> {
   if (!env.DIRECTORY) return;
   const stub = env.DIRECTORY.getByName("directory") as unknown as {
-    analyticsOutboxCron?: (fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at?: number) => Promise<void>;
+    analyticsOutboxCron?: (fetcher: AnalyticsFetch, post: (text: string) => Promise<boolean>, posthog: { key?: string; project?: string; host?: string; queryFetch?: AnalyticsFetch }, at?: number, funnelPaceMs?: number) => Promise<void>;
   };
   if (typeof stub.analyticsOutboxCron !== "function") return;
   await stub.analyticsOutboxCron(fetcher, post, { key: env.POSTHOG_API_KEY, project: env.POSTHOG_PROJECT_ID ?? "857154", host: env.POSTHOG_HOST }, at);
 }
 
 /**
- * Reads the R2 copy for the check: every batch object under posthog-batch/ written inside the
- * UTC day of the window (its key is batch-scoped; each object is a JSON {at, events}), fold the
- * events whose timestamp is inside the window per source. Null when the bucket is unset or the
- * read fails (the check then reports R2 as not checked rather than as ok).
+ * Reads the R2 archive for the check: every NDJSON.gz object under events/dt=<day>/ for the UTC
+ * days covered by [fromMs, toMs), fold the records whose ts_ms is inside the window per source.
+ * Null when the bucket is unset or the read fails (the check then reports R2 as not checked
+ * rather than as ok).
  */
 export async function readR2SideForCheck(bucket: AnalyticsBucket | undefined, range: CheckRange): Promise<Record<string, { count: number; sums: Record<string, number> }> | null> {
   if (!bucket) return null;
   try {
-    const out: Record<string, { count: number; sums: Record<string, number> }> = { req: { count: 0, sums: {} }, stripe: { count: 0, sums: {} }, day: { count: 0, sums: {} }, fraud: { count: 0, sums: {} } };
-    let cursor: string | undefined;
-    do {
-      const listed = await bucket.list({ prefix: "posthog-batch/", ...(cursor ? { cursor } : {}), limit: 1000 });
-      for (const obj of listed.objects) {
-        if (obj.size === 0) continue;
-        const body = await bucket.get(obj.key);
-        if (!body) continue;
-        const parsed = JSON.parse(await body.text()) as { events?: Array<{ event: string; timestamp?: string; properties?: Record<string, unknown> }> };
-        for (const ev of parsed.events ?? []) {
-          const t = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
-          if (!Number.isFinite(t) || t < range.fromMs || t >= range.toMs) continue;
-          const target = out[sourceOfEvent(ev.event)];
-          if (!target) continue;
-          target.count += 1;
-          for (const [k, v] of Object.entries(sumsOf(ev.properties ?? {}))) target.sums[k] = (target.sums[k] ?? 0) + v;
+    const out: Record<string, { count: number; sums: Record<string, number> }> = {};
+    for (const source of ANALYTICS_CHECK_SOURCES) out[source] = { count: 0, sums: {} };
+    const dayMs = 86_400_000;
+    for (let dayStart = Math.floor(range.fromMs / dayMs) * dayMs; dayStart < range.toMs; dayStart += dayMs) {
+      const prefix = `events/dt=${utcDayOf(dayStart)}/`;
+      let cursor: string | undefined;
+      do {
+        const listed = await bucket.list({ prefix, ...(cursor ? { cursor } : {}), limit: 1000 });
+        for (const obj of listed.objects) {
+          if (obj.size === 0) continue;
+          const body = await bucket.get(obj.key);
+          if (!body) continue;
+          const text = await gunzipText(await body.arrayBuffer());
+          for (const line of text.split("\n")) {
+            if (!line) continue;
+            let rec: Partial<AnalyticsR2Record>;
+            try {
+              rec = JSON.parse(line) as Partial<AnalyticsR2Record>;
+            } catch {
+              continue;
+            }
+            if (!rec || typeof rec !== "object") continue;
+            if (typeof rec.ts_ms !== "number" || rec.ts_ms < range.fromMs || rec.ts_ms >= range.toMs) continue;
+            const source = typeof rec.source === "string" && (ANALYTICS_CHECK_SOURCES as readonly string[]).includes(rec.source) ? rec.source : sourceOfEvent(String(rec.event ?? ""));
+            const target = out[source];
+            if (!target) continue;
+            target.count += 1;
+            const props = rec.props && typeof rec.props === "object" && !Array.isArray(rec.props) ? rec.props : {};
+            for (const [k, v] of Object.entries(sumsOf(props))) target.sums[k] = (target.sums[k] ?? 0) + v;
+          }
         }
-      }
-      cursor = listed.truncated ? listed.cursor : undefined;
-    } while (cursor);
+        cursor = listed.truncated ? listed.cursor : undefined;
+      } while (cursor);
+    }
     return out;
   } catch (error) {
     console.error("analytics outbox check: R2 read failed", error instanceof Error ? error.name : "error");

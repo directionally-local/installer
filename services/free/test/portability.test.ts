@@ -128,6 +128,7 @@ describe("free tier portability", () => {
       compatibility_date: string;
       durable_objects: unknown;
       migrations: unknown;
+      r2_buckets: unknown;
     };
     const cloudflare = JSON.parse(await read(service, "wrangler.cloudflare.jsonc")) as typeof portable & {
       routes?: unknown;
@@ -138,6 +139,7 @@ describe("free tier portability", () => {
     assert.equal(cloudflare.compatibility_date, portable.compatibility_date);
     assert.deepEqual(cloudflare.durable_objects, portable.durable_objects);
     assert.deepEqual(cloudflare.migrations, portable.migrations);
+    assert.deepEqual(cloudflare.r2_buckets, portable.r2_buckets);
     assert.deepEqual((cloudflare as { triggers?: unknown }).triggers, (portable as { triggers?: unknown }).triggers);
     assert.ok(Array.isArray(cloudflare.routes), "the Cloudflare config owns the routes");
     assert.equal(cloudflare.workers_dev, false);

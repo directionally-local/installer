@@ -9,6 +9,8 @@
 //   - SITE_BASE_URL: https://staging.dl.new
 //   - STATUS_PROBE_ORIGIN: https://api-staging.dl.new (the status probes call the service's own
 //     public API; without this staging's probes would call api.dl.new, the production API)
+//   - r2_buckets: ANALYTICS_R2 is rewritten to the staging bucket so staging events never land in
+//     the prod archive (dl-analytics-raw)
 // Everything else (main, compatibility_date, vars, migrations, crons, bindings) stays identical.
 //
 //   node services/free/scripts/staging-config.mjs [--prod=PATH] [--out=PATH]
@@ -27,6 +29,8 @@ export const STAGING_SIGNIN_EMAIL_CAPTURE = "true";
 /** ENG-1204: staging's 2-minute dl-test heartbeat watcher stays off (its cron must never post real #product-eng alerts); POST /admin/heartbeat/check runs on demand. */
 export const STAGING_HEARTBEAT_WATCH = "false";
 export const STAGING_TEST_EMAIL_ALLOWLIST = "@staging.dl.new";
+/** ENG-1259: staging's own raw analytics archive, never the prod bucket. */
+export const STAGING_ANALYTICS_R2_BUCKET = "dl-analytics-raw-staging";
 export const STAGING_ROUTES = [
   { pattern: "api-staging.dl.new/v1/*", zone_name: "dl.new" },
   { pattern: "api-staging.dl.new/anthropic/*", zone_name: "dl.new" },
@@ -62,6 +66,9 @@ export function stagingConfig(prod) {
     PILOT_EMAILS: STAGING_TEST_EMAIL_ALLOWLIST,
     E2E_ALLOWLIST: STAGING_TEST_EMAIL_ALLOWLIST,
   };
+  if (Array.isArray(out.r2_buckets)) {
+    out.r2_buckets = out.r2_buckets.map((bucket) => (bucket && bucket.binding === "ANALYTICS_R2" ? { ...bucket, bucket_name: STAGING_ANALYTICS_R2_BUCKET } : bucket));
+  }
   out.workers_dev = false;
   return out;
 }
@@ -82,6 +89,10 @@ export function stagingConfigErrors(config) {
   if (JSON.stringify(routes) !== JSON.stringify(STAGING_ROUTES)) errors.push(`routes are ${JSON.stringify(routes)}, expected only ${JSON.stringify(STAGING_ROUTES)}`);
   const custom = routes.filter((route) => route && route.custom_domain);
   if (custom.length > 0) errors.push(`staging must not claim prod custom domains: ${custom.map((route) => route.pattern).join(", ")}`);
+  const r2 = Array.isArray(config.r2_buckets) ? config.r2_buckets : [];
+  const analyticsR2 = r2.find((bucket) => bucket && bucket.binding === "ANALYTICS_R2");
+  if (!analyticsR2) errors.push("r2_buckets has no ANALYTICS_R2 binding");
+  else if (analyticsR2.bucket_name !== STAGING_ANALYTICS_R2_BUCKET) errors.push(`ANALYTICS_R2 bucket is ${JSON.stringify(analyticsR2.bucket_name)}, expected ${JSON.stringify(STAGING_ANALYTICS_R2_BUCKET)}`);
   if (config.workers_dev !== false) errors.push("workers_dev must be false");
   return errors;
 }
