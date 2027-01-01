@@ -452,6 +452,9 @@ describe("dl opencode: a refused key refresh prints one line (ENG-1090)", () => 
       setInterval: (fn) => { if (!tick) tick = fn; return {}; },
       terminal: false,
     }));
+    // Let the refresh responses (two 404s) settle before the test ends: their then-callbacks
+    // print the line, and an unresolved promise at test end fails the run.
+    for (let i = 0; i < 100 && !err.includes("session key was refused"); i++) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(code, 0);
     assert.equal(done, true);
     const lines = err.split("\n").filter((line) => /session key was refused/.test(line));
