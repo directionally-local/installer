@@ -16,6 +16,27 @@ export function isDisposableDomain(domain: string): boolean {
   return false;
 }
 
+/** Observed disposable signup domains not yet in the upstream list (ENG-1250). */
+const SIGNUP_DISPOSABLE_DOMAINS = new Set([
+  "kartu-undangan.com", "fileku.space", "crassusorder.shop", "techservicos.cfd",
+  "dfx.codes", "lushen.dev", "snos.work", "lgwu.net",
+]);
+
+/**
+ * Additional refusals for new email-code signups only, never returning accounts or GitHub.
+ * Match DNS-label suffixes, not whole TLDs or arbitrary subdomain depth: legitimate custom
+ * domains and schools can use either. The vendored check above keeps its existing callers.
+ */
+export function isSignupDisposableDomain(domain: string): boolean {
+  const lower = domain.toLowerCase();
+  if (lower.endsWith(".onmicrosoft.com")) return true;
+  const parts = lower.split(".");
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (SIGNUP_DISPOSABLE_DOMAINS.has(parts.slice(i).join("."))) return true;
+  }
+  return false;
+}
+
 /** Big public mail providers: anyone can have an address there, so the per-domain cap skips them. */
 export const PUBLIC_EMAIL_DOMAINS = new Set([
   "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com",
