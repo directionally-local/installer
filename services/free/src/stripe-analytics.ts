@@ -166,14 +166,19 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
     case "customer.subscription.created":
       name = "stripe_subscription_started";
       plan = planOf(ids, object);
+      // ENG-1249: a subscription object carries its own id (object.id); the view joins subscription
+      // events to invoices on stripe_subscription, so it must be set here (it was null before).
+      subscriptionId = idOf(object.id) ?? subscriptionId;
       extra = { status: str(object.status) ?? null };
       break;
     case "customer.subscription.deleted":
       name = "stripe_subscription_ended";
       plan = planOf(ids, object);
+      subscriptionId = idOf(object.id) ?? subscriptionId;
       extra = { status: str(object.status) ?? null };
       break;
     case "customer.subscription.updated": {
+      subscriptionId = idOf(object.id) ?? subscriptionId;
       plan = planOf(ids, object);
       const prevPlan = planOf(ids, { ...object, ...prev, price: prev.price, items: prev.items ?? object.items });
       const fromMeta = str(prev.items?.data?.[0]?.price?.id) ? planOfPrice(ids.prices ?? {}, prev.items.data[0].price.id) : undefined;
