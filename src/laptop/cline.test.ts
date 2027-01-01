@@ -99,12 +99,18 @@ describe("dl cline", () => {
     const text = JSON.parse(spawned.started[0]!.settingsText!);
     assert.equal(text.version, 1);
     assert.equal(text.lastUsedProvider, "openai-compatible");
-    assert.deepEqual(text.providers["openai-compatible"].settings, {
+    // ENG-1090: Cline's provider entry points at the run's loopback proxy with the run's own
+    // local token; the harness key stays in dl (and never reaches Cline's settings or argv).
+    const settings = text.providers["openai-compatible"].settings as Record<string, unknown>;
+    assert.match(String(settings.apiKey), /^dlp_[A-Za-z0-9_-]{43}$/);
+    assert.match(String(settings.baseUrl), /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    assert.deepEqual({ ...settings, apiKey: "X", baseUrl: "X" }, {
       provider: "openai-compatible",
-      apiKey: KEY,
+      apiKey: "X",
       model: DEEPSEEK,
-      baseUrl: `${ORIGIN}/v1`,
+      baseUrl: "X",
     });
+    assert.ok(!spawned.started[0]!.settingsText!.includes(KEY), "the harness key never reaches Cline's settings");
     assert.equal(text.providers["openai-compatible"].tokenSource, "manual");
 
     const run = spawned.started[0]!;
@@ -130,7 +136,7 @@ describe("dl cline", () => {
     const during = JSON.parse(spawned.started[0]!.settingsText!);
     assert.equal(during.providers.anthropic.settings.apiKey, "sk-ant", "the person's provider is untouched");
     assert.equal(during.modes.act, "anthropic");
-    assert.equal(during.providers["openai-compatible"].settings.apiKey, KEY);
+    assert.match((during.providers["openai-compatible"].settings as { apiKey: string }).apiKey, /^dlp_[A-Za-z0-9_-]{43}$/, "dl's own run token, not the harness key");
 
     const after = await readFile(path, "utf8");
     assert.equal(after, original, "the person's file is restored byte for byte");

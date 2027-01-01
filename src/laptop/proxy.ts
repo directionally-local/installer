@@ -131,6 +131,10 @@ export interface KeyDeps {
   log: (line: string) => void;
   /** Read for the telemetry opt-out (telemetry.ts); process.env unless replaced. */
   env?: Record<string, string | undefined>;
+  /** The prefix of the session id in dl's session events (default "dl-proxy-<harness>-"). */
+  sessionPrefix?: string;
+  /** ENG-1090: the most keys one run may have made (the first and each re-mint); no cap when omitted. */
+  maxMints?: number;
 }
 
 /**
@@ -187,13 +191,21 @@ export class HarnessKeys {
   }
 
   /** Revoke the key and end its session (the proxy is stopping). */
-  async close(): Promise<void> {
+  async close(reason = "stopped"): Promise<void> {
     const live = this.live;
     this.live = undefined;
-    if (live) await this.end(live, "stopped");
+    if (live) await this.end(live, reason);
   }
 
+  /** Keys made so far (the first and each re-mint). */
+  mints = 0;
+
   private async mint(): Promise<KeyResult> {
+    if (this.deps.maxMints !== undefined && this.mints >= this.deps.maxMints) {
+      const message = `This session's key was refused and dl won't make another one. Run the command again to continue.`;
+      this.lastError = message;
+      return { ok: false, status: 401, code: "remint_limit", message };
+    }
     const token = await this.deps.token();
     if (!token.ok) {
       const message = token.reason === "signed_out" ? "dl proxy: not signed in to the free tier. Run dl once to sign in, then try again." : `dl proxy: ${token.message}`;
@@ -229,11 +241,12 @@ export class HarnessKeys {
       origin: token.origin,
       expiresAt: Number.isFinite(expires) ? expires : now + ttl,
       lastUsed: now,
-      sessionId: `dl-proxy-${this.harness}-${randomUUID()}`,
+      sessionId: `${this.deps.sessionPrefix ?? `dl-proxy-${this.harness}-`}${randomUUID()}`,
       started: now,
       events: 0,
       lastEventAt: now,
     };
+    this.mints++;
     if (typeof body.otherHarnessShare === "number") this.share = body.otherHarnessShare;
     this.lastError = undefined;
     // Before the key's first request, so the dl-only check counts it as dl's.
@@ -273,7 +286,13 @@ export class HarnessKeys {
     await Promise.allSettled([
       this.event(live, "session.end", { durationMs: Math.max(0, this.deps.now() - live.started), exitReason: reason }),
       revoke
-        ? this.deps.fetch(`${live.origin}/v1/harness-keys/${live.id}`, { method: "DELETE", headers: { accept: "application/json", authorization: `Bearer ${live.key}` }, redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+        ? (async () => {
+            // Revoke with a fresh access token from the sign-in (a harness key that was refused
+            // can't revoke itself); fall back to the key when the token can't be had.
+            const fresh = await this.deps.token().catch(() => undefined);
+            const bearer = fresh && fresh.ok ? fresh.accessToken : live.key;
+            await this.deps.fetch(`${live.origin}/v1/harness-keys/${live.id}`, { method: "DELETE", headers: { accept: "application/json", authorization: `Bearer ${bearer}` }, redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+          })()
         : Promise.resolve(),
     ]);
   }
@@ -323,8 +342,22 @@ export function route(method: string, path: string): Route | undefined {
   return undefined;
 }
 
+/** ENG-1090: the routes a per-run proxy (`dl claude`, `dl codex`, `dl cline`, `dl grok`) forwards for its one harness; the upstream path is the requested one (the service serves /anthropic/* and /v1/*). */
+export function runRoute(harness: RunHarness, method: string, path: string): { format: Format; upstream: string } | undefined {
+  const anthropicPath = path.replace(/^\/anthropic(?=\/)/, "");
+  if (harness === "claude-code") {
+    if (method === "POST" && (anthropicPath === "/v1/messages" || anthropicPath === "/v1/messages/count_tokens")) return { format: "anthropic", upstream: `/anthropic${anthropicPath}` };
+    return undefined;
+  }
+  if (method === "GET" && anthropicPath === "/v1/models") return { format: "openai", upstream: anthropicPath };
+  if (method === "GET" && path === "/v1/models") return { format: "openai", upstream: path };
+  if (harness === "codex" && method === "POST" && path === "/v1/responses") return { format: "openai", upstream: path };
+  if (harness !== "codex" && method === "POST" && path === "/v1/chat/completions") return { format: "openai", upstream: path };
+  return undefined;
+}
+
 /** Request headers passed to the service (everything else, the local token included, stays here). */
-const FORWARD_REQUEST = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"]);
+const FORWARD_REQUEST = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-dl-harness", "openai-beta", "x-stainless-os", "x-stainless-lang", "x-stainless-package-version", "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-arch", "x-stainless-retry-count", "x-stainless-timeout"]);
 /** Response headers not passed back: hop-by-hop, and ones fetch already undid (compression). */
 const DROP_RESPONSE = new Set(["connection", "keep-alive", "transfer-encoding", "content-encoding", "content-length", "upgrade", "proxy-connection", "set-cookie", "alt-svc"]);
 
@@ -541,6 +574,202 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
   return { server, keys, tick, close };
 }
 
+// ─── Per-run proxy (ENG-1090) ────────────────────────────────────────────────
+
+/** ENG-1090: a per-run proxy makes its first key and at most this many re-mints (six 24-hour lifetimes). */
+export const DEFAULT_RUN_PROXY_MAX_MINTS = 6;
+
+/** The harnesses a single-run proxy serves: those that read the key only when they start. */
+export type RunHarness = Extract<Harness, "claude-code" | "codex" | "cline" | "grok">;
+
+export function isRunHarness(harness: Harness): harness is RunHarness {
+  return harness === "claude-code" || harness === "codex" || harness === "cline" || harness === "grok";
+}
+
+export interface RunProxyOptions {
+  harness: RunHarness;
+  /** A fresh free tier access token (the run's sign-in), asked for on every mint. */
+  token: () => Promise<FreeTierToken>;
+  fetch: Fetch;
+  now: () => number;
+  log: (line: string) => void;
+  env?: Env;
+  /** The local token the agent presents (a random `dlp_…` per run); one is made when omitted. */
+  localToken?: string;
+  /** The port to listen on; 0 (the default) picks a free one. */
+  port?: number;
+  setInterval?: (fn: () => void, ms: number) => unknown;
+  clearInterval?: (timer: unknown) => void;
+  /** Called when the run's key is refused and the next request gets a new one (the agent was told). */
+  onKeyRefused?: () => void;
+  /** The prefix of the session id in dl's session events (default "dl-proxy-<harness>-"). */
+  sessionPrefix?: string;
+  /** The most keys this run may make (the first and each re-mint); DEFAULT_RUN_PROXY_MAX_MINTS when omitted. */
+  maxMints?: number;
+}
+
+export interface RunProxy {
+  server: Server;
+  /** http://127.0.0.1:<port>: the base URL the agent is pointed at. */
+  url: string;
+  port: number;
+  /** The local token the agent sends as its API key (`dlp_…`, never the harness key). */
+  token: string;
+  key: HarnessKeys;
+  tick: () => Promise<void>;
+  /** Stops listening, ends open requests, revokes the key and ends its session (bounded). */
+  close: (reason?: string) => Promise<void>;
+}
+
+/**
+ * ENG-1090: a loopback proxy for one `dl <agent>` run. Unlike `dl proxy` it serves one harness
+ * with its own random local token and its own harness key, minted on the run's sign-in. The
+ * agent is given the local token as its API key and this server's URL; the harness key lives
+ * here only. When the service refuses the key (401: expired, capped at 24 hours, revoked) when
+ * a request arrives, the proxy mints a new one on the same sign-in (a fresh access token, as
+ * `dl proxy` does) and retries the request once, so the running agent never restarts.
+ */
+export async function createRunProxy(options: RunProxyOptions): Promise<RunProxy> {
+  const token = options.localToken ?? `dlp_${randomBytes(32).toString("base64url")}`;
+  const expected = sha(token);
+  const key = new HarnessKeys(options.harness, { token: options.token, fetch: options.fetch, now: options.now, log: options.log, env: options.env, ...(options.sessionPrefix ? { sessionPrefix: options.sessionPrefix } : {}), maxMints: options.maxMints ?? DEFAULT_RUN_PROXY_MAX_MINTS });
+  const open = new Set<AbortController>();
+  let port = options.port ?? 0;
+
+  const server = createServer((req, res) => {
+    void handle(req, res).catch((error) => {
+      options.log(`error: ${error instanceof Error ? error.message : String(error)}`);
+      send(res, 500, errorBody("openai", 500, "dl run proxy failed on this request.", "proxy_error"));
+    });
+  });
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+
+  const hostName = () => (server.address() as { port: number } | null)?.port ?? port;
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const method = req.method ?? "GET";
+    const matched = runRoute(options.harness, method, url.pathname);
+    const format: Format = matched?.format ?? (url.pathname.includes("/messages") ? "anthropic" : "openai");
+    const hosts = new Set([`127.0.0.1:${hostName()}`, `localhost:${hostName()}`, `[::1]:${hostName()}`]);
+    if (!hosts.has((req.headers.host ?? "").toLowerCase())) {
+      send(res, 403, errorBody(format, 403, `dl ${options.harness} answers only on 127.0.0.1.`, "forbidden_host"));
+      return;
+    }
+    if (req.headers.origin !== undefined || req.headers["sec-fetch-site"] !== undefined || method === "OPTIONS") {
+      send(res, 403, errorBody(format, 403, "dl doesn't serve browsers.", "forbidden_origin"));
+      return;
+    }
+    const presentedKey = presented(req);
+    if (!presentedKey || !timingSafeEqual(sha(presentedKey), expected)) {
+      send(res, 401, errorBody(format, 401, "This run's local token is needed as the API key.", "invalid_local_token"));
+      return;
+    }
+    if (!matched) {
+      send(res, 404, errorBody(format, 404, `dl run proxy: no route for ${method} ${url.pathname}.`, "not_found"));
+      return;
+    }
+    let body: Buffer | undefined;
+    if (method !== "GET") {
+      try {
+        body = await readBody(req);
+      } catch (error) {
+        if (!(error instanceof TooLarge)) throw error;
+        send(res, 413, errorBody(format, 413, "The request body is larger than 8 MB.", "request_too_large"));
+        return;
+      }
+    }
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (FORWARD_REQUEST.has(name) && typeof value === "string") headers[name] = value;
+    }
+    const abort = new AbortController();
+    open.add(abort);
+    res.on("close", () => abort.abort());
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const got = await key.get();
+        if (!got.ok) {
+          send(res, got.status, errorBody(format, got.status, got.message, got.code));
+          return;
+        }
+        let upstream: Response;
+        try {
+          upstream = await options.fetch(`${got.origin}${matched.upstream}${url.search}`, {
+            method,
+            headers: { ...headers, authorization: `Bearer ${got.key}` },
+            ...(body ? { body: new Uint8Array(body) as Uint8Array<ArrayBuffer> } : {}),
+            redirect: "error",
+            signal: abort.signal,
+          });
+        } catch (error) {
+          if (abort.signal.aborted) return;
+          send(res, 502, errorBody(format, 502, `dl couldn't reach the free tier (${error instanceof Error ? error.message : String(error)}).`, "unavailable"));
+          return;
+        }
+        // Refused (401 invalid_harness_key: expired, capped at 24 hours in total, or revoked):
+        // a fresh key on the same sign-in, once. A 402/403 refusal (agent switched off, key
+        // limit) is not retried: a new key wouldn't help it.
+        if (upstream.status === 401 && attempt === 0) {
+          await upstream.body?.cancel().catch(() => undefined);
+          key.invalidate(got.key);
+          options.onKeyRefused?.();
+          continue;
+        }
+        key.served++;
+        const out: Record<string, string> = {};
+        upstream.headers.forEach((value, name) => {
+          if (!DROP_RESPONSE.has(name)) out[name] = value;
+        });
+        res.writeHead(upstream.status, out);
+        res.flushHeaders();
+        if (upstream.body) {
+          try {
+            for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
+              if (!res.write(chunk)) await new Promise<void>((resolve) => { res.once("drain", resolve); res.once("close", resolve); });
+              if (res.destroyed) break;
+            }
+          } catch {
+            res.destroy();
+            return;
+          }
+        }
+        res.end();
+        return;
+      }
+    } finally {
+      open.delete(abort);
+    }
+  }
+
+  const listening = await new Promise<number | Error>((resolve) => {
+    server.once("error", resolve);
+    server.listen(port, "127.0.0.1", () => resolve((server.address() as { port: number }).port));
+  });
+  if (listening instanceof Error) throw listening;
+  port = listening;
+  // The first key is made now, so the agent starts only when dl's key (and the plan's models) are known.
+  const first = await key.get();
+  if (!first.ok) {
+    if (server.listening) server.close();
+    server.closeAllConnections?.();
+    throw new Error(first.message);
+  }
+  const tick = async () => {
+    await key.tick();
+  };
+  const every = options.setInterval ?? ((fn: () => void, ms: number) => setInterval(fn, ms).unref());
+  const stop = options.clearInterval ?? ((timer: unknown) => clearInterval(timer as NodeJS.Timeout));
+  const timer = every(() => void tick(), REFRESH_EVERY_MS);
+  const close = async (reason = "stopped") => {
+    stop(timer);
+    if (server.listening) server.close();
+    for (const abort of open) abort.abort();
+    server.closeAllConnections?.();
+    await Promise.race([key.close(reason), new Promise((resolve) => setTimeout(resolve, CLEANUP_DEADLINE_MS).unref())]);
+  };
+  return { server, url: `http://127.0.0.1:${port}`, port, token, key, tick, close };
+}
 // ─── Commands ────────────────────────────────────────────────────────────────
 
 export interface ProxyCommandDeps {

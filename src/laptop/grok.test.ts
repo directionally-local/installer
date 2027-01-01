@@ -107,7 +107,8 @@ describe("dl grok", () => {
     const text = spawned.started[0]!.configText!;
     assert.equal(text.match(/^\[model\./gm)?.length, 1);
     assert.match(text, /^\[model\.dl-deepseek\]$/m);
-    assert.ok(text.includes(`base_url = "${ORIGIN}/v1"`));
+    // ENG-1090: the table points Grok Build at the run's loopback proxy (http://127.0.0.1:<port>/v1).
+    assert.match(text, new RegExp(`base_url = "http://127\\.0\\.0\\.1:\\d+/v1"`));
     assert.ok(text.includes('env_key = "DL_GROK_API_KEY"'));
     assert.ok(text.includes('api_backend = "chat_completions"'));
     assert.ok(text.includes('extra_headers = { "x-dl-harness" = "grok" }'), "the service counts the request as Grok Build's");
@@ -119,7 +120,8 @@ describe("dl grok", () => {
     assert.equal(run.command, "/usr/local/bin/grok");
     assert.deepEqual(run.args, ["-m", "dl-deepseek", "fix", "the failing test"]);
     const env = run.options.env as Record<string, string>;
-    assert.equal(env[KEY_ENV], KEY);
+    assert.match(env[KEY_ENV]!, /^dlp_[A-Za-z0-9_-]{43}$/, "the run's own local token; the harness key stays in dl");
+    assert.ok(!JSON.stringify({ env, args: run.args, text }).includes(KEY), "the harness key never reaches Grok Build");
     assert.equal(env.HOME, "/home/alice");
     assert.equal(run.args.join(" ").includes(KEY), false, "the key is never on the command line");
   });

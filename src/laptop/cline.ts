@@ -303,6 +303,8 @@ export function clineLaunch(deps: ClineDeps = {}): HarnessLaunch {
     command: "dl cline",
     product: "Cline",
     sessionPrefix: "dl-cline",
+    // ENG-1090: Cline reads its provider key from providers.json at start; a per-run proxy (proxy.ts createRunProxy) holds the harness key so a refused refresh re-mints without a restart.
+    runProxy: true,
     missing: CLINE_INSTALL,
     binaries: { posix: ["cline"], win32: ["cline.exe", "cline.cmd", "cline"] },
     prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {

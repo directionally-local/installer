@@ -89,7 +89,7 @@ function overrides(args: string[]): Record<string, string> {
 }
 
 describe("dl codex", () => {
-  it("mints a codex key, sends session.start first, and runs codex with dl's provider for this run, DeepSeek, the person's arguments and the key in its environment", async () => {
+  it("mints a codex key, sends session.start first, and runs codex with dl's provider for this run, DeepSeek, the person's arguments and the run proxy's token in its environment", async () => {
     const service = fakeService();
     const spawned = fakeSpawn();
     const out = capture();
@@ -98,18 +98,22 @@ describe("dl codex", () => {
 
     const mint = service.calls.find((call) => call.url.endsWith("/v1/harness-keys"))!;
     assert.deepEqual(mint.body, { harness: "codex" });
+    // ENG-1090: the run's loopback proxy mints the key and sends session.start before Codex
+    // starts, serves Codex's /v1/models read through the proxy, then ends the session and revokes.
     const order = service.calls.map((call) => `${call.method} ${new URL(call.url).pathname}${call.body?.events ? ` ${call.body.events[0].type}` : ""}`);
-    assert.deepEqual(order, ["POST /v1/harness-keys", "GET /v1/models", "POST /v1/events session.start", "POST /v1/events session.end", "DELETE /v1/harness-keys/abcdefabcdef"]);
-    assert.match(service.calls[2]!.body.events[0].sessionId, /^dl-codex-/);
-    assert.equal(service.calls[2]!.body.events[0].props.harness, "codex");
+    assert.deepEqual(order, ["POST /v1/harness-keys", "POST /v1/events session.start", "GET /v1/models", "POST /v1/events session.end", "DELETE /v1/harness-keys/abcdefabcdef"]);
+    const start = service.calls.find((call) => call.body?.events?.[0].type === "session.start")!;
+    assert.match(start.body.events[0].sessionId, /^dl-codex-/);
+    assert.equal(start.body.events[0].props.harness, "codex");
 
     const run = spawned.started[0]!;
     assert.equal(run.command, "/usr/local/bin/codex");
     // dl's overrides first, so they reach the subcommand; the person's arguments after, as they are.
     assert.deepEqual(run.args.slice(-2), ["exec", "fix the failing test"]);
-    assert.deepEqual(overrides(run.args), {
+    assert.match(overrides(run.args)["model_providers.dl.base_url"] ?? "", /^"http:\/\/127\.0\.0\.1:\d+\/v1"$/, "the run's loopback proxy");
+    assert.deepEqual({ ...overrides(run.args), "model_providers.dl.base_url": "X" }, {
       "model_providers.dl.name": '"dl"',
-      "model_providers.dl.base_url": `"${ORIGIN}/v1"`,
+      "model_providers.dl.base_url": "X",
       "model_providers.dl.env_key": '"DL_API_KEY"',
       "model_providers.dl.env_key_instructions": '"Run Codex through dl (dl codex), or set DL_API_KEY to your key from dl.new/keys."',
       "model_providers.dl.wire_api": '"responses"',
@@ -120,7 +124,8 @@ describe("dl codex", () => {
       web_search: '"disabled"',
     });
     const env = run.options.env as Record<string, string>;
-    assert.equal(env[KEY_ENV], KEY);
+    assert.match(env[KEY_ENV]!, /^dlp_[A-Za-z0-9_-]{43}$/, "the run's own local token; the harness key stays in dl");
+    assert.ok(!JSON.stringify({ env, args: run.args }).includes(KEY), "the harness key never reaches Codex");
     assert.equal(env.HOME, "/home/alice");
     assert.ok(!("CODEX_HOME" in env), "the person's Codex home: sessions, resume and their config stay");
     assert.equal(run.args.join(" ").includes(KEY), false, "the key is never on the command line");

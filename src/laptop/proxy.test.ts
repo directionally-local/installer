@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { conductorText, createProxyServer, localToken, proxyCommand, proxyPaths, proxyStatus, route, runProxy, serviceFiles, stopProxy, type ProxyPaths, type ProxyServer } from "./proxy.js";
+import { conductorText, createProxyServer, createRunProxy, localToken, proxyCommand, proxyPaths, proxyStatus, route, runProxy, serviceFiles, stopProxy, type ProxyPaths, type ProxyServer, type RunProxy } from "./proxy.js";
 import { palette } from "../ui.js";
 import { dlVersion } from "../versions.js";
 
@@ -387,5 +387,119 @@ describe("dl proxy commands", () => {
     assert.match(linux.text, /^Environment=DL_NO_TELEMETRY=1$/m);
     const mac = serviceFiles({ platform: "darwin", home: "/Users/a", node: "/n", script: "/s", port: 4789, log: "/l", env: { CI: "true" } })!;
     assert.match(mac.text, /<key>DL_NO_TELEMETRY<\/key><string>1<\/string>/);
+  });
+});
+
+
+describe("run proxy (ENG-1090): one harness per `dl <agent>` run, a fresh key on the same sign-in", () => {
+  let service: Awaited<ReturnType<typeof fakeService>>;
+  let run: RunProxy | undefined;
+
+  const token = async () => ({ ok: true as const, origin: service.origin, accessToken: "access" });
+
+  beforeEach(async () => {
+    service = await fakeService();
+  });
+  afterEach(async () => {
+    await run?.close();
+    run = undefined;
+    service.server.closeAllConnections();
+    await new Promise((resolve) => service.server.close(resolve));
+  });
+
+  it("serves the harness's routes with its own random local token, and the harness key never leaves the proxy", async () => {
+    run = await createRunProxy({ harness: "claude-code", token, fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: { DO_NOT_TRACK: "1" } });
+    assert.match(run.token, /^dlp_[A-Za-z0-9_-]{43}$/);
+    assert.equal(run.port > 0, true);
+    const callRun = (path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}) => call(run!.port, path, { ...init, headers: { authorization: `Bearer ${run!.token}`, "content-type": "application/json", ...(init.headers ?? {}) } });
+    const reply = await callRun("/v1/messages", { body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [] }) });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body, "data: first\n\ndata: second\n\n");
+    const upstream = service.seen.find((s) => s.path === "/anthropic/v1/messages")!;
+    assert.equal(upstream.headers.authorization, "Bearer key-claude-code-1", "the harness key goes upstream, from the proxy");
+    const mint = service.seen.find((s) => s.path === "/v1/harness-keys")!;
+    assert.equal(JSON.parse(mint.body).harness, "claude-code");
+    assert.equal(mint.headers.authorization, "Bearer access");
+    // Another token, a browser, a rebound Host, or another harness's route: refused here.
+    const wrong = await call(run.port, "/v1/messages", { headers: { authorization: `Bearer dlp_${"b".repeat(43)}`, "content-type": "application/json" }, body: "{}" });
+    assert.equal(wrong.status, 401);
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, origin: "https://evil.example" }, body: "{}" })).status, 403);
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, host: `evil.example:${run.port}` }, body: "{}" })).status, 403);
+    assert.equal((await callRun("/v1/chat/completions", { body: "{}" })).status, 404, "a claude-code run proxy serves only the Anthropic routes");
+  });
+
+  for (const harness of ["codex", "cline", "grok"] as const) {
+    it(`serves ${harness}'s OpenAI routes (models, and ${harness === "codex" ? "responses" : "chat completions"})`, async () => {
+      run = await createRunProxy({ harness, token, fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: { DO_NOT_TRACK: "1" } });
+      const callRun = (path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}) => call(run!.port, path, { ...init, headers: { authorization: `Bearer ${run!.token}`, "content-type": "application/json", ...(init.headers ?? {}) } });
+      assert.equal((await callRun("/v1/models", { method: "GET" })).status, 200);
+      assert.equal(service.seen.find((s) => s.path === "/v1/harness-keys")!.headers.authorization, "Bearer access");
+      if (harness === "codex") {
+        assert.equal((await callRun("/v1/responses", { body: "{}" })).status, 404, "no responses handler in this fake service: reaches it (404), not 404 of the proxy");
+        assert.equal(service.seen.some((s) => s.path === "/v1/responses"), true, "forwarded to the service");
+        assert.equal((await callRun("/v1/chat/completions", { body: "{}" })).status, 404, "codex doesn't serve chat completions");
+      } else {
+        assert.equal((await callRun("/v1/chat/completions", { body: "{}" })).status, 200);
+      }
+    });
+  }
+
+  it("when a request is refused with 401, mints a new key on a fresh access token and retries the same request", async () => {
+    const tokens: string[] = [];
+    let n = 0;
+    run = await createRunProxy({
+      harness: "claude-code",
+      token: async () => ({ ok: true as const, origin: service.origin, accessToken: `access-${++n}` }),
+      fetch: (url, init) => fetch(url, init),
+      now: Date.now,
+      log: () => undefined,
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+      env: { DO_NOT_TRACK: "1" },
+      onKeyRefused: () => tokens.push("refused"),
+    });
+    // First request mints access-1/key-1; then the service drops key-1 (the 24-hour cap, say): 401.
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" })).status, 200);
+    service.state.rejected.add("key-claude-code-1");
+    const reply = await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" });
+    assert.equal(reply.status, 200, "the agent's request succeeds, with no restart");
+    assert.equal(service.minted(), 2, "a new key was minted");
+    const mints = service.seen.filter((s) => s.path === "/v1/harness-keys");
+    assert.equal(mints[0]!.headers.authorization, "Bearer access-1");
+    assert.notEqual(mints[1]!.headers.authorization, "Bearer access-1", "the re-mint uses a fresh access token (getToken() every time, not the launch one)");
+    assert.match(mints[1]!.headers.authorization ?? "", /^Bearer access-\d+$/);
+    assert.equal(service.seen.filter((s) => s.path === "/anthropic/v1/messages").at(-1)!.headers.authorization, "Bearer key-claude-code-2", "the retried request carries the new key");
+    assert.deepEqual(tokens, ["refused"]);
+    assert.equal(service.seen.some((s) => s.method === "DELETE" && s.path === "/v1/harness-keys/abcdefabc001"), true, "the old key was revoked");
+  });
+
+  it("caps the keys one run may make: after maxMints the agent is told to run the command again", async () => {
+    const refused: number[] = [];
+    run = await createRunProxy({ harness: "claude-code", token, fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: { DO_NOT_TRACK: "1" }, maxMints: 2, onKeyRefused: () => refused.push(1) });
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" })).status, 200);
+    service.state.rejected.add("key-claude-code-1");
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" })).status, 200);
+    service.state.rejected.add("key-claude-code-2");
+    const last = await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" });
+    assert.equal(last.status, 401, "no third key");
+    assert.match(last.body, /won't make another one\. Run the command again/);
+    assert.equal(service.minted(), 2);
+  });
+
+  it("stops the launch when the first key is refused (mint 403: switched off)", async () => {
+    await assert.rejects(createRunProxy({ harness: "claude-code", token: async () => ({ ok: true as const, origin: service.origin, accessToken: "access" }), fetch: async (url, init) => (url.endsWith("/v1/harness-keys") ? Response.json({ error: { code: "harness_not_allowed", message: "Free tokens in Claude Code are switched off for now." } }, { status: 403 }) : fetch(url, init)), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: {} }), /switched off for now/);
+  });
+
+  it("sends the session events with the run's session prefix and the harness's name", async () => {
+    run = await createRunProxy({ harness: "claude-code", token, fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: {}, sessionPrefix: "dl-claude-" });
+    const start = service.seen.filter((s) => s.path === "/v1/events").map((s) => JSON.parse(s.body).events[0]);
+    assert.equal(start.length, 1);
+    assert.match(start[0].sessionId, /^dl-claude-/);
+    assert.equal(start[0].props.harness, "claude-code");
+    await run.close("exit");
+    const all = service.seen.filter((s) => s.path === "/v1/events").map((s) => JSON.parse(s.body).events[0]);
+    assert.equal(all.at(-1).type, "session.end");
+    assert.equal(all.at(-1).props.exitReason, "exit");
+    assert.equal(all.at(-1).sessionId, start[0].sessionId);
   });
 });

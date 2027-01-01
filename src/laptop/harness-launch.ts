@@ -14,6 +14,7 @@ import { oneLine } from "./printable.js";
 import { telemetryOff } from "./telemetry.js";
 import { offerInvite } from "./invite.js";
 import { markFreeSpeedShown } from "./router.js";
+import { createRunProxy, isRunHarness, type RunHarness, type RunProxy } from "./proxy.js";
 
 /**
  * Another coding agent on the free tier, launched by dl (`dl claude`, `dl opencode`, `dl pi`, `dl codex`, `dl t3`). The flow is
@@ -30,7 +31,12 @@ import { markFreeSpeedShown } from "./router.js";
  *    minutes, refreshed every few minutes while the agent runs and revoked when it exits, so free
  *    tokens in it work only while dl runs it. Refreshing extends the same key (the string doesn't
  *    change), so the agent reads it once at start. It goes to the agent in its environment (never
- *    on a command line, never logged or printed).
+ *    on a command line, never logged or printed). ENG-1090: for an agent that can only be given
+ *    its key at start (`spec.runProxy`: Claude Code, Codex, Cline, Grok Build) the key stays in a
+ *    per-run loopback proxy (proxy.ts createRunProxy) and the agent gets that proxy's URL and a
+ *    random local token: when the service refuses the key (the 24-hour cap, or revoked) the
+ *    proxy makes a new one on the sign-in and retries, with no restart. The other agents
+ *    (OpenCode, Pi; `dl t3`) keep the key directly and print one line when a refresh is refused.
  * 4. Session events, as Autopilot sends them (POST /v1/events): session.start before the agent
  *    starts (so the dl-only check covers its requests), again every few hours for long sessions,
  *    and session.end when it exits. Counts only. With DL_NO_TELEMETRY, DO_NOT_TRACK or CI
@@ -71,6 +77,16 @@ export interface HarnessLaunch {
    * its own harness key, so its requests are counted as that agent's; `prepare` gets them in `keys`.
    */
   alsoHarnesses?: Harness[];
+  /**
+   * ENG-1090: the agent reads its API key (and base URL) only when it starts, so a key it was
+   * given at start can't be replaced in a running session. With this set, a harness-key run is
+   * given a per-run loopback proxy (proxy.ts createRunProxy) as its base URL and a random local
+   * token as its key: the harness key stays in dl, and when the service refuses it (the 24-hour
+   * lifetime cap, or it was revoked) the proxy mints a new one on the same sign-in and retries,
+   * with no restart. Ungoverned agents (opencode, pi) read the key on every request and don't
+   * need it.
+   */
+  runProxy?: boolean;
   /**
    * The agent's own diagnostic lines on stdout (`[claude-code:unrecognized_model] …` in print
    * mode), moved to stderr so a script's stdout is only the agent's answer. Stdout goes through
@@ -342,12 +358,40 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const plan = () => (planRead ??= dlKey ? (dlKey.unclaimed === true ? Promise.resolve("try") : dlKeyPlan(dlKey, { fetch: call }).then((fresh) => fresh ?? dlKey!.plan ?? null)) : Promise.resolve(null));
 
   // The harness keys: the agent's, then one for each agent it starts itself. A dl key is a key
-  // already: every agent uses it, with nothing to make, refresh or revoke.
+  // already: every agent uses it, with nothing to make, refresh or revoke. With a run proxy
+  // (below) the proxy own the key: dl mints and revokes it there, not here.
   const minted: MintedKey[] = [];
   const revokeAll = () => Promise.all(minted.map((one) => one.revoke()));
   const cleanup = (work: Promise<unknown>) => Promise.race([work, new Promise((resolve) => setTimeout(resolve, CLEANUP_DEADLINE_MS).unref?.())]);
   const harnesses = [spec.harness, ...(spec.alsoHarnesses ?? []).filter((other) => other !== spec.harness)];
-  if (!dlKey) {
+
+  // ENG-1090: an agent that reads its key and base URL only when it starts (Claude Code, Codex,
+  // Cline, Grok Build) gets a per-run loopback proxy instead of the harness key: the key stays in
+  // dl, and when the service refuses it (the 24-hour cap, or it was revoked) the proxy mints a new
+  // one on the run's sign-in and retries the request, so the agent keeps running. Only harness-key
+  // runs: a dl key is the person's own and is never replaced.
+  const runHarness = spec.harness as RunHarness;
+  let runProxy: RunProxy | undefined;
+  if (spec.runProxy && !dlKey && minted.length === 0 && harnesses.length === 1 && isRunHarness(runHarness)) {
+    try {
+      runProxy = await createRunProxy({
+        harness: runHarness,
+        token: getToken,
+        fetch: call,
+        now,
+        log: () => undefined,
+        env,
+        sessionPrefix: `${spec.sessionPrefix}-`,
+        ...(deps.setInterval ? { setInterval: deps.setInterval } : {}),
+        ...(deps.clearInterval ? { clearInterval: deps.clearInterval } : {}),
+        onKeyRefused: () => io.err(`  ${command}: the session key was refused. A new one was made automatically.\n`),
+      });
+    } catch (error) {
+      io.err(`  ${error instanceof Error ? error.message : String(error)}\n`);
+      return 1;
+    }
+  }
+  if (!dlKey && !runProxy) {
     const accessToken = (token as Extract<FreeTierToken, { ok: true }>).accessToken;
     for (const harness of harnesses) {
       const one = await mintKey(call, origin, accessToken, harness, command);
@@ -360,15 +404,26 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     }
   }
   const primary = minted[0];
-  const key = dlKey ? dlKey.key : primary!.key;
-  const keys: Partial<Record<Harness, string>> = dlKey ? Object.fromEntries(harnesses.map((harness) => [harness, dlKey!.key])) : Object.fromEntries(minted.map((one) => [one.harness, one.key]));
+  const key = runProxy ? runProxy.token : dlKey ? dlKey.key : primary!.key;
+  const keys: Partial<Record<Harness, string>> = runProxy ? { [runHarness]: runProxy.token } : dlKey ? Object.fromEntries(harnesses.map((harness) => [harness, dlKey!.key])) : Object.fromEntries(minted.map((one) => [one.harness, one.key]));
 
   // One session per harness key (so per agent): `dl claude` has one, `dl t3` one for each agent
   // T3 runs. A dl key's requests are the account's own: no session events.
   const sessions = minted.map((one) => ({ ...one, id: minted.length === 1 ? `${spec.sessionPrefix}-${randomUUID()}` : `${spec.sessionPrefix}-${one.harness}-${randomUUID()}`, count: 0 }));
-  const prepared = await spec.prepare({ env, args, origin, key, keys, binary, plan, sessionId: sessions[0]?.id ?? `${spec.sessionPrefix}-${randomUUID()}`, tryKey: dlKey?.unclaimed === true });
+  const prepared = await spec.prepare({
+    env,
+    args,
+    origin: runProxy ? runProxy.url : origin,
+    key,
+    keys,
+    binary,
+    plan,
+    sessionId: sessions[0]?.id ?? `${spec.sessionPrefix}-${randomUUID()}`,
+    tryKey: dlKey?.unclaimed === true,
+  });
   if ("error" in prepared) {
     io.err(`  ${prepared.error}\n`);
+    await runProxy?.close().catch(() => undefined);
     await cleanup(revokeAll());
     return 1;
   }
@@ -389,6 +444,8 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
   const started = now();
   const optedOut = telemetryOff(env);
   const sendEvents = async (type: "session.start" | "session.end", props: Record<string, unknown> = {}) => {
+    // With a run proxy the proxy sends the session events (with the harness key it holds).
+    if (runProxy) return;
     if (optedOut && type === "session.end") return;
     await Promise.all(
       sessions.map(async (session) => {
@@ -411,7 +468,7 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
 
   if (prepared.removed.length > 0) io.err(`  ${command}: not passing ${prepared.removed.join(", ")} to ${product} for this session (it runs on ${dlKey ? (dlKey.unclaimed === true ? "dl free" : "your dl plan") : "dl's free tier"}).\n`);
   for (const note of prepared.notes ?? []) io.err(`  ${command}: ${note}\n`);
-  const nudge = primary ? allowanceNote(primary.otherHarnessShare) : undefined;
+  const nudge = runProxy ? allowanceNote(runProxy.key.share) : primary ? allowanceNote(primary.otherHarnessShare) : undefined;
   const atTerminal = deps.terminal ?? process.stderr.isTTY === true;
   if (prepared.models && atTerminal) io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(prepared.models)}\n`);
   if (nudge && atTerminal) {
@@ -420,13 +477,27 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
 
   const every = deps.setInterval ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
   const stop = deps.clearInterval ?? ((timer: unknown) => clearInterval(timer as NodeJS.Timeout));
-  const refresher = every(() => {
-    for (const one of minted) {
-      void call(`${origin}/v1/harness-keys/${one.id}/refresh`, { method: "POST", headers: one.headers(), redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(() => undefined);
-    }
-  }, REFRESH_EVERY_MS);
+  // With a run proxy the proxy refreshes and re-mints the key on its own timer; none here.
+  // Without one (opencode, pi; `alsoHarnesses` like dl t3), the key can't be replaced in the
+  // running agent: a refused refresh (401/403/404: gone, or past its lifetime cap) says so once,
+  // so the person knows to restart it (ENG-1090).
+  const refresher = runProxy
+    ? undefined
+    : every(() => {
+        for (const one of minted) {
+          void call(`${origin}/v1/harness-keys/${one.id}/refresh`, { method: "POST", headers: one.headers(), redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+            .then((response) => {
+              if ((response.status === 401 || response.status === 403 || response.status === 404) && !one.refusedSaid) {
+                one.refusedSaid = true;
+                io.err(`  ${palette(!env.NO_COLOR && env.TERM !== "dumb").dim(`  ${command}: the session key was refused. Run ${command} again to continue.`)}
+`);
+              }
+            })
+            .catch(() => undefined);
+        }
+      }, REFRESH_EVERY_MS);
   const heartbeat = every(() => void sendEvents("session.start"), SESSION_EVENT_EVERY_MS);
-  refresher.unref?.();
+  refresher?.unref?.();
   heartbeat.unref?.();
 
   const diagnostics = spec.stdoutDiagnostics;
@@ -473,15 +544,16 @@ export async function launchHarness(spec: HarnessLaunch, args: string[], io: Lau
     child.stdout?.destroy();
   }
   for (const off of unsubscribe) off();
-  stop(refresher);
+  if (refresher) stop(refresher);
   stop(heartbeat);
   await prepared.cleanup?.().catch(() => undefined);
 
-  // Session end, the invite line and the key's end, all best effort and bounded.
+  // Session end, the invite line and the key's end, all best effort and bounded. With a run
+  // proxy the proxy owns the key and its session events: closing it revokes the key and ends
+  // the session, and the launch's own key mint/session events are skipped below.
   await cleanup(Promise.allSettled([
-    sendEvents("session.end", { durationMs: Math.max(0, now() - started), exitReason: outcome.reason }),
+    ...(runProxy ? [runProxy.close(outcome.reason)] : [sendEvents("session.end", { durationMs: Math.max(0, now() - started), exitReason: outcome.reason }), revokeAll()]),
     offerInvite({ origin, key, io, env, args, terminal: atTerminal, exitCode: outcome.code, ...(deps.fetch ? { fetch: deps.fetch } : {}) }),
-    revokeAll(),
   ]));
   // A try key that ran out during a failed session: offer the claim at a terminal, never in a pipe.
   // A run that exited 0 already checked before it started, so it costs no second GET /v1/me.
@@ -507,6 +579,8 @@ interface MintedKey {
   /** Request headers that authenticate with this key. */
   headers: (extra?: Record<string, string>) => Record<string, string>;
   revoke: () => Promise<unknown>;
+  /** ENG-1090: the "key was refused" line was printed once. */
+  refusedSaid?: boolean;
 }
 
 /** One harness key from the service (POST /v1/harness-keys), or what to tell the person. */

@@ -422,6 +422,8 @@ export function grokLaunch(deps: GrokDeps = {}): HarnessLaunch {
     command: "dl grok",
     product: "Grok Build",
     sessionPrefix: "dl-grok",
+    // ENG-1090: Grok Build reads its key once at start; a per-run proxy (proxy.ts createRunProxy) holds the harness key so a refused refresh re-mints without a restart.
+    runProxy: true,
     missing: `${GROK_INSTALL}\n\n  or on Windows (PowerShell): ${GROK_INSTALL_POWERSHELL}`,
     binaries: { posix: ["grok"], win32: ["grok.exe", "grok.cmd", "grok"] },
     prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {

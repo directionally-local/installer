@@ -183,11 +183,15 @@ describe("dl claude", () => {
     assert.deepEqual(run!.args, ["-p", "fix the bug", "--model", "opus", "--", "x"]);
     assert.deepEqual(run!.options.stdio, ["inherit", "pipe", "inherit"], "print mode: stdout goes through dl, for Claude Code's diagnostic line");
     const env = run!.options.env as Record<string, string>;
+    // ENG-1090: Claude Code talks to the run's own loopback proxy, whose token (not the harness
+    // key) it sends; the proxy holds the harness key and mints it on the first request.
+    const proxyUrl = env.ANTHROPIC_BASE_URL!;
+    assert.match(proxyUrl, /^http:\/\/127\.0\.0\.1:\d+\/anthropic$/);
+    assert.match(env.ANTHROPIC_AUTH_TOKEN!, /^dlp_[A-Za-z0-9_-]{43}$/, "the run's own local token, never the harness key");
+    assert.ok(!JSON.stringify(env).includes(KEY), "the harness key never reaches Claude Code");
     assert.deepEqual(
-      Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_") || name.startsWith("DISABLE_"))),
+      Object.fromEntries(Object.entries(env).filter(([name]) => (name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_") || name.startsWith("DISABLE_")) && name !== "ANTHROPIC_BASE_URL" && name !== "ANTHROPIC_AUTH_TOKEN")),
       {
-        ANTHROPIC_BASE_URL: `${ORIGIN}/anthropic`,
-        ANTHROPIC_AUTH_TOKEN: KEY,
         ANTHROPIC_MODEL: CLAUDE_MODEL,
         ANTHROPIC_DEFAULT_MODEL: CLAUDE_MODEL,
         ANTHROPIC_DEFAULT_OPUS_MODEL: CLAUDE_MODEL,
@@ -322,7 +326,7 @@ describe("dl claude", () => {
     const env = child.started[0]!.options.env as Record<string, string | undefined>;
     assert.equal(env.ANTHROPIC_API_KEY, undefined);
     assert.equal(env.CLAUDE_CODE_USE_BEDROCK, undefined);
-    assert.equal(env.ANTHROPIC_BASE_URL, `${ORIGIN}/anthropic`);
+    assert.match(env.ANTHROPIC_BASE_URL ?? "", /^http:\/\/127\.0\.0\.1:\d+\/anthropic$/, "the person's base URL is replaced by the run's loopback proxy");
     assert.equal(env.ANTHROPIC_BETAS, "x");
     assert.equal(parent.ANTHROPIC_API_KEY, "sk-ant-mine", "dl's own environment is unchanged");
     assert.equal(err(), "  dl claude: not passing ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, CLAUDE_CODE_USE_BEDROCK to Claude Code for this session (it runs on dl's free tier).\n");

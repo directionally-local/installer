@@ -397,3 +397,107 @@ describe("launchHarness: the Free speed line (ENG-940)", () => {
     assert.ok(!out.includes(FREE_SPEED_LINE), out);
   });
 });
+
+describe("launchHarness: ENG-1090 (the key never has to change in a running agent)", () => {
+  const TOKEN = { ok: true as const, origin: "https://api.dl.new", accessToken: "dl-at-test" };
+  const KEYS: HarnessLaunch = { ...SPEC, runProxy: true, prepare: async ({ origin, key }) => ({ env: { PATH: "/x", ANTHROPIC_BASE_URL: `${origin}/anthropic`, ANTHROPIC_AUTH_TOKEN: key }, args: [], removed: [] }) };
+
+  function stub() {
+    const calls: Array<{ method: string; url: string; auth: string }> = [];
+    let n = 0;
+    const fetchImpl = async (url: string, init: RequestInit) => {
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      calls.push({ method: init.method ?? "GET", url, auth: headers.authorization ?? "" });
+      if (url.endsWith("/v1/harness-keys")) {
+        n++;
+        return Response.json({ id: `abcdefabc${String(n).padStart(3, "0")}`, key: `dlh_1_new${n}_secret`, harness: "claude-code", otherHarnessShare: 1 }, { status: 201 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    return { calls, fetchImpl };
+  }
+
+  it("a runProxy harness gets a loopback proxy URL and its own local token; the launch mints nothing itself and the agent env never holds the harness key", async () => {
+    const svc = stub();
+    let seen: { origin: string; key: string; env: Record<string, string | undefined> } | undefined;
+    let fetched: string | undefined;
+    const code = await launchHarness(
+      { ...KEYS, prepare: async ({ origin, key }) => ({ env: { PATH: "/x", ANTHROPIC_BASE_URL: `${origin}/anthropic`, ANTHROPIC_AUTH_TOKEN: key }, args: [], removed: [] }) },
+      [],
+      { out: () => {}, err: () => {} },
+      {
+        env: { PATH: "/x" },
+        platform: "linux",
+        find: async () => "/bin/stub",
+        dlKey: async () => undefined,
+        token: async () => TOKEN,
+        fetch: svc.fetchImpl,
+        spawn: (_c, _a, options) => {
+          const env = options.env as Record<string, string | undefined>;
+          seen = { origin: env.ANTHROPIC_BASE_URL!.replace(/\/anthropic$/, ""), key: env.ANTHROPIC_AUTH_TOKEN!, env };
+          return fakeChild(0);
+        },
+        onSignal: () => () => {},
+        setInterval: () => ({ unref: () => {} }),
+        clearInterval: () => {},
+        terminal: false,
+        stdoutIsTerminal: false,
+      },
+    );
+    assert.equal(code, 0);
+    assert.ok(seen);
+    assert.match(seen!.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.match(seen!.key, /^dlp_[A-Za-z0-9_-]{43}$/);
+    assert.equal(seen!.env.ANTHROPIC_AUTH_TOKEN, seen!.key);
+    // The proxy made the first key on the run's access token; nothing in the agent env is that key.
+    assert.equal(svc.calls.filter((c) => c.method === "POST" && c.url.endsWith("/v1/harness-keys")).length, 1);
+    assert.ok(!JSON.stringify(seen!.env).includes("dlh_"));
+    void fetched;
+  });
+
+  it("an unproxied harness (OpenCode, Pi, t3) prints one line when its key refresh is refused", async () => {
+    let tick: (() => void) | undefined;
+    let err = "";
+    let n = 0;
+    const code = await launchHarness(
+      { ...SPEC, prepare: async () => ({ env: { PATH: "/x" }, args: [], removed: [] }) },
+      [],
+      { out: () => {}, err: (text) => { err += text; } },
+      {
+        env: { PATH: "/x", NO_COLOR: "1" },
+        platform: "linux",
+        find: async () => "/bin/stub",
+        dlKey: async () => undefined,
+        token: async () => TOKEN,
+        fetch: async (url, init) => {
+          if (url.endsWith("/v1/harness-keys") && init.method === "POST") return Response.json({ id: "abcdefabcdef", key: "dlh_1_initial", harness: "opencode", otherHarnessShare: 1 }, { status: 201 });
+          if (url.endsWith("/refresh")) return new Response("{}", { status: 404 });
+          if (url.endsWith("/v1/events")) return Response.json({ accepted: 1 }, { status: 202 });
+          return new Response("{}", { status: 200 });
+        },
+        spawn: () => {
+          // While the agent runs: the refresher fires twice and is refused both times (404).
+          setImmediate(() => {
+            tick?.();
+            tick?.();
+            n++;
+          });
+          const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
+          child.kill = () => true;
+          setTimeout(() => child.emit("exit", 0, null), 20);
+          return child as unknown as ChildProcess;
+        },
+        onSignal: () => () => {},
+        setInterval: (fn) => { if (!tick) tick = fn; return { unref: () => {} }; },
+        clearInterval: () => {},
+        terminal: false,
+        stdoutIsTerminal: false,
+      },
+    );
+    assert.equal(code, 0);
+    assert.equal(n, 1);
+    const lines = err.split("\n").filter((line) => /session key was refused/.test(line));
+    assert.equal(lines.length, 1, err);
+    assert.match(lines[0]!, /dl claude: the session key was refused\. Run dl claude again to continue\./);
+  });
+});

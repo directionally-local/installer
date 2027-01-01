@@ -259,14 +259,17 @@ export function claudeLaunch(deps: LaunchDeps = {}): HarnessLaunch {
     command: "dl claude",
     product: "Claude Code",
     sessionPrefix: "dl-claude",
+    // ENG-1090: Claude Code reads its key once at start; a per-run proxy (proxy.ts createRunProxy) holds the harness key so a refused refresh re-mints without a restart.
+    runProxy: true,
     missing: `${CLAUDE_INSTALL}\n\n  or with npm: ${CLAUDE_INSTALL_NPM}`,
     binaries: BINARIES,
     stdoutDiagnostics: { prefix: UNRECOGNIZED_MODEL_PREFIX, when: claudePrintMode },
     check: (_args, { env, cwd }) => claudeSettingsRefusal("dl claude", "dl", { env, cwd }),
     prepare: async ({ env, args, origin, key, plan: planPromise, tryKey }) => {
       // A claude-code harness key (the old free tier sign-in) can't list models: DeepSeek only then.
+      // A per-run proxy token (`dlp_`, ENG-1090) stands for that same harness key: same list.
       // /v1/me's plan is already in flight; wait for both together.
-      const [listed, plan] = await Promise.all([key.startsWith("dlh_") ? FREE_TIER_MODELS : freeTierModels(call, origin, key), planPromise()]);
+      const [listed, plan] = await Promise.all([key.startsWith("dlh_") || key.startsWith("dlp_") ? FREE_TIER_MODELS : freeTierModels(call, origin, key), planPromise()]);
       // A try key serves DeepSeek alone, and reads Free-like (every row DeepSeek, "Free" labels).
       const only = tryKey ? (deps.deepseekOnly ?? deepseekOnly)(listed) : listed;
       const models = tryKey && only.length === 0 ? FREE_TIER_MODELS : only;
