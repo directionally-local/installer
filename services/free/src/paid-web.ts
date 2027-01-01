@@ -3599,6 +3599,8 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
   const reason = typeof dispute.reason === "string" ? dispute.reason : "unknown";
   const status = typeof dispute.status === "string" ? dispute.status : "unknown";
   if (event.type === "charge.dispute.created") {
+    // ENG-1230: a chargeback opened is a confirmed-level signal in the fraud ledger (read-only).
+    await fraudFlag(c, accountNumber, { dispute: true }, "dispute");
     await alert(c, [
       {
         subject: `dl.new: Stripe dispute opened (${reason}) for ${accountIdOf(accountNumber)}`,
@@ -3622,6 +3624,7 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
         await dir.markBillingEvent(completion, "charge.dispute.closed", c.now());
         return "dispute_alert_only";
       }
+      await fraudFlag(c, accountNumber, { dispute: true, disputeLost: true }, "dispute_lost");
       await endPlanForRefund(c, accountNumber, {
         subscriptionId,
         funnelId: `refund:${str(charge.id) || chargeId}`,
@@ -3658,6 +3661,41 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
  * Fails closed: when the session or its metadata can't be read the failure isn't counted.
  * Returns the webhook outcome.
  */
+/**
+ * ENG-1230: classify a charge-level fraud signal (EFW, dispute) in the FraudLevelObject ledger.
+ * Bounded and best effort: never throws, never blocks, refunds or suspends anyone. The
+ * `fraud_level_changed` event is emitted by the analytics outbox consumer (ENG-1226) reading
+ * the ledger; this call only appends the classification row.
+ */
+async function fraudFlag(c: Ctx, accountNumber: number, signals: import("./fraud-scorer.js").FraudSignals, reason: string): Promise<void> {
+  try {
+    const { classifyAccount } = await import("./fraud-signals.js");
+    const result = await classifyAccount(c, { accountId: accountIdOf(accountNumber), signals });
+    if (result.event) console.log("fraud: classified", accountIdOf(accountNumber), result.event.properties.level, reason);
+  } catch (error) {
+    console.error("fraud flag failed", error instanceof Error ? error.name : "error");
+  }
+}
+
+/** ENG-1230: `radar.early_fraud_warning.created` — a Stripe early fraud warning is a confirmed-level signal (read-only). */
+export async function recordEarlyFraudWarning(c: Ctx, event: StripeEvent): Promise<string> {
+  const warning = event.data.object;
+  const chargeId = idOf(warning.charge);
+  const key = c.config.stripe.secretKey;
+  if (!chargeId || !key) return "ignored";
+  let charge: Record<string, any> | undefined;
+  try {
+    charge = (await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`)) as Record<string, any>;
+  } catch {
+    charge = undefined;
+  }
+  if (!charge) return "ignored";
+  const accountNumber = await chargeAccount(c, charge);
+  if (accountNumber === undefined) return "ignored";
+  await fraudFlag(c, accountNumber, { efw: true }, "efw");
+  return "fraud_efw_recorded";
+}
+
 async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string> {
   const intent = event.data.object;
   const key = c.config.stripe.secretKey;

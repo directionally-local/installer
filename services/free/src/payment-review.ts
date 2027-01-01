@@ -285,6 +285,12 @@ async function decide(
     await postReviewAlert(c, { subscriptionId: input.subscriptionId, invoiceId: input.invoiceId, customerId: input.customerId, accountId: input.githubId !== null ? accountIdOf(input.githubId) : null, chargeId: input.chargeId, signals: decision.signals, held: decision.hold });
   }
   if (input.githubId !== null) await account(c, input.githubId).applyReviewHold(input.subscriptionId, decision.hold, c.now());
+  // ENG-1230: append the fraud classification for this review verdict (read-only w.r.t. the
+  // hold; the ledger never blocks anyone). The classifier never throws and is bounded.
+  if (decision.signals.length > 0) {
+    const { classifyFromPaymentReview } = await import("./fraud-signals.js");
+    await classifyFromPaymentReview(c, { githubId: input.githubId, customerId: input.customerId, reviewSignals: decision.signals, card: input.card });
+  }
   return { status: "decided", held: decision.hold, signals: decision.signals, chargeId: input.chargeId };
 }
 

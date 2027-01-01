@@ -24,7 +24,7 @@ import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYN
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { analyticsAccountOf, enqueueStripeAnalytics } from "./stripe-analytics.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, recordEarlyFraudWarning, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
@@ -55,6 +55,7 @@ import { VITALS_OBJECT_NAME } from "./vitals-usage.js";
 import type { VitalsObject } from "./vitals-object.js";
 import { refreshRollupUsage } from "./rollup-usage.js";
 import { refreshRollupErrors } from "./rollup-errors.js";
+import type { FraudLevelObject } from "./fraud-levels-object.js";
 import { apiError, json } from "./errors.js";
 import { emptyWipe, wipeStripe, type StripeWipe } from "./person-reset.js";
 import { adminHomePage } from "./admin-home-page.js";
@@ -471,6 +472,8 @@ export interface Env {
   HEARTBEAT?: DurableObjectNamespace<HeartbeatObject>;
   /** ENG-1131: the light usage rollup's state, its own DO (vitals-object.ts), off the Directory. */
   VITALS?: DurableObjectNamespace<VitalsObject>;
+  /** ENG-1230: the append-only fraud classification ledger (fraud-levels-object.ts), a new DO. Never blocks anyone. */
+  FRAUD_LEVELS?: DurableObjectNamespace<FraudLevelObject>;
   /** ENG-1204: the secret the dl-test heartbeat presents as a bearer to POST /admin/heartbeat. */
   HEARTBEAT_KEY?: string;
   /** ENG-1210: read-only key for GET /v1/health/dl-test (the uptime dashboard's freshness monitor). Never logged. */
@@ -6424,7 +6427,8 @@ async function billingPortal(c: Ctx): Promise<Response> {
  * once per event id. Handled: checkout.session.completed,
  * checkout.session.async_payment_succeeded (a delayed payment method settling), invoice.paid,
  * invoice.payment_failed, customer.subscription.updated, customer.subscription.deleted,
- * charge.refunded, charge.dispute.created and charge.dispute.closed; anything else is
+ * charge.refunded, charge.dispute.created, charge.dispute.closed and
+ * radar.early_fraud_warning.created (ENG-1230 fraud classification); anything else is
  * acknowledged and ignored.
  */
 async function billingWebhook(c: Ctx): Promise<Response> {
@@ -6637,6 +6641,9 @@ async function applyBillingEvent(c: Ctx, event: StripeEvent): Promise<string> {
     case "charge.dispute.created":
     case "charge.dispute.closed":
       return applyChargeDispute(c, event);
+    case "radar.early_fraud_warning.created":
+      // ENG-1230: a Stripe early fraud warning classifies the account (confirmed-level, read-only).
+      return recordEarlyFraudWarning(c, event);
     default:
       return "ignored";
   }
