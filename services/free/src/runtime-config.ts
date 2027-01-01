@@ -390,6 +390,13 @@ export const RUNTIME_SETTINGS = {
   "providerModels.openrouter": { kind: "models", env: "OPENROUTER_MODELS" },
   /** ENG-1223: the account numbers (personId) the OpenRouter per-person pilot serves, and only they; [] (the default) serves nobody. */
   "providerAllowlist.openrouter": { kind: "githubIds", env: "OPENROUTER_ALLOWLIST" },
+  /**
+   * ENG-1234: whether `providerAllowlist.openrouter` limits who OpenRouter serves (default true).
+   * False: every caller may be routed to OpenRouter by its ordinary rules (status, credit, weekly
+   * budget; tiered `tierPriority` for Standard DeepSeek, last backup for GLM 5.3 Flash and Hy4.1
+   * Flash), and the allowlist list is kept as it is.
+   */
+  "providerAllowlistOnly.openrouter": { kind: "flag", env: "OPENROUTER_ALLOWLIST_ONLY" },
   /** Autoloops "on" or "paused" (the default: registered but off, so it receives no traffic). */
   "providerStatus.autoloops": { kind: "providerStatus", env: "AUTOLOOPS_STATUS" },
   /** Prepaid Autoloops credit, USD (set in live config). At 80% one alert; at 100% the model's next upstream serves. */
