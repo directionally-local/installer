@@ -485,6 +485,12 @@ export interface FreeConfig extends RegistrySettingsConfig, PlanSettingsConfig, 
    */
   efwAutoRefund: boolean;
   /**
+   * ENG-1228: write the live stripe_* analytics rows from the billing webhook (analytics outbox;
+   * stripe-analytics.ts) on or off (STRIPE_ANALYTICS_LIVE, default off); also a runtime setting.
+   * Off until the code is at 100%, then switched on once: the config-log time is the cutover.
+   */
+  stripeAnalyticsLive: boolean;
+  /**
    * Whether a trusted proxy in front sets `x-forwarded-for` (TRUST_X_FORWARDED_FOR, default off).
    * Off, only `cf-connecting-ip` names the client; on, without it, the header's last address (the
    * one the proxy saw) does. Without such a proxy the client writes the header itself, so every
@@ -1193,6 +1199,7 @@ export function readFreeConfig(env: Record<string, unknown>): FreeConfig {
     adminReportsOff: flag(env.ADMIN_REPORTS_OFF, false, "ADMIN_REPORTS_OFF"),
     renewalEmails: flag(env.RENEWAL_EMAILS, false, "RENEWAL_EMAILS"),
     efwAutoRefund: flag(env.EFW_AUTO_REFUND, true, "EFW_AUTO_REFUND"),
+    stripeAnalyticsLive: flag(env.STRIPE_ANALYTICS_LIVE, false, "STRIPE_ANALYTICS_LIVE"),
     trustForwardedFor: flag(env.TRUST_X_FORWARDED_FOR, false, "TRUST_X_FORWARDED_FOR"),
     dlOnly: flag(env.DL_ONLY, DEFAULTS.dlOnly, "DL_ONLY"),
     allowOtherHarnesses: flag(env.ALLOW_OTHER_HARNESSES, DEFAULTS.allowOtherHarnesses, "ALLOW_OTHER_HARNESSES"),
