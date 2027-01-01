@@ -51,7 +51,7 @@ import {
 import { accountIdOf, emailHint, isPaidAccountNumber, keyHint, MANAGEMENT_KEY_PREFIX, parseAccountId, type IdentityKind } from "./accounts.js";
 import { notifyNewPaidSub } from "./slack-support.js";
 import { MAX_MANAGEMENT_KEYS, type BillingState, type ServerKeyView, type SubscriptionState } from "./account-object.js";
-import { emailBlocked, emailDomain, isDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
+import { emailBlocked, emailDomain, isDisposableDomain, isSignupDisposableDomain, normalizeEmail, plausibleEmail } from "./email-guard.js";
 import { apiError, json } from "./errors.js";
 import { activePromoCoupon, promoPrice, CLAIM_DAYS, isPlanId, isPriceUpgrade, promoView, welcomePromoLine, isUpgrade, PLAN_IDS, PLANS, planBudgetLines, planDescription, planOfPrice, plansView, checkoutConsentMessage, REFUND_BLOCK_TEXT, refundBlock, refundWindowText, withdrawalDeadline, withdrawalOpen, WITHDRAWAL_DAYS, FAST_PLAN_IDS, FAST_PLAN_IDS_ON_SALE, STANDARD_PLAN_IDS, type PlanId } from "./plan-prices.js";
 import { capacityLimits, countedFactor, countedLimit, isFastPlan, isLitePlan, isPlanOnSale, MAX_SEATS, parseSeatQuantity, planHasSeats, planLimits, planName, plansAfter, standardPlanOf, withSeats, type PlanSettingsConfig } from "./plans.js";
@@ -1256,6 +1256,11 @@ async function signIn(c: Ctx, identity: SignInIdentity, sessionId: unknown, touc
   if (accountNumber === undefined) {
     accountNumber = await dir.resolveIdentityByVerifiedEmail({ kind: identity.kind, subject: identity.subject, label: identity.label, email: identity.email, now: c.now() });
   }
+  // ENG-1250: recheck after verification too, including a code issued before rollout. Existing
+  // verified identities have already resolved above; legacy contact addresses keep their path.
+  if (identity.kind === "email" && accountNumber === undefined && isSignupDisposableDomain(emailDomain(normalizeEmail(identity.email))) && !(await dir.emailInUse(normalizeEmail(identity.email), 0))) {
+    return disposableEmailError();
+  }
   // ENG-1138: a GitHub account made before its verified sign-up address was recorded: record it
   // now, from the email GitHub verified on this very sign-in (never people.email_norm).
   if (identity.kind === "github" && accountNumber !== undefined && (await dir.githubVerifiedEmailUnrecorded(accountNumber))) {
@@ -1444,6 +1449,10 @@ async function pendingSession(c: Ctx): Promise<Response> {
   return signIn(c, { kind: kind as IdentityKind, subject, label, email }, body.sessionId);
 }
 
+function disposableEmailError(): Response {
+  return apiError(400, "email_disposable", "Use a permanent email address: we send your receipts and usage alerts there.");
+}
+
 /** The address from a body, checked: plausible, not disposable, not blocked. */
 export async function checkedEmail(c: Ctx, raw: unknown): Promise<{ email: string; norm: string } | Response> {
   const email = typeof raw === "string" ? raw.trim() : "";
@@ -1451,7 +1460,7 @@ export async function checkedEmail(c: Ctx, raw: unknown): Promise<{ email: strin
   const norm = normalizeEmail(email);
   const { config } = await runtime(c);
   if (isDisposableDomain(emailDomain(norm)) || emailBlocked(norm, config.blockedEmails)) {
-    return apiError(400, "email_disposable", "Use a permanent email address: we send your receipts and usage alerts there.");
+    return disposableEmailError();
   }
   return { email, norm };
 }
@@ -1524,6 +1533,11 @@ async function emailStart(c: Ctx): Promise<Response> {
   const body = (await readJson(c)) ?? {};
   const checked = await checkedEmail(c, body.email);
   if (checked instanceof Response) return checked;
+  // ENG-1250: refuse new email signups before issuing a code, not returning identities or
+  // legacy contact addresses. Shared checkedEmail/GitHub behavior remains unchanged.
+  if (isSignupDisposableDomain(emailDomain(checked.norm)) && (await directory(c).verifiedEmailAccount(checked.email)) === undefined && !(await directory(c).emailInUse(checked.norm, 0))) {
+    return disposableEmailError();
+  }
   // ENG-1066 (INS-4): the sign-in caps apply on every start, with or without a Checkout Session id.
   const signinIpKey = `paid:signin:ip:${c.ipNet}`;
   const signinLimits = {
