@@ -14,11 +14,11 @@
  *  - setFraudLevel({ accountId, level, prevLevel, reasons, setBy, at, accountType }): appends a row;
  *  - fraudLevel(accountId): the newest row (current level) or null;
  *  - fraudLevelHistory(accountId): every row, oldest first;
- *  - claimAlert({ key, kind, count, ids, windowStart, windowEnd, at }): dedupe for one alert post.
+ *  - enqueueAlerts / pendingAlerts / claimAlert / acknowledgeAlert / releaseAlert: durable delivery.
  */
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
-import { appendFraudLevel, cardFingerprintAccounts, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, lastFraudAlertAt, pruneFraudSignals, recentFraudAlerts, recentFraudChanges, recordCardFingerprint, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
-import type { FraudLevel } from "./fraud-scorer.js";
+import { acknowledgeFraudAlert, enqueueFraudAlerts, pendingFraudAlerts, releaseFraudAlert, appendFraudLevel, cardFingerprintAccounts, claimFraudAlert, currentFraudLevel, fraudLevelHistory, countByLevel, fraudWindowCounts, lastFraudAlertAt, pruneFraudSignals, recentFraudAlerts, recentFraudChanges, recordCardFingerprint, recordFraudSignal, FRAUD_LEVELS_SCHEMA, type FraudLevelChangeRow, type FraudSignalKind } from "./fraud-levels-store.js";
+import type { FraudAlert, FraudLevel } from "./fraud-scorer.js";
 
 export interface FraudLevelsEnv {
   /** #product-eng webhook for the 5-minute alerts (never logged). */
@@ -75,9 +75,27 @@ export class FraudLevelObject extends DurableObject<FraudLevelsEnv> {
     return lastFraudAlertAt(this.ctx.storage.sql, kind);
   }
 
-  /** Claims an alert key; true the first time only (so one alert per window bucket posts once). */
-  async claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean> {
-    return claimFraudAlert(this.ctx.storage.sql, input);
+  /** Persist payloads independently of the expiring signal window and posted history. */
+  async enqueueAlerts(alerts: FraudAlert[]): Promise<void> {
+    enqueueFraudAlerts(this.ctx.storage.sql, alerts);
+  }
+
+  async pendingAlerts(): Promise<FraudAlert[]> {
+    return pendingFraudAlerts(this.ctx.storage.sql);
+  }
+
+  /** Atomically check cooldown and reserve a bounded lease; no posted history is written. */
+  async claimAlert(input: { key: string; at: number; cooldownMs: number }): Promise<string | null> {
+    return this.ctx.storage.transactionSync(() => claimFraudAlert(this.ctx.storage.sql, input));
+  }
+
+  /** Commit successful delivery and remove the pending payload in the same transaction. */
+  async acknowledgeAlert(input: { key: string; token: string; at: number }): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => acknowledgeFraudAlert(this.ctx.storage.sql, input));
+  }
+
+  async releaseAlert(input: { key: string; token: string }): Promise<void> {
+    releaseFraudAlert(this.ctx.storage.sql, input);
   }
 
   /** The most recent classification changes (newest first; admin view, read-only). */

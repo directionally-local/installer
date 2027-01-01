@@ -199,7 +199,14 @@ export async function classifyFromPaymentReview(c: Ctx, input: { githubId: numbe
  * Never throws: a cron must not fail on a missing binding or a Slack hiccup.
  */
 export interface FraudTickEnv {
-  FRAUD_LEVELS?: { getByName(name: string): { signalCounts(start: number, end: number): Promise<import("./fraud-levels-store.js").FraudWindowCountsResult>; claimAlert(input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): Promise<boolean>; lastAlertAt?(kind: string): Promise<number> } };
+  FRAUD_LEVELS?: { getByName(name: string): {
+    signalCounts(start: number, end: number): Promise<import("./fraud-levels-store.js").FraudWindowCountsResult>;
+    enqueueAlerts(alerts: FraudAlert[]): Promise<void>;
+    pendingAlerts(): Promise<FraudAlert[]>;
+    claimAlert(input: { key: string; at: number; cooldownMs: number }): Promise<string | null>;
+    acknowledgeAlert(input: { key: string; token: string; at: number }): Promise<boolean>;
+    releaseAlert(input: { key: string; token: string }): Promise<void>;
+  } };
   /** The #product-eng webhook (the ticket's channel). The ops SLACK_ALERT_WEBHOOK_URL is never used for fraud alerts. */
   PRODUCT_ENG_WEBHOOK_URL?: string;
   FRAUD_RULES?: unknown;
@@ -215,6 +222,9 @@ export const FRAUD_ALERT_WINDOW_MS = 5 * 60_000;
  * context needed (only env, now and fetch). Never throws.
  */
 export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number; fetch: Ctx["fetch"]; windowMs?: number }): Promise<FraudAlert[]> {
+  // Keep the supplied clock (also used by cron/tests), but include delivery/RPC elapsed time.
+  const began = Date.now();
+  const now = (): number => input.now + Math.max(0, Date.now() - began);
   const windowMs = input.windowMs ?? FRAUD_ALERT_WINDOW_MS;
   const end = input.now;
   const start = end - windowMs;
@@ -236,16 +246,25 @@ export async function runFraudAlertTick(input: { env: FraudTickEnv; now: number;
     const rules = parseFraudRules(input.env.FRAUD_RULES);
     const due = evaluateFraudAlerts(counts, rules);
     const cooldownMs = Math.max(0, rules.alert.cooldownMin ?? 0) * 60_000;
+    await object.enqueueAlerts(due);
+    const pending = await object.pendingAlerts();
     const posted: FraudAlert[] = [];
-    for (const alert of due) {
-      // Per-kind cooldown (optional, private rules): a kind that keeps firing re-alerts at most once per cooldown.
-      if (cooldownMs > 0 && typeof object.lastAlertAt === "function") {
-        const last = await object.lastAlertAt(alert.kind);
-        if (last > 0 && end - last < cooldownMs) continue;
+    for (const alert of pending) {
+      // An unset webhook retains the pending payload without acquiring a lease or cooldown.
+      if (!input.env.PRODUCT_ENG_WEBHOOK_URL) {
+        await post(alert);
+        continue;
       }
-      const claimed = await object.claimAlert({ key: alert.key, kind: alert.kind, count: alert.count, ids: alert.ids, windowStart: alert.windowStart, windowEnd: alert.windowEnd, at: end });
-      if (!claimed) continue;
-      if (await post(alert)) posted.push(alert);
+      const token = await object.claimAlert({ key: alert.key, at: now(), cooldownMs });
+      if (!token) continue;
+      if (await post(alert)) {
+        // If acknowledgment fails, retain the lease for recovery rather than releasing it early.
+        // Delivery is at-least-once: Slack may accept before acknowledgment fails, so an
+        // eventual retry can duplicate the message; there is no exactly-once guarantee.
+        if (await object.acknowledgeAlert({ key: alert.key, token, at: now() })) posted.push(alert);
+      } else {
+        await object.releaseAlert({ key: alert.key, token });
+      }
     }
     return posted;
   } catch (error) {

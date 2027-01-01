@@ -8,9 +8,22 @@
  * No Directory reads, no Directory writes, no blocking: this store only records a level.
  * No PII: account ids (acct_…), Stripe ids and reason codes only.
  */
-import type { FraudLevel } from "./fraud-scorer.js";
+import type { FraudAlert, FraudLevel } from "./fraud-scorer.js";
+
+/** Longer than the bounded 3-second Slack request, shorter than a cron period. */
+export const FRAUD_ALERT_LEASE_MS = 30_000;
 
 export const FRAUD_LEVELS_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS fraud_level_pending_alerts (
+     key TEXT PRIMARY KEY,
+     kind TEXT NOT NULL,
+     count INTEGER NOT NULL,
+     ids TEXT NOT NULL,
+     window_start INTEGER NOT NULL,
+     window_end INTEGER NOT NULL,
+     token TEXT,
+     lease_until INTEGER NOT NULL DEFAULT 0
+   )`,
   `CREATE TABLE IF NOT EXISTS fraud_level_changes (
      id           INTEGER PRIMARY KEY AUTOINCREMENT,
      account_id   TEXT NOT NULL,
@@ -114,12 +127,50 @@ function hydrate(row: Record<string, unknown>): FraudLevelChangeRow {
   };
 }
 
-/** Records an alert as posted; true when this call claimed the key (first time), false if already posted. */
-export function claimFraudAlert(sql: SqlLike, input: { key: string; kind: string; count: number; ids: readonly string[]; windowStart: number; windowEnd: number; at: number }): boolean {
-  const before = [...sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM fraud_level_alerts WHERE key = ?", input.key)][0]?.n ?? 0;
-  if (before > 0) return false;
-  sql.exec("INSERT INTO fraud_level_alerts (key, kind, count, ids, window_start, window_end, posted_at) VALUES (?, ?, ?, ?, ?, ?, ?)", input.key, input.kind, input.count, JSON.stringify(input.ids), input.windowStart, input.windowEnd, input.at);
+/** Persist the original payload before delivery; retries never depend on the signal window. */
+export function enqueueFraudAlerts(sql: SqlLike, alerts: readonly FraudAlert[]): void {
+  for (const alert of alerts) {
+    sql.exec("INSERT OR IGNORE INTO fraud_level_pending_alerts (key, kind, count, ids, window_start, window_end) SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM fraud_level_alerts WHERE key = ?)", alert.key, alert.kind, alert.count, JSON.stringify(alert.ids), alert.windowStart, alert.windowEnd, alert.key);
+  }
+}
+
+export function pendingFraudAlerts(sql: SqlLike): FraudAlert[] {
+  return [...sql.exec<{ key: string; kind: FraudAlert["kind"]; count: number; ids: string; window_start: number; window_end: number }>("SELECT key, kind, count, ids, window_start, window_end FROM fraud_level_pending_alerts ORDER BY window_end, key LIMIT 100")]
+    .map((row) => ({ key: row.key, kind: row.kind, count: row.count, ids: JSON.parse(row.ids) as string[], windowStart: row.window_start, windowEnd: row.window_end }));
+}
+
+/** Call in a synchronous transaction: cooldown and lease ownership are decided together. */
+export function claimFraudAlert(sql: SqlLike, input: { key: string; at: number; cooldownMs: number }): string | null {
+  const row = [...sql.exec<{ kind: string; lease_until: number }>("SELECT kind, lease_until FROM fraud_level_pending_alerts WHERE key = ?", input.key)][0];
+  if (!row || row.lease_until > input.at) return null;
+  if (input.cooldownMs > 0) {
+    const last = lastFraudAlertAt(sql, row.kind);
+    if (last > 0 && input.at - last < input.cooldownMs) {
+      // Successful-delivery cooldown intentionally suppresses this unleased window;
+      // failed deliveries without a successful cooldown stay pending for retry.
+      sql.exec("DELETE FROM fraud_level_pending_alerts WHERE key = ?", input.key);
+      return null;
+    }
+    // A different window of this kind must not race an in-flight post past the cooldown.
+    if ([...sql.exec("SELECT key FROM fraud_level_pending_alerts WHERE kind = ? AND lease_until > ? LIMIT 1", row.kind, input.at)].length > 0) return null;
+  }
+  const token = crypto.randomUUID();
+  sql.exec("UPDATE fraud_level_pending_alerts SET token = ?, lease_until = ? WHERE key = ?", token, input.at + FRAUD_ALERT_LEASE_MS, input.key);
+  return token;
+}
+
+/** Only a successful delivery by the current, unexpired owner writes posted history. */
+export function acknowledgeFraudAlert(sql: SqlLike, input: { key: string; token: string; at: number }): boolean {
+  const owned = [...sql.exec("SELECT key FROM fraud_level_pending_alerts WHERE key = ? AND token = ? AND lease_until > ?", input.key, input.token, input.at)].length > 0;
+  if (!owned) return false;
+  sql.exec("INSERT INTO fraud_level_alerts (key, kind, count, ids, window_start, window_end, posted_at) SELECT key, kind, count, ids, window_start, window_end, ? FROM fraud_level_pending_alerts WHERE key = ? AND token = ?", input.at, input.key, input.token);
+  sql.exec("DELETE FROM fraud_level_pending_alerts WHERE key = ? AND token = ?", input.key, input.token);
   return true;
+}
+
+/** Retain the payload for retry, but never release a replacement owner's lease. */
+export function releaseFraudAlert(sql: SqlLike, input: { key: string; token: string }): void {
+  sql.exec("UPDATE fraud_level_pending_alerts SET token = NULL, lease_until = 0 WHERE key = ? AND token = ?", input.key, input.token);
 }
 
 /** One signal event for the 5-minute alert windows (failed payment, CVC fail, small first charge, card reuse, suspected). Opaque ids only. Sign-up signals (network burst, GitHub age) are out of scope for this PR. */
