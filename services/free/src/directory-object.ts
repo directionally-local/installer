@@ -1,6 +1,7 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
+import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, type ActivationExperimentDay, type ActivationRollupDaily, type RollupActivation } from "./vitals-activation.js";
 import { internalAlerts, type ModelAvailability, type WeeklyBudget } from "./internal-alerts.js";
 import { buildExportChunk, exportTablePage, isExcludedFromExport, tableNames, type ExportChunk, type ExportChunkCursor, type ExportCursor, type ExportPageLimits } from "../../shared/src/do-export.js";
 import { capturesForRow, sendCapture } from "./funnel-posthog.js";
@@ -10691,6 +10692,146 @@ export class DirectoryObject extends DurableObject {
       to: new Date(input.now).toISOString(),
       daily,
       weeklyActive,
+    };
+  }
+
+  /**
+   * ENG-1237: the light activation + experiment-reach rollup for the last `days` UTC days, off
+   * the same VITALS row as rollupUsageSummary and built by the same hourly tick; GET
+   * /v1/admin/rollup-usage.json serves it while adminReportsOff is on (the heavy /admin/funnel
+   * report answers 503 then). Counts only, SQL aggregates, no per-account rows over the wire:
+   *
+   *   first request same day: external new sign-ups (not blocked, not admin, not internal, not
+   *   synthetic: the same population as the sign-ups count) whose people.first_request_at
+   *   falls inside their sign-up UTC day. firstRequestRecorded=false when no sign-up of that
+   *   day has first_request_at yet (the column started 13 Dec, ENG-88).
+   *   experiment reach: per experiment event an external account was assigned to that UTC day,
+   *   deduped to the first row per account and arm (a1/d1 props.variant, r1 props.arm, c1
+   *   props.variant), so an account assigned twice counts once, on the day it was first assigned.
+   */
+  async rollupActivationSummary(input: { now: number; days: number; adminIds: readonly number[] }): Promise<RollupActivation> {
+    const sql = this.ctx.storage.sql;
+    const days = Math.max(1, Math.floor(input.days));
+    const today = Math.floor(input.now / DAY_MS);
+    const firstDay = today - days + 1;
+    const untilDay = today + 1;
+    const from = firstDay * DAY_MS;
+    const until = untilDay * DAY_MS;
+    const adminSet = new Set<number>(input.adminIds);
+    // The same external / blocked sets as rollupUsageSummary above.
+    const idSet = (ids: Iterable<number>) => JSON.stringify([...ids]);
+    const internalIds = sql.exec<{ account: number }>("SELECT account FROM internal_accounts").toArray().map((row) => row.account);
+    const syntheticIds = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE login LIKE '%@synthetic.dl.new'").toArray().map((row) => row.github_id);
+    const blockedIds = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE status = 'blocked'").toArray().map((row) => row.github_id);
+    const excluded = new Set<number>([...adminSet, ...internalIds, ...syntheticIds]);
+    for (const row of sql.exec<{ github_id: number }>("SELECT DISTINCT github_id FROM person_daily WHERE is_admin = 1").toArray()) excluded.add(row.github_id);
+    for (const row of sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE admitted_via = 'admin'").toArray()) excluded.add(row.github_id);
+    // ENG-1237 says "external (non-internal, non-blocked) new sign-ups": a blocked account is
+    // not in the denominator either, so the external list for first request also holds every
+    // blocked id (people are never deleted, so a blocked sign-up is still a row some day).
+    const externalRows = idSet(new Set<number>([...excluded, ...blockedIds]));
+
+    // Sign-ups by UTC day of admitted_at: total, not blocked, same-day first request, and how
+    // many carry first_request_at at all. External = not in externalRows (admins, internal,
+    // synthetic, is_admin, admitted via admin, blocked).
+    const signupByDay = new Map(
+      sql
+        .exec<{ day: number; signups: number; notBlocked: number; firstSameDay: number; recorded: number }>(
+          `SELECT p.admitted_at / ${DAY_MS} AS day,
+                  SUM(CASE WHEN p.github_id NOT IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END) AS notBlocked,
+                  SUM(CASE WHEN p.github_id NOT IN (SELECT value FROM json_each(?))
+                            AND p.first_request_at >= (p.admitted_at / ${DAY_MS}) * ${DAY_MS}
+                            AND p.first_request_at < ((p.admitted_at / ${DAY_MS}) + 1) * ${DAY_MS} THEN 1 ELSE 0 END) AS firstSameDay,
+                  COUNT(*) AS signups,
+                  SUM(CASE WHEN p.first_request_at IS NOT NULL THEN 1 ELSE 0 END) AS recorded
+           FROM people p
+           WHERE p.github_id NOT IN (SELECT value FROM json_each(?))
+             AND p.admitted_at >= ? AND p.admitted_at < ?
+           GROUP BY day`,
+          externalRows,
+          externalRows,
+          externalRows,
+          from,
+          until,
+        )
+        .toArray()
+        .map((row) => [row.day, row] as const),
+    );
+
+    // Experiment assignment rows by UTC day of `at`, one (day, event, arm, account) row per
+    // first assignment: the earliest row of each event + arm + account, then counted per day.
+    const armCounts = new Map<string, Map<number, Map<string, number>>>();
+    for (const spec of ACTIVATION_EXPERIMENTS) {
+      const rows = sql
+        .exec<{ day: number; arm: string; accounts: number }>(
+          `WITH firsts AS (
+             SELECT f.account, f.at,
+                    json_extract(f.props, '$.${spec.armKey}') AS arm,
+                    ROW_NUMBER() OVER (PARTITION BY f.account, json_extract(f.props, '$.${spec.armKey}') ORDER BY f.at, f.id) AS rn
+             FROM funnel_events f
+             WHERE f.event = ? AND f.account IS NOT NULL
+               AND json_extract(f.props, '$.${spec.armKey}') IN ('treatment', 'control', 'held_out')
+           )
+           SELECT at / ${DAY_MS} AS day, arm, COUNT(*) AS accounts
+           FROM firsts
+           WHERE rn = 1 AND at >= ? AND at < ?
+             AND account NOT IN (SELECT value FROM json_each(?))
+           GROUP BY day, arm`,
+          spec.event,
+          from,
+          until,
+          externalRows,
+        )
+        .toArray();
+      if (rows.length === 0) continue;
+      for (const row of rows) {
+        let byArm = armCounts.get(spec.id);
+        if (!byArm) {
+          byArm = new Map();
+          armCounts.set(spec.id, byArm);
+        }
+        let arms = byArm.get(row.day);
+        if (!arms) {
+          arms = new Map();
+          byArm.set(row.day, arms);
+        }
+        arms.set(row.arm, row.accounts);
+      }
+    }
+
+    const daily: ActivationRollupDaily[] = [];
+    for (let day = firstDay; day < untilDay; day += 1) {
+      const signups = signupByDay.get(day);
+      const newSignupsNotBlocked = signups?.notBlocked ?? 0;
+      const firstRequestSameDay = signups?.firstSameDay ?? 0;
+      const experiments: ActivationExperimentDay[] = [];
+      for (const spec of ACTIVATION_EXPERIMENTS) {
+        const arms = armCounts.get(spec.id)?.get(day);
+        if (!arms) continue;
+        experiments.push({ id: spec.id, assigned: Object.fromEntries([...arms.entries()].sort(([a], [b]) => a.localeCompare(b))) });
+      }
+      daily.push({
+        date: isoDay(day * DAY_MS),
+        newSignupsNotBlocked,
+        firstRequestSameDay,
+        firstRequestSameDayRate: newSignupsNotBlocked > 0 ? round(firstRequestSameDay / newSignupsNotBlocked, 4) : 0,
+        firstRequestRecorded: (signups?.recorded ?? 0) > 0,
+        experiments,
+      });
+    }
+
+    return {
+      source: "rollup",
+      version: ACTIVATION_ROLLUP_VERSION,
+      generatedAt: new Date(input.now).toISOString(),
+      from: new Date(from).toISOString(),
+      to: new Date(input.now).toISOString(),
+      daily,
+      experiments: ACTIVATION_EXPERIMENTS.map((spec) => spec.id),
+      definitions: {
+        firstRequest: "people.first_request_at within the sign-up's UTC day",
+        experimentReach: "distinct external accounts per arm per UTC day, first assignment row per account",
+      },
     };
   }
 

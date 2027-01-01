@@ -7,6 +7,8 @@
  * reads answer 503 then, and GET /v1/admin/rollup-usage.json serves this object instead.
  */
 
+import type { RollupActivation } from "./vitals-activation.js";
+
 export const VITALS_OBJECT_NAME = "vitals";
 
 /** One UTC day of the rollup. date is yyyy-mm-dd (UTC). */
@@ -41,4 +43,10 @@ export interface RollupUsage {
   to: string;
   daily: RollupUsageDaily[];
   weeklyActive: RollupUsageWeekly[];
+  /**
+   * ENG-1237: the activation + experiment-reach rollup, built by the same tick into the same
+   * VITALS row and read by /v1/admin/rollup-usage.json. Absent on a rollup written before
+   * ENG-1237 or when its read failed that hour (the usage half is still served).
+   */
+  activation?: RollupActivation;
 }
