@@ -45,7 +45,7 @@ async function fakeService() {
         res.writeHead(401, { "content-type": "application/json" });
         return res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "expired" } }));
       }
-      if (path === "/v1/models") {
+      if (path === "/v1/models" || path === "/anthropic/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({ object: "list", data: [{ id: "deepseek/deepseek-v4.1-flash-1214" }] }));
       }
@@ -484,6 +484,56 @@ describe("run proxy (ENG-1090): one harness per `dl <agent>` run, a fresh key on
     assert.equal(last.status, 401, "no third key");
     assert.match(last.body, /won't make another one\. Run the command again/);
     assert.equal(service.minted(), 2);
+  });
+
+  it("keeps its key through idle gaps: an idle session is not revoked and spends none of the re-mint cap (ENG-1090)", async () => {
+    let now = Date.now();
+    run = await createRunProxy({ harness: "claude-code", token, fetch: (url, init) => fetch(url, init), now: () => now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: { DO_NOT_TRACK: "1" }, maxMints: 2 });
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" })).status, 200);
+    // Five long coffee breaks (over an hour each), ticking every 4 minutes as the timer does.
+    for (let break_ = 0; break_ < 5; break_++) {
+      for (let tick = 0; tick < 4; tick++) {
+        now += 21 * 60_000 / 4;
+        await run.tick();
+      }
+      assert.equal(run.key.status().live, true, `break ${break_}: the key is still live`);
+    }
+    assert.equal(service.minted(), 1, "no re-mint from idle time");
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" })).status, 200);
+    // Still a real re-mint available after a 401.
+    service.state.rejected.add("key-claude-code-1");
+    assert.equal((await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json" }, body: "{}" })).status, 200);
+    assert.equal(service.minted(), 2);
+    assert.equal(service.seen.some((s) => s.method === "DELETE" && /\/v1\/harness-keys\/abcdefabc001$/.test(s.path) && service.seen.indexOf(s) > 0), true);
+  });
+
+  it("forwards the session-id headers so the service keeps its session grouping", async () => {
+    run = await createRunProxy({ harness: "claude-code", token, fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: { DO_NOT_TRACK: "1" } });
+    await call(run.port, "/v1/messages", { headers: { authorization: `Bearer ${run.token}`, "content-type": "application/json", "x-claude-code-session-id": "sess-123", "x-session-id": "sess-456", "session-id": "sess-789", "session_id": "sess-012" }, body: "{}" });
+    const up = service.seen.find((s) => s.path === "/anthropic/v1/messages")!;
+    assert.equal(up.headers["x-claude-code-session-id"], "sess-123");
+    assert.equal(up.headers["x-session-id"], "sess-456");
+    assert.equal(up.headers["session-id"], "sess-789");
+    assert.equal(up.headers["session_id"], "sess-012");
+    assert.equal(up.headers.authorization, "Bearer key-claude-code-1", "still the harness key, from the proxy");
+  });
+
+  it("serves the Anthropic model list for Claude Code (GET /anthropic/v1/models, GET /v1/models)", async () => {
+    run = await createRunProxy({ harness: "claude-code", token, fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: { DO_NOT_TRACK: "1" } });
+    for (const path of ["/anthropic/v1/models", "/v1/models"]) {
+      const reply = await call(run.port, path, { method: "GET", headers: { authorization: `Bearer ${run.token}` } });
+      assert.equal(reply.status, 200, path);
+    }
+    const paths = service.seen.filter((s) => s.path === "/anthropic/v1/models");
+    assert.equal(paths.length, 2, "both go upstream to the service's Anthropic models route");
+    assert.equal(paths[0]!.headers.authorization, "Bearer key-claude-code-1");
+  });
+
+  it("names the command, not dl proxy, in its error messages (label)", async () => {
+    await assert.rejects(
+      createRunProxy({ harness: "claude-code", label: "dl claude", token: async () => ({ ok: false, reason: "signed_out" }), fetch: (url, init) => fetch(url, init), now: Date.now, log: () => undefined, setInterval: () => 0, clearInterval: () => undefined, env: {} }),
+      (error: Error) => /^dl claude: not signed in/.test(error.message),
+    );
   });
 
   it("stops the launch when the first key is refused (mint 403: switched off)", async () => {

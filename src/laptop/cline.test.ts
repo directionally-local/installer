@@ -234,6 +234,9 @@ describe("dl uninstall only takes out dl's own entry", () => {
       personEntry({ apiKey: KEY, baseUrl: "https://gateway.example.com/v1" }),
       // A look-alike host: exact origin only, not a suffix or subdomain match.
       personEntry({ apiKey: KEY, baseUrl: "https://api.dl.new.evil.example/v1" }),
+      // A local gateway on 127.0.0.1 with its own key isn't a dl run proxy (no dlp_ token).
+      personEntry({ apiKey: "local-gateway-key", baseUrl: "http://127.0.0.1:8080/v1" }),
+      personEntry({ apiKey: `dlp_${"a".repeat(43)}`, baseUrl: "http://127.0.0.1.evil.example:1/v1" }),
     ];
     for (const entry of cases) {
       const path = await testSettings(t, { [PROVIDER_ID]: entry });
@@ -250,6 +253,8 @@ describe("dl uninstall only takes out dl's own entry", () => {
       ["https://free.directionallylocal.com/v1", `dl_sk_${"k".repeat(40)}`],
       ["https://free.directionallylocal.com/v1", KEY],
       ["https://api.dl.new/v1", `dlh_100_abcdefabcdef_${"s".repeat(43)}`],
+      // ENG-1090: a crashed dl cline run's own loopback proxy entry (127.0.0.1 + the run's dlp_ token).
+      ["http://127.0.0.1:54321/v1", `dlp_${"a".repeat(43)}`],
     ] as const) {
       // A run that left dl's entry behind (a crashed dl cline), beside the person's own entry
       // under another provider id, and dl's first-change backup of the file.

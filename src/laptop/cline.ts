@@ -362,16 +362,32 @@ function isDlOrigin(value: string): boolean {
 }
 
 /**
+ * Whether a URL is a per-run loopback proxy (`http://127.0.0.1:<port>`, ENG-1090): what a
+ * `dl cline` run writes with its random `dlp_` token.
+ */
+function isRunProxyOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" && url.hostname === "127.0.0.1" && /^\d+$/.test(url.port) && Number(url.port) > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Whether an openai-compatible entry in providers.json is dl's: `cline auth --provider
  * openai-compatible` also writes `tokenSource: "manual"` for someone's own OpenRouter or local
  * gateway, so an entry is dl's only when its baseUrl is a dl origin (api.dl.new or
- * free.directionallylocal.com) and its key is one dl's service issued (`dl_…`). Anything else is
- * the person's own and dl never touches it.
+ * free.directionallylocal.com) and its key is one dl's service issued (`dl_…`), or it is a
+ * run's own loopback proxy (`http://127.0.0.1:<port>`) with the run's `dlp_` token (ENG-1090:
+ * left behind by a crashed run, so `dl uninstall` or the next run can take it out). Anything
+ * else is the person's own and dl never touches it.
  */
 function dlOwnedProvider(entry: unknown): boolean {
   if (!isObject(entry) || !isObject(entry.settings)) return false;
   const s = entry.settings;
   if (s.provider !== PROVIDER_ID || typeof s.baseUrl !== "string" || typeof s.apiKey !== "string") return false;
+  if (isRunProxyOrigin(s.baseUrl)) return /^dlp_[A-Za-z0-9_-]{43}$/.test(s.apiKey);
   return isDlOrigin(s.baseUrl) && DL_KEY_PREFIXES.some((prefix) => s.apiKey.startsWith(prefix));
 }
 

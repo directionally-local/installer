@@ -133,8 +133,14 @@ export interface KeyDeps {
   env?: Record<string, string | undefined>;
   /** The prefix of the session id in dl's session events (default "dl-proxy-<harness>-"). */
   sessionPrefix?: string;
-  /** ENG-1090: the most keys one run may have made (the first and each re-mint); no cap when omitted. */
+  /** ENG-1090: the most keys one run may have made (the first and each re-mint after a refusal); no cap when omitted. */
   maxMints?: number;
+  /** ENG-1090: a run proxy keeps its key through idle gaps (no idle revoke: an idle revoke would spend the re-mint cap). */
+  keepWhileIdle?: boolean;
+  /** ENG-1090: called once per re-mint (not the first key), after the new key was made: the run's key was refused and replaced. */
+  onRemint?: () => void;
+  /** What this proxy is called in its error messages: "dl proxy" unless replaced (a run proxy: "dl claude"). */
+  label?: string;
 }
 
 /**
@@ -180,7 +186,7 @@ export class HarnessKeys {
   async tick(): Promise<void> {
     const live = this.live;
     if (!live) return;
-    if (this.deps.now() - live.lastUsed > IDLE_MS) {
+    if (!this.deps.keepWhileIdle && this.deps.now() - live.lastUsed > IDLE_MS) {
       this.live = undefined;
       await this.end(live, "idle");
       return;
@@ -208,7 +214,8 @@ export class HarnessKeys {
     }
     const token = await this.deps.token();
     if (!token.ok) {
-      const message = token.reason === "signed_out" ? "dl proxy: not signed in to the free tier. Run dl once to sign in, then try again." : `dl proxy: ${token.message}`;
+      const label = this.deps.label ?? "dl proxy";
+      const message = token.reason === "signed_out" ? `${label}: not signed in to the free tier. Run dl once to sign in, then try again.` : `${label}: ${token.message}`;
       this.lastError = message;
       return { ok: false, status: token.reason === "signed_out" ? 401 : 502, code: token.reason, message };
     }
@@ -222,13 +229,13 @@ export class HarnessKeys {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
-      const message = `dl proxy: couldn't reach the free tier (${error instanceof Error ? error.message : String(error)}).`;
+      const message = `${this.deps.label ?? "dl proxy"}: couldn't reach the free tier (${error instanceof Error ? error.message : String(error)}).`;
       this.lastError = message;
       return { ok: false, status: 502, code: "unavailable", message };
     }
     const body = (await response.json().catch(() => undefined)) as Record<string, any> | undefined;
     if (response.status !== 201 || typeof body?.key !== "string" || typeof body.id !== "string") {
-      const message = typeof body?.error?.message === "string" ? oneLine(body.error.message, 500) : `The free tier refused dl proxy (HTTP ${response.status}).`;
+      const message = typeof body?.error?.message === "string" ? oneLine(body.error.message, 500) : `The free tier refused ${this.deps.label ?? "dl proxy"} (HTTP ${response.status}).`;
       this.lastError = message;
       return { ok: false, status: response.status >= 400 && response.status < 600 ? response.status : 502, code: typeof body?.error?.code === "string" ? oneLine(body.error.code, 80) : "refused", message };
     }
@@ -253,6 +260,7 @@ export class HarnessKeys {
     await this.event(live, "session.start");
     this.live = live;
     this.deps.log(`${this.harness} key ready`);
+    if (this.mints > 1) this.deps.onRemint?.();
     return { ok: true, key: live.key, origin: live.origin };
   }
 
@@ -347,6 +355,8 @@ export function runRoute(harness: RunHarness, method: string, path: string): { f
   const anthropicPath = path.replace(/^\/anthropic(?=\/)/, "");
   if (harness === "claude-code") {
     if (method === "POST" && (anthropicPath === "/v1/messages" || anthropicPath === "/v1/messages/count_tokens")) return { format: "anthropic", upstream: `/anthropic${anthropicPath}` };
+    // An Anthropic client's model list (GET /anthropic/v1/models, and /v1/models the same).
+    if (method === "GET" && anthropicPath === "/v1/models") return { format: "anthropic", upstream: "/anthropic/v1/models" };
     return undefined;
   }
   if (method === "GET" && anthropicPath === "/v1/models") return { format: "openai", upstream: anthropicPath };
@@ -357,7 +367,7 @@ export function runRoute(harness: RunHarness, method: string, path: string): { f
 }
 
 /** Request headers passed to the service (everything else, the local token included, stays here). */
-const FORWARD_REQUEST = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-dl-harness", "openai-beta", "x-stainless-os", "x-stainless-lang", "x-stainless-package-version", "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-arch", "x-stainless-retry-count", "x-stainless-timeout"]);
+const FORWARD_REQUEST = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-dl-harness", "x-claude-code-session-id", "x-session-id", "session-id", "session_id", "openai-beta", "x-stainless-os", "x-stainless-lang", "x-stainless-package-version", "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-arch", "x-stainless-retry-count", "x-stainless-timeout"]);
 /** Response headers not passed back: hop-by-hop, and ones fetch already undid (compression). */
 const DROP_RESPONSE = new Set(["connection", "keep-alive", "transfer-encoding", "content-encoding", "content-length", "upgrade", "proxy-connection", "set-cookie", "alt-svc"]);
 
@@ -576,7 +586,7 @@ export function createProxyServer(options: ProxyServerOptions): ProxyServer {
 
 // ─── Per-run proxy (ENG-1090) ────────────────────────────────────────────────
 
-/** ENG-1090: a per-run proxy makes its first key and at most this many re-mints (six 24-hour lifetimes). */
+/** ENG-1090: a per-run proxy makes its first key and at most 5 re-mints after a refusal (6 keys, about six 24-hour lifetimes). */
 export const DEFAULT_RUN_PROXY_MAX_MINTS = 6;
 
 /** The harnesses a single-run proxy serves: those that read the key only when they start. */
@@ -600,12 +610,14 @@ export interface RunProxyOptions {
   port?: number;
   setInterval?: (fn: () => void, ms: number) => unknown;
   clearInterval?: (timer: unknown) => void;
-  /** Called when the run's key is refused and the next request gets a new one (the agent was told). */
+  /** Called once per re-mint (not the first key), after the new key was made: the run's key was refused and replaced. */
   onKeyRefused?: () => void;
   /** The prefix of the session id in dl's session events (default "dl-proxy-<harness>-"). */
   sessionPrefix?: string;
-  /** The most keys this run may make (the first and each re-mint); DEFAULT_RUN_PROXY_MAX_MINTS when omitted. */
+  /** The most keys this run may make in all (the first plus a re-mint after each refusal; 6 by default = 5 re-mints); no cap when Infinity. */
   maxMints?: number;
+  /** What the proxy is called in error messages ("dl claude"); "dl proxy" when omitted. */
+  label?: string;
 }
 
 export interface RunProxy {
@@ -632,7 +644,7 @@ export interface RunProxy {
 export async function createRunProxy(options: RunProxyOptions): Promise<RunProxy> {
   const token = options.localToken ?? `dlp_${randomBytes(32).toString("base64url")}`;
   const expected = sha(token);
-  const key = new HarnessKeys(options.harness, { token: options.token, fetch: options.fetch, now: options.now, log: options.log, env: options.env, ...(options.sessionPrefix ? { sessionPrefix: options.sessionPrefix } : {}), maxMints: options.maxMints ?? DEFAULT_RUN_PROXY_MAX_MINTS });
+  const key = new HarnessKeys(options.harness, { token: options.token, fetch: options.fetch, now: options.now, log: options.log, env: options.env, ...(options.sessionPrefix ? { sessionPrefix: options.sessionPrefix } : {}), ...(options.label ? { label: options.label } : {}), maxMints: options.maxMints ?? DEFAULT_RUN_PROXY_MAX_MINTS, keepWhileIdle: true, ...(options.onKeyRefused ? { onRemint: options.onKeyRefused } : {}) });
   const open = new Set<AbortController>();
   let port = options.port ?? 0;
 
@@ -713,7 +725,6 @@ export async function createRunProxy(options: RunProxyOptions): Promise<RunProxy
         if (upstream.status === 401 && attempt === 0) {
           await upstream.body?.cancel().catch(() => undefined);
           key.invalidate(got.key);
-          options.onKeyRefused?.();
           continue;
         }
         key.served++;
@@ -726,7 +737,7 @@ export async function createRunProxy(options: RunProxyOptions): Promise<RunProxy
         if (upstream.body) {
           try {
             for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
-              if (!res.write(chunk)) await new Promise<void>((resolve) => { res.once("drain", resolve); res.once("close", resolve); });
+              if (!res.write(chunk) && !res.destroyed) await new Promise<void>((resolve) => { res.once("drain", resolve); res.once("close", resolve); });
               if (res.destroyed) break;
             }
           } catch {

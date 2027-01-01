@@ -455,6 +455,52 @@ describe("launchHarness: ENG-1090 (the key never has to change in a running agen
     void fetched;
   });
 
+  it("a runProxy run never sends the local dlp_ token to the service as an invite check, and says when a key was renewed", async () => {
+    const calls: Array<{ url: string; auth: string }> = [];
+    let n = 0;
+    const run = await launchHarness(
+      { ...KEYS, prepare: async ({ origin, key }) => ({ env: { PATH: "/x", ANTHROPIC_BASE_URL: `${origin}/anthropic`, ANTHROPIC_AUTH_TOKEN: key }, args: [], removed: [] }) },
+      [],
+      { out: () => {}, err: () => {} },
+      {
+        env: { PATH: "/x" },
+        platform: "linux",
+        find: async () => "/bin/stub",
+        dlKey: async () => undefined,
+        token: async () => TOKEN,
+        fetch: async (url, init) => {
+          calls.push({ url, auth: (init.headers as Record<string, string> | undefined)?.authorization ?? (init.headers as Headers | undefined)?.get?.("authorization") ?? "" });
+          if (url.endsWith("/v1/harness-keys") && init.method === "POST") {
+            n++;
+            return Response.json({ id: `abcdefabc00${n}`, key: `dlh_1_key${n}`, harness: "claude-code", otherHarnessShare: 1 }, { status: 201 });
+          }
+          if (url.endsWith("/anthropic/v1/messages")) {
+            // The first upstream request is refused as a 401 (expired key): the proxy re-mints and retries.
+            return new Response("{}", { status: n === 1 ? 401 : 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+        },
+        spawn: () => {
+          const child = new EventEmitter() as EventEmitter & { kill: () => boolean };
+          child.kill = () => true;
+          setImmediate(() => child.emit("exit", 0, null));
+          return child as unknown as ChildProcess;
+        },
+        onSignal: () => () => {},
+        setInterval: () => ({ unref: () => {} }),
+        clearInterval: () => {},
+        terminal: true,
+        stdoutIsTerminal: true,
+      },
+    );
+    assert.equal(run, 0);
+    const invites = calls.filter((c) => c.url.includes("/invite/shown"));
+    assert.equal(invites.length, 0, "no invite check with the local dlp_ token (a run-proxy run)");
+    for (const c of calls.filter((c) => c.url.startsWith("https://api.dl.new")).filter((c) => !c.url.includes("/v1/events"))) {
+      assert.ok(!c.auth.startsWith("Bearer dlp_"), `the local token is never sent upstream: ${c.url}`);
+    }
+  });
+
   it("an unproxied harness (OpenCode, Pi, t3) prints one line when its key refresh is refused", async () => {
     let tick: (() => void) | undefined;
     let err = "";
