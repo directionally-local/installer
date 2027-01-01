@@ -441,10 +441,12 @@ export async function deliverUserEmail(input: {
   } catch {
     // The claim stays pending; the next daily run counts it as a failed attempt.
   }
-  // ENG-951: the shared email log (email_log) gets the sent automatic emails too, so the
-  // delivery record (message id, sender, time) is queryable from one place, like broadcasts.
+  // ENG-951 / ENG-1220: the shared email log (email_log) gets the sent automatic emails too, so
+  // the delivery record (message id, sender, time) is queryable from one place, like broadcasts.
+  // nudge_d1 was the first (ENG-951); cancel_why joins it (ENG-1220): without its row, the
+  // same-topic and per-person checks can't see the founder follow-up that went to a canceler.
   // Best effort: a log failure never changes the send's outcome; never log an address.
-  if (ok && claim.kind === "nudge_d1" && input.store.logEmailEntry) {
+  if (ok && EMAIL_LOG_KINDS.has(claim.kind) && input.store.logEmailEntry) {
     try {
       await input.store.logEmailEntry(claim.githubId, claim.email, claim.kind, claim.period || "once", email.subject, sender.from, input.now, messageId ?? `local-${claim.kind}-${claim.githubId}-${claim.period || "once"}`);
     } catch (error) {
@@ -453,6 +455,12 @@ export async function deliverUserEmail(input: {
   }
   return ok ? "sent" : "failed";
 }
+
+/**
+ * The automatic email kinds whose sent emails are written to the shared email log (email_log,
+ * source "automated"). nudge_d1 since ENG-951; cancel_why since ENG-1220.
+ */
+export const EMAIL_LOG_KINDS: ReadonlySet<string> = new Set(["nudge_d1", "cancel_why"]);
 
 /** Logs a run's outcome as counts only. */
 export function logUserEmails(where: string, outcomes: Array<"sent" | "failed" | "skipped">): void {

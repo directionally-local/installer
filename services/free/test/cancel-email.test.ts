@@ -123,6 +123,47 @@ describe("cancel_why: the webhook", () => {
     assert.equal(cancelEmails(service).length, 1, "cancel_why is exempt from the one-a-day rule");
   });
 
+  it("writes the sent email to the shared email log (ENG-1220): automated, address + subject + purpose + message id", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    await webhook(service, "customer.subscription.updated", canceling(stripe, subscription));
+    assert.equal(cancelEmails(service).length, 1);
+    const rows = [...service.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("SELECT address, subject, purpose, sender, ts, message_id, source, agent FROM email_log WHERE purpose = 'cancel_why'").all()] as Array<Record<string, unknown>>;
+    assert.equal(rows.length, 1, "one shared email log row for the cancel_why send");
+    assert.equal(rows[0]!.address, "pat@example.com");
+    assert.equal(rows[0]!.subject, subject);
+    assert.equal(rows[0]!.sender, "sina.m@directionallylocal.com");
+    assert.equal(rows[0]!.source, "automated");
+    assert.equal(rows[0]!.agent, null);
+    assert.equal(typeof rows[0]!.message_id, "string");
+    assert.ok(String(rows[0]!.message_id).length > 0, "a message id is recorded");
+    assert.ok(Number(rows[0]!.ts) > 0);
+  });
+
+  it("logs a cancel_why row only for a sent email: a failed send writes none, and one send is one row", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    const original = service.calls.userEmail.length;
+    service.setUserEmail(() => {
+      throw new Error("provider down");
+    });
+    await webhook(service, "customer.subscription.updated", canceling(stripe, subscription));
+    service.setUserEmail(() => ({ messageId: "cf-ok" }));
+    assert.equal(service.calls.userEmail.length, original + 1, "the send was attempted");
+    const failed = [...service.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("SELECT * FROM email_log WHERE purpose = 'cancel_why'").all()];
+    assert.equal(failed.length, 0, "a failed cancel_why email is not logged");
+
+    // One sent email, even when the same row would be written twice (the log is keyed on
+    // (message_id, address), so a repeat write is ignored, not duplicated).
+    const { service: s2, stripe: st2 } = await world();
+    const second = await paid(s2, st2, "plus", "pat@example.com");
+    await webhook(s2, "customer.subscription.updated", canceling(st2, second.subscription));
+    await webhook(s2, "customer.subscription.updated", canceling(st2, second.subscription));
+    const after = [...s2.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("SELECT * FROM email_log WHERE purpose = 'cancel_why'").all()];
+    assert.equal(cancelEmails(s2).length, 1, "one email sent");
+    assert.equal(after.length, 1, "one email, one email_log row");
+  });
+
   it("falls back to 'your dl.new plan' and no number when the price is unknown", async () => {
     const { service, stripe } = await world();
     const { subscription } = await paid(service, stripe, "plus");
