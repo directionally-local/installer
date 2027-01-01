@@ -81,8 +81,9 @@ export interface ActivationRollupDaily {
   /** firstRequestSameDay / newSignupsNotBlocked, 4 places; 0 when no sign-ups. */
   firstRequestSameDayRate: number;
   /**
-   * false when first_request_at was never recorded for any sign-up of that day (ENG-88: the
-   * first_request_at write started later, so older days report 0 with recorded=false).
+   * false on UTC days before ENG-88 started recording people.first_request_at (2 Dec 2026 UTC);
+   * true from that day on, so a day with sign-ups and no first requests (firstRequestSameDay 0)
+   * is a real zero, not a missing record.
    */
   firstRequestRecorded: boolean;
   /** Arm reach per experiment; [] when no assignment rows fall on this day. */

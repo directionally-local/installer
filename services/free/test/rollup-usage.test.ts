@@ -380,13 +380,14 @@ describe("Directory rollupActivationSummary (ENG-1237)", () => {
     assert.equal(today.newSignupsNotBlocked, 4);
     assert.equal(today.firstRequestSameDay, 2); // 100, 101
     assert.equal(today.firstRequestSameDayRate, 0.5);
-    assert.equal(today.firstRequestRecorded, true);
+    // 4 Nov 2026 is before ENG-88's 2 Dec 2026 start date, so the day is not marked recorded.
+    assert.equal(today.firstRequestRecorded, false);
 
     const yesterday = act.daily[5]!;
     assert.equal(yesterday.newSignupsNotBlocked, 1); // 104
     // first_request_at falls the next day, so not same-day here.
     assert.equal(yesterday.firstRequestSameDay, 0);
-    assert.equal(yesterday.firstRequestRecorded, true); // 104 carries first_request_at
+    assert.equal(yesterday.firstRequestRecorded, false);
 
     // Every other day is a zero row and not recorded.
     for (const day of act.daily.slice(0, 5)) {
@@ -398,16 +399,38 @@ describe("Directory rollupActivationSummary (ENG-1237)", () => {
     }
   });
 
-  it("marks days with no first_request_at on any sign-up as not recorded (pre-ENG-88 history)", async () => {
+  it("marks days before ENG-88's start as not recorded and days from 2 Dec 2026 as recorded even with no first requests", async () => {
+    // ENG-88: first_request_at was recorded from 2 Dec 2026 UTC on. Two days of sign-ups with
+    // no first request: 1 Dec is not recorded, 2 Dec is a real zero.
+    const now = Date.parse("2026-12-02T12:00:00.000Z");
+    const day2 = Math.floor(now / DAY_MS);
+    const day1 = day2 - 1;
     const service = await createService();
     const db = directoryDb(service);
-    const oldDay = TODAY - 3;
-    seedPerson(db, 200, { admittedAt: oldDay * DAY_MS + 1000 });
-    const act = await directory(service).rollupActivationSummary({ now: NOW, days: 7, adminIds: [] });
-    const row = act.daily[3]!;
-    assert.equal(row.newSignupsNotBlocked, 1);
-    assert.equal(row.firstRequestSameDay, 0);
-    assert.equal(row.firstRequestRecorded, false);
+    seedPerson(db, 200, { admittedAt: day1 * DAY_MS + 1000 });
+    seedPerson(db, 201, { admittedAt: day2 * DAY_MS + 1000 });
+    const act = await directory(service).rollupActivationSummary({ now, days: 2, adminIds: [] });
+    const before = act.daily[0]!;
+    assert.equal(before.date, "2026-12-01");
+    assert.equal(before.newSignupsNotBlocked, 1);
+    assert.equal(before.firstRequestSameDay, 0);
+    assert.equal(before.firstRequestRecorded, false);
+    const started = act.daily[1]!;
+    assert.equal(started.date, "2026-12-02");
+    assert.equal(started.newSignupsNotBlocked, 1);
+    assert.equal(started.firstRequestSameDay, 0);
+    assert.equal(started.firstRequestRecorded, true);
+  });
+
+  it("marks a day with no sign-ups as recorded once it is after ENG-88's start (empty is 0, not missing)", async () => {
+    const now = Date.parse("2026-12-05T12:00:00.000Z");
+    const service = await createService();
+    const act = await directory(service).rollupActivationSummary({ now, days: 4, adminIds: [ADMIN_ID] });
+    assert.deepEqual(act.daily.slice(0, 3).map((day) => [day.date, day.firstRequestRecorded]), [
+      ["2026-12-02", true],
+      ["2026-12-03", true],
+      ["2026-12-04", true],
+    ]);
   });
 
   it("counts experiment reach per arm per UTC day, first assignment row per account and arm, external accounts only", async () => {
