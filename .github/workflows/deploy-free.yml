@@ -22,6 +22,11 @@
 # commit adds, removes or changes a public RPC method on a Durable Object class bound in
 # wrangler.cloudflare.jsonc (or when that cannot be determined): a 5% split would run old and new
 # DO code side by side and fail with Cloudflare error 1101. No workflow behaviour changes here.
+# ENG-1280: deploy-target.mjs compares the target with the source sha of the last successful
+# production deploy (newest successful run of this workflow with a successful `prod` job, read
+# from the Actions API with the job token), not with HEAD^1, so several pending main commits
+# (manual dispatch, skipped/frozen auto runs) cannot hide a DO method change. A failed lookup
+# forces the full deploy; the token is read-only (`actions: read` in permissions).
 #
 # Rollout switch (ENG-802): automatic deploys (workflow_run on main) only run when the repo
 # variable FREE_CI_DEPLOY is 'true'. A manual workflow_dispatch always runs the staging job, so
@@ -113,6 +118,7 @@ jobs:
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           FULL_DEPLOY_INPUT: ${{ inputs.full_deploy }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: node services/free/scripts/deploy-target.mjs
 
   staging:

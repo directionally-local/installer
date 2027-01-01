@@ -9,6 +9,10 @@ export interface ChooseTargetInput {
   headIsAncestor?: boolean;
   newerChanged?: readonly string[];
   changed?: readonly string[];
+  /** ENG-1280: source sha of the last successful production deploy (verified ancestor of the target). */
+  deployedBase?: string | null;
+  /** Diff from deployedBase to the candidate target; used instead of `changed` when deployedBase is set. */
+  pendingChanged?: readonly string[];
 }
 export interface TargetChoice {
   target: string;
@@ -21,6 +25,8 @@ export interface TargetChoice {
 }
 export function chooseTarget(input: ChooseTargetInput): TargetChoice;
 export interface DecideDeployInput extends ChooseTargetInput {
+  /** True when the last-deployed-source lookup was attempted and failed; forces the full deploy. */
+  deployedBaseUnknown?: boolean;
   fullDeployInput?: string;
   targetMessage?: string;
   migrationsChanged?: boolean | null;
@@ -38,7 +44,23 @@ export interface DeployDecision {
   log: string[];
 }
 export function decideDeploy(input: DecideDeployInput): DeployDecision;
-export function runDeployTarget(options?: { cwd?: string; env?: Record<string, string | undefined> }): DeployDecision;
+export interface LastDeployedSource {
+  sha: string | null;
+  runId: number | null;
+  attempted: boolean;
+  error: string | null;
+}
+/**
+ * ENG-1280: source sha of the last successful production deploy (newest successful deploy-free.yml
+ * run with a successful `prod` job), from the GitHub Actions API. sha null with attempted false
+ * when the lookup cannot run (no GITHUB_TOKEN/GITHUB_REPOSITORY); attempted true with error set
+ * when the API call failed (the caller forces the full deploy).
+ */
+export function lastDeployedSourceSha(options?: {
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+}): Promise<LastDeployedSource>;
+export function runDeployTarget(options?: { cwd?: string; env?: Record<string, string | undefined> }): Promise<DeployDecision>;
 
 /** Public RPC method signatures of a DO class: { [name]: "name(params): returnType" } sorted; null when unknown. */
 export function durableObjectMethods(source: string, className: string): Record<string, string> | null;
