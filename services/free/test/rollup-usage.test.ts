@@ -325,3 +325,207 @@ describe("rollup usage route and tick (ENG-1131)", () => {
     assert.equal(saveSpy.mock.callCount(), 1);
   });
 });
+
+// ─── ENG-1237: activation + experiment reach in the same rollup ─────────────
+
+function seedFirstRequest(db: DatabaseSync, githubId: number, at: number | null): void {
+  db.prepare("UPDATE people SET first_request_at = ? WHERE github_id = ?").run(at, githubId);
+}
+
+function seedFunnel(db: DatabaseSync, id: string, at: number, event: string, account: number, props: Record<string, unknown> | null = null): void {
+  db.prepare("INSERT INTO funnel_events (id, at, event, account, props) VALUES (?, ?, ?, ?, ?)").run(id, at, event, account, props === null ? null : JSON.stringify(props));
+}
+
+describe("Directory rollupActivationSummary (ENG-1237)", () => {
+  it("counts same-day first requests for external new sign-ups and leaves blocked, admin, internal and synthetic sign-ups out", async () => {
+    const service = await createService();
+    const db = directoryDb(service);
+    const dayStart = TODAY * DAY_MS;
+    // Same-day first request: 100 (signs up 01:00, requests 05:00), 101 (signs up 23:00, requests 23:30).
+    seedPerson(db, 100, { admittedAt: dayStart + 3_600_000 });
+    seedFirstRequest(db, 100, dayStart + 18_000_000);
+    seedPerson(db, 101, { admittedAt: dayStart + 82_800_000 });
+    seedFirstRequest(db, 101, dayStart + 84_600_000);
+    // Signs up today, first request the next day: not same day.
+    seedPerson(db, 102, { admittedAt: dayStart + 80_000_000 });
+    seedFirstRequest(db, 102, dayStart + 86_400_000 + 1000);
+    // Signs up today, never requested.
+    seedPerson(db, 103, { admittedAt: dayStart + 4_000_000 });
+    // Signs up yesterday, requests today: not today's sign-up.
+    seedPerson(db, 104, { admittedAt: (TODAY - 1) * DAY_MS + 80_000_000 });
+    seedFirstRequest(db, 104, dayStart + 1000);
+    // Blocked (now) sign-up today with a same-day request: out of not-blocked and out of signups.
+    seedPerson(db, 105, { admittedAt: dayStart + 2_000_000, status: "blocked" });
+    seedFirstRequest(db, 105, dayStart + 3_000_000);
+    // Admin-admitted, synthetic, internal: external = out of the signups count.
+    seedPerson(db, 106, { admittedAt: dayStart + 2_000_000, admittedVia: "admin" });
+    seedFirstRequest(db, 106, dayStart + 3_000_000);
+    seedPerson(db, 107, { admittedAt: dayStart + 2_000_000, login: "bot@synthetic.dl.new" });
+    seedPerson(db, 108, { admittedAt: dayStart + 2_000_000 });
+    seedInternal(db, 108);
+    seedFirstRequest(db, 108, dayStart + 3_000_000);
+    seedPerson(db, ADMIN_ID, { admittedAt: dayStart + 2_000_000 });
+    seedFirstRequest(db, ADMIN_ID, dayStart + 3_000_000);
+
+    const act = await directory(service).rollupActivationSummary({ now: NOW, days: 7, adminIds: [ADMIN_ID] });
+    assert.equal(act.source, "rollup");
+    assert.equal(act.version, 1);
+    assert.equal(act.generatedAt, new Date(NOW).toISOString());
+    assert.equal(act.daily.length, 7);
+    assert.deepEqual(act.experiments, ["a1", "d1", "r1", "c1"]);
+    assert.equal(act.daily[6]!.date, new Date(dayStart).toISOString().slice(0, 10));
+
+    const today = act.daily[6]!;
+    // External today: 100, 101, 102, 103 = 4 (105 blocked, 106 admin-admitted, 107 synthetic, 108 internal, ADMIN_ID).
+    assert.equal(today.newSignupsNotBlocked, 4);
+    assert.equal(today.firstRequestSameDay, 2); // 100, 101
+    assert.equal(today.firstRequestSameDayRate, 0.5);
+    assert.equal(today.firstRequestRecorded, true);
+
+    const yesterday = act.daily[5]!;
+    assert.equal(yesterday.newSignupsNotBlocked, 1); // 104
+    // first_request_at falls the next day, so not same-day here.
+    assert.equal(yesterday.firstRequestSameDay, 0);
+    assert.equal(yesterday.firstRequestRecorded, true); // 104 carries first_request_at
+
+    // Every other day is a zero row and not recorded.
+    for (const day of act.daily.slice(0, 5)) {
+      assert.equal(day.newSignupsNotBlocked, 0);
+      assert.equal(day.firstRequestSameDay, 0);
+      assert.equal(day.firstRequestSameDayRate, 0);
+      assert.equal(day.firstRequestRecorded, false);
+      assert.deepEqual(day.experiments, []);
+    }
+  });
+
+  it("marks days with no first_request_at on any sign-up as not recorded (pre-ENG-88 history)", async () => {
+    const service = await createService();
+    const db = directoryDb(service);
+    const oldDay = TODAY - 3;
+    seedPerson(db, 200, { admittedAt: oldDay * DAY_MS + 1000 });
+    const act = await directory(service).rollupActivationSummary({ now: NOW, days: 7, adminIds: [] });
+    const row = act.daily[3]!;
+    assert.equal(row.newSignupsNotBlocked, 1);
+    assert.equal(row.firstRequestSameDay, 0);
+    assert.equal(row.firstRequestRecorded, false);
+  });
+
+  it("counts experiment reach per arm per UTC day, first assignment row per account and arm, external accounts only", async () => {
+    const service = await createService();
+    const db = directoryDb(service);
+    const dayStart = TODAY * DAY_MS;
+    const yesterdayStart = (TODAY - 1) * DAY_MS;
+    seedPerson(db, 300);
+    seedPerson(db, 301);
+    seedPerson(db, 302);
+    seedPerson(db, 303);
+    seedPerson(db, 304, { status: "blocked" });
+    seedPerson(db, 305, { login: "bot@synthetic.dl.new" });
+    seedPerson(db, 306);
+    seedInternal(db, 306);
+    seedPerson(db, 307);
+
+    // D1: three treatment, two control today; a duplicate row for 300 counts once; 300 had an
+    // earlier control row yesterday (first assignment per account+arm: the control row stays
+    // yesterday, the treatment row is today's).
+    seedFunnel(db, "d1_assigned:300", yesterdayStart + 1000, "d1_assigned", 300, { variant: "control" });
+    seedFunnel(db, "d1_assigned:300b", dayStart + 1000, "d1_assigned", 300, { variant: "treatment" });
+    seedFunnel(db, "d1_assigned:300c", dayStart + 2000, "d1_assigned", 300, { variant: "treatment" });
+    seedFunnel(db, "d1_assigned:301", dayStart + 3000, "d1_assigned", 301, { variant: "treatment" });
+    seedFunnel(db, "d1_assigned:302", dayStart + 4000, "d1_assigned", 302, { variant: "treatment" });
+    seedFunnel(db, "d1_assigned:303", dayStart + 5000, "d1_assigned", 303, { variant: "control" });
+    seedFunnel(db, "d1_assigned:305", dayStart + 6000, "d1_assigned", 305, { variant: "treatment" });
+    seedFunnel(db, "d1_assigned:306", dayStart + 7000, "d1_assigned", 306, { variant: "treatment" });
+    seedFunnel(db, "d1_assigned:307", dayStart + 8000, "d1_assigned", 307, { variant: "control" });
+    // Blocked accounts still count in reach? No: reach is external accounts not blocked, same
+    // population as the sign-ups count (blocked 304 left out).
+    seedFunnel(db, "d1_assigned:304", dayStart + 7500, "d1_assigned", 304, { variant: "treatment" });
+    // A row with no arm prop is ignored.
+    seedFunnel(db, "a1_assigned:301", dayStart + 9000, "a1_assigned", 301, {});
+    // A1: one treatment today (307), one control yesterday (300).
+    seedFunnel(db, "a1_assigned:307", dayStart + 9500, "a1_assigned", 307, { variant: "treatment" });
+    seedFunnel(db, "a1_assigned:300", yesterdayStart + 500, "a1_assigned", 300, { variant: "control" });
+    // R1: arm key is `arm`.
+    seedFunnel(db, "r1_assigned:302", dayStart + 10_000, "r1_assigned", 302, { arm: "treatment" });
+    // c1: variant key, control holdout.
+    seedFunnel(db, "c1_assigned:303", dayStart + 11_000, "c1_assigned", 303, { variant: "control" });
+
+    const act = await directory(service).rollupActivationSummary({ now: NOW, days: 7, adminIds: [] });
+    const today = act.daily[6]!;
+    const byId = new Map(today.experiments.map((e) => [e.id, e.assigned] as const));
+    // d1 today: 300, 301, 302 treatment (3); 303, 307 control (2).
+    assert.deepEqual(byId.get("d1"), { control: 2, treatment: 3 });
+    assert.deepEqual(byId.get("a1"), { treatment: 1 });
+    assert.deepEqual(byId.get("r1"), { treatment: 1 });
+    assert.deepEqual(byId.get("c1"), { control: 1 });
+
+    const yesterday = act.daily[5]!;
+    const yById = new Map(yesterday.experiments.map((e) => [e.id, e.assigned] as const));
+    assert.deepEqual(yById.get("d1"), { control: 1 });
+    assert.deepEqual(yById.get("a1"), { control: 1 });
+    assert.equal(yById.has("r1"), false);
+
+    // Other days have no experiments.
+    assert.deepEqual(act.daily[0]!.experiments, []);
+  });
+});
+
+describe("activation rollup through the tick and the route (ENG-1237)", () => {
+  it("stores activation on the same VITALS row, serves it on /v1/admin/rollup-usage.json while adminReportsOff is on, and keeps usage when activation fails", async (t) => {
+    const service = await createService();
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const cookie = await adminCookie(service);
+    let get = (path: string) => service.request("GET", path, { headers: { cookie } });
+    let postConfig = (body: Record<string, unknown>) => service.request("POST", "/v1/admin/config", { headers: { cookie }, body });
+
+    const db = directoryDb(service);
+    const today = Math.floor(service.clock.now / DAY_MS);
+    const dayStart = today * DAY_MS;
+    seedPerson(db, 400, { admittedAt: dayStart + 1000 });
+    seedFirstRequest(db, 400, dayStart + 2000);
+    seedPerson(db, 401, { admittedAt: dayStart + 3000 });
+    seedFunnel(db, "d1_assigned:400", dayStart + 4000, "d1_assigned", 400, { variant: "treatment" });
+
+    assert.equal((await postConfig({ adminReportsOff: true })).status, 200);
+    await scheduled(service, PROBE_CRON);
+
+    const response = await get("/v1/admin/rollup-usage.json");
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as RollupUsage;
+    assert.equal(body.source, "rollup");
+    assert.ok(body.activation, "activation section present");
+    assert.equal(body.activation!.daily.length, 28);
+    const lastAct = body.activation!.daily[27]!;
+    assert.equal(lastAct.newSignupsNotBlocked, 2);
+    assert.equal(lastAct.firstRequestSameDay, 1);
+    assert.equal(lastAct.firstRequestSameDayRate, 0.5);
+    assert.deepEqual(lastAct.experiments, [{ id: "d1", assigned: { treatment: 1 } }]);
+    // The usage half is unchanged on the same row.
+    assert.equal(body.daily.length, 28);
+
+    // Activation read fails next hour: the usage rollup is still stored and served, activation absent.
+    const dir = directory(service);
+    t.mock.method(dir, "rollupActivationSummary", async () => {
+      throw new Error("activation boom");
+    });
+    service.clock.now += ROLLUP_REFRESH_INTERVAL_MS;
+    // The admin session cookie is short-lived in real time: sign in again at the new clock so
+    // the reads below are not refused 401 for an expired session.
+    await service.signIn({ id: ADMIN_ID, login: "owner" });
+    const secondCookie = await adminCookie(service);
+    get = (path: string) => service.request("GET", path, { headers: { cookie: secondCookie } });
+    postConfig = (body: Record<string, unknown>) => service.request("POST", "/v1/admin/config", { headers: { cookie: secondCookie }, body });
+    await scheduled(service, PROBE_CRON);
+    const second = await get("/v1/admin/rollup-usage.json");
+    assert.equal(second.status, 200);
+    const secondBody = (await second.json()) as RollupUsage;
+    assert.equal(secondBody.activation, undefined);
+    assert.equal(secondBody.daily.length, 28);
+    assert.equal((await vitals(service).rollupUsageAt()), service.clock.now);
+
+    // Clearing adminReportsOff brings the heavy reads back; the rollup route keeps answering.
+    assert.equal((await postConfig({ adminReportsOff: null })).status, 200);
+    assert.equal((await get("/v1/admin/rollup-usage.json")).status, 200);
+    assert.equal((await get("/v1/admin/metrics")).status, 200);
+  });
+});
