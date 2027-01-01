@@ -66,6 +66,8 @@ export interface CardCheck {
   cvcCheck: string | null;
   cardCountry: string | null;
   billingCountry: string | null;
+  /** ENG-1230: the card's Stripe fingerprint (hashed before it reaches the fraud ledger; never sent raw). */
+  fingerprint?: string | null;
 }
 
 /** The outcome of a review attempt: a verdict, or `unavailable` when Stripe couldn't be read. */
@@ -90,6 +92,7 @@ function cardOf(charge: Record<string, any>, invoice: Record<string, any>): Card
     cvcCheck: typeof checks.cvc_check === "string" ? checks.cvc_check : null,
     cardCountry: typeof cardDetails.country === "string" ? cardDetails.country : null,
     billingCountry: billingCountryOf(invoice, charge),
+    fingerprint: typeof cardDetails.fingerprint === "string" ? cardDetails.fingerprint : null,
   };
 }
 
@@ -261,7 +264,7 @@ export function isFirstPlanPayment(event: StripeEvent): boolean {
  */
 async function decide(
   c: Ctx,
-  input: { subscriptionId: string; invoiceId: string | null; customerId: string | null; githubId: number | null; chargeId: string | null; card: CardCheck },
+  input: { subscriptionId: string; invoiceId: string | null; customerId: string | null; githubId: number | null; chargeId: string | null; card: CardCheck; amountCents?: number | null },
 ): Promise<ReviewResult> {
   const dir = directory(c);
   const existingRow = await dir.paymentReviewRow(input.subscriptionId);
@@ -285,6 +288,19 @@ async function decide(
     await postReviewAlert(c, { subscriptionId: input.subscriptionId, invoiceId: input.invoiceId, customerId: input.customerId, accountId: input.githubId !== null ? accountIdOf(input.githubId) : null, chargeId: input.chargeId, signals: decision.signals, held: decision.hold });
   }
   if (input.githubId !== null) await account(c, input.githubId).applyReviewHold(input.subscriptionId, decision.hold, c.now());
+  // ENG-1230: append the fraud classification for this review verdict (read-only w.r.t. the
+  // hold; the ledger never blocks anyone). Runs off the request path (c.background, one total
+  // budget) and never throws: the claim and the invoice.paid webhook never wait on scoring.
+  if (decision.signals.length > 0) {
+    void (async () => {
+      try {
+        const { classifyFromPaymentReview, fraudInBackground } = await import("./fraud-signals.js");
+        await fraudInBackground(c, () => classifyFromPaymentReview(c, { githubId: input.githubId, customerId: input.customerId, reviewSignals: decision.signals, card: input.card, amountCents: input.amountCents ?? null }));
+      } catch (error) {
+        console.error("fraud classification failed", error instanceof Error ? error.name : "error");
+      }
+    })();
+  }
   return { status: "decided", held: decision.hold, signals: decision.signals, chargeId: input.chargeId };
 }
 
@@ -322,7 +338,7 @@ export async function reviewFirstPlanPayment(c: Ctx, event: StripeEvent): Promis
     return { status: "unavailable" };
   }
   const owner = customerId ? await dir.customerOwner(customerId) : undefined;
-  return decide(c, { subscriptionId, invoiceId: idOf(invoice.id) ?? null, customerId, githubId: owner ?? null, chargeId, card });
+  return decide(c, { subscriptionId, invoiceId: idOf(invoice.id) ?? null, customerId, githubId: owner ?? null, chargeId, card, amountCents: invoiceAmount(invoice) });
 }
 
 /** Whether the Checkout Session's payment is the first payment of a new plan subscription (money taken, not a card trial). */
@@ -362,7 +378,7 @@ export async function reviewCheckout(c: Ctx, session: Record<string, any>, accou
   // A payment with no Stripe charge at all (customer balance): nothing to check, nothing held.
   if ("none" in found) return { status: "decided", held: false, signals: [], chargeId: null };
   const card = cardOf(found.charge, found.invoice);
-  return decide(c, { subscriptionId, invoiceId: idOf(found.invoice.id) ?? null, customerId: idOf(session.customer) ?? null, githubId: accountNumber, chargeId: idOf(found.charge.id) ?? null, card });
+  return decide(c, { subscriptionId, invoiceId: idOf(found.invoice.id) ?? null, customerId: idOf(session.customer) ?? null, githubId: accountNumber, chargeId: idOf(found.charge.id) ?? null, card, amountCents: invoiceAmount(found.invoice) || (typeof session.amount_total === "number" ? session.amount_total : null) });
 }
 
 /** GET /admin/payment-review: the payment-review rows, newest first (`?held=0` includes released ones). */

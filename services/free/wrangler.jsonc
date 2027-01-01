@@ -46,7 +46,8 @@
       { "name": "STATUS", "class_name": "StatusObject" },
       { "name": "STOPLOSS", "class_name": "StopLossObject" },
       { "name": "HEARTBEAT", "class_name": "HeartbeatObject" },
-      { "name": "VITALS", "class_name": "VitalsObject" }
+      { "name": "VITALS", "class_name": "VitalsObject" },
+      { "name": "FRAUD_LEVELS", "class_name": "FraudLevelObject" }
     ],
     "code_update_strategy": { "mode": "immediate" }
   },
@@ -70,6 +71,10 @@
     {
       "tag": "v5",
       "new_sqlite_classes": ["VitalsObject"]
+    },
+    {
+      "tag": "v6",
+      "new_sqlite_classes": ["FraudLevelObject"]
     }
   ]
 }

@@ -70,7 +70,7 @@ if (webhookUrl) {
   const endpoint = await stripe("/v1/webhook_endpoints", {
     url: webhookUrl,
     description: "Directionally Local free tier billing",
-    enabled_events: ["checkout.session.completed", "checkout.session.async_payment_succeeded", "invoice.paid", "invoice.payment_failed", "customer.subscription.updated", "customer.subscription.deleted", "customer.subscription.trial_will_end", "charge.refunded", "charge.dispute.created", "charge.dispute.closed"],
+    enabled_events: ["checkout.session.completed", "checkout.session.async_payment_succeeded", "invoice.paid", "invoice.payment_failed", "customer.subscription.updated", "customer.subscription.deleted", "customer.subscription.trial_will_end", "charge.refunded", "charge.dispute.created", "charge.dispute.closed", "radar.early_fraud_warning.created"],
   });
   console.log(`STRIPE_WEBHOOK_SECRET=${endpoint.secret}`);
 }

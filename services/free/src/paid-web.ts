@@ -3599,6 +3599,8 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
   const reason = typeof dispute.reason === "string" ? dispute.reason : "unknown";
   const status = typeof dispute.status === "string" ? dispute.status : "unknown";
   if (event.type === "charge.dispute.created") {
+    // ENG-1230: a chargeback opened is a confirmed-level signal in the fraud ledger (read-only).
+    fraudFlag(c, accountNumber, { dispute: true }, "dispute");
     await alert(c, [
       {
         subject: `dl.new: Stripe dispute opened (${reason}) for ${accountIdOf(accountNumber)}`,
@@ -3622,6 +3624,7 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
         await dir.markBillingEvent(completion, "charge.dispute.closed", c.now());
         return "dispute_alert_only";
       }
+      fraudFlag(c, accountNumber, { dispute: true, disputeLost: true }, "dispute_lost");
       await endPlanForRefund(c, accountNumber, {
         subscriptionId,
         funnelId: `refund:${str(charge.id) || chargeId}`,
@@ -3658,6 +3661,49 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
  * Fails closed: when the session or its metadata can't be read the failure isn't counted.
  * Returns the webhook outcome.
  */
+/**
+ * ENG-1230: classify a charge-level fraud signal (EFW, dispute) in the FraudLevelObject ledger.
+ * Runs off the request path (c.background, one total budget), never throws, never blocks,
+ * refunds or suspends anyone: it appends the classification row and enqueues the
+ * `fraud_level_changed` event into the outbox (ENG-1226).
+ */
+function fraudFlag(c: Ctx, accountNumber: number, signals: import("./fraud-scorer.js").FraudSignals, reason: string): void {
+  // ENG-1230: runs off the request path (c.background, one total budget) and never throws:
+  // a dispute or EFW webhook never waits on scoring and never fails because of it.
+  void (async () => {
+    try {
+      const { classifyAccount, noteFraudSignal, fraudInBackground } = await import("./fraud-signals.js");
+      await fraudInBackground(c, async () => {
+        const result = await classifyAccount(c, { accountId: accountIdOf(accountNumber), signals });
+        if (result.event) console.log("fraud: classified", accountIdOf(accountNumber), result.event.properties.level, reason);
+        // ENG-1230: alert-window signal only (never blocks, refunds or suspends anyone).
+        if (reason === "efw" || reason === "dispute" || reason === "dispute_lost") await noteFraudSignal(c, "suspected", [accountIdOf(accountNumber)]);
+      });
+    } catch (error) {
+      console.error("fraud flag failed", error instanceof Error ? error.name : "error");
+    }
+  })();
+}
+
+/** ENG-1230: `radar.early_fraud_warning.created` — a Stripe early fraud warning is a confirmed-level signal (read-only). */
+export async function recordEarlyFraudWarning(c: Ctx, event: StripeEvent): Promise<string> {
+  const warning = event.data.object;
+  const chargeId = idOf(warning.charge);
+  const key = c.config.stripe.secretKey;
+  if (!chargeId || !key) return "ignored";
+  let charge: Record<string, any> | undefined;
+  try {
+    charge = (await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`)) as Record<string, any>;
+  } catch {
+    charge = undefined;
+  }
+  if (!charge) return "ignored";
+  const accountNumber = await chargeAccount(c, charge);
+  if (accountNumber === undefined) return "ignored";
+  fraudFlag(c, accountNumber, { efw: true }, "efw");
+  return "fraud_efw_recorded";
+}
+
 async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string> {
   const intent = event.data.object;
   const key = c.config.stripe.secretKey;
@@ -3676,6 +3722,29 @@ async function recordCheckoutFailure(c: Ctx, event: StripeEvent): Promise<string
   const keys = checkoutFailKeys({ customerId, email, visitorId: cleanVisitorId(metadata.visitor_id) }).fail;
   if (keys.length === 0) return "ignored";
   const tripped = await directory(c).recordCheckoutFailure({ keys, at: c.now(), windowMs: CHECKOUT_FAIL_WINDOW_MS, limit: CHECKOUT_FAIL_LIMIT, blockMs: CHECKOUT_BLOCK_MS });
+  // ENG-1230: a failed payment counts toward the 5-minute fraud alert windows (no Directory
+  // read). Runs off the request path (c.background, one total budget) and never throws.
+  {
+    const error = (intent.last_payment_error ?? {}) as Record<string, any>;
+    const cvcDecline = error.decline_code === "incorrect_cvc" || error.code === "incorrect_cvc";
+    const fingerprint = typeof error.payment_method?.card?.fingerprint === "string" ? error.payment_method.card.fingerprint : null;
+    void (async () => {
+      try {
+        const { noteFraudSignal, noteCardFingerprint, fraudInBackground } = await import("./fraud-signals.js");
+        await fraudInBackground(c, async () => {
+          // The account is not known at a failed Checkout (no claim yet): the signal names the
+          // Stripe customer (`stripe:<cus>`), the same fallback the webhook path uses.
+          await noteFraudSignal(c, "failed_payment", [`stripe:${customerId}`]);
+          // A CVC decline is its own signal (a burst of them is the card-testing signature); the
+          // card fingerprint (when Stripe included it) feeds the reuse-across-accounts counter.
+          if (cvcDecline) await noteFraudSignal(c, "cvc_fail", [`stripe:${customerId}`]);
+          if (fingerprint) await noteCardFingerprint(c, { fingerprint, accountId: `stripe:${customerId}` });
+        });
+      } catch (error) {
+        console.error("fraud failed-payment note failed", error instanceof Error ? error.name : "error");
+      }
+    })();
+  }
   if (tripped.length === 0) return "checkout_failure_counted";
   await expireOpenCheckoutSessions(c, customerId);
   return "plan_card_testing_blocked";
