@@ -198,6 +198,8 @@ describe("on this computer: setup", () => {
     assert.equal(autopilot.AUTOPILOT_HOTCELL_ENDPOINT, "http://127.0.0.1:4750");
     assert.equal(autopilot.AUTOPILOT_PUBLIC_URL, "http://127.0.0.1:4096");
     assert.equal(autopilot.AUTOPILOT_ASTER_MEMORY, "off");
+    // ENG-422: the local (legacy) API needs a random password, in the 0600 env file.
+    assert.match(autopilot.AUTOPILOT_SERVER_PASSWORD ?? "", /^[0-9a-f]{48}$/);
     assert.equal(autopilot.AUTOPILOT_HOTCELL_IMAGE, `directionallylocal-cell:${AUTOPILOT}`);
     assert.equal(autopilot.AUTOPILOT_ASTER_GITHUB_PROXY_LISTEN, "127.0.0.1:4760");
     assert.equal(autopilot.AUTOPILOT_ASTER_GITHUB_PROXY_URL, "http://host.docker.internal:4760");
@@ -294,11 +296,13 @@ describe("on this computer: setup", () => {
     const system = new FakeComputer();
     const { remote: first } = await setUp(system);
     const apiKey = env(system, "hotcell.env").HOTCELL_API_KEY;
+    const serverPassword = env(system, "autopilot.env").AUTOPILOT_SERVER_PASSWORD;
     const before = system.commands.length;
     const { remote: second } = await setUp(system);
     const rerun = system.ran.slice(before);
     assert.ok(!rerun.some((command) => command.startsWith("npm install") || command.includes(" build ")), rerun.join("\n"));
     assert.equal(env(system, "hotcell.env").HOTCELL_API_KEY, apiKey);
+    assert.equal(env(system, "autopilot.env").AUTOPILOT_SERVER_PASSWORD, serverPassword, "the password is kept across runs");
     assert.equal(env(system, "autopilot.env").AUTOPILOT_PUBLIC_URL, "http://127.0.0.1:4096", "its own port is reused, not seen as taken");
     assert.equal(second.url, first.url);
     assert.notEqual(second.token, first.token);

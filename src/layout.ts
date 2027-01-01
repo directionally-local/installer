@@ -95,9 +95,13 @@ export function hotcellEnv(input: { apiKey: string; bridgeIp: string; workspaceR
   });
 }
 
-export function autopilotEnv(input: { hotcellApiKey: string; image: string; bridgeIp: string; publicUrl: string }): string {
+export function autopilotEnv(input: { hotcellApiKey: string; image: string; bridgeIp: string; publicUrl: string; serverPassword: string }): string {
   return envFile("Autopilot server (Aster API)", {
     HOME: PATHS.autopilotHome,
+    // ENG-422: basic auth for Autopilot's local (legacy) API, so another local process or
+    // another machine on the tailnet can't drive the server; the dl server API has its own
+    // scoped tokens. Kept across `dl up` runs.
+    AUTOPILOT_SERVER_PASSWORD: input.serverPassword,
     AUTOPILOT_ASTER_CONFIG: PATHS.asterConfig,
     AUTOPILOT_ASTER_DB: `${PATHS.autopilotHome}/aster.db`,
     AUTOPILOT_RUNS_DB: `${PATHS.autopilotHome}/runs.db`,

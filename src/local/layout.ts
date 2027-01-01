@@ -136,9 +136,11 @@ export function localHotcellEnv(input: { paths: LocalPaths; apiKey: string; port
   });
 }
 
-export function localAutopilotEnv(input: { paths: LocalPaths; hotcellApiKey: string; image: string; ports: LocalPorts; net: Networking }): string {
+export function localAutopilotEnv(input: { paths: LocalPaths; hotcellApiKey: string; image: string; ports: LocalPorts; net: Networking; serverPassword: string }): string {
   const { paths, ports } = input;
   return localEnvFile("Autopilot server (Aster API), on this computer", {
+    // ENG-422: basic auth for Autopilot's local (legacy) API (any local process could drive it).
+    AUTOPILOT_SERVER_PASSWORD: input.serverPassword,
     AUTOPILOT_ASTER_CONFIG: paths.asterConfig,
     AUTOPILOT_ASTER_DB: join(paths.autopilotHome, "aster.db"),
     AUTOPILOT_RUNS_DB: join(paths.autopilotHome, "runs.db"),
