@@ -46,13 +46,14 @@ interface SeedRequest {
   status: string;
   upstream?: string;
   model?: string;
+  upstreamError?: number;
 }
 
 function seedRequest(db: DatabaseSync, input: SeedRequest): void {
   db.prepare(
-    `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, upstream)
-     VALUES (?, ?, ?, ?, 10, 0, 0, 10, 0, ?, 100, ?)`,
-  ).run(input.githubId ?? 1, input.isAdmin ?? 0, input.at, input.model ?? MODEL, input.status, input.upstream ?? "openrelay");
+    `INSERT INTO requests (github_id, is_admin, at, model, prompt_tokens, completion_tokens, cached_tokens, charged_tokens, cost_usd, status, latency_ms, upstream, upstream_error)
+     VALUES (?, ?, ?, ?, 10, 0, 0, 10, 0, ?, 100, ?, ?)`,
+  ).run(input.githubId ?? 1, input.isAdmin ?? 0, input.at, input.model ?? MODEL, input.status, input.upstream ?? "openrelay", input.upstreamError ?? 0);
 }
 
 describe("Directory rollupErrorsChunk (ENG-1164)", () => {
@@ -83,16 +84,49 @@ describe("Directory rollupErrorsChunk (ENG-1164)", () => {
     assert.equal(result.requests, 6); // A(2) + B(2) + C(1) + D(1)
     assert.equal(result.errors, 4); // A(1) + B(2) + C(1)
     const byKey = new Map(result.combos.map((c) => [`${c.status}|${c.provider}|${c.model}`, c] as const));
-    assert.deepEqual(byKey.get(`upstream_error|relace|${MODEL}`), { status: "upstream_error", provider: "relace", model: MODEL, recovered: 1, final: 0, superseded: 0 });
-    assert.deepEqual(byKey.get(`upstream_timeout|openrelay|${MODEL}`), { status: "upstream_timeout", provider: "openrelay", model: MODEL, recovered: 0, final: 0, superseded: 1 });
-    assert.deepEqual(byKey.get(`upstream_error|deepinfra|${MODEL}`), { status: "upstream_error", provider: "deepinfra", model: MODEL, recovered: 0, final: 1, superseded: 0 });
-    assert.deepEqual(byKey.get(`abandoned|openrelay|${MODEL}`), { status: "abandoned", provider: "openrelay", model: MODEL, recovered: 0, final: 1, superseded: 0 });
+    assert.deepEqual(byKey.get(`upstream_error|relace|${MODEL}`), { status: "upstream_error", provider: "relace", model: MODEL, recovered: 1, final: 0, superseded: 0, upstreamErrors: 0 });
+    assert.deepEqual(byKey.get(`upstream_timeout|openrelay|${MODEL}`), { status: "upstream_timeout", provider: "openrelay", model: MODEL, recovered: 0, final: 0, superseded: 1, upstreamErrors: 0 });
+    assert.deepEqual(byKey.get(`upstream_error|deepinfra|${MODEL}`), { status: "upstream_error", provider: "deepinfra", model: MODEL, recovered: 0, final: 1, superseded: 0, upstreamErrors: 0 });
+    assert.deepEqual(byKey.get(`abandoned|openrelay|${MODEL}`), { status: "abandoned", provider: "openrelay", model: MODEL, recovered: 0, final: 1, superseded: 0, upstreamErrors: 0 });
     // Every non-ok row is in exactly one bucket and they add up to errors.
     const sum = result.combos.reduce((acc, c) => acc + c.recovered + c.final + c.superseded, 0);
     assert.equal(sum, result.errors);
     assert.equal(result.combos.reduce((acc, c) => acc + c.final, 0), 2); // failed requests: B (final deepinfra error), C (abandoned)
     // Sorted by status, provider, model.
     assert.deepEqual(result.combos.map((c) => c.status), ["abandoned", "upstream_error", "upstream_error", "upstream_timeout"]);
+  });
+
+  it("splits failed rows by upstream_error (1 = the provider failed, 0 = usually a client close)", async () => {
+    const service = await createService();
+    const db = directoryDb(service);
+    const t = NOW;
+    // Same combo (stream_error / deepinfra): one provider error frame, one client close after usage.
+    seedRequest(db, { githubId: 40, at: t, status: "stream_error", upstream: "deepinfra", upstreamError: 1 });
+    seedRequest(db, { githubId: 41, at: t + 1, status: "stream_error", upstream: "deepinfra", upstreamError: 0 });
+    // A recovered failover where only the failed attempt is an upstream error.
+    seedRequest(db, { githubId: 42, at: t + 2, status: "upstream_timeout", upstream: "openrelay", upstreamError: 1 });
+    seedRequest(db, { githubId: 42, at: t + 2, status: "ok", upstream: "deepinfra" });
+    const from = Math.floor(t / ERRORS_CHUNK_MS) * ERRORS_CHUNK_MS;
+    const result = await directory(service).rollupErrorsChunk({ from, until: from + ERRORS_CHUNK_MS });
+    const byKey = new Map(result.combos.map((c) => [`${c.status}|${c.provider}|${c.model}`, c] as const));
+    assert.deepEqual(byKey.get(`stream_error|deepinfra|${MODEL}`), {
+      status: "stream_error",
+      provider: "deepinfra",
+      model: MODEL,
+      recovered: 0,
+      final: 2,
+      superseded: 0,
+      upstreamErrors: 1,
+    });
+    assert.deepEqual(byKey.get(`upstream_timeout|openrelay|${MODEL}`), {
+      status: "upstream_timeout",
+      provider: "openrelay",
+      model: MODEL,
+      recovered: 1,
+      final: 0,
+      superseded: 0,
+      upstreamErrors: 1,
+    });
   });
 
   it("rejects an invalid or over-long range", async () => {
@@ -147,7 +181,7 @@ describe("errors rollup tick, VITALS storage and route (ENG-1164)", () => {
     assert.equal(after.status, 200);
     const body = (await after.json()) as RollupErrors;
     assert.equal(body.source, "rollup");
-    assert.equal(body.version, 1);
+    assert.equal(body.version, 2);
     assert.equal(body.generatedAt, new Date(service.clock.now).toISOString());
     assert.equal(body.days.length, 3);
     assert.deepEqual(body.days.map((d) => d.date), ["2026-12-30", "2026-12-31", "2027-01-01"]);
@@ -161,9 +195,9 @@ describe("errors rollup tick, VITALS storage and route (ENG-1164)", () => {
     assert.equal(today.superseded, 0);
     assert.equal(today.finalRequests, 1);
     const relace = today.combos.find((c) => c.provider === "relace")!;
-    assert.deepEqual(relace, { status: "upstream_error", provider: "relace", model: MODEL, recovered: 1, final: 0, superseded: 0 });
+    assert.deepEqual(relace, { status: "upstream_error", provider: "relace", model: MODEL, recovered: 1, final: 0, superseded: 0, upstreamErrors: 0 });
     const relay = today.combos.find((c) => c.provider === "openrelay")!;
-    assert.deepEqual(relay, { status: "upstream_timeout", provider: "openrelay", model: MODEL, recovered: 0, final: 1, superseded: 0 });
+    assert.deepEqual(relay, { status: "upstream_timeout", provider: "openrelay", model: MODEL, recovered: 0, final: 1, superseded: 0, upstreamErrors: 0 });
 
     const yesterday = body.days[1]!;
     assert.equal(yesterday.date, "2026-12-31");
@@ -283,6 +317,47 @@ describe("errors rollup tick, VITALS storage and route (ENG-1164)", () => {
     await service.signIn({ id: ADMIN_ID, login: "owner" });
     const cookie = await adminCookie(service);
     assert.equal((await service.request("GET", "/v1/admin/rollup-errors.json", { headers: { cookie } })).status, 200);
+  });
+
+  it("discards a v1 stored rollup and rebuilds every day as v2", async () => {
+    const service = await createService();
+    service.clock.now = NOW;
+    const db = directoryDb(service);
+    seedRequest(db, { githubId: 50, at: TODAY * DAY_MS + HOUR_MS, status: "stream_error", upstream: "deepinfra", upstreamError: 1 });
+    seedRequest(db, { githubId: 51, at: TODAY * DAY_MS + HOUR_MS + 1, status: "stream_error", upstream: "deepinfra", upstreamError: 0 });
+    seedRequest(db, { githubId: 52, at: (TODAY - 1) * DAY_MS + HOUR_MS, status: "upstream_error", upstream: "relace", upstreamError: 1 });
+    // A stored rollup from version 1 (no upstreamErrors on its combos).
+    const v1 = {
+      source: "rollup",
+      version: 1,
+      generatedAt: new Date(NOW - HOUR_MS).toISOString(),
+      from: new Date((TODAY - ERRORS_ROLLUP_DAYS + 1) * DAY_MS).toISOString(),
+      to: new Date(NOW).toISOString(),
+      days: [
+        {
+          date: "2026-12-31",
+          settled: true,
+          updatedAt: new Date(NOW - HOUR_MS).toISOString(),
+          requests: 1,
+          errors: 1,
+          recovered: 0,
+          superseded: 0,
+          finalRequests: 1,
+          combos: [{ status: "upstream_error", provider: "relace", model: MODEL, recovered: 0, final: 1, superseded: 0 }],
+        },
+      ],
+      definitions: { request: "r", recovered: "r", final: "f", superseded: "s" },
+    };
+    await vitals(service).saveRollupErrors({ at: NOW - HOUR_MS, errors: v1 as never });
+    await refreshRollupErrors(service.env as never, NOW);
+    const rebuilt = (await vitals(service).rollupErrors())!;
+    assert.equal(rebuilt.version, 2);
+    // Today is recomputed with the new field and 31 Dec is backfilled again, not kept from v1.
+    const today = rebuilt.days.find((d) => d.date === "2027-01-01")!;
+    assert.equal(today.combos.find((c) => c.provider === "deepinfra")!.upstreamErrors, 1);
+    const yesterday = rebuilt.days.find((d) => d.date === "2026-12-31")!;
+    assert.equal(yesterday.combos[0]!.upstreamErrors, 1);
+    assert.notEqual(yesterday.updatedAt, v1.days[0]!.updatedAt);
   });
 
   it("returns 503 unavailable without VITALS", async () => {

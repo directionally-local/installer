@@ -11123,13 +11123,14 @@ export class DirectoryObject extends DurableObject {
       )
       .toArray()[0];
     const rows = sql
-      .exec<{ status: string; upstream: string; model: string; recovered: number; finalCount: number; superseded: number }>(
+      .exec<{ status: string; upstream: string; model: string; recovered: number; finalCount: number; superseded: number; upstreamErrors: number }>(
         `SELECT r.status AS status, r.upstream AS upstream, r.model AS model,
                 SUM(CASE WHEN EXISTS (SELECT 1 FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at AND o.status = 'ok') THEN 1 ELSE 0 END) AS recovered,
                 SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at AND o.status = 'ok')
                            AND r.id = (SELECT MAX(o.id) FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at) THEN 1 ELSE 0 END) AS finalCount,
                 SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at AND o.status = 'ok')
-                           AND r.id != (SELECT MAX(o.id) FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at) THEN 1 ELSE 0 END) AS superseded
+                           AND r.id != (SELECT MAX(o.id) FROM requests o WHERE o.github_id = r.github_id AND o.at = r.at) THEN 1 ELSE 0 END) AS superseded,
+                SUM(r.upstream_error) AS upstreamErrors
            FROM requests r
           WHERE r.at >= ? AND r.at < ? AND r.is_admin = 0 AND r.status != 'ok'
           GROUP BY r.status, r.upstream, r.model
@@ -11145,6 +11146,7 @@ export class DirectoryObject extends DurableObject {
       recovered: row.recovered,
       final: row.finalCount,
       superseded: row.superseded,
+      upstreamErrors: row.upstreamErrors,
     }));
     return { from, until, requests: totals?.requests ?? 0, errors: totals?.errors ?? 0, combos };
   }
