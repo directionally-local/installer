@@ -18,7 +18,7 @@ Rule 1 and the PaymentIntent history are read per payment: the early-fraud-warni
 
 Failure history uses `payment_intent.payment_failed` **event timestamps**, not PaymentIntent creation timestamps. Multiple failure events for the same PaymentIntent count once per identity; different card fingerprints on that same PaymentIntent count separately for the customer (card cycling). This includes recent failures on old intents and failures followed by a successful retry.
 
-Malformed or truncated evidence (missing/repeated ids, non-integer event times, missing payment-method or card fingerprint on this customer's failure) never counts as clean history; such outcomes remain held with a fixed diagnostic in the log/alert and can still be reviewed manually. Unreadable Stripe evidence (errors, timeouts, exhausted bounds) also holds. Stripe access must permit reading charges, early fraud warnings, disputes, events, payment methods, subscriptions and invoices; permission errors fail closed rather than being skipped.
+Malformed or truncated evidence (missing/repeated ids, non-integer event times, missing payment-method or card fingerprint on this customer's failure) never counts as clean history; such outcomes remain held with a fixed diagnostic in the log/alert and can still be reviewed manually. Unreadable Stripe evidence (errors, timeouts, exhausted bounds) also holds. A Stripe HTTP failure is reported with its status (e.g. `lookup failed: Stripe HTTP 403`) and a timeout as `lookup timed out`; Stripe response bodies and messages are never included. Stripe access must permit reading charges, early fraud warnings, disputes, events, payment methods, subscriptions and invoices; permission errors fail closed rather than being skipped.
 
 ## Modes and scheduling
 

@@ -13,7 +13,7 @@ import { applyOverrides } from "./runtime-config.js";
 import type { PaymentReviewRow } from "./payment-review-store.js";
 import { releaseReviewHold } from "./payment-review.js";
 import { postSlackText } from "./slack-feedback.js";
-import { idOf, invoiceSubscription, stripeRequest } from "./stripe.js";
+import { idOf, invoiceSubscription, StripeError, stripeRequest } from "./stripe.js";
 
 export const REVIEW_AUTO_WINDOW_MS = 10 * 60_000;
 export const REVIEW_AUTO_MAX_ROWS = 5;
@@ -234,7 +234,15 @@ export async function evaluatePaymentReview(c: Ctx, row: PaymentReviewRow): Prom
     }
   } catch (error) {
     // Only our fixed diagnostics; never Stripe response bodies or customer details in alerts.
-    const detail = error instanceof EvidenceError ? error.message : "lookup failed or timed out";
+    // A Stripe HTTP status is a number (e.g. 403 permission vs 429/5xx), safe to name; an
+    // aborted read is our own timeout. Anything else stays a fixed generic diagnostic.
+    const detail = error instanceof EvidenceError
+      ? error.message
+      : error instanceof StripeError
+        ? "lookup failed: Stripe HTTP " + error.status
+        : error instanceof Error && error.name === "AbortError"
+          ? "lookup timed out"
+          : "lookup failed";
     e.failure = { rule: stage, reason: operation + ": " + detail };
   }
   return autoReviewDecision(e);

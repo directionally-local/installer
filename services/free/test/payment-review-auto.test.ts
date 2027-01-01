@@ -466,6 +466,33 @@ describe("ENG-1256 evidence", () => {
     assert.match(decision.reason, /timed out/);
     assert.equal(signal?.aborted, true);
   });
+  it("Stripe lookup diagnostics name the HTTP status or timeout without Stripe's message", async () => {
+    const { service, stripe, c } = await world();
+    const { session, charge } = await payment(service, stripe);
+    const row = await record(service, session, charge.id);
+    // The live production failure (ENG-1284): the disputes read answers 403 (key without Disputes Read).
+    service.setStripe((path, form, method) => path === "/v1/disputes" ? Response.json({ error: { message: "synthetic private Stripe detail" } }, { status: 403 }) : stripe.handle(path, form, method));
+    const forbidden = await evaluatePaymentReview(c, row);
+    assert.equal(forbidden.action, "hold");
+    assert.equal(forbidden.rule, 1);
+    assert.equal(forbidden.reason, "dispute history: lookup failed: Stripe HTTP 403");
+    assert.doesNotMatch(forbidden.reason, /private Stripe detail/);
+    service.setStripe((path, form, method) => path === "/v1/charges/" + charge.id ? Response.json({ error: { message: "synthetic private Stripe detail" } }, { status: 503 }) : stripe.handle(path, form, method));
+    const unavailable = await evaluatePaymentReview(c, row);
+    assert.equal(unavailable.rule, 1);
+    assert.equal(unavailable.reason, "held charge: lookup failed: Stripe HTTP 503");
+    assert.doesNotMatch(unavailable.reason, /private Stripe detail/);
+    // An aborted read is our own timeout; any other fetch failure stays a fixed generic diagnostic.
+    const aborted = { ...c, fetch: (async () => { throw Object.assign(new Error("synthetic abort detail"), { name: "AbortError" }); }) as Ctx["fetch"] };
+    const timedOut = await evaluatePaymentReview(aborted, row);
+    assert.equal(timedOut.rule, 1);
+    assert.equal(timedOut.reason, "held charge: lookup timed out");
+    const network = { ...c, fetch: (async () => { throw new TypeError("synthetic fetch failure"); }) as Ctx["fetch"] };
+    const failed = await evaluatePaymentReview(network, row);
+    assert.equal(failed.rule, 1);
+    assert.equal(failed.reason, "held charge: lookup failed");
+    assert.doesNotMatch(failed.reason, /synthetic fetch failure/);
+  });
   it("missing fraud charge.customer and failed PI fingerprint fail closed", async () => {
     const { service, stripe, c } = await world();
     const { session, charge } = await payment(service, stripe);
