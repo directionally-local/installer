@@ -7,6 +7,7 @@ import { modelById, onUpstream, upstreamsOf } from "../src/models.js";
 import { firstChoiceUpstreams, openRouterPayload, providerAllows, providerAllowlist, providerModels, providerSettings, publicUpstreams, registryRoute, routeCallers, routeUsable } from "../src/providers.js";
 import { probeRequest, probeTargets } from "../src/probes.js";
 import { tierFirstChoiceProviders } from "../src/tiered-speed-routing.js";
+import { measureKey } from "../src/provider-store.js";
 import { applyOverrides, isRuntimeKey, parseSettingsUpdate, readOverrides, RUNTIME_SETTINGS, validateValue } from "../src/runtime-config.js";
 
 // After the harness, which stubs the cloudflare: modules app.ts imports.
@@ -183,23 +184,36 @@ describe("OpenRouter pilot: routing", () => {
     assert.equal(tierFirstChoiceProviders(modelById(MODEL)!).some((entry) => entry.provider === "openrouter"), false);
   });
 
-  it("stays out of tiered routing even with the allowlist limit off (ENG-1234)", () => {
-    // Tiered routing is on; OpenRouter has credit and the other providers can serve too (weekly
-    // budgets of $100). With the limit off it is a ready allowlistedOnly pilot (and a backup of
-    // GLM/Hy4), so tiered routing is off for the caller and it is first, never ranked by speed.
-    const config = readFreeConfig({
-      ...BASE_ENV, ...ENABLED, OPENROUTER_ALLOWLIST_ONLY: "false", TIERED_SPEED_ROUTING: "true",
-      OPENRELAY_API_KEY: "or", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL, OPENRELAY_WEEKLY_CREDIT_USD: "100",
-      DEEPINFRA_API_KEY: "di", DEEPINFRA_STATUS: "on", DEEPINFRA_MODELS: MODEL, DEEPINFRA_WEEKLY_CREDIT_USD: "100",
-    });
-    assert.equal(tierFirstChoiceProviders(modelById(MODEL)!).some((entry) => entry.provider === "openrouter"), false);
-    const served = routeServing(modelById(MODEL)!, gate, config, 100, false, undefined, false, undefined, "paid")!;
-    assert.equal(served.provider, "openrouter");
-    // Default (limit on): the unlisted caller keeps the plain tiered route without OpenRouter.
-    const on = readFreeConfig({ ...BASE_ENV, ...ENABLED, TIERED_SPEED_ROUTING: "true", OPENRELAY_API_KEY: "or", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL, OPENRELAY_WEEKLY_CREDIT_USD: "100", DEEPINFRA_API_KEY: "di", DEEPINFRA_STATUS: "on", DEEPINFRA_MODELS: MODEL, DEEPINFRA_WEEKLY_CREDIT_USD: "100" });
-    const plain = routeServing(modelById(MODEL)!, gate, on, 100, false, undefined, false, undefined, "paid")!;
-    assert.notEqual(plain.provider, "openrouter");
-    assert.equal([plain.provider, ...(plain.backups ?? [])].includes("openrouter"), false);
+  it("preserves plain, tiered and performance selection and only appends the global last resort", () => {
+    const model = modelById(MODEL)!;
+    const vars = {
+      ...BASE_ENV, ...ENABLED,
+      OPENRELAY_API_KEY: "or", OPENRELAY_STATUS: "on", OPENRELAY_MODELS: MODEL,
+      DEEPINFRA_API_KEY: "di", DEEPINFRA_STATUS: "on", DEEPINFRA_MODELS: MODEL,
+    };
+    const measurement = { tokensPerSecond: 400, ttftMs: 200, sampleCount: 25, source: "traffic" as const, measuredAt: NOW, windowMs: 2_700_000, successRate24h: 1 };
+    const measuredGate = {
+      ...gate,
+      tiered: { measures: { [measureKey(MODEL, "deepinfra", "luminal")]: measurement }, states: {} },
+      performance: { measures: { [measureKey(MODEL, "deepinfra", "luminal")]: measurement }, active: {} },
+    };
+    for (const mode of [{}, { TIERED_SPEED_ROUTING: "true" }, { PERFORMANCE_ROUTING: "true" }]) {
+      const config = readFreeConfig({ ...vars, ...mode });
+      const baseline = routeServing(model, measuredGate, config, 100, false, undefined, false, undefined, "paid")!;
+      const explicitOn = routeServing(model, measuredGate, { ...config, "providerAllowlistOnly.openrouter": true }, 100, false, undefined, false, undefined, "paid");
+      assert.deepEqual(explicitOn, baseline, "explicit true preserves the default route");
+      const opened = routeServing(model, measuredGate, { ...config, "providerAllowlistOnly.openrouter": false }, 100, false, undefined, false, undefined, "paid")!;
+      assert.notEqual(baseline.provider, "openrouter");
+      assert.equal(opened.provider, baseline.provider);
+      assert.deepEqual(opened.backups, [...(baseline.backups ?? []), "openrouter"]);
+      assert.deepEqual(opened.emergency, [...(baseline.emergency ?? []), "openrouter"]);
+      if ("TIERED_SPEED_ROUTING" in mode || "PERFORMANCE_ROUTING" in mode) assert.equal(opened.provider, "deepinfra", "measured ranking is still active");
+      const pilot = { ...config, "providerAllowlist.openrouter": [100] };
+      const pilotOn = routeServing(model, measuredGate, pilot, 100)!;
+      const pilotOff = routeServing(model, measuredGate, { ...pilot, "providerAllowlistOnly.openrouter": false }, 100)!;
+      assert.equal(pilotOn.provider, "openrouter");
+      assert.deepEqual(pilotOff, pilotOn, "listed callers retain the pilot with either flag");
+    }
   });
 });
 
@@ -241,8 +255,8 @@ describe("OpenRouter pilot: probes and payload", () => {
 });
 
 /**
- * ENG-1234: `providerAllowlistOnly.openrouter` (default true) turns the allowlist limit off at
- * runtime so OpenRouter can serve everyone as an ordinary upstream; `routeUsable` stops counting
+ * ENG-1223: `providerAllowlistOnly.openrouter` (default true) turns the allowlist limit off at
+ * runtime so OpenRouter can serve unlisted callers as a last resort; `routeUsable` stops counting
  * OpenRouter for a Fast caller (it never routes there).
  */
 describe("OpenRouter allowlist limit: providerAllowlistOnly.openrouter", () => {
@@ -261,14 +275,15 @@ describe("OpenRouter allowlist limit: providerAllowlistOnly.openrouter", () => {
     assert.equal(off["providerAllowlist.openrouter"].length, 0, "the allowlist list is left as it was");
   });
 
-  it("off: an unlisted account is served OpenRouter first on DeepSeek, still with the privacy pin and cash charge", () => {
+  it("off: an unlisted account gets OpenRouter only after Luminal, never as a first-choice candidate", () => {
     const config = readFreeConfig({ ...BASE_ENV, ...ENABLED, OPENROUTER_ALLOWLIST_ONLY: "false" });
     const deepseek = modelById(MODEL)!;
-    assert.equal(firstChoiceUpstreams(config, deepseek, spend, 100).includes("openrouter"), true);
-    assert.equal(firstChoiceUpstreams(config, deepseek, spend, 200).includes("openrouter"), true);
-    assert.equal(firstChoiceUpstreams(config, deepseek, spend, undefined).includes("openrouter"), true);
-    const served = routeServing(deepseek, gate, config, 100)!;
-    assert.equal(served.provider, "openrouter");
+    for (const person of [100, 200, undefined]) {
+      assert.equal(firstChoiceUpstreams(config, deepseek, spend, person).includes("openrouter"), false);
+      const served = routeServing(deepseek, gate, config, person)!;
+      assert.equal(served.provider, "luminal");
+      assert.deepEqual(served.backups, ["openrouter"]);
+    }
     // A Fast caller never gets it, even with the limit off: a Fast route has no OpenRouter.
     const fast = routeServing(deepseek, gate, config, 100, true);
     assert.notEqual(fast?.provider, "openrouter");
@@ -290,20 +305,51 @@ describe("OpenRouter allowlist limit: providerAllowlistOnly.openrouter", () => {
       const on = readFreeConfig({ ...BASE_ENV, ...ALLOWED, DEEPINFRA_API_KEY: "d", DEEPINFRA_STATUS: "on", DEEPINFRA_MODELS: GLM_MODELS });
       assert.equal(registryRoute(on, model, spend, 0, undefined, 100).upstreams.includes("openrouter"), true, id);
       assert.equal(registryRoute(on, model, spend, 0, undefined, 200).upstreams.includes("openrouter"), false, id);
+      assert.deepEqual(registryRoute({ ...on, "providerAllowlistOnly.openrouter": true }, model, spend, 0, undefined, 200), registryRoute(on, model, spend, 0, undefined, 200), "explicit true preserves the default");
+      assert.deepEqual(registryRoute({ ...on, "providerAllowlistOnly.openrouter": false }, model, spend, 0, undefined, 100), registryRoute(on, model, spend, 0, undefined, 100), "listed caller unchanged with either flag");
     }
   });
 
-  it("off: an end-to-end request from an unlisted account goes to OpenRouter when the limit is off, not while it is on", async () => {
-    const { service, token } = await member({ ...ENABLED, OPENROUTER_ALLOWLIST: "200", OPENROUTER_ALLOWLIST_ONLY: "false" });
-    service.setOpenRouter(() => completion(usage(1000, 50, 200, 0.125)));
-    const response = await chat(service, token, MODEL);
-    assert.equal(response.status, 200, await response.clone().text());
-    await response.text();
-    assert.equal(service.calls.openRouter.length, 1);
-    assert.deepEqual(service.calls.openRouter[0]!.body.provider, PIN);
-    await service.settle();
-    const row = db(service).prepare("SELECT upstream, credit_usd, cost_usd FROM requests WHERE upstream = 'openrouter'").get();
-    assert.deepEqual({ ...row }, { upstream: "openrouter", credit_usd: 0.125, cost_usd: 0.125 });
+  it("off: normal success never uses OpenRouter; failure of every normal upstream reaches it last for all three models", async () => {
+    for (const id of [MODEL, GLM, HY4]) {
+      for (const fail of [false, true]) {
+        const { service, token } = await member({ ...ENABLED, OPENROUTER_ALLOWLIST: "200", OPENROUTER_ALLOWLIST_ONLY: "false", DEEPINFRA_API_KEY: "d", DEEPINFRA_STATUS: "on", FIREWORKS_API_KEY: "f" });
+        const attempts: string[] = [];
+        const ordinary = (provider: string) => () => {
+          attempts.push(provider);
+          return fail ? new Response("unavailable", { status: 503 }) : completion(usage(1000, 50, 200, 0.01));
+        };
+        service.setLuminal(ordinary("luminal"));
+        service.setDeepInfra(ordinary("deepinfra"));
+        service.setFireworks(ordinary("fireworks"));
+        service.setOpenRouter(() => {
+          attempts.push("openrouter");
+          return completion(usage(1000, 50, 200, 0.125));
+        });
+        const response = await chat(service, token, id);
+        assert.equal(response.status, 200, await response.clone().text());
+        await response.text();
+        assert.equal(service.calls.openRouter.length, fail ? 1 : 0, `${id}: fail=${fail}`);
+        if (fail) {
+          assert.equal(attempts.at(-1), "openrouter");
+          assert.ok(attempts.includes("deepinfra"));
+          if (id === MODEL) assert.ok(attempts.includes("luminal"));
+          if (id === HY4) assert.ok(attempts.includes("fireworks"), "the ordinary Hy4 backup is tried before OpenRouter");
+          assert.deepEqual(service.calls.openRouter[0]!.body.provider, PIN);
+        }
+      }
+    }
+  });
+
+  it("off: when every other upstream is blocked OpenRouter alone can serve each model", () => {
+    const config = readFreeConfig({ ...BASE_ENV, ...ENABLED, LUMINAL_API_KEY: "", OPENROUTER_ALLOWLIST_ONLY: "false" });
+    for (const id of [MODEL, GLM, HY4]) {
+      const model = modelById(id)!;
+      const served = routeServing(model, gate, config, 200)!;
+      assert.equal(served.provider, "openrouter", id);
+      assert.deepEqual(served.backups ?? [], [], id);
+      assert.equal(routeServing(model, gate, { ...config, "providerAllowlistOnly.openrouter": true }, 200), undefined, id);
+    }
   });
 
   it("off: providerAllows lets every caller (and the no-caller internal check) through; Fireworks gating is untouched", () => {
