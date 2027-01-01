@@ -478,10 +478,11 @@ export async function releaseReviewHold(
     await owner.applyReviewHold(subscriptionId, false, c.now());
     if (invoice !== undefined) await completeRelease(c, { owner: row.github_id, subscriptionId, invoice, paidAt: row.at });
     const released = await dir.releasePaymentReview(subscriptionId, c.now());
-    if (!released) throw new Error("Payment review Directory release incomplete");
+    // A concurrent manual/automatic release may have committed first. Do not re-hold it.
+    if (!released && (await dir.paymentReviewRow(subscriptionId))?.held !== 0) throw new Error("Payment review Directory release incomplete");
     return { released, subscriptionId };
   } catch (error) {
-    await owner.applyReviewHold(subscriptionId, true, c.now());
+    if ((await dir.paymentReviewRow(subscriptionId))?.held !== 0) await owner.applyReviewHold(subscriptionId, true, c.now());
     throw error;
   }
 }

@@ -554,6 +554,23 @@ describe("ENG-1256 modes and release", () => {
     assert.deepEqual(await runPaymentReviewAuto(c), { evaluated: 0, released: 0 });
     noDestructiveActions(service, stripe);
   });
+  it("a concurrent completed release is not re-held when the Directory reports already released", async (t) => {
+    const { service, stripe, c } = await world("on");
+    const { session } = await payment(service, stripe);
+    const signed = await emailSignIn(service, "synthetic0@example.com", session.id);
+    const owner = parseAccountId(signed.account.accountId)!;
+    const dir = service.directory();
+    const original = dir.releasePaymentReview.bind(dir);
+    t.mock.method(dir, "releasePaymentReview", async (subscription: string, now: number) => {
+      await original(subscription, now);
+      return false;
+    });
+    const { releaseReviewHold } = await import("../src/payment-review.js");
+    assert.equal((await releaseReviewHold(c, session.subscription!)).released, false);
+    assert.equal((await rowOf(service, session)).held, 0);
+    assert.equal(await service.account(owner).paidPlan(service.clock.now), "plus");
+    noDestructiveActions(service, stripe);
+  });
   for (const failure of ["activation", "directory-throw", "directory-false"] as const) {
     it(failure + " failure restores the shared Account hold and retry activates once", async (t) => {
       const { service, stripe, c } = await world("on");
