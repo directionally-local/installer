@@ -220,14 +220,12 @@ async function firstChargeOfCheckout(c: Ctx, key: string, session: Record<string
 /** Slack post to the alerts webhook mentioning Sina and Ash: Stripe ids and signals only, no email. */
 export async function postReviewAlert(
   c: Ctx,
-  input: { subscriptionId: string; invoiceId: string | null; customerId: string | null; accountId: string | null; chargeId: string | null; signals: string[]; held: boolean; lookupFailed?: boolean; autoEvaluation?: string; autoOnly?: boolean },
+  input: { subscriptionId: string; invoiceId: string | null; customerId: string | null; accountId: string | null; chargeId: string | null; signals: string[]; held: boolean; lookupFailed?: boolean },
 ): Promise<boolean> {
   const url = c.env.SLACK_ALERT_WEBHOOK_URL ?? c.env.PRODUCT_ENG_WEBHOOK_URL;
   const lines = [
     `${SINA_MENTION} ${PRODUCT_ENG_OWNER_MENTION} ${
-      input.autoOnly
-        ? "PAYMENT REVIEW auto evaluation (ENG-1256)"
-        : input.lookupFailed
+      input.lookupFailed
         ? "PAYMENT REVIEW lookup failed (ENG-1135): nothing granted; the claim is refused and the webhook retries"
         : input.held
           ? "PAYMENT HELD for review (ENG-1135)"
@@ -239,13 +237,10 @@ export async function postReviewAlert(
     input.invoiceId ? `invoice: ${input.invoiceId}` : null,
     input.customerId ? `customer: ${input.customerId}` : null,
     input.accountId ? `account: ${input.accountId}` : null,
-    input.autoEvaluation ?? null,
     input.lookupFailed
       ? "Stripe could not be read for the card check; no evidence row was written (the next attempt decides)."
       : input.held
-        ? `plan NOT activated (account stays on Free).
-Release: POST /admin/payment-review/release?subscription=${encodeURIComponent(input.subscriptionId)}
-No refund or cancel was done.`
+        ? "plan NOT activated (account stays on Free). Release: POST /admin/payment-review/release?subscription=. No refund or cancel was done."
         : "plan activated.",
   ].filter((line): line is string => line !== null);
   const text = lines.join("\n");
@@ -290,11 +285,7 @@ async function decide(
     at: c.now(),
   });
   if (first && decision.notify) {
-    const autoEvaluation = decision.hold
-      ? await (await import("./payment-review-auto.js")).initialAutoReview(c, { subscription_id: input.subscriptionId, charge_id: input.chargeId, invoice_id: input.invoiceId, customer_id: input.customerId, github_id: input.githubId, signals: JSON.stringify(decision.signals), held: 1, at: c.now(), released_at: null })
-      : undefined;
-    const delivered = await postReviewAlert(c, { subscriptionId: input.subscriptionId, invoiceId: input.invoiceId, customerId: input.customerId, accountId: input.githubId !== null ? accountIdOf(input.githubId) : null, chargeId: input.chargeId, signals: decision.signals, held: decision.hold, autoEvaluation: autoEvaluation?.text });
-    if (delivered && autoEvaluation?.key) await (await import("./payment-review-auto.js")).markAutoReviewDelivered(c, autoEvaluation.key);
+    await postReviewAlert(c, { subscriptionId: input.subscriptionId, invoiceId: input.invoiceId, customerId: input.customerId, accountId: input.githubId !== null ? accountIdOf(input.githubId) : null, chargeId: input.chargeId, signals: decision.signals, held: decision.hold });
   }
   if (input.githubId !== null) await account(c, input.githubId).applyReviewHold(input.subscriptionId, decision.hold, c.now());
   // ENG-1230: append the fraud classification for this review verdict (read-only w.r.t. the

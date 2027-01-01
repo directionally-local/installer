@@ -1,5 +1,9 @@
 /** ENG-1256. Read-only Stripe evidence; the sole action is the existing admin hold release.
  * A bounded/incomplete history is NOT a clean history. No customer data goes into alerts.
+ *
+ * Runs only from the cron sweep (never inline on the webhook/claim path: it costs up to 40
+ * Stripe reads / 15s and the customer waits on the claim page). Shadow posts one verdict per
+ * payment to #product-eng with no mention; it does not re-alert.
  */
 import { directory, type Ctx, type Env } from "./app.js";
 import type { Fetch } from "../../shared/src/github.js";
@@ -7,7 +11,8 @@ import { directoryFor } from "./directory-rpc.js";
 import { readFreeConfig, type FreeConfig } from "./config.js";
 import { applyOverrides } from "./runtime-config.js";
 import type { PaymentReviewRow } from "./payment-review-store.js";
-import { postReviewAlert, releaseReviewHold } from "./payment-review.js";
+import { releaseReviewHold } from "./payment-review.js";
+import { postSlackText } from "./slack-feedback.js";
 import { idOf, invoiceSubscription, stripeRequest } from "./stripe.js";
 
 export const REVIEW_AUTO_WINDOW_MS = 10 * 60_000;
@@ -23,7 +28,12 @@ class EvidenceError extends Error {}
 type Rule = 1 | 2 | 3 | 4 | 5;
 export type AutoReviewDecision = { action: "hold" | "release"; rule: Rule; reason: string };
 const RELEASE_DECISION: AutoReviewDecision = { action: "release", rule: 5, reason: "CVC pass, risk_score <75, complete clean history, supported hold signals" };
+/** Per-subscription "one shadow verdict" key: the first delivered verdict wins, later evaluations skip. */
+const shadowVerdictKey = (subscriptionId: string) => "payment-review-auto-shadow-verdict:" + subscriptionId;
+/** A release done by "on" mode whose outcome alert is still undelivered (in "on" mode only). */
 const releaseAlertPending = (subscriptionId: string) => "payment-review-auto-release-alert-pending:" + subscriptionId;
+/** "on" mode: the payment's alert (held verdict, or release outcome) was delivered. */
+const onAlertedKey = (subscriptionId: string) => "payment-review-auto-on-alerted:" + subscriptionId;
 export interface AutoReviewEvidence {
   fraud?: boolean;
   blocked?: boolean;
@@ -81,12 +91,14 @@ export async function evaluatePaymentReview(c: Ctx, row: PaymentReviewRow): Prom
       clearTimeout(timer);
     }
   };
+  // A charge reference may come expanded (an object with an id); only a string id is fetched.
   const chargeOf = async (value: unknown): Promise<Record<string, any>> => {
+    if (value && typeof value === "object" && typeof (value as { id?: unknown }).id === "string") return value as Record<string, any>;
     const id = idOf(value);
     if (!id) throw new EvidenceError("missing charge reference");
     if (charges.has(id)) return charges.get(id)!;
     const charge = await read("/v1/charges/" + encodeURIComponent(id));
-    if (charge.id !== id || !idOf(charge.customer)) throw new EvidenceError("missing charge/customer evidence");
+    if (charge.id !== id) throw new EvidenceError("missing charge evidence");
     charges.set(id, charge);
     return charge;
   };
@@ -112,18 +124,16 @@ export async function evaluatePaymentReview(c: Ctx, row: PaymentReviewRow): Prom
   try {
     if (!row.charge_id || !row.customer_id || !row.invoice_id) throw new EvidenceError("missing held payment identifiers");
     const charge = await chargeOf(row.charge_id);
-    if (idOf(charge.customer) !== row.customer_id) throw new EvidenceError("held charge/customer mismatch");
+    if (charge.id !== row.charge_id || idOf(charge.customer) !== row.customer_id) throw new EvidenceError("held charge/customer mismatch");
     if (charge.disputed === true || charge.dispute != null) e.fraud = true;
     else {
-      // Neither endpoint accepts a customer filter. Scan complete lists and resolve charge.customer.
+      // Scoped to this payment: both endpoints accept a `charge` filter, so unrelated account
+      // history never costs a read (a card-testing wave cannot exhaust the budget or skew us).
       for (const path of ["/v1/radar/early_fraud_warnings", "/v1/disputes"]) {
         operation = path === "/v1/disputes" ? "dispute history" : "early fraud warning history";
-        for (const item of await list(path)) {
-          const related = await chargeOf(item.charge);
-          if (related.id === row.charge_id || idOf(related.customer) === row.customer_id) {
-            e.fraud = true;
-            return autoReviewDecision(e);
-          }
+        if ((await list(path, { charge: row.charge_id })).length > 0) {
+          e.fraud = true;
+          return autoReviewDecision(e);
         }
       }
       e.fraud = false;
@@ -140,33 +150,58 @@ export async function evaluatePaymentReview(c: Ctx, row: PaymentReviewRow): Prom
     operation = "rolling 24h payment_intent history";
     const since = Math.floor((c.now() - DAY_MS) / 1000);
     const until = Math.floor(c.now() / 1000);
+    // Rule 2 counts distinct failed intents for THIS CUSTOMER or THIS CARD FINGERPRINT (ticket).
+    // Nothing is fetched per event: a failure snapshot carries its PaymentMethod expanded, so one
+    // list page is one read however busy a card-testing wave. Unrelated events (another card, no
+    // customer, a non-card method) are skipped; this customer's unreadable failure fails closed.
     const fingerprintFailures = new Set<string>();
     const customerFailures = new Set<string>();
     // Deliberately UNFILTERED by customer: the same fingerprint can be tried across customers.
+    // Only failures attributable to THIS customer's identity are judged; everything else (other
+    // customers, other cards, non-card methods) is skipped, never fetched, never fatal.
     for (const event of await list("/v1/events", {
       type: "payment_intent.payment_failed", "created[gte]": since, "created[lte]": until,
     })) {
-      if (event.object !== "event" || event.type !== "payment_intent.payment_failed" || !Number.isSafeInteger(event.created) || event.created < 0) throw new EvidenceError("malformed failure event");
-      const pi = event.data?.object;
-      if (!pi || pi.object !== "payment_intent" || typeof pi.id !== "string" || !pi.id || pi.status !== "requires_payment_method") throw new EvidenceError("malformed failure snapshot");
+      if (event?.type !== "payment_intent.payment_failed") continue;
+      const pi = event?.data?.object;
+      // Not a usable failure event (truncated shape, unreadable time): malformed data fails closed.
+      if (event?.object !== "event" || typeof event.created !== "number" || !Number.isSafeInteger(event.created) || event.created < 0) {
+        throw new EvidenceError("malformed failure event");
+      }
       // Event time is the failure time; PI creation and its mutable current status are irrelevant.
       if (event.created < since || event.created > until) continue;
-      const customer = idOf(pi.customer);
+      if (!pi || pi.object !== "payment_intent" || typeof pi.id !== "string" || !pi.id) throw new EvidenceError("malformed failure snapshot");
+      // Only failures attributable to THIS customer or THIS card fingerprint are judged; every
+      // other event (another customer, another card, a non-card method) is skipped, never fetched.
+      const thisCustomer = idOf(pi.customer) === row.customer_id;
       let pm = pi.last_payment_error?.payment_method;
       if (typeof pm === "string") {
+        // Only this customer's failures are resolved, and they share the evidence read budget.
+        if (!thisCustomer) continue;
         const resolved = await read("/v1/payment_methods/" + encodeURIComponent(pm));
         if (resolved.id !== pm || resolved.object !== "payment_method") throw new EvidenceError("malformed failure payment_method");
         pm = resolved;
       }
-      if (pm != null && (typeof pm !== "object" || pm.object !== "payment_method" || typeof pm.id !== "string" || !pm.id || pm.type !== "card")) throw new EvidenceError("malformed failure payment_method");
-      let fp = pm?.card?.fingerprint;
-      if (typeof fp !== "string" || !fp) {
-        const latest = pi.latest_charge ? await chargeOf(pi.latest_charge) : undefined;
-        if (latest && (latest.status !== "failed" || idOf(latest.customer) !== customer)) throw new EvidenceError("failed charge identity/status incomplete");
-        fp = latest?.payment_method_details?.card?.fingerprint;
+      if (pm == null) {
+        // No payment method on the snapshot: counts for this customer, nothing to compare otherwise.
+        if (thisCustomer) customerFailures.add(pi.id);
+        continue;
       }
-      if (!customer || typeof fp !== "string" || !fp) throw new EvidenceError("failed payment_intent identity/fingerprint incomplete");
-      if (customer === row.customer_id) customerFailures.add(pi.id);
+      if (typeof pm !== "object" || pm.object !== "payment_method" || typeof pm.id !== "string" || !pm.id) {
+        if (thisCustomer) throw new EvidenceError("malformed failure payment_method");
+        continue;
+      }
+      if (pm.type !== "card") {
+        // A non-card failure (wallet, Link) has no card fingerprint: it only counts for its customer.
+        if (thisCustomer) customerFailures.add(pi.id);
+        continue;
+      }
+      const fp = pm.card?.fingerprint;
+      if (typeof fp !== "string" || !fp) {
+        if (thisCustomer) throw new EvidenceError("failed payment_intent fingerprint incomplete");
+        continue;
+      }
+      if (thisCustomer) customerFailures.add(pi.id);
       if (fp === fingerprint) fingerprintFailures.add(pi.id);
     }
     e.failedIntents = Math.max(customerFailures.size, fingerprintFailures.size);
@@ -198,30 +233,7 @@ export function autoReviewText(mode: FreeConfig["paymentReviewAuto"], decision: 
   return "paymentReviewAuto=" + mode + ": would " + decision.action + " (rule " + decision.rule + "): " + decision.reason;
 }
 
-/** Initial alert only: do not release inline while the claim/webhook is still applying its hold. */
-export async function initialAutoReview(c: Ctx, row: PaymentReviewRow): Promise<{ text: string; key?: string } | undefined> {
-  try {
-    const mode = await paymentReviewAutoMode(c);
-    if (mode === "off") return undefined;
-    const decision = await evaluatePaymentReview(c, row);
-    const text = autoReviewText(mode, decision);
-    console.log("payment review auto: " + row.subscription_id + ": " + text);
-    return { text, key: autoReviewObservationKey(row.subscription_id, mode, decision, true) };
-  } catch {
-    return { text: "paymentReviewAuto: would hold (rule 1): configuration/evidence unavailable" };
-  }
-}
-
-/** Shared by the initial notification and sweeps; includes fixed diagnostic and actual outcome. */
-function autoReviewObservationKey(subscriptionId: string, mode: FreeConfig["paymentReviewAuto"], decision: AutoReviewDecision, held: boolean): string {
-  return "payment-review-auto-alert:" + JSON.stringify([subscriptionId, mode, decision.rule, decision.action, decision.reason, held ? "held" : "released"]);
-}
-
-/** Mark only a delivered observation. Does not modify review or activation state in shadow. */
-export async function markAutoReviewDelivered(c: Ctx, key: string): Promise<void> {
-  await directory(c).claimGuardAlert(key, c.now(), DAY_MS);
-}
-
+/** Runs inside the cron sweep only: the claim/webhook path just applies the hold. */
 export async function runPaymentReviewAuto(c: Ctx): Promise<{ evaluated: number; released: number }> {
   const result = { evaluated: 0, released: 0 };
   const mode = await paymentReviewAutoMode(c);
@@ -229,7 +241,10 @@ export async function runPaymentReviewAuto(c: Ctx): Promise<{ evaluated: number;
   const dir = directory(c);
   const rows: PaymentReviewRow[] = [];
   for (const row of await dir.paymentReviewRows(false)) {
-    if (row.held || (row.released_at !== null && await dir.billingEventSeen(releaseAlertPending(row.subscription_id)))) rows.push(row);
+    // In shadow each held payment is evaluated and posted once; a delivered verdict is final.
+    if (mode === "shadow" && row.held && (await dir.billingEventSeen(shadowVerdictKey(row.subscription_id)))) continue;
+    // In "on" a released row is only revisited while its outcome alert is still undelivered.
+    if (row.held || (mode === "on" && row.released_at !== null && await dir.billingEventSeen(releaseAlertPending(row.subscription_id)))) rows.push(row);
   }
   // Rotate a bounded batch so old/unbound holds do not starve behind the newest rows.
   const offset = rows.length ? (Math.floor(c.now() / REVIEW_AUTO_WINDOW_MS) * REVIEW_AUTO_MAX_ROWS) % rows.length : 0;
@@ -271,17 +286,28 @@ export async function runPaymentReviewAuto(c: Ctx): Promise<{ evaluated: number;
           }
         }
       }
-      const text = autoReviewText(mode, decision) + outcome;
+      const text = mode === "shadow" ? autoReviewText("shadow", decision) : autoReviewText(mode, decision) + outcome;
       console.log("payment review auto: " + row.subscription_id + ": " + text);
-      const key = autoReviewObservationKey(row.subscription_id, mode, decision, held);
-      // No clearGuardAlert RPC exists. Serialize delivery with a releasable billing-event claim,
-      // then record the 24h observation only after Slack confirms success.
-      // A crashed worker cannot keep delivery claimed beyond this sweep window.
-      const delivery = key + ":delivery:" + Math.floor(c.now() / REVIEW_AUTO_WINDOW_MS);
+      // Shadow: one verdict per payment, posted once and never re-alerted. "on": one alert per
+      // payment (held once, or the release outcome), with a release outcome retried until sent.
+      const verdictKey = mode === "shadow" ? shadowVerdictKey(row.subscription_id) : onAlertedKey(row.subscription_id);
+      // A released row whose outcome was not delivered retries; a held row in "on" that already
+      // alerted is not re-posted (held once), so a deferred release is re-run by the next sweep.
+      if (await dir.billingEventSeen(verdictKey) && mode === "shadow") continue;
+      if (await dir.billingEventSeen(verdictKey) && mode === "on") {
+        const pendingRelease = !held && await dir.billingEventSeen(releaseAlertPending(row.subscription_id));
+        if (!pendingRelease) continue;
+      }
+      // Delivery is serialized with a releasable billing-event claim (a crashed worker only holds
+      // the claim for this sweep window); the verdict is recorded only after Slack confirms it.
+      const delivery = "payment-review-auto-alert-delivery:" + row.subscription_id + ":" + Math.floor(c.now() / REVIEW_AUTO_WINDOW_MS);
       if (await dir.markBillingEvent(delivery, "payment_review_auto.alert", c.now())) {
         try {
-          if (await dir.guardAlertAllowed(key, c.now(), DAY_MS) && await postReviewAlert(c, { subscriptionId: row.subscription_id, invoiceId: row.invoice_id, customerId: row.customer_id, accountId: null, chargeId: row.charge_id, signals: [], held, autoEvaluation: text, autoOnly: true })) {
-            await markAutoReviewDelivered(c, key);
+          if (await postAutoReviewAlert(c, row, held, text)) {
+            // In "on" a deferred release (still held after it ran) is not settled: the next sweep
+            // retries it and its eventual outcome alerts. Shadow's first delivered verdict is final.
+            const settled = mode === "shadow" || !held || !outcome.includes("release deferred");
+            if (settled) await dir.markBillingEvent(verdictKey, mode === "shadow" ? "payment_review_auto.shadow_verdict" : "payment_review_auto.alerted", c.now());
             if (!held) await dir.clearBillingEvent(releaseAlertPending(row.subscription_id));
           }
         } finally {
@@ -293,6 +319,39 @@ export async function runPaymentReviewAuto(c: Ctx): Promise<{ evaluated: number;
     }
   }
   return result;
+}
+
+/** "signals: country_mismatch, elevated" from the stored JSON, or null when empty/unreadable. */
+function reviewSignalsLine(raw: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 && parsed.every((x) => typeof x === "string") ? "signals: " + parsed.join(", ") : null;
+  } catch {
+    return null;
+  }
+}
+
+/** #product-eng only, no mention (Ash's review: shadow never pings Sina, and the verdict is
+ * posted once per payment); Stripe ids and fixed diagnostics only, never customer data. */
+async function postAutoReviewAlert(c: Ctx, row: PaymentReviewRow, held: boolean, text: string): Promise<boolean> {
+  // Same #product-eng alerts webhook as postReviewAlert (the manual payment-review alert).
+  const url = c.env.SLACK_ALERT_WEBHOOK_URL ?? c.env.PRODUCT_ENG_WEBHOOK_URL;
+  const lines = [
+    "PAYMENT REVIEW auto evaluation (ENG-1256)",
+    `sub: ${row.subscription_id}`,
+    reviewSignalsLine(row.signals),
+    row.charge_id ? `charge: ${row.charge_id}` : null,
+    row.invoice_id ? `invoice: ${row.invoice_id}` : null,
+    row.customer_id ? `customer: ${row.customer_id}` : null,
+    text,
+    held ? "plan NOT activated (account stays on Free)." : "plan activated.",
+  ].filter((line): line is string => line !== null);
+  const message = lines.join("\n");
+  if (!url) {
+    console.log(`payment review: no webhook configured: ${message}`);
+    return false;
+  }
+  return postSlackText(url, message, c.fetch, 3000, "payment review auto alert");
 }
 
 /** Same cron wrapper pattern as efw-refund.ts, with its own cadence and no new DO methods. */

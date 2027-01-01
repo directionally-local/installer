@@ -116,7 +116,7 @@ export interface FakeFailureEvent {
   data: { object: {
     id: string; object: "payment_intent"; customer: string | null; created: number;
     status: "requires_payment_method"; latest_charge: string | null;
-    last_payment_error: { payment_method: string | { id: string; object: "payment_method"; type: "card"; card: { fingerprint: string } } | null } | null;
+    last_payment_error: { payment_method?: string | { id: string; object: "payment_method"; type: string; card?: { fingerprint?: string } } | null } | null;
   } };
 }
 
@@ -136,7 +136,7 @@ export class FakeStripe {
   /** ENG-1256: explicit failure events, not a projection of current PI state. */
   disputes: Array<{ id: string; charge: string; created: number }> = [];
   failureEvents: FakeFailureEvent[] = [];
-  paymentMethods = new Map<string, { id: string; object: "payment_method"; type: "card"; card: { fingerprint: string } }>();
+  paymentMethods = new Map<string, { id: string; object: "payment_method"; type: string; card?: { fingerprint?: string } }>();
   customers = new Map<string, Record<string, unknown>>();
   refunds: URLSearchParams[] = [];
   /** The customer id each billing portal session was opened for (ENG-753). */
@@ -429,6 +429,9 @@ export class FakeStripe {
     if (method === "GET" && (path === "/v1/events" || path === "/v1/disputes")) {
       if ([...form.keys()].some((key) => key.startsWith("expand") || key === "customer")) throw new Error("fake Stripe: unsupported history filter/expansion");
       let rows: Array<FakeFailureEvent | { id: string; charge: string; created: number }> = path === "/v1/disputes" ? [...this.disputes] : this.failureEvents.filter((event) => event.type === form.get("type"));
+      // ENG-1256: Stripe's dispute list accepts a `charge` filter (and paginates the filtered list).
+      const chargeFilter = path === "/v1/disputes" ? form.get("charge") : null;
+      if (chargeFilter) rows = rows.filter((row) => (row as { charge?: string }).charge === chargeFilter);
       rows = rows.sort((a, b) => b.created - a.created);
       const gte = Number(form.get("created[gte]") ?? Number.NaN);
       const lte = Number(form.get("created[lte]") ?? Number.NaN);
@@ -468,6 +471,9 @@ export class FakeStripe {
       const createdGte = Number(form.get("created[gte]") ?? Number.NaN);
       let efws = [...this.efws].sort((a, b) => Number(b.created ?? 0) - Number(a.created ?? 0));
       if (Number.isFinite(createdGte)) efws = efws.filter((efw) => Number(efw.created ?? 0) >= createdGte);
+      // ENG-1256: Stripe's early fraud warning list accepts a `charge` filter.
+      const chargeFilter = form.get("charge");
+      if (chargeFilter) efws = efws.filter((efw) => efw.charge === chargeFilter);
       const startingAfter = form.get("starting_after");
       if (startingAfter) {
         const index = efws.findIndex((efw) => efw.id === startingAfter);
