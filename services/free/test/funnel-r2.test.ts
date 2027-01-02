@@ -20,7 +20,7 @@ import {
 } from "../src/funnel-r2.js";
 import { buildCapture, distinctId, sanitizeFunnelProps, type FunnelRow } from "../src/funnel-posthog.js";
 import { FUNNEL_EVENT_SCHEMA, mirrorableFunnelCount, r2DayRows } from "../src/funnel-events.js";
-import { gunzipText, type AnalyticsFetch, type AnalyticsR2Record } from "../src/analytics-outbox.js";
+import { ANALYTICS_OUTBOX_SCHEMA, gunzipText, type AnalyticsFetch, type AnalyticsR2Record } from "../src/analytics-outbox.js";
 
 /**
  * ENG-1259: the raw funnel archive in R2 (NDJSON.gz, our schema, kept forever). Unit tests for
@@ -45,6 +45,7 @@ function sqlite(): { sql: Sql; db: DatabaseSync } {
     },
   };
   for (const statement of FUNNEL_EVENT_SCHEMA) sql.exec(statement);
+  for (const statement of ANALYTICS_OUTBOX_SCHEMA) sql.exec(statement);
   return { sql, db };
 }
 
@@ -158,6 +159,13 @@ describe("funnel-r2: unit", () => {
     assert.equal(recs1[0]!.distinct_id, `v:${VID}`);
     assert.equal(recs1[0]!.props.path, "/");
     assert.equal(recs1[0]!.props.$lib, undefined);
+    const r2Rows = sql.exec<{ key: string; day: string; source: string; count: number; sums: string }>("SELECT key, day, source, count, sums FROM analytics_r2_objects").toArray();
+    assert.equal(r2Rows.length, 1);
+    assert.deepEqual({ ...r2Rows[0] }, { key: page1.key, day, source: "funnel", count: 1, sums: "{}" });
+    await funnelR2Page({ sql, bucket, day, limit: 2 });
+    const rerunRows = sql.exec<{ key: string; day: string; source: string; count: number }>("SELECT key, day, source, count FROM analytics_r2_objects WHERE key = ?", page1.key!).toArray();
+    assert.equal(rerunRows.length, 1, "re-running the same page keeps one row");
+    assert.equal(rerunRows[0]!.count, 1, "no double count");
     const page2 = await funnelR2Page({ sql, bucket, day, after: page1.next!, limit: 2 });
     assert.equal(page2.rows, 1);
     assert.equal(page2.events, 1);
@@ -342,7 +350,7 @@ describe("funnel-r2: admin route and daily cron", () => {
         const row = body.includes("event LIKE 'funnel_%'") ? [funnelCount, ...zeroSums] : [0, ...zeroSums];
         return new Response(JSON.stringify({ results: [row] }), { status: 200 });
       };
-      const at = Date.UTC(2027, 0, 2, 0, 12);
+      const at = Date.UTC(2027, 0, 2, 0, 25);
       service.clock.now = at;
       const ph = { key: "k", project: "857154", host: "https://us.posthog.com/api/projects/857154/query/", queryFetch: queryWith(2) as unknown as AnalyticsFetch };
       await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, at, 0);
@@ -358,7 +366,7 @@ describe("funnel-r2: admin route and daily cron", () => {
       const day2 = Date.UTC(2027, 0, 2, 10);
       insertRow(state.db, { id: "g1", at: day2, event: "web_visit", visitor: VID, props: { path: "/" } });
       insertRow(state.db, { id: "g2", at: day2 + 3_600_000, event: "account_created", account: 43, visitor: VID, props: { via: "github" } });
-      const at2 = Date.UTC(2027, 0, 3, 0, 12);
+      const at2 = Date.UTC(2027, 0, 3, 0, 25);
       service.clock.now = at2;
       const ph2 = { key: "k", project: "857154", host: "https://us.posthog.com/api/projects/857154/query/", queryFetch: queryWith(1) as unknown as AnalyticsFetch };
       await directory.analyticsOutboxCron(service.handlerFetcher, post, ph2, at2, 0);
