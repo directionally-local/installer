@@ -55,7 +55,7 @@ export function usageDayReemitTsMs(day: string, defaultTsMs: number): number {
 
 /** One outbox-bound analytics event: the payload the outbox stores and ships to PostHog. */
 export interface UsageAnalyticsEvent {
-  event: "request" | "usage_day";
+  event: "request" | "usage_day" | "usage_day_cost";
   /** `acct_…` account id; never an email or login. The outbox row uuid is UUIDv5("<source>:<record id>") (ENG-1226). */
   distinctId: string;
   /** When it happened, epoch ms (the request time; for usage_day, the day's midpoint, 12:00 UTC). */
@@ -177,6 +177,39 @@ export function usageDayAnalyticsEvent(row: UsageDayRow): UsageAnalyticsEvent {
   };
   return { event: "usage_day", distinctId: row.accountId, tsMs: usageDayTimestampMs(row.day), props };
 }
+
+/** The `usage_day_cost` event's record id for the outbox: `<acct id>:<yyyy-mm-dd>`, uuid UUIDv5("day_cost:<acct>:<date>"). */
+export function usageDayCostAnalyticsRecordId(accountId: string, date: string): string {
+  return `${accountId}:${date}`;
+}
+
+/** The `usage_day_cost` event (ENG-1292): one per account per UTC day, the corrected cost fields for days whose usage_day event was sent before the ENG-1292 fix. No requests/tokens: activity views ignore it. */
+export function usageDayCostAnalyticsEvent(row: { accountId: string; accountType: AccountType; day: string; costBilledUsd: number; costListUsd: number; costCreditUsd: number }): UsageAnalyticsEvent {
+  const props: Record<string, unknown> = {
+    date: row.day,
+    cost_list_nano: usdNano(row.costListUsd),
+    cost_billed_nano: usdNano(row.costBilledUsd),
+    cost_credit_nano: usdNano(row.costCreditUsd),
+    account_type: row.accountType,
+  };
+  return { event: "usage_day_cost", distinctId: row.accountId, tsMs: usageDayTimestampMs(row.day), props };
+}
+
+/** One UTC day's usage_day_cost enqueue result (ENG-1292). */
+export interface UsageDayCostSummary {
+  day: string;
+  accounts: number;
+  enqueued: number;
+  costListNano: number;
+  costBilledNano: number;
+  costCreditNano: number;
+}
+
+export type UsageDayCostBackfillResult =
+  | ({ ok: true; personRows: number; personRequests: number; financeRows: number } & UsageDayCostSummary)
+  | { ok: false; error: "day_out_of_range" | "day_not_closed" }
+  | { ok: false; error: "rate_limited"; retryAfterMs: number }
+  | { ok: false; error: "cost_coverage_missing"; day: string; personRows: number; personRequests: number; financeRows: number };
 
 /** One UTC day's usage_day enqueue result (ENG-1227/ENG-1288), for reconciliation. */
 export interface UsageDayEnqueueSummary {

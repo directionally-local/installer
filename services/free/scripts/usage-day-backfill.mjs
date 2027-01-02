@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // ENG-1288: one-off resumable admin backfill of PostHog `usage_day` events for past UTC days
 // (before 2027-01-01, the scheduled job's first day), one UTC day at a time, off-peak
-// (00:00-06:00 UTC) unless --force-now.
+// (00:00-06:00 UTC) unless --force-now. ENG-1292: --cost sends cost: true, selecting the
+// companion `usage_day_cost` backfill (corrected cost fields for days whose usage_day event was
+// already sent).
 //
 //   node services/free/scripts/usage-day-backfill.mjs \
 //        --from=2026-11-18 --to=2026-12-31 \
 //        [--admin-token-file=/root/work/secrets/admin-tok.json] \
-//        [--api-base=https://free.directionallylocal.com] [--force-now]
+//        [--api-base=https://free.directionallylocal.com] [--force-now] [--cost]
 //
 // Each day is one POST /admin/analytics/usage-day-backfill; the server enforces <=1 day/s and the
 // off-peak window. The script paces at least 1100 ms between requests and prints a line per day,
@@ -38,7 +40,7 @@ function dayStartMs(day) {
 
 /** Parse the flags; unknown flags are fatal (a typo must not silently change the pass). */
 export function parseArgs(argv) {
-  const out = { apiBase: "https://free.directionallylocal.com", tokenFile: "/root/work/secrets/admin-tok.json", from: undefined, to: undefined, forceNow: false };
+  const out = { apiBase: "https://free.directionallylocal.com", tokenFile: "/root/work/secrets/admin-tok.json", from: undefined, to: undefined, forceNow: false, cost: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -48,6 +50,7 @@ export function parseArgs(argv) {
     else if (flag === "--from") out.from = value();
     else if (flag === "--to") out.to = value();
     else if (flag === "--force-now") out.forceNow = true;
+    else if (flag === "--cost") out.cost = true;
     else throw new Error(`unknown argument ${flag}`);
   }
   if (out.from === undefined) throw new Error("--from is required (YYYY-MM-DD)");
@@ -79,7 +82,7 @@ function utcDays(from, to) {
 }
 
 /** The backfill loop over an injected fetch/clock, so tests can run it without the network. */
-export async function runBackfill({ apiBase, bearer, from, to, fetchImpl = fetch, now = Date.now, sleepMs = sleep, minIntervalMs = MIN_INTERVAL_MS, forceNow = false, onProgress = () => {}, offPeakCheck = null }) {
+export async function runBackfill({ apiBase, bearer, from, to, fetchImpl = fetch, now = Date.now, sleepMs = sleep, minIntervalMs = MIN_INTERVAL_MS, forceNow = false, cost = false, onProgress = () => {}, offPeakCheck = null }) {
   const days = utcDays(from, to);
   const stats = {
     days: 0,
@@ -113,7 +116,7 @@ export async function runBackfill({ apiBase, bearer, from, to, fetchImpl = fetch
       response = await fetchImpl(`${apiBase}/admin/analytics/usage-day-backfill`, {
         method: "POST",
         headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json", "user-agent": "dl-admin/1" },
-        body: JSON.stringify({ day, ...(forceNow ? { forceNow: true } : {}) }),
+        body: JSON.stringify({ day, ...(forceNow ? { forceNow: true } : {}), ...(cost ? { cost: true } : {}) }),
       });
     } catch {
       stats.stopped = "edge_error";
@@ -180,7 +183,7 @@ if (invokedPath.endsWith("usage-day-backfill.mjs")) {
   const args = parseArgs(process.argv.slice(2));
   if (!args.forceNow && !isOffPeak()) { console.error("outside the off-peak window (00:00-06:00 UTC); run it then, or pass --force-now to override (not recommended)."); process.exit(3); }
   const bearer = readAdminBearer(args.tokenFile);
-  const stats = await runBackfill({ apiBase: args.apiBase, bearer, from: args.from, to: args.to, forceNow: args.forceNow, offPeakCheck: args.forceNow ? null : () => isOffPeak(), onProgress: (line) => console.log(line) });
+  const stats = await runBackfill({ apiBase: args.apiBase, bearer, from: args.from, to: args.to, forceNow: args.forceNow, cost: args.cost, offPeakCheck: args.forceNow ? null : () => isOffPeak(), onProgress: (line) => console.log(line) });
   const how = stats.stopped ? `STOPPED (${stats.stopped})` : "done";
   console.log(`${how}: days ${stats.days}, ok ${stats.okDays}, accounts ${stats.accounts}, enqueued ${stats.enqueued}, requests ${stats.requests}, tokens_real ${stats.tokensReal}, tokens_counted ${stats.tokensCounted}, cost_list_usd ${fmtUsd(stats.costListNano)}, cost_billed_usd ${fmtUsd(stats.costBilledNano)}, cost_credit_usd ${fmtUsd(stats.costCreditNano)}${stats.stopped ? `, resume --from=${stats.nextDay}` : ""}`);
   if (stats.stopped) process.exit(4);
