@@ -11521,6 +11521,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
     return json(result, 200, { "cache-control": "no-store" });
   }
   if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);
+  if (rest === "analytics/usage-day-backfill") return adminAnalyticsUsageDayBackfill(c, method, now);
   // ENG-1228: the Stripe customer -> acct_<base36> map from the Directory customers table only
   // (a few hundred rows; not a heavy report read, so it stays up while adminReportsOff is on).
   if (rest === "analytics/customer-map.json") {
@@ -13234,6 +13235,38 @@ async function adminAnalyticsFunnelR2(c: Ctx, method: string, now: number): Prom
   }
   const { ok: _ok, ...page } = result;
   return json(page);
+}
+
+/**
+ * POST /admin/analytics/usage-day-backfill (ENG-1288): enqueue the `usage_day` events for one
+ * closed UTC day before 2027-01-01 into the analytics outbox (backfill rows carry
+ * historical_migration). Off-peak only (00:00-06:00 UTC) unless forceNow: true; <=1 request/s
+ * server-side (Directory). Body: { day: "YYYY-MM-DD", forceNow?: boolean }.
+ */
+async function adminAnalyticsUsageDayBackfill(c: Ctx, method: string, now: number): Promise<Response> {
+  if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/analytics/usage-day-backfill.");
+  const body = (await readJson(c)) ?? {};
+  if (typeof body.day !== "string") return apiError(400, "invalid_request", 'Send {day: "YYYY-MM-DD"} (a UTC day).');
+  const range = parseUtcDay(body.day);
+  if (!range) return apiError(400, "invalid_request", "day must be a UTC date YYYY-MM-DD.");
+  if (range.endMs > now) return apiError(400, "invalid_request", "day must be a closed UTC day (yesterday or earlier).");
+  if (body.forceNow !== undefined && typeof body.forceNow !== "boolean") return apiError(400, "invalid_request", "forceNow must be a boolean.");
+  const forceNow = body.forceNow === true;
+  if (!forceNow && !isFunnelBackfillOffPeak(now)) return apiError(409, "off_peak", "Outside the off-peak window (00:00-06:00 UTC); send forceNow: true to override.");
+  const result = await directory(c).usageDayBackfill(Math.floor(range.startMs / DAY_MS), now);
+  if (!result.ok) {
+    if (result.error === "rate_limited") return apiError(429, "rate_limited", "At most 1 day request per second; retry shortly.");
+    if (result.error === "cost_coverage_missing") {
+      return json(
+        { error: { code: "cost_coverage_missing", message: "request_finance rows for this day do not cover its person_daily requests; refusing to enqueue zero-cost usage_day events." }, personRows: result.personRows, personRequests: result.personRequests, financeRows: result.financeRows },
+        409,
+      );
+    }
+    if (result.error === "day_not_closed") return apiError(400, "invalid_request", "day must be a closed UTC day (yesterday or earlier).");
+    return apiError(400, "invalid_request", "day must be before 2027-01-01 (the scheduled usage_day job covers 2027-01-01 onward).");
+  }
+  const { ok: _ok, ...summary } = result;
+  return json(summary);
 }
 
 /**
