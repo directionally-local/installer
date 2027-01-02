@@ -68,7 +68,7 @@ export const ANALYTICS_ALARM_MS = 30_000;
 export const POSTHOG_BATCH_URL = "https://us.i.posthog.com/batch/";
 
 /** Sources, per shared/analytics-events.md. */
-export type AnalyticsSource = "req" | "stripe" | "day" | "fraud";
+export type AnalyticsSource = "req" | "stripe" | "day" | "fraud" | "account";
 
 export interface AnalyticsEnqueueArgs {
   /** Hash to uuid = UUIDv5("<source>:<recordId>"). */
@@ -396,7 +396,7 @@ export interface AnalyticsBucket {
 // ---------------------------------------------------------------------------------------------
 
 /** Sources the daily count+sum check compares (funnel rows are archived separately, ENG-1259). */
-export const ANALYTICS_CHECK_SOURCES = ["req", "stripe", "day", "fraud", "funnel"] as const;
+export const ANALYTICS_CHECK_SOURCES = ["req", "stripe", "day", "fraud", "account", "funnel"] as const;
 
 /** One NDJSON line in the raw archive. Field order is the line schema. */
 export interface AnalyticsR2Record {
@@ -645,11 +645,12 @@ export const CHECK_SUM_FIELDS = [
   "proration_cents",
 ] as const;
 
-/** Event name -> outbox source (the schema's sources are req | stripe | day | fraud). */
+/** Event name -> outbox source (the schema's sources are req | stripe | day | fraud | account). */
 export function sourceOfEvent(event: string): string {
   if (event === "request") return "req";
   if (event === "usage_day") return "day";
   if (event === "fraud_level_changed") return "fraud";
+  if (event === "block_changed") return "account";
   if (event.startsWith("stripe_")) return "stripe";
   return "other";
 }
@@ -777,7 +778,7 @@ export async function runAnalyticsOutboxCheck(args: {
 }
 
 /**
- * The PostHog side of the check: a HogQL query for one source (req | stripe | day | fraud) over
+ * The PostHog side of the check: a HogQL query for one source (req | stripe | day | fraud | account) over
  * the window, outbox events only. The ingestion token (POSTHOG_TOKEN) is write-only, so this
  * needs a read key: POSTHOG_API_KEY + POSTHOG_PROJECT_ID (857154) when set; otherwise an
  * account-level read key POSTHOG_QUERY_TOKEN + POSTHOG_ACCOUNT_ID via /api/organizations/...
@@ -798,9 +799,11 @@ export function posthogSourceQuery(env: { POSTHOG_API_KEY?: string; POSTHOG_PROJ
           ? "event = 'usage_day'"
           : source === "fraud"
             ? "event = 'fraud_level_changed'"
-            : source === "funnel"
-              ? "event LIKE 'funnel_%'"
-              : "event LIKE 'stripe_%'";
+            : source === "account"
+              ? "event = 'block_changed'"
+              : source === "funnel"
+                ? "event LIKE 'funnel_%'"
+                : "event LIKE 'stripe_%'";
     // Funnel events are mirrored server-side (no $lib outbox marker); the other sources are outbox-only.
     const libCond = source === "funnel" ? "" : "properties.$lib = 'dl-analytics-outbox' AND ";
     const query = `SELECT count() AS n, ${sums} FROM events WHERE timestamp >= '${range.fromIso}' AND timestamp < '${range.toIso}' AND ${libCond}${sourceCond}`;
