@@ -766,3 +766,61 @@ describe("ENG-753: refusal and plan_cap copy for several subscriptions", () => {
     assert.match(String(mails[0]!.text), /on your Plus plan/);
   });
 });
+
+describe("ENG-1236: admin cancel without refund", () => {
+  it("cancels only the named subscription, with no refund call", async () => {
+    const { service, stripe } = await world();
+    const { session: plus, signedIn, account, token } = await paidAccount(service, stripe, "plus", "cancel2@example.com");
+    const { session: starter } = await claimPlan(service, stripe, token, "starter", "cancel2@example.com");
+    const cookie = await adminCookie(service);
+    const canceled = await service.request("POST", "/admin/paid/cancel", {
+      headers: { cookie },
+      body: { accountId: signedIn.account.accountId, subscriptionId: starter.subscription },
+    });
+    assert.equal(canceled.status, 200, await canceled.clone().text());
+    assert.deepEqual(await canceled.json(), { canceled: true, alreadyCanceled: false, subscriptionId: starter.subscription });
+    assert.equal(stripe.subscriptions.get(starter.subscription!)!.status, "canceled");
+    assert.equal(stripe.subscriptions.get(plus.subscription!)!.status, "active");
+    assert.equal(stripe.refunds.length, 0, "no refund call");
+    const person = accountObject(service, account);
+    const rows = await person.listSubscriptions();
+    assert.equal(rows.find((row: any) => row.subscriptionId === starter.subscription).state, "canceled");
+    assert.equal(rows.find((row: any) => row.subscriptionId === plus.subscription).state, "active");
+    assert.equal((await person.billing()).refundedAt, null, "no refunded mark");
+    assert.equal((await accountOf(service, token)).plan.id, "plus");
+  });
+
+  it("404s when the subscription is not on the account", async () => {
+    const { service, stripe } = await world();
+    const first = await paidAccount(service, stripe, "plus", "cancel3a@example.com");
+    const second = await paidAccount(service, stripe, "plus", "cancel3b@example.com");
+    const cookie = await adminCookie(service);
+    const refused = await service.request("POST", "/admin/paid/cancel", {
+      headers: { cookie },
+      body: { accountId: first.signedIn.account.accountId, subscriptionId: second.session.subscription },
+    });
+    assert.equal(refused.status, 404);
+    assert.equal(await errorCode(refused), "no_subscription");
+    assert.equal(stripe.subscriptions.get(second.session.subscription!)!.status, "active");
+    assert.equal(stripe.subscriptions.get(first.session.subscription!)!.status, "active");
+    assert.equal(stripe.refunds.length, 0);
+  });
+
+  it("is idempotent on a subscription already canceled", async () => {
+    const { service, stripe } = await world();
+    const { session: plus, signedIn, account, token } = await paidAccount(service, stripe, "plus", "cancel4@example.com");
+    const { session: starter } = await claimPlan(service, stripe, token, "starter", "cancel4@example.com");
+    const cookie = await adminCookie(service);
+    const body = { accountId: signedIn.account.accountId, subscriptionId: starter.subscription };
+    const first = await service.request("POST", "/admin/paid/cancel", { headers: { cookie }, body });
+    assert.equal(first.status, 200, await first.clone().text());
+    const again = await service.request("POST", "/admin/paid/cancel", { headers: { cookie }, body });
+    assert.equal(again.status, 200, await again.clone().text());
+    assert.deepEqual(await again.json(), { canceled: true, alreadyCanceled: true, subscriptionId: starter.subscription });
+    assert.equal(stripe.subscriptions.get(starter.subscription!)!.status, "canceled");
+    assert.equal(stripe.subscriptions.get(plus.subscription!)!.status, "active");
+    assert.equal(stripe.refunds.length, 0, "no refund call");
+    const person = accountObject(service, account);
+    assert.equal((await person.billing()).refundedAt, null);
+  });
+});
