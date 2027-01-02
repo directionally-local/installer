@@ -1,11 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createService, type Service } from "./harness.js";
-import { PAID_VARS, PRICES, WEBHOOK_SECRET } from "./paid-fixtures.js";
+import { DL, FakeStripe, PAID_VARS, PRICES, WEBHOOK_SECRET, emailSignIn, freshCheckoutIp } from "./paid-fixtures.js";
 import type { StripeEvent } from "../src/stripe.js";
 
 // After the harness: the module reaches app.ts, which needs its cloudflare: stubs.
-const { stripeEvent, uuidV5, stripeAnalyticsEventUuid, stripeAnalyticsUuid, enqueueStripeAnalytics } = await import("../src/stripe-analytics.js");
+const { stripeEvent, uuidV5, stripeAnalyticsEventUuid, stripeAnalyticsUuid, enqueueStripeAnalytics, buildStripeIdentify } = await import("../src/stripe-analytics.js");
 
 /** ENG-1228: stripe_* analytics events, ids only. No email, name, address or card data. */
 
@@ -265,5 +265,54 @@ describe("webhook writes one outbox row per live stripe_* event (ENG-1228)", () 
     assert.equal(await dir.billingEventSeen("evt_out_throw"), true, "billing event not marked");
     const outbox = dir.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM analytics_outbox WHERE source = 'stripe'").toArray() as Array<{ n: number }>;
     assert.equal(outbox[0]!.n, 0);
+  });
+});
+
+describe("stripe identity link at Checkout claim (ENG-1228)", () => {
+  it("buildStripeIdentify is a deterministic $identify from stripe:<cus> to acct_, ids only", async () => {
+    const a = await buildStripeIdentify("cus_1", "acct_abc", 1798870000000);
+    const b = await buildStripeIdentify("cus_1", "acct_abc", 1798870000000);
+    assert.deepEqual(a, b);
+    assert.equal(a.event, "$identify");
+    assert.equal(a.distinct_id, "acct_abc");
+    assert.equal(a.timestamp, new Date(1798870000000).toISOString());
+    assert.equal(a.properties.$anon_distinct_id, "stripe:cus_1");
+    assert.equal(a.properties.$geoip_disable, true);
+    assert.equal(a.uuid, await uuidV5("6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14", "stripe-identify:cus_1"));
+    const all = JSON.stringify(a).toLowerCase();
+    for (const leak of ["@", "login", "email", "name"]) assert.ok(!all.includes(leak), `no ${leak} in the identify`);
+  });
+
+  it("a signed-out Checkout claimed onto a new account posts one $identify stitching stripe:<cus> to the account", async () => {
+    const service = await createService({ ...PAID_VARS, CARD_TRIAL: "false", PAID_PLANS: "true", DL_ONLY: "false", POSTHOG_TOKEN: "phc_test_token" }, { userEmail: true, email: true });
+    service.clock.now = Date.UTC(2027, 0, 2, 10);
+    const stripe = new FakeStripe(service);
+    const posthog: Array<{ url: string; body: any }> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      if (String(url).startsWith("https://us.i.posthog.com/")) {
+        posthog.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+        return new Response('{"status":"Ok"}', { status: 200 });
+      }
+      return realFetch(url, init);
+    }) as typeof fetch;
+    try {
+      const response = await service.request("POST", "/web/checkout/plan", { body: { plan: "plus" }, headers: DL, ip: freshCheckoutIp() });
+      assert.equal(response.status, 200, await response.clone().text());
+      const { sessionId } = (await response.json()) as { sessionId: string };
+      const session = stripe.pay(sessionId, "payer@example.com");
+      const signedIn = await emailSignIn(service, "payer@example.com", session.id);
+      await service.settle();
+      const identifies = posthog.filter((p) => p.body.event === "$identify" && String(p.body.properties?.$anon_distinct_id ?? "").startsWith("stripe:cus_"));
+      assert.equal(identifies.length, 1, JSON.stringify(posthog.map((p) => p.body.event)));
+      const event = identifies[0]!.body;
+      assert.equal(identifies[0]!.url, "https://us.i.posthog.com/capture/");
+      assert.equal(event.api_key, "phc_test_token");
+      assert.equal(event.distinct_id, signedIn.account.accountId);
+      assert.equal(event.properties.$anon_distinct_id, `stripe:${session.customer}`);
+      assert.equal(event.properties.$geoip_disable, true);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
