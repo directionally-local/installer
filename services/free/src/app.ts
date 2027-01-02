@@ -26,7 +26,7 @@ import { INTERNAL_ACCOUNT_CODE, INTERNAL_ACCOUNT_MESSAGE, INTERNAL_NAME_MAX, SYN
 import { sendOwnerPaymentAlert } from "./owner-payment-alerts.js";
 import { sendGrowthPaymentNotice, sendGrowthRefundNotice } from "./growth-payments.js";
 import { analyticsAccountOf, enqueueStripeAnalytics } from "./stripe-analytics.js";
-import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, recordEarlyFraudWarning, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
+import { accountView, adminCancelEmails, applyChargeDispute, applyChargeRefunded, applyPlanEvent, noteCancelSource, recordEarlyFraudWarning, checkedEmail, githubCallback, githubStart, googleCallback, googleStart, PAID_WEB_SESSION_TTL_S, paidAdmin, paidV1, paidWebRoute, PaymentReviewUnavailable, SESSION_COOKIE, sessionCookie, WEB_PKCE_REQUIRED } from "./paid-web.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { mcpRoute } from "./mcp.js";
 import { inlineAnthropicPdfs, inlineResponsesPdfs } from "./pdf-text.js";
@@ -13038,6 +13038,8 @@ async function deletePerson(c: Ctx, githubId: number, body: Record<string, unkno
         await wipeStripe(c.fetch, key, { customers: money.customers, subscriptions: money.subscriptions, payments: refs.payments }, stripe, async (refunded) => {
           await sendGrowthRefundNotice(c, { reason: "account-reset", amountCents: refunded.amountCents, currency: "usd" });
           await recordFunnel(c, { id: `refund:${refunded.charge}`, at: c.now(), event: "refunded", props: { amountCents: refunded.amountCents } });
+        }, async (subscriptionId) => {
+          await noteCancelSource(c, subscriptionId, "admin_reset");
         });
       } catch (error) {
         if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}. No data was deleted; run the reset again to finish.`, { stripe });

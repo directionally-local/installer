@@ -2066,6 +2066,8 @@ const ADDED_COLUMNS: Array<[table: string, column: string, definition: string]> 
   ["people", "github_verified_email_at", "INTEGER"],
   ["funnel_events", "visitor", "TEXT"],
   ["try_keys", "visitor_id", "TEXT"],
+  // ENG-1295: why a cancel_why email was skipped (refund/fraud/admin cancellation); NULL when sent.
+  ["email_log", "skip_reason", "TEXT"],
 ];
 
 /** Days of `daily_activity` whose DeepSeek cost is filled in from the request log when the column is added. */
@@ -3932,12 +3934,12 @@ export class DirectoryObject extends DurableObject {
    * email: whether the account exists and whether it could receive one at all. undefined when
    * there is no such person.
    */
-  async personEmailFacts(githubId: number): Promise<{ status: string; hasEmail: boolean; stopped: boolean; admittedVia: string } | undefined> {
+  async personEmailFacts(githubId: number): Promise<{ status: string; hasEmail: boolean; stopped: boolean; admittedVia: string; email: string | null } | undefined> {
     const row = this.ctx.storage.sql
       .exec<{ email: string | null; email_stop: number; status: string; admitted_via: string }>("SELECT email, email_stop, status, admitted_via FROM people WHERE github_id = ?", githubId)
       .toArray()[0];
     if (!row) return undefined;
-    return { status: row.status, hasEmail: row.email !== null, stopped: row.email_stop === 1, admittedVia: row.admitted_via };
+    return { status: row.status, hasEmail: row.email !== null, stopped: row.email_stop === 1, admittedVia: row.admitted_via, email: row.email };
   }
 
   /** Whether this kind and period already has a claim (pending or sent): the backfill's dedupe read. */
@@ -7936,6 +7938,11 @@ export class DirectoryObject extends DurableObject {
   /** ENG-1213: releases a claimed billing event (an EFW claim whose refund failed), so a retry can act. */
   async clearBillingEvent(id: string): Promise<void> {
     this.ctx.storage.sql.exec("DELETE FROM billing_events WHERE id = ?", id);
+  }
+
+  /** ENG-1295: the kind recorded for a billing event id, or undefined when absent. */
+  async billingEventKind(id: string): Promise<string | undefined> {
+    return this.ctx.storage.sql.exec<{ kind: string }>("SELECT kind FROM billing_events WHERE id = ?", id).toArray()[0]?.kind;
   }
 
   /** Claims the owner's payment email for a Stripe event; false when it was already sent (or is being sent). */
@@ -12283,7 +12290,7 @@ export class DirectoryObject extends DurableObject {
    * are skipped defensively; the route validates first. Returns how many rows were inserted.
    */
   /** ENG-951: records one sent automatic email in the shared email log, source "automated". */
-  async logEmailEntry(_githubId: number, email: string, kind: string, _period: string, subject: string, sender: string, at: number, messageId: string): Promise<void> {
+  async logEmailEntry(_githubId: number, email: string, kind: string, _period: string, subject: string, sender: string, at: number, messageId: string, skipReason?: string): Promise<void> {
     const match = /<([^<>\s]+)>/.exec(sender);
     await this.logEmailEntries([
       {
@@ -12295,6 +12302,7 @@ export class DirectoryObject extends DurableObject {
         messageId,
         source: "automated",
         agent: null,
+        ...(skipReason ? { skipReason } : {}),
       },
     ]);
   }
@@ -12310,8 +12318,8 @@ export class DirectoryObject extends DurableObject {
       try {
         const rows = sql
           .exec<{ id: number }>(
-            `INSERT OR IGNORE INTO email_log (address, subject, purpose, sender, ts, message_id, source, agent, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+            `INSERT OR IGNORE INTO email_log (address, subject, purpose, sender, ts, message_id, source, agent, skip_reason, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
             entry.address,
             entry.subject,
             entry.purpose,
@@ -12320,6 +12328,7 @@ export class DirectoryObject extends DurableObject {
             entry.messageId,
             entry.source,
             entry.agent ?? null,
+            entry.skipReason ?? null,
             entry.createdAt ?? entry.ts,
           )
           .toArray();
@@ -12358,8 +12367,8 @@ export class DirectoryObject extends DurableObject {
     const rawLimit = filter.limit ?? 100;
     const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 100;
     const rows = this.ctx.storage.sql
-      .exec<{ address: string; subject: string; purpose: string; sender: string; ts: number; message_id: string; source: EmailLogRow["source"]; agent: string | null }>(
-        `SELECT address, subject, purpose, sender, ts, message_id, source, agent FROM email_log
+      .exec<{ address: string; subject: string; purpose: string; sender: string; ts: number; message_id: string; source: EmailLogRow["source"]; agent: string | null; skip_reason: string | null }>(
+        `SELECT address, subject, purpose, sender, ts, message_id, source, agent, skip_reason FROM email_log
          ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
          ORDER BY ts DESC, id DESC LIMIT ?`,
         ...params,
@@ -12375,12 +12384,13 @@ export class DirectoryObject extends DurableObject {
       messageId: row.message_id,
       source: row.source,
       agent: row.agent,
+      skipReason: row.skip_reason ?? null,
     }));
   }
 
   /** Whether an address got an email of this purpose since `since` (and up to `until`), with the newest 20 rows. */
   async checkEmailLog(input: { address: string; purpose: string; since: number; until?: number }): Promise<EmailLogCheck> {
-    const where = ["address = ?", "purpose = ?", "ts >= ?"];
+    const where = ["address = ?", "purpose = ?", "ts >= ?", "skip_reason IS NULL"];
     const params: unknown[] = [normaliseAddress(input.address), input.purpose.trim().toLowerCase(), input.since];
     if (input.until !== undefined) {
       where.push("ts <= ?");
@@ -12392,8 +12402,8 @@ export class DirectoryObject extends DurableObject {
       .exec<{ count: number; last_ts: number | null }>(`SELECT COUNT(*) AS count, MAX(ts) AS last_ts FROM email_log WHERE ${clause}`, ...params)
       .toArray()[0];
     const rows = sql
-      .exec<{ address: string; subject: string; purpose: string; sender: string; ts: number; message_id: string; source: EmailLogRow["source"]; agent: string | null }>(
-        `SELECT address, subject, purpose, sender, ts, message_id, source, agent FROM email_log
+      .exec<{ address: string; subject: string; purpose: string; sender: string; ts: number; message_id: string; source: EmailLogRow["source"]; agent: string | null; skip_reason: string | null }>(
+        `SELECT address, subject, purpose, sender, ts, message_id, source, agent, skip_reason FROM email_log
          WHERE ${clause} ORDER BY ts DESC, id DESC LIMIT 20`,
         ...params,
       )
@@ -12412,6 +12422,7 @@ export class DirectoryObject extends DurableObject {
         messageId: row.message_id,
         source: row.source,
         agent: row.agent,
+        skipReason: row.skip_reason ?? null,
       })),
     };
   }

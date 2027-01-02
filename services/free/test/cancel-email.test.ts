@@ -5,6 +5,7 @@ import { buy, DL, emailSignIn, FakeStripe, PAID_VARS, webhook } from "./paid-fix
 import { parseAccountId } from "../src/accounts.js";
 import { USER_EMAILS } from "../src/user-emails.js";
 import { adminCookie } from "./admin-web.js";
+import { PROBE_CRON } from "../src/probes.js";
 
 /**
  * cancel_why: the founder's follow-up email after a paid-plan cancellation. It goes out once
@@ -31,6 +32,11 @@ async function paid(service: Service, stripe: FakeStripe, plan: "starter" | "plu
 
 const subject = USER_EMAILS.cancel_why.subject;
 const cancelEmails = (service: Service) => service.calls.userEmail.filter((mail) => mail.subject === subject);
+
+async function adminHeaders(service: Service): Promise<Record<string, string>> {
+  await service.signIn({ id: ADMIN_ID, login: "owner" });
+  return { cookie: await adminCookie(service) };
+}
 
 /** The subscription as Stripe sends it, with a cancellation set. */
 function canceling(stripe: FakeStripe, subscription: { id: string }, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -317,5 +323,139 @@ describe("cancel_why: POST /admin/cancel-emails", () => {
     ).json()) as any;
     assert.equal(body.wouldSend, 0);
     assert.equal(body.considered, 0);
+  });
+});
+
+describe("ENG-1295: cancel_why skips refund/fraud/admin cancellations", () => {
+  const cancelWhyRows = (service: Service) =>
+    [...service.namespaces.DIRECTORY!.instances.get("directory")!.state.db.prepare("SELECT address, subject, purpose, skip_reason, source FROM email_log WHERE purpose = 'cancel_why'").all()] as Array<Record<string, unknown>>;
+
+  it("skips an EFW auto-refund cancellation and logs efw_refund", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    const charge = stripe.charges.get("ch_first_1")!;
+    charge.invoice = "in_first_1";
+    charge.amount = 2000;
+    charge.amount_refunded = 0;
+    charge.refunded = false;
+    charge.disputed = false;
+    stripe.efws.push({ id: "issfr_1", object: "radar.early_fraud_warning", charge: "ch_first_1", fraud_type: "unauthorized_use_of_card", actionable: true, created: stripe.now });
+    await (service.handler as any).scheduled({ cron: PROBE_CRON, scheduledTime: service.clock.now }, service.env);
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    assert.equal(sub.status, "canceled");
+    const result = await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(sub), status: "canceled", ended_at: stripe.now });
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 0);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "efw_refund");
+    assert.equal(rows[0]!.address, "pat@example.com");
+    assert.equal(rows[0]!.source, "automated");
+  });
+
+  it("skips an admin refund cancellation and logs admin_refund", async () => {
+    const { service, stripe } = await world();
+    const { subscription, signedIn } = await paid(service, stripe, "plus", "pat@example.com");
+    const refund = await service.request("POST", "/admin/paid/refund", { headers: await adminHeaders(service), body: { accountId: signedIn.account.accountId, force: true } });
+    assert.equal(refund.status, 200, await refund.clone().text());
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    sub.canceled_at = stripe.now;
+    sub.ended_at = stripe.now;
+    const result = await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(sub), status: "canceled", canceled_at: stripe.now, ended_at: stripe.now });
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 0);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "admin_refund");
+  });
+
+  it("skips an admin cancel endpoint cancellation and logs admin_cancel", async () => {
+    const { service, stripe } = await world();
+    const { subscription, signedIn } = await paid(service, stripe, "plus", "pat@example.com");
+    const canceled = await service.request("POST", "/admin/paid/cancel", { headers: await adminHeaders(service), body: { accountId: signedIn.account.accountId, subscriptionId: subscription.id } });
+    assert.equal(canceled.status, 200, await canceled.clone().text());
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    const result = await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(sub), status: "canceled", canceled_at: stripe.now, ended_at: stripe.now });
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 0);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "admin_cancel");
+  });
+
+  it("skips a disputed latest charge and logs disputed_charge", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    stripe.charges.get("ch_first_1")!.disputed = true;
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    const result = await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(sub), status: "canceled", ended_at: stripe.now });
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 0);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "disputed_charge");
+  });
+
+  it("skips a refunded latest charge and logs refunded_charge", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    const charge = stripe.charges.get("ch_first_1")!;
+    charge.refunded = true;
+    charge.amount_refunded = 2000;
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    const result = await webhook(service, "customer.subscription.deleted", { ...stripe.subscriptionObject(sub), status: "canceled", ended_at: stripe.now });
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 0);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "refunded_charge");
+  });
+
+  it("skips a Stripe cancellation_details.reason other than cancellation_requested", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    const result = await webhook(service, "customer.subscription.updated", canceling(stripe, subscription, { cancellation_details: { reason: "payment_failed" } }));
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 0);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "stripe_reason:payment_failed");
+  });
+
+  it("still sends for a user-requested cancellation and writes no skip row", async () => {
+    const { service, stripe } = await world();
+    const { subscription } = await paid(service, stripe, "plus", "pat@example.com");
+    const result = await webhook(service, "customer.subscription.updated", canceling(stripe, subscription, { cancellation_details: { reason: "cancellation_requested" } }));
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 1);
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, null);
+  });
+
+  it("backfill skips an admin-refunded cancellation and logs admin_refund once", async () => {
+    const { service, stripe } = await world();
+    const { subscription, signedIn } = await paid(service, stripe, "plus", "pat@example.com");
+    const refund = await service.request("POST", "/admin/paid/refund", { headers: await adminHeaders(service), body: { accountId: signedIn.account.accountId, force: true } });
+    assert.equal(refund.status, 200, await refund.clone().text());
+    const sub = stripe.subscriptions.get(subscription.id)!;
+    sub.canceled_at = stripe.now;
+    sub.ended_at = stripe.now;
+    const headers = await adminHeaders(service);
+    const dry = await service.request("POST", "/admin/cancel-emails", { headers, body: { sinceDays: 1, dryRun: true } });
+    assert.equal(dry.status, 200, await dry.clone().text());
+    const dryBody = (await dry.json()) as any;
+    assert.equal(dryBody.wouldSend, 0);
+    assert.equal(dryBody.skipped.notUserRequested, 1);
+    const live = await service.request("POST", "/admin/cancel-emails", { headers, body: { sinceDays: 1, dryRun: false } });
+    assert.equal(live.status, 200, await live.clone().text());
+    const liveBody = (await live.json()) as any;
+    assert.equal(liveBody.sent, 0);
+    assert.equal(liveBody.skipped.notUserRequested, 1);
+    const again = await service.request("POST", "/admin/cancel-emails", { headers, body: { sinceDays: 1, dryRun: false } });
+    assert.equal(again.status, 200, await again.clone().text());
+    const rows = cancelWhyRows(service);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skip_reason, "admin_refund");
   });
 });

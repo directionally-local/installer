@@ -62,6 +62,24 @@ describe("email log helpers", () => {
     assert.equal(parseEmailLogEntry(entry({ source: "other" })).ok, false);
     assert.equal(parseEmailLogEntry(entry({ agent: "x".repeat(41) })).ok, false);
   });
+
+  it("accepts a skipReason, normalises it, and rejects empty or too-long values", () => {
+    const ok = parseEmailLogEntry(entry({ skipReason: "  Admin_Refund  " }));
+    assert.equal(ok.ok, true);
+    if (ok.ok) assert.equal(ok.value.skipReason, "admin_refund");
+    const absent = parseEmailLogEntry(entry());
+    assert.equal(absent.ok, true);
+    if (absent.ok) assert.equal(absent.value.skipReason, undefined);
+    const nulled = parseEmailLogEntry(entry({ skipReason: null }));
+    assert.equal(nulled.ok, true);
+    if (nulled.ok) assert.equal(nulled.value.skipReason, undefined);
+    const empty = parseEmailLogEntry(entry({ skipReason: "   " }));
+    assert.equal(empty.ok, false);
+    if (!empty.ok) assert.equal(empty.message, "skipReason must be 1 to 80 characters.");
+    const long = parseEmailLogEntry(entry({ skipReason: "x".repeat(81) }));
+    assert.equal(long.ok, false);
+    if (!long.ok) assert.equal(long.message, "skipReason must be 1 to 80 characters.");
+  });
 });
 
 describe("machine email log route", () => {
@@ -193,6 +211,22 @@ describe("machine email log route", () => {
     assert.equal((await s.request("GET", "/email-log/check?address=alice@example.com", { token: TOKEN })).status, 400);
     assert.equal((await s.request("GET", "/email-log/check?address=alice@example.com&purpose=broadcast.abc&days=0", { token: TOKEN })).status, 400);
     assert.equal((await s.request("GET", "/email-log/check?address=alice@example.com&purpose=broadcast.abc&days=91", { token: TOKEN })).status, 400);
+  });
+
+  it("returns a skipped row from listEmailLog with its skipReason, and check ignores it", async () => {
+    const s = await createService({ EMAIL_LOG_TOKEN: TOKEN }, { userEmail: true });
+    s.clock.now = NOW;
+    const posted = await postEntries(s, [entry({ address: "alice@example.com", purpose: "cancel_why", ts: NOW - 1000, messageId: "<skip@x>", skipReason: "Admin_Refund" })]);
+    assert.equal(posted.status, 200);
+    const rows = await s.directory().listEmailLog({ purpose: "cancel_why" });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.skipReason, "admin_refund");
+    const check = await s.request("GET", "/email-log/check?address=alice@example.com&purpose=cancel_why", { token: TOKEN });
+    assert.equal(check.status, 200);
+    const body = (await check.json()) as { found: boolean; count: number; entries: unknown[] };
+    assert.equal(body.found, false);
+    assert.equal(body.count, 0);
+    assert.equal(body.entries.length, 0);
   });
 
   it("caps check entries at 20 while counting all matches", async () => {

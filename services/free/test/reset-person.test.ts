@@ -175,6 +175,11 @@ describe("POST /admin/people/:githubId/reset", () => {
     assert.ok(stripe.deletedCustomers.has(session.customer!));
     const refundCall = service.calls.stripe.find((call) => call.path === "/v1/refunds" && call.method === "POST")!;
     assert.match(refundCall.headers["idempotency-key"]!, /^reset-refund-ch_/);
+    // ENG-1295: the admin reset marks the cancellation, so cancel_why never emails a reset person.
+    assert.deepEqual(
+      { ...(directoryDb.prepare("SELECT kind FROM billing_events WHERE id = ?").get(`cancel-source:${session.subscription}`) as { kind: string }) },
+      { kind: "admin_reset" },
+    );
 
     // Nothing left that points at them; the key stops.
     assert.deepEqual(leftovers(directoryDb, account, session.customer!, session.subscription!), {});
