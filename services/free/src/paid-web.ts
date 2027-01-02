@@ -74,7 +74,7 @@ import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFER
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
 import { sendCapture } from "./funnel-posthog.js";
 import { buildStripeIdentify } from "./stripe-analytics.js";
-import { sendPlainEmail } from "./user-email-send.js";
+import { sendPlainEmail, userEmailSender } from "./user-email-send.js";
 import { blocklistView, CHECKOUT_BLOCK_MS, CHECKOUT_FAIL_LIMIT, CHECKOUT_FAIL_WINDOW_MS, checkoutFailKeys, cleanBlockEmail } from "./checkout-blocklist.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
 import { cancelPlanLine } from "./user-emails.js";
@@ -3279,8 +3279,9 @@ function stripeTimeMs(value: unknown): number | undefined {
  * are shared and nobody gets it twice. Skipped: a trial that never paid, an excluded customer,
  * an unknown or inactive account, no email, a stop, an admin, an account with a renewing
  * subscription now (a cancellation that was undone, or a new plan after it), and one already
- * emailed. Sends nothing on a dry run, which is the default. Counts only: the response and
- * the log never carry an account id, an address or a name.
+ * emailed. Also skipped (ENG-1295): a refund/fraud/admin cancellation, logged with a skip
+ * reason on a live run. Sends nothing on a dry run, which is the default. Counts only: the
+ * response and the log never carry an account id, an address or a name.
  */
 export async function adminCancelEmails(c: Ctx, method: string, config: FreeConfig): Promise<Response> {
   if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/cancel-emails only.");
@@ -3294,7 +3295,7 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
   const key = c.config.stripe.secretKey!;
   const prices = c.config.stripe.prices ?? {};
   const dir = directory(c);
-  const skipped = { trial: 0, excluded: 0, noAccount: 0, notActive: 0, noEmail: 0, stopped: 0, admin: 0, renewed: 0, alreadySent: 0 };
+  const skipped = { trial: 0, excluded: 0, noAccount: 0, notActive: 0, noEmail: 0, stopped: 0, admin: 0, renewed: 0, alreadySent: 0, notUserRequested: 0 };
   let considered = 0;
   let sent = 0;
   let wouldSend = 0;
@@ -3361,6 +3362,12 @@ export async function adminCancelEmails(c: Ctx, method: string, config: FreeConf
         }
         if (await dir.userEmailClaimed(owner, "cancel_why", id)) {
           skipped.alreadySent += 1;
+          continue;
+        }
+        const cancelSkip = await cancelWhySkipReason(c, subscription);
+        if (cancelSkip) {
+          skipped.notUserRequested += 1;
+          if (!dryRun) await logCancelWhySkip(c, owner, id, cancelSkip);
           continue;
         }
         if (dryRun) {
@@ -3448,6 +3455,7 @@ async function adminRefund(c: Ctx): Promise<Response> {
       amountCents: typeof refund.amount === "number" ? Math.round(refund.amount) : null,
       currency: typeof refund.currency === "string" ? refund.currency : "usd",
     });
+    await noteCancelSource(c, subscriptionId, "admin_refund");
     await cancelSubscription(c.fetch, key, subscriptionId);
     if (person && accountNumber !== undefined) {
       const eventAt = Math.floor(c.now() / 1000);
@@ -3498,9 +3506,18 @@ async function adminCancel(c: Ctx): Promise<Response> {
   if (!target) return apiError(404, "no_subscription", "That subscription is not on this account.");
   let result: { canceled: boolean };
   try {
+    await noteCancelSource(c, subscriptionId, "admin_cancel");
     result = await cancelSubscription(c.fetch, c.config.stripe.secretKey!, subscriptionId);
   } catch (error) {
-    if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
+    if (error instanceof StripeError) {
+      // The cancel did not go through: drop the marker so a later user-requested cancel still emails.
+      try {
+        await directory(c).clearBillingEvent(`cancel-source:${subscriptionId}`);
+      } catch {
+        // The marker only suppresses an email; never fail the response over it.
+      }
+      return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
+    }
     throw error;
   }
   const eventAt = Math.floor(c.now() / 1000);
@@ -3558,7 +3575,7 @@ export async function chargeSubscriptionId(c: Ctx, charge: Record<string, any>, 
 }
 
 /** Ends only the identified, owned plan after Stripe cancellation succeeds. */
-export async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId: string; funnelId: string; amountCents: number; reason?: string }): Promise<{ remaining: boolean }> {
+export async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { subscriptionId: string; funnelId: string; amountCents: number; reason?: string; cancelSource?: CancelSource }): Promise<{ remaining: boolean }> {
   const person = account(c, accountNumber);
   const dir = directory(c);
   const key = c.config.stripe.secretKey;
@@ -3568,6 +3585,7 @@ export async function endPlanForRefund(c: Ctx, accountNumber: number, opts: { su
   if (!target) throw new Error("Refund subscription is not an owned plan");
   if (target.state === "active" || target.state === "past_due") {
     if (!key) throw new Error("Stripe is not configured");
+    await noteCancelSource(c, target.subscriptionId, opts.cancelSource ?? "refund");
     await cancelSubscription(c.fetch, key, target.subscriptionId);
     const row = target;
     await person.applySubscription({ subscriptionId: row.subscriptionId, state: "canceled", periodEnd: null, eventAt });
@@ -3601,6 +3619,7 @@ export async function cancelSubscriptionForEfwRefund(c: Ctx, accountNumber: numb
   if (!target) throw new Error("Refund subscription is not on this account");
   if (target.state === "active" || target.state === "past_due") {
     if (!key) throw new Error("Stripe is not configured");
+    await noteCancelSource(c, target.subscriptionId, "efw_refund");
     await cancelSubscription(c.fetch, key, target.subscriptionId);
     await person.applySubscription({ subscriptionId: target.subscriptionId, state: "canceled", periodEnd: null, eventAt });
   }
@@ -3709,6 +3728,7 @@ export async function applyChargeDispute(c: Ctx, event: StripeEvent): Promise<st
         subscriptionId,
         funnelId: `refund:${str(charge.id) || chargeId}`,
         amountCents: amount,
+        cancelSource: "dispute",
       });
       await alert(c, [
         {
@@ -3942,18 +3962,107 @@ function trialNeverPaid(subscription: Record<string, any>): boolean {
   return canceledAt !== undefined && trialEnd !== undefined && canceledAt < trialEnd;
 }
 
+type CancelSource = "admin_refund" | "admin_cancel" | "admin_reset" | "efw_refund" | "refund" | "dispute";
+
+/** ENG-1295: records why a subscription was cancelled, so cancel_why can skip non-user cancellations. */
+export async function noteCancelSource(c: Ctx, subscriptionId: string, source: CancelSource): Promise<void> {
+  try {
+    await directory(c).markBillingEvent(`cancel-source:${subscriptionId}`, source, c.now());
+  } catch {
+    console.error("cancel source note failed");
+  }
+}
+
+/** The latest charge behind a subscription's latest invoice, or undefined when it can't be read. */
+async function latestCharge(c: Ctx, key: string, subscription: Record<string, any>): Promise<Record<string, any> | undefined> {
+  try {
+    const invoice = await latestInvoice(c, key, subscription);
+    if (!invoice) return undefined;
+    const direct = idOf(invoice.charge);
+    if (direct) return await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(direct)}`);
+    const invoiceId = idOf(invoice);
+    if (!invoiceId) return undefined;
+    const payment = await invoicePayment(c.fetch, key, invoiceId);
+    if (!payment) return undefined;
+    if ("charge" in payment) {
+      const chargeId = idOf(payment.charge);
+      if (!chargeId) return undefined;
+      return await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`);
+    }
+    const intentId = idOf(payment.payment_intent);
+    if (!intentId) return undefined;
+    const intent = await stripeRequest(c.fetch, key, "GET", `/v1/payment_intents/${encodeURIComponent(intentId)}`, { expand: ["latest_charge"] });
+    const chargeId = idOf(intent.latest_charge);
+    if (!chargeId) return undefined;
+    return await stripeRequest(c.fetch, key, "GET", `/v1/charges/${encodeURIComponent(chargeId)}`);
+  } catch {
+    return undefined;
+  }
+}
+
+/** ENG-1295: why a cancellation was not user-requested, or undefined when it was. */
+async function cancelWhySkipReason(c: Ctx, subscription: Record<string, any>): Promise<string | undefined> {
+  if (typeof subscription.id === "string") {
+    try {
+      const source = await directory(c).billingEventKind(`cancel-source:${subscription.id}`);
+      if (typeof source === "string" && source.length > 0) return source;
+    } catch {
+      // Fall through to the Stripe signals.
+    }
+  }
+  const details = subscription.cancellation_details;
+  if (details && typeof details === "object" && !Array.isArray(details)) {
+    const reason = (details as Record<string, unknown>).reason;
+    if (typeof reason === "string" && reason.length > 0 && reason !== "cancellation_requested") {
+      return `stripe_reason:${reason.toLowerCase().replace(/[^a-z0-9_]+/g, "_")}`;
+    }
+  }
+  const key = c.config.stripe.secretKey;
+  if (key) {
+    const charge = await latestCharge(c, key, subscription);
+    if (charge) {
+      if (charge.refunded === true || (typeof charge.amount_refunded === "number" && charge.amount_refunded > 0)) return "refunded_charge";
+      if (charge.disputed === true || (charge.dispute !== null && typeof charge.dispute === "object")) return "disputed_charge";
+    }
+  }
+  return undefined;
+}
+
+/** ENG-1295: records a skipped cancel_why in email_log with its reason (never silent). */
+async function logCancelWhySkip(c: Ctx, owner: number, subscriptionId: string, reason: string): Promise<void> {
+  try {
+    const dir = directory(c);
+    // Already emailed (a scheduled cancel, then a refund/fraud cancel before the period ended):
+    // there is no skipped send to record.
+    if (await dir.userEmailClaimed(owner, "cancel_why", subscriptionId)) return;
+    const facts = await dir.personEmailFacts(owner);
+    if (!facts?.email) return;
+    const { config } = await runtime(c);
+    await dir.logEmailEntry(owner, facts.email, "cancel_why", subscriptionId, `cancel_why skipped: ${reason}`, userEmailSender(config, "cancel_why").from, c.now(), `skip-cancel_why-${owner}-${subscriptionId}`, reason);
+  } catch {
+    console.error("cancel_why skip log failed");
+  }
+}
+
 /**
  * The founder's follow-up after a cancellation (cancel_why, user-emails.ts): one email per
  * subscription, keyed on its id, so a redelivered event never sends twice and a cancellation
  * that is undone and set again never sends a second one. `subscription.cancel_at_period_end`
  * true or a `cancel_at` time is a subscription set to cancel at its period end; a deleted
- * event is one that has ended. A trial that never paid is left out. Never throws: a failed
- * email can't fail Stripe's webhook, and only counts are logged, never an address.
+ * event is one that has ended. A trial that never paid is left out. ENG-1295: a cancellation
+ * from a refund, fraud or admin path is skipped and recorded in the email log with its reason.
+ * Never throws: a failed email can't fail Stripe's webhook, and only counts are logged, never
+ * an address.
  */
 async function sendCancelEmail(c: Ctx, owner: number, subscription: Record<string, any>, tier: PlanId | undefined, type: string): Promise<void> {
   if (typeof subscription.id !== "string") return;
   const canceling = type === "customer.subscription.deleted" || subscription.cancel_at_period_end === true || typeof subscription.cancel_at === "number";
   if (!canceling || trialNeverPaid(subscription)) return;
+  const skip = await cancelWhySkipReason(c, subscription);
+  if (skip) {
+    await logCancelWhySkip(c, owner, subscription.id, skip);
+    return;
+  }
   try {
     const { config } = await runtime(c);
     await userEmail(c, config, "cancel_why", owner, subscription.id, { cancelWhy: { planline: cancelPlanLine(tier) } });

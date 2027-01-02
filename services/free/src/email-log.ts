@@ -24,6 +24,7 @@ export interface EmailLogEntry {
   source: EmailLogSource;
   agent?: string | null;
   createdAt?: number;
+  skipReason?: string | null;
 }
 
 export interface EmailLogRow {
@@ -35,6 +36,7 @@ export interface EmailLogRow {
   messageId: string;
   source: EmailLogSource;
   agent: string | null;
+  skipReason: string | null;
 }
 
 export interface EmailLogFilter {
@@ -74,7 +76,8 @@ export const EMAIL_LOG_SCHEMA = [
      message_id TEXT NOT NULL,
      source     TEXT NOT NULL,
      agent      TEXT,
-     created_at INTEGER NOT NULL
+     created_at INTEGER NOT NULL,
+     skip_reason TEXT
    )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS email_log_message_address ON email_log (message_id, address)`,
   `CREATE INDEX IF NOT EXISTS email_log_ts ON email_log (ts)`,
@@ -125,6 +128,13 @@ export function parseEmailLogEntry(raw: unknown): { ok: true; value: EmailLogEnt
     if (typeof r.createdAt !== "number" || !Number.isInteger(r.createdAt) || r.createdAt <= 0) return { ok: false, message: "createdAt must be a positive integer (Unix ms)." };
     createdAt = r.createdAt;
   }
+  let skipReason: string | undefined;
+  if (r.skipReason !== undefined && r.skipReason !== null) {
+    if (typeof r.skipReason !== "string") return { ok: false, message: "skipReason must be a string." };
+    const normalised = r.skipReason.trim().toLowerCase();
+    if (normalised.length < 1 || normalised.length > 80) return { ok: false, message: "skipReason must be 1 to 80 characters." };
+    skipReason = normalised;
+  }
   return {
     ok: true,
     value: {
@@ -137,6 +147,7 @@ export function parseEmailLogEntry(raw: unknown): { ok: true; value: EmailLogEnt
       source,
       agent,
       ...(createdAt !== undefined ? { createdAt } : {}),
+      ...(skipReason !== undefined ? { skipReason } : {}),
     },
   };
 }

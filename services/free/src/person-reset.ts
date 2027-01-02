@@ -32,6 +32,9 @@ export function emptyWipe(): StripeWipe {
 /** Told about each refund as it goes through, for the funnel (funnel-events.ts). */
 export type RefundedCharge = (refund: { charge: string; amountCents: number }) => Promise<void> | void;
 
+/** ENG-1295: told before each subscription is cancelled by the reset, so cancel_why can skip it. */
+export type CanceledSubscription = (subscriptionId: string) => Promise<void> | void;
+
 /** Stripe has no such object (any more): nothing left to undo. */
 function missing(error: unknown): boolean {
   return error instanceof StripeError && (error.status === 404 || error.code === "resource_missing" || /no such /i.test(error.message));
@@ -41,7 +44,7 @@ function missing(error: unknown): boolean {
  * Wipes the person's money in Stripe. `done` is filled as it goes, so a caller that catches a
  * StripeError still knows what happened before it. Throws StripeError on a real refusal.
  */
-export async function wipeStripe(fetcher: Fetch, secretKey: string, refs: StripeRefs, done: StripeWipe, onRefund?: RefundedCharge): Promise<void> {
+export async function wipeStripe(fetcher: Fetch, secretKey: string, refs: StripeRefs, done: StripeWipe, onRefund?: RefundedCharge, onCancel?: CanceledSubscription): Promise<void> {
   const get = (path: string, query: Record<string, unknown> = {}) => stripeRequest(fetcher, secretKey, "GET", path, query);
   const customers = new Set(refs.customers);
   // A payment's customer (a renewal, a top-up), in case nothing else maps it.
@@ -67,6 +70,13 @@ export async function wipeStripe(fetcher: Fetch, secretKey: string, refs: Stripe
     try {
       const status = listed ?? String((await get(path)).status);
       if (status === "canceled" || status === "incomplete_expired") continue;
+      // Before the DELETE: Stripe's subscription webhook can arrive while the reset still runs,
+      // and the marker keeps cancel_why from emailing a person whose account is being reset.
+      try {
+        await onCancel?.(id);
+      } catch {
+        // The marker only suppresses an email; the wipe goes on.
+      }
       await stripeRequest(fetcher, secretKey, "DELETE", path);
       done.subscriptionsCanceled++;
     } catch (error) {
