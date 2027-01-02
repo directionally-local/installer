@@ -369,6 +369,18 @@ describe("ENG-1295: cancel_why skips refund/fraud/admin cancellations", () => {
     assert.equal(rows[0]!.skip_reason, "admin_refund");
   });
 
+  it("admin refund clears the cancel-source marker when Stripe refuses the cancel", async () => {
+    const { service, stripe } = await world();
+    const { subscription, signedIn } = await paid(service, stripe, "plus", "pat@example.com");
+    stripe.failNextCancel = true;
+    const refund = await service.request("POST", "/admin/paid/refund", { headers: await adminHeaders(service), body: { accountId: signedIn.account.accountId, force: true } });
+    assert.equal(refund.status, 502);
+    assert.equal(await service.directory().billingEventKind(`cancel-source:${subscription.id}`), undefined, "the marker was cleared");
+    const result = await webhook(service, "customer.subscription.updated", canceling(stripe, subscription, { cancellation_details: { reason: "cancellation_requested" } }));
+    assert.equal(result.status, 200);
+    assert.equal(cancelEmails(service).length, 1, "the user-requested cancel still gets cancel_why");
+  });
+
   it("skips an admin cancel endpoint cancellation and logs admin_cancel", async () => {
     const { service, stripe } = await world();
     const { subscription, signedIn } = await paid(service, stripe, "plus", "pat@example.com");
