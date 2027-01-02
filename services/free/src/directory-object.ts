@@ -1,6 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { analyticsOutboxRun } from "./analytics-outbox-run.js";
-import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange, type SqlLike } from "./analytics-outbox.js";
+import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, seedAnalyticsR2Objects, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange, type SqlLike } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { ERRORS_CHUNK_MS, type ErrorsRollupChunk, type ErrorsRollupCombo } from "./vitals-errors.js";
 import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, REFERRED_SIGNUPS_START_DAY, type ActivationExperimentDay, type ActivationReferredDay, type ActivationRollupDaily, type RollupActivation } from "./vitals-activation.js";
@@ -2332,6 +2332,7 @@ export class DirectoryObject extends DurableObject {
       this.#startupStep("burn_daily", () => this.#backfillBurnDaily());
       this.#startupStep("moderation_quotes", () => this.#dropModerationQuotes());
       this.#startupStep("supplier_cost_watermark", () => this.#seedSupplierCostLiveFromId());
+      this.#startupBackfill("analytics_r2_seed", "analytics_r2_objects_seeded_v1", () => seedAnalyticsR2Objects(this.ctx.storage.sql));
     }));
   }
 
@@ -10823,10 +10824,11 @@ export class DirectoryObject extends DurableObject {
     // acked row whose R2 copy is missing), arm the 30s alarm so the next batches do not wait
     // for the next 10-minute tick.
     if (store.hasPending()) await this.ctx.storage.setAlarm(Math.max(at, Date.now()) + ANALYTICS_ALARM_MS);
-    // The daily check runs on the first tick after 00:10 UTC (yesterday is closed and the
-    // usage_day rows are in), once per UTC day whatever the tick's wall time.
+    // The daily check runs on the first tick after 00:20 UTC (the 00:25 tick): yesterday's
+    // usage_day rows are enqueued on the 00:15 tick, so waiting for 00:25 lets them drain and
+    // reach PostHog before the day source is compared. Once per UTC day whatever the tick's wall time.
     const utcDayStart = Math.floor(at / 86_400_000) * 86_400_000;
-    if (at < utcDayStart + 10 * 60_000) return;
+    if (at < utcDayStart + 20 * 60_000) return;
     const range = yesterdayUtc(at);
     if (!this.#markAlert(`analytics-outbox-check:${range.fromIso}`, at)) return;
     // ENG-1259: archive yesterday's funnel rows to R2 before the check, so the check sees them.
@@ -10848,14 +10850,30 @@ export class DirectoryObject extends DurableObject {
       const result = await runAnalyticsOutboxCheck({
         store,
         posthog: query,
-        r2Side: env.ANALYTICS_R2 ? () => readR2SideForCheck(env.ANALYTICS_R2, range as CheckRange) : undefined,
+        r2Side: env.ANALYTICS_R2 ? () => readR2SideForCheck(this.ctx.storage.sql, range as CheckRange) : undefined,
         range: range as CheckRange,
         post,
         funnelLedger: funnelLedger(this.ctx.storage.sql, range.fromMs, range.toMs),
       });
       if (result.posted) console.error("analytics outbox: daily check posted a mismatch");
+      else {
+        // One summary line per day so the check's run is verifiable in Worker logs/telemetry
+        // (ledger / PostHog / R2 counts per source; "na" = R2 not checked).
+        const summary = Object.entries(result.checks)
+          .map(([source, v]) => `${source}=${v.ledger.count}/${v.posthog.count}/${v.r2 === null ? "na" : v.r2.count}`)
+          .join(" ");
+        console.log("analytics outbox: daily check ok", range.fromIso, summary);
+      }
     } catch (error) {
-      console.error("analytics outbox: daily check failed", error instanceof Error ? error.name : "error");
+      const name = error instanceof Error ? error.name : "error";
+      const message = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
+      console.error("analytics outbox: daily check failed", `${name}: ${message}`);
+    }
+    // ENG-1266: prune the R2 running rows older than 30 days (the check only reads recent days).
+    try {
+      this.ctx.storage.sql.exec("DELETE FROM analytics_r2_objects WHERE day < ?", new Date(range.fromMs - 30 * 86_400_000).toISOString().slice(0, 10));
+    } catch (error) {
+      console.error("analytics outbox: prune r2 objects failed", error instanceof Error ? error.name : "error");
     }
   }
 

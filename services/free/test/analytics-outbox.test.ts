@@ -11,6 +11,8 @@ import {
   ANALYTICS_UUID_NAMESPACE,
   analyticsEnqueue,
   analyticsOutboxDrain,
+  checkDayOf,
+  checkDays,
   gunzipText,
   gzipText,
   ndjsonLines,
@@ -22,6 +24,7 @@ import {
   r2RecordProps,
   readR2SideForCheck,
   runAnalyticsOutboxCheck,
+  seedAnalyticsR2Objects,
   sourceOfEvent,
   sqlOutboxStore,
   utcDayOf,
@@ -585,7 +588,7 @@ describe("daily count+sum check", () => {
       for (const e of events) for (const [k, v] of Object.entries(e.properties as Record<string, unknown>)) if (typeof v === "number" && sumFields.has(k)) sums[k] = (sums[k] ?? 0) + v;
       return { count: events.length, sums };
     };
-    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(sql, range), range, post });
     assert.equal(res.posted, false);
     assert.deepEqual(posts, []);
     assert.equal(res.checks.req!.ledger.count, 5);
@@ -605,7 +608,7 @@ describe("daily count+sum check", () => {
     const posts: string[] = [];
     const range = { fromMs: now - 86_400_000, toMs: now + 86_400_000, fromIso: new Date(now - 86_400_000).toISOString(), toIso: new Date(now + 86_400_000).toISOString() };
     const posthog = async (source: string, _range: CheckRange): Promise<{ count: number; sums: Record<string, number> } | null> => (source === "req" ? { count: 1, sums: { tokens_counted: 10 } } : { count: 0, sums: {} });
-    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post: async (t: string) => (posts.push(t), true) });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(sql, range), range, post: async (t: string) => (posts.push(t), true) });
     assert.equal(res.posted, true);
     assert.equal(posts.length, 1);
     assert.match(posts[0]!, /mismatch/);
@@ -623,7 +626,7 @@ describe("daily count+sum check", () => {
     await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => now - 1000 });
     const posts: string[] = [];
     const range = { fromMs: now - 86_400_000, toMs: now + 86_400_000, fromIso: new Date(now - 86_400_000).toISOString(), toIso: new Date(now + 86_400_000).toISOString() };
-    const res = await runAnalyticsOutboxCheck({ store, r2Side: () => readR2SideForCheck(bucket, range), posthog: null, range, post: async (t: string) => (posts.push(t), true) });
+    const res = await runAnalyticsOutboxCheck({ store, r2Side: () => readR2SideForCheck(sql, range), posthog: null, range, post: async (t: string) => (posts.push(t), true) });
     assert.equal(res.posted, true);
     assert.match(posts[0]!, /PostHog not checked/);
   });
@@ -659,9 +662,10 @@ describe("daily count+sum check", () => {
     ];
     const records = rows.map((row) => funnelR2Record(row)!);
     await bucket.put(`events/dt=2027-01-01/source=funnel/1-2.ndjson.gz`, await gzipText(ndjsonLines(records)), { httpMetadata: { contentType: "application/gzip" } });
+    sql.exec("INSERT INTO analytics_r2_objects (key, day, source, count, sums) VALUES (?, ?, ?, ?, ?)", "k", "2027-01-01", "funnel", 2, "{}");
     const posts: string[] = [];
     const posthog = async (source: string): Promise<{ count: number; sums: Record<string, number> }> => (source === "funnel" ? { count: 2, sums: {} } : { count: 0, sums: {} });
-    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post: async (t: string) => (posts.push(t), true), funnelLedger: { count: 2, sums: {} } });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(sql, range), range, post: async (t: string) => (posts.push(t), true), funnelLedger: { count: 2, sums: {} } });
     assert.equal(res.posted, false);
     assert.deepEqual(posts, []);
     assert.equal(res.checks.funnel!.ledger.count, 2);
@@ -680,9 +684,10 @@ describe("daily count+sum check", () => {
       { id: "f2", at: Date.UTC(2027, 0, 1, 11), event: "account_created", account: 42, install: null, visitor: "visitor_0001", props: { via: "github" } },
     ];
     await bucket.put(`events/dt=2027-01-01/source=funnel/1-2.ndjson.gz`, await gzipText(ndjsonLines(rows.map((row) => funnelR2Record(row)!))), { httpMetadata: { contentType: "application/gzip" } });
+    sql.exec("INSERT INTO analytics_r2_objects (key, day, source, count, sums) VALUES (?, ?, ?, ?, ?)", "k", "2027-01-01", "funnel", 2, "{}");
     const posts: string[] = [];
     const posthog = async (source: string): Promise<{ count: number; sums: Record<string, number> }> => (source === "funnel" ? { count: 1, sums: {} } : { count: 0, sums: {} });
-    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post: async (t: string) => (posts.push(t), true), funnelLedger: { count: 2, sums: {} } });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(sql, range), range, post: async (t: string) => (posts.push(t), true), funnelLedger: { count: 2, sums: {} } });
     assert.equal(res.posted, true);
     assert.match(posts[0]!, /- funnel: ledger 2, PostHog 1, R2 2/);
   });
@@ -703,9 +708,13 @@ describe("daily count+sum check", () => {
     await runner("stripe", range);
     assert.match(calls[1]!, /event LIKE 'stripe_%'/);
     assert.match(calls[1]!, /properties\.\$lib = 'dl-analytics-outbox'/);
+    assert.match(calls[0]!, /timestamp >= '.*' AND timestamp < '.*'/);
     await runner("day", range);
     assert.match(calls[2]!, /event = 'usage_day'/);
     assert.match(calls[2]!, /properties\.\$lib = 'dl-analytics-outbox'/);
+    assert.match(calls[2]!, /toString\(properties\.date\) >=/);
+    assert.match(calls[2]!, /timestamp >=/);
+    assert.doesNotMatch(calls[2]!, /timestamp < '${range.toIso}'/);
     await runner("fraud", range);
     assert.match(calls[3]!, /event = 'fraud_level_changed'/);
     assert.match(calls[3]!, /properties\.\$lib = 'dl-analytics-outbox'/);
@@ -717,6 +726,133 @@ describe("daily count+sum check", () => {
     assert.doesNotMatch(calls[5]!, /\$lib/);
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: undefined, POSTHOG_PROJECT_ID: "857154" }, fetch), null);
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: "k", POSTHOG_PROJECT_ID: undefined }, fetch), null);
+  });
+
+  it("checkDays covers the UTC days of the range and checkDayOf buckets day rows by props.date", () => {
+    assert.deepEqual(checkDays({ fromMs: Date.UTC(2027, 0, 1), toMs: Date.UTC(2027, 0, 2), fromIso: "", toIso: "" }), { from: "2027-01-01", to: "2027-01-02" });
+    assert.deepEqual(checkDays({ fromMs: Date.UTC(2027, 0, 1, 12), toMs: Date.UTC(2027, 0, 3, 12), fromIso: "", toIso: "" }), { from: "2027-01-01", to: "2027-01-04" });
+    assert.equal(checkDayOf("day", Date.UTC(2027, 0, 2), { date: "2027-01-01" }), "2027-01-01");
+    assert.equal(checkDayOf("day", Date.UTC(2027, 0, 2), { date: "not-a-day" }), "2027-01-02");
+    assert.equal(checkDayOf("day", Date.UTC(2027, 0, 2), {}), "2027-01-02");
+    assert.equal(checkDayOf("req", Date.UTC(2027, 0, 2), { date: "2027-01-01" }), "2027-01-02");
+  });
+
+  it("ledger sums only numeric CHECK_SUM_FIELDS props in SQL, and a 2,000-row day does not throw", async () => {
+    const { sql } = sqlite();
+    const store = sqlOutboxStore(sql);
+    const ph = posthogFake();
+    const ts = Date.UTC(2027, 0, 1, 12);
+    analyticsEnqueue(sql, { source: "req", recordId: "sums-1", event: "request", distinctId: "acct_a", tsMs: ts, props: { tokens_counted: 5, tokens_in_fresh: "7", cost_list_nano: 1.5, model: "m" } });
+    await analyticsOutboxDrain({ store, token: "t", bucket: fakeBucket(), fetch: ph.fetch, now: () => ts + 1000 });
+    const g = store.ledger(Date.UTC(2027, 0, 1), Date.UTC(2027, 0, 2)).find((x) => x.source === "req")!;
+    assert.equal(g.count, 1);
+    assert.equal(g.sums.tokens_counted, 5);
+    assert.equal(g.sums.tokens_in_fresh, 0);
+    assert.equal(g.sums.cost_list_nano, 1.5);
+    assert.equal(g.sums.model, undefined);
+    const { sql: sql2 } = sqlite();
+    const store2 = sqlOutboxStore(sql2);
+    const ph2 = posthogFake();
+    for (let i = 0; i < 2000; i++) analyticsEnqueue(sql2, { source: "req", recordId: `bulk-${i}`, event: "request", distinctId: "acct_a", tsMs: ts, props: { tokens_counted: 2, cost_billed_nano: 1 } });
+    await analyticsOutboxDrain({ store: store2, token: "t", bucket: fakeBucket(), fetch: ph2.fetch, now: () => ts + 1000, limit: 5000 });
+    const bulk = store2.ledger(Date.UTC(2027, 0, 1), Date.UTC(2027, 0, 2)).find((x) => x.source === "req")!;
+    assert.equal(bulk.count, 2000);
+    assert.equal(bulk.sums.tokens_counted, 4000);
+    assert.equal(bulk.sums.cost_billed_nano, 2000);
+  });
+
+  it("day source buckets by props.date, not ts_ms, on ledger, R2 rows and the check", async () => {
+    const { sql } = sqlite();
+    const store = sqlOutboxStore(sql);
+    const bucket = fakeBucket();
+    const ph = posthogFake();
+    const ts = Date.UTC(2027, 0, 2, 0, 0, 0);
+    analyticsEnqueue(sql, { source: "day", recordId: "acct_a:2027-01-01", event: "usage_day", distinctId: "acct_a", tsMs: ts, props: { date: "2027-01-01", tokens_counted: 7 } });
+    await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => ts + 1000 });
+    const jan2 = { fromMs: Date.UTC(2027, 0, 2), toMs: Date.UTC(2027, 0, 3), fromIso: "2027-01-02T00:00:00.000Z", toIso: "2027-01-03T00:00:00.000Z" };
+    const jan1 = { fromMs: Date.UTC(2027, 0, 1), toMs: Date.UTC(2027, 0, 2), fromIso: "2027-01-01T00:00:00.000Z", toIso: "2027-01-02T00:00:00.000Z" };
+    assert.equal(store.ledger(jan2.fromMs, jan2.toMs, checkDays(jan2)).find((g) => g.source === "day"), undefined);
+    const jan1Ledger = store.ledger(jan1.fromMs, jan1.toMs, checkDays(jan1)).find((g) => g.source === "day")!;
+    assert.equal(jan1Ledger.count, 1);
+    assert.equal(jan1Ledger.sums.tokens_counted, 7);
+    const r2Rows = sql.exec<{ key: string; day: string; source: string; count: number; sums: string }>("SELECT key, day, source, count, sums FROM analytics_r2_objects").toArray();
+    assert.equal(r2Rows.length, 1);
+    assert.equal(r2Rows[0]!.day, "2027-01-01");
+    assert.equal(r2Rows[0]!.source, "day");
+    assert.equal(r2Rows[0]!.count, 1);
+    assert.equal(JSON.parse(r2Rows[0]!.sums).tokens_counted, 7);
+    const posts: string[] = [];
+    const posthog = async (_source: string): Promise<{ count: number; sums: Record<string, number> }> => ({ count: 0, sums: {} });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(sql, jan2), range: jan2, post: async (t: string) => (posts.push(t), true) });
+    assert.equal(res.posted, false);
+    assert.deepEqual(posts, []);
+    assert.equal(res.checks.day!.ledger.count, 0);
+    assert.equal(res.checks.day!.r2?.count, 0);
+  });
+
+  it("R2 running rows are idempotent per key and add a new row for a re-emitted row under a new key", async () => {
+    const { sql } = sqlite();
+    const store = sqlOutboxStore(sql);
+    const bucket = fakeBucket();
+    const ph = posthogFake();
+    const ts = Date.UTC(2027, 0, 1, 12);
+    analyticsEnqueue(sql, { source: "req", recordId: "idem-1", event: "request", distinctId: "acct_a", tsMs: ts, props: { tokens_counted: 3 } });
+    await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => ts + 1000 });
+    const rows1 = sql.exec<{ key: string; day: string; source: string; count: number }>("SELECT key, day, source, count FROM analytics_r2_objects").toArray();
+    assert.equal(rows1.length, 1);
+    const entry = { key: rows1[0]!.key, day: "2027-01-01", source: "req", count: 1, sums: { tokens_counted: 3 } };
+    store.recordR2Objects([entry]);
+    store.recordR2Objects([entry]);
+    assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_r2_objects").toArray()[0]!.n, 1);
+    analyticsEnqueue(sql, { source: "req", recordId: "idem-2", event: "request", distinctId: "acct_a", tsMs: ts, props: { tokens_counted: 4 } });
+    await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => ts + 2000 });
+    const rows2 = sql.exec<{ key: string; day: string; source: string; count: number }>("SELECT key, day, source, count FROM analytics_r2_objects ORDER BY key").toArray();
+    assert.equal(rows2.length, 2);
+    const r2 = await readR2SideForCheck(sql, { fromMs: Date.UTC(2027, 0, 1), toMs: Date.UTC(2027, 0, 2), fromIso: "2027-01-01T00:00:00.000Z", toIso: "2027-01-02T00:00:00.000Z" });
+    assert.equal(r2!.req!.count, 2);
+    assert.equal(r2!.req!.sums.tokens_counted, 7);
+  });
+
+  it("seedAnalyticsR2Objects seeds legacy acked+r2 rows once, bucketing day rows by props.date", async () => {
+    const { sql } = sqlite();
+    const store = sqlOutboxStore(sql);
+    const bucket = fakeBucket();
+    const ph = posthogFake();
+    const ts = Date.UTC(2027, 0, 2, 12);
+    analyticsEnqueue(sql, { source: "req", recordId: "seed-1", event: "request", distinctId: "acct_a", tsMs: ts, props: { tokens_counted: 4 } });
+    analyticsEnqueue(sql, { source: "req", recordId: "seed-2", event: "request", distinctId: "acct_a", tsMs: ts + 1000, props: { tokens_counted: 6 } });
+    await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => ts + 2000 });
+    // Simulate rows copied to R2 before analytics_r2_objects existed: the drain wrote the table,
+    // so clear it and let the seed rebuild the running rows from the outbox.
+    sql.exec("DELETE FROM analytics_r2_objects");
+    sql.exec(
+      "INSERT INTO analytics_outbox (uuid, source, event, distinct_id, ts_ms, props, created_ms, acked_ms, r2_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "legacy-day", "day", "usage_day", "acct_a", Date.UTC(2027, 0, 2), JSON.stringify({ date: "2027-01-01", tokens_real: 9, cost_list_nano: 5 }), ts, ts, ts,
+    );
+    sql.exec(
+      "INSERT INTO analytics_outbox (uuid, source, event, distinct_id, ts_ms, props, created_ms, acked_ms, r2_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "legacy-no-r2", "req", "request", "acct_a", ts, JSON.stringify({ tokens_counted: 100 }), ts, ts, null,
+    );
+    seedAnalyticsR2Objects(sql);
+    const rows = sql.exec<{ key: string; day: string; source: string; count: number; sums: string }>("SELECT key, day, source, count, sums FROM analytics_r2_objects ORDER BY day, source, key").toArray();
+    const dayRow = rows.find((r) => r.day === "2027-01-01" && r.source === "day")!;
+    assert.equal(dayRow.count, 1);
+    assert.equal(JSON.parse(dayRow.sums).tokens_real, 9);
+    assert.equal(JSON.parse(dayRow.sums).cost_list_nano, 5);
+    const reqRow = rows.find((r) => r.day === "2027-01-02" && r.source === "req")!;
+    assert.equal(reqRow.count, 2);
+    assert.equal(JSON.parse(reqRow.sums).tokens_counted, 10);
+    assert.equal(rows.some((r) => r.key === "legacy:2027-01-02:req" && r.count === 3), false, "r2_ms NULL row excluded");
+    const before = JSON.stringify(rows);
+    seedAnalyticsR2Objects(sql);
+    const after = sql.exec<{ key: string; day: string; source: string; count: number; sums: string }>("SELECT key, day, source, count, sums FROM analytics_r2_objects ORDER BY day, source, key").toArray();
+    assert.equal(JSON.stringify(after), before, "seed twice keeps the same rows (no double count)");
+    const r2 = await readR2SideForCheck(sql, { fromMs: Date.UTC(2027, 0, 1), toMs: Date.UTC(2027, 0, 3), fromIso: "2027-01-01T00:00:00.000Z", toIso: "2027-01-03T00:00:00.000Z" });
+    assert.equal(r2!.day!.count, 1);
+    assert.equal(r2!.day!.sums.tokens_real, 9);
+    assert.equal(r2!.day!.sums.cost_list_nano, 5);
+    assert.equal(r2!.req!.count, 2);
+    assert.equal(r2!.req!.sums.tokens_counted, 10);
   });
 
   it("yesterdayUtc is the whole UTC day before now", () => {

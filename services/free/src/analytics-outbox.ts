@@ -41,6 +41,15 @@ export const ANALYTICS_OUTBOX_SCHEMA = [
   "CREATE INDEX IF NOT EXISTS analytics_outbox_r2 ON analytics_outbox (r2_ms, seq)",
   "CREATE INDEX IF NOT EXISTS analytics_outbox_acked ON analytics_outbox (acked_ms)",
   "CREATE INDEX IF NOT EXISTS analytics_outbox_ts ON analytics_outbox (ts_ms)",
+  `CREATE TABLE IF NOT EXISTS analytics_r2_objects (
+  key    TEXT NOT NULL,
+  day    TEXT NOT NULL,
+  source TEXT NOT NULL,
+  count  INTEGER NOT NULL,
+  sums   TEXT NOT NULL,
+  PRIMARY KEY (key, day, source)
+)`,
+  "CREATE INDEX IF NOT EXISTS analytics_r2_objects_day ON analytics_r2_objects (day)",
 ];
 
 /** UUIDv5 namespace for the outbox ids (UUIDv5 over "<source>:<record id>"). */
@@ -255,8 +264,14 @@ export interface OutboxStore {
   markAcked(uuids: string[], at: number): void;
   markFailed(uuids: string[], at: number, attempts: Array<{ uuid: string; attempts: number }>, error: string): void;
   deleteAcked(seqs: number[]): void;
-  /** The ledger for the daily check: per source and event, count + summed fields of rows acked in [fromMs, toMs], windowed by event time (ts_ms). */
-  ledger(fromMs: number, toMs: number): Array<{ source: string; event: string; count: number; sums: Record<string, number> }>;
+  /**
+   * The ledger for the daily check: per source and event, count + summed fields of rows acked in
+   * [fromMs, toMs], windowed by event time (ts_ms). sums are the CHECK_SUM_FIELDS fields only,
+   * computed in SQL; day rows bucket by props.date when days is given.
+   */
+  ledger(fromMs: number, toMs: number, days?: { from: string; to: string }): Array<{ source: string; event: string; count: number; sums: Record<string, number> }>;
+  /** Records the R2 objects written by the drain (one running row per (key, day, source), ENG-1266). */
+  recordR2Objects(entries: R2ObjectSummary[]): void;
 }
 
 /** SQLite-backed store over the Directory's handle. Every method is one small indexed query. */
@@ -322,35 +337,74 @@ export function sqlOutboxStore(sql: SqlLike): OutboxStore {
       if (seqs.length === 0) return;
       sql.exec("DELETE FROM analytics_outbox WHERE seq IN (SELECT value FROM json_each(?))", JSON.stringify(seqs));
     },
-    ledger(fromMs, toMs) {
-      // Sums over the JSON props of acked rows in the window. The fields the daily check compares
-      // (shared/analytics-events.md): money in cents/nano-USD, tokens as integers. A field absent
-      // from a row's props contributes 0 (a stripe refund has no cost, a request has no amount).
-      return sql
-        .exec<{ source: string; event: string; n: number; props_json: string }>(
-          `SELECT source, event, COUNT(*) AS n, json_group_array(props) AS props_json
-             FROM analytics_outbox WHERE acked_ms IS NOT NULL AND ts_ms >= ? AND ts_ms < ?
+    ledger(fromMs, toMs, days) {
+      // Sums over the JSON props of acked rows in the window, computed in SQL (ENG-1285): the
+      // fields the daily check compares (shared/analytics-events.md): money in cents/nano-USD,
+      // tokens as integers. A field absent from a row's props contributes 0 (a stripe refund has
+      // no cost, a request has no amount). No json_group_array: a full day is ~96k rows and the
+      // aggregated JSON was ~40 MB, which threw.
+      const sumExprs = CHECK_SUM_FIELDS.map(
+        (f) => `SUM(CASE WHEN json_type(props, '$.${f}') IN ('integer','real') THEN json_extract(props, '$.${f}') ELSE 0 END) AS ${f}`,
+      ).join(", ");
+      type LedgerRow = { source: string; event: string; n: number } & Record<string, unknown>;
+      const mapRow = (row: LedgerRow) => {
+        const sums: Record<string, number> = {};
+        for (const f of CHECK_SUM_FIELDS) sums[f] = Number(row[f]) || 0;
+        return { source: row.source, event: row.event, count: Number(row.n), sums };
+      };
+      const other = sql
+        .exec<LedgerRow>(
+          `SELECT source, event, COUNT(*) AS n, ${sumExprs}
+             FROM analytics_outbox WHERE acked_ms IS NOT NULL AND source != 'day' AND ts_ms >= ? AND ts_ms < ?
             GROUP BY source, event ORDER BY source, event`,
           fromMs,
           toMs,
         )
         .toArray()
-        .map((group) => {
-          const rows = JSON.parse(group.props_json) as string[];
-          const sums: Record<string, number> = {};
-          for (const raw of rows) {
-            let props: Record<string, unknown>;
-            try {
-              props = JSON.parse(raw) as Record<string, unknown>;
-            } catch {
-              continue;
-            }
-            for (const [key, value] of Object.entries(props)) {
-              if (typeof value === "number" && Number.isFinite(value)) sums[key] = (sums[key] ?? 0) + value;
-            }
-          }
-          return { source: group.source, event: group.event, count: group.n, sums };
-        });
+        .map(mapRow);
+      // Day rows bucket by props.date (the UTC day the event describes), not ts_ms: the
+      // 2027-01-01 usage_day events were sent before the ENG-1288 timestamp fix and sit in
+      // PostHog's 2 Jan window, and the ENG-1292 backfill re-emits them with ts_ms 2027-01-02.
+      const dayRows = days
+        ? sql
+            .exec<LedgerRow>(
+              `SELECT source, event, COUNT(*) AS n, ${sumExprs}
+                 FROM analytics_outbox WHERE acked_ms IS NOT NULL AND source = 'day' AND ts_ms >= ? AND ts_ms < ?
+                  AND COALESCE(json_extract(props, '$.date'), date(ts_ms / 1000, 'unixepoch')) >= ?
+                  AND COALESCE(json_extract(props, '$.date'), date(ts_ms / 1000, 'unixepoch')) < ?
+                GROUP BY source, event ORDER BY source, event`,
+              fromMs,
+              toMs + 86_400_000,
+              days.from,
+              days.to,
+            )
+            .toArray()
+            .map(mapRow)
+        : sql
+            .exec<LedgerRow>(
+              `SELECT source, event, COUNT(*) AS n, ${sumExprs}
+                 FROM analytics_outbox WHERE acked_ms IS NOT NULL AND source = 'day' AND ts_ms >= ? AND ts_ms < ?
+                GROUP BY source, event ORDER BY source, event`,
+              fromMs,
+              toMs,
+            )
+            .toArray()
+            .map(mapRow);
+      return [...other, ...dayRows];
+    },
+    recordR2Objects(entries) {
+      const keys = new Set(entries.map((entry) => entry.key));
+      for (const key of keys) sql.exec("DELETE FROM analytics_r2_objects WHERE key = ?", key);
+      for (const entry of entries) {
+        sql.exec(
+          "INSERT INTO analytics_r2_objects (key, day, source, count, sums) VALUES (?, ?, ?, ?, ?)",
+          entry.key,
+          entry.day,
+          entry.source,
+          entry.count,
+          JSON.stringify(entry.sums),
+        );
+      }
     },
   };
 }
@@ -398,6 +452,15 @@ export interface AnalyticsBucket {
 /** Sources the daily count+sum check compares (funnel rows are archived separately, ENG-1259). */
 export const ANALYTICS_CHECK_SOURCES = ["req", "stripe", "day", "fraud", "account", "funnel"] as const;
 
+/** One running row per written R2 object, per check day and source (ENG-1266). */
+export interface R2ObjectSummary {
+  key: string;
+  day: string;
+  source: string;
+  count: number;
+  sums: Record<string, number>;
+}
+
 /** One NDJSON line in the raw archive. Field order is the line schema. */
 export interface AnalyticsR2Record {
   uuid: string;
@@ -411,6 +474,23 @@ export interface AnalyticsR2Record {
 /** The UTC day (YYYY-MM-DD) of an event time. */
 export function utcDayOf(tsMs: number): string {
   return new Date(tsMs).toISOString().slice(0, 10);
+}
+
+/** The UTC days covered by a check range: from inclusive, to exclusive, both YYYY-MM-DD. */
+export function checkDays(range: CheckRange): { from: string; to: string } {
+  const from = utcDayOf(range.fromMs);
+  const last = utcDayOf(Math.max(range.fromMs, range.toMs - 1));
+  const to = utcDayOf(Date.parse(`${last}T00:00:00Z`) + 86_400_000);
+  return { from, to };
+}
+
+/**
+ * The day a row is bucketed under in the daily check: usage_day rows use props.date (the UTC day
+ * the event describes), every other source uses its event time.
+ */
+export function checkDayOf(source: string, tsMs: number, props: Record<string, unknown>): string {
+  if (source === "day" && typeof props.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(props.date)) return props.date;
+  return utcDayOf(tsMs);
 }
 
 /** Outbox props for the archive: parsed JSON object, every "$" key dropped (never PostHog-only fields). */
@@ -480,7 +560,7 @@ export async function gunzipText(bytes: ArrayBuffer | Uint8Array): Promise<strin
  * Writes the rows to R2 as NDJSON.gz, split by (UTC day, source) and sorted by uuid. The key is
  * deterministic, so a retry overwrites the same object (no duplicates). Never throws.
  */
-export async function writeOutboxR2(bucket: AnalyticsBucket, rows: OutboxRow[]): Promise<{ ok: true; keys: string[] } | { ok: false; error: string }> {
+export async function writeOutboxR2(bucket: AnalyticsBucket, rows: OutboxRow[]): Promise<{ ok: true; keys: string[]; objects: R2ObjectSummary[] } | { ok: false; error: string }> {
   try {
     const groups = new Map<string, OutboxRow[]>();
     for (const row of rows) {
@@ -490,14 +570,33 @@ export async function writeOutboxR2(bucket: AnalyticsBucket, rows: OutboxRow[]):
       groups.set(groupKey, list);
     }
     const keys: string[] = [];
+    const objects: R2ObjectSummary[] = [];
     for (const group of groups.values()) {
       group.sort((a, b) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0));
-      const key = outboxR2Key(utcDayOf(group[0]!.ts_ms), group[0]!.source, outboxR2BatchName(group));
+      const source = group[0]!.source;
+      const key = outboxR2Key(utcDayOf(group[0]!.ts_ms), source, outboxR2BatchName(group));
       const bytes = await gzipText(ndjsonLines(group.map(outboxR2Record)));
       await bucket.put(key, bytes, { httpMetadata: { contentType: "application/gzip" } });
       keys.push(key);
+      // One running row per (key, check day, source): usage_day rows split by props.date.
+      const byDay = new Map<string, { count: number; sums: Record<string, number> }>();
+      for (const row of group) {
+        let parsedProps: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(row.props);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) parsedProps = parsed as Record<string, unknown>;
+        } catch {
+          parsedProps = {};
+        }
+        const day = checkDayOf(source, row.ts_ms, parsedProps);
+        const agg = byDay.get(day) ?? { count: 0, sums: {} };
+        agg.count += 1;
+        for (const [k, v] of Object.entries(sumsOf(parsedProps))) agg.sums[k] = (agg.sums[k] ?? 0) + v;
+        byDay.set(day, agg);
+      }
+      for (const [day, agg] of byDay) objects.push({ key, day, source, count: agg.count, sums: agg.sums });
     }
-    return { ok: true, keys };
+    return { ok: true, keys, objects };
   } catch (error) {
     const name = error instanceof Error ? error.name : "error";
     console.error("analytics outbox: R2 write failed", name);
@@ -584,6 +683,7 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
       result.backoffMs = backoffFor(attempts);
       return result;
     }
+    store.recordR2Objects(r2.objects);
     const uuids = dueRows.map((r) => r.uuid);
     store.markR2(uuids, at);
     store.markAcked(uuids, at);
@@ -598,6 +698,7 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
     if (pending.length > 0) {
       const r2 = await writeOutboxR2(bucket, pending);
       if (r2.ok) {
+        store.recordR2Objects(r2.objects);
         store.markR2(pending.map((r) => r.uuid), now());
         result.r2 += pending.length;
       }
@@ -697,7 +798,7 @@ export async function runAnalyticsOutboxCheck(args: {
   const { store, range, post } = args;
   const sources = ANALYTICS_CHECK_SOURCES;
   // The ledger side is per source and event; sum every event in the source together.
-  const ledgerAll = store.ledger(range.fromMs, range.toMs);
+  const ledgerAll = store.ledger(range.fromMs, range.toMs, checkDays(range));
   const checks: Record<string, CheckView> = {};
   for (const source of sources) checks[source] = { ledger: { count: 0, sums: {} }, posthog: { count: 0, sums: {} }, r2: null };
   for (const group of ledgerAll) {
@@ -806,7 +907,16 @@ export function posthogSourceQuery(env: { POSTHOG_API_KEY?: string; POSTHOG_PROJ
                 : "event LIKE 'stripe_%'";
     // Funnel events are mirrored server-side (no $lib outbox marker); the other sources are outbox-only.
     const libCond = source === "funnel" ? "" : "properties.$lib = 'dl-analytics-outbox' AND ";
-    const query = `SELECT count() AS n, ${sums} FROM events WHERE timestamp >= '${range.fromIso}' AND timestamp < '${range.toIso}' AND ${libCond}${sourceCond}`;
+    // usage_day rows bucket by properties.date (the UTC day the event describes), not by the
+    // PostHog timestamp: the 2027-01-01 events were sent before the ENG-1288 timestamp fix and
+    // sit in PostHog's 2 Jan window, and the ENG-1292 backfill re-emits them with ts_ms 2 Jan.
+    // The timestamp bound only narrows the scan to the day and the next day; the date filter
+    // is what buckets.
+    const days = checkDays(range);
+    const query =
+      source === "day"
+        ? `SELECT count() AS n, ${sums} FROM events WHERE timestamp >= '${range.fromIso}' AND timestamp < '${new Date(range.toMs + 86_400_000).toISOString()}' AND properties.$lib = 'dl-analytics-outbox' AND event = 'usage_day' AND toString(properties.date) >= '${days.from}' AND toString(properties.date) < '${days.to}'`
+        : `SELECT count() AS n, ${sums} FROM events WHERE timestamp >= '${range.fromIso}' AND timestamp < '${range.toIso}' AND ${libCond}${sourceCond}`;
     try {
       const res = await fetcher(url, {
         method: "POST",
@@ -852,51 +962,61 @@ export async function analyticsOutboxCronFor(
 }
 
 /**
- * Reads the R2 archive for the check: every NDJSON.gz object under events/dt=<day>/ for the UTC
- * days covered by [fromMs, toMs), fold the records whose ts_ms is inside the window per source.
- * Null when the bucket is unset or the read fails (the check then reports R2 as not checked
- * rather than as ok).
+ * The R2 side of the check: the per-object rows recorded when each object is written (ENG-1266),
+ * read from analytics_r2_objects for the UTC days covered by [fromMs, toMs). No R2 list/GET
+ * anymore (that was ~770 GETs/day against the 1000-subrequest limit). Null when the read fails
+ * (the check then reports R2 as not checked rather than as ok).
  */
-export async function readR2SideForCheck(bucket: AnalyticsBucket | undefined, range: CheckRange): Promise<Record<string, { count: number; sums: Record<string, number> }> | null> {
-  if (!bucket) return null;
+export async function readR2SideForCheck(sql: SqlLike, range: CheckRange): Promise<Record<string, { count: number; sums: Record<string, number> }> | null> {
   try {
     const out: Record<string, { count: number; sums: Record<string, number> }> = {};
     for (const source of ANALYTICS_CHECK_SOURCES) out[source] = { count: 0, sums: {} };
-    const dayMs = 86_400_000;
-    for (let dayStart = Math.floor(range.fromMs / dayMs) * dayMs; dayStart < range.toMs; dayStart += dayMs) {
-      const prefix = `events/dt=${utcDayOf(dayStart)}/`;
-      let cursor: string | undefined;
-      do {
-        const listed = await bucket.list({ prefix, ...(cursor ? { cursor } : {}), limit: 1000 });
-        for (const obj of listed.objects) {
-          if (obj.size === 0) continue;
-          const body = await bucket.get(obj.key);
-          if (!body) continue;
-          const text = await gunzipText(await body.arrayBuffer());
-          for (const line of text.split("\n")) {
-            if (!line) continue;
-            let rec: Partial<AnalyticsR2Record>;
-            try {
-              rec = JSON.parse(line) as Partial<AnalyticsR2Record>;
-            } catch {
-              continue;
-            }
-            if (!rec || typeof rec !== "object") continue;
-            if (typeof rec.ts_ms !== "number" || rec.ts_ms < range.fromMs || rec.ts_ms >= range.toMs) continue;
-            const source = typeof rec.source === "string" && (ANALYTICS_CHECK_SOURCES as readonly string[]).includes(rec.source) ? rec.source : sourceOfEvent(String(rec.event ?? ""));
-            const target = out[source];
-            if (!target) continue;
-            target.count += 1;
-            const props = rec.props && typeof rec.props === "object" && !Array.isArray(rec.props) ? rec.props : {};
-            for (const [k, v] of Object.entries(sumsOf(props))) target.sums[k] = (target.sums[k] ?? 0) + v;
-          }
-        }
-        cursor = listed.truncated ? listed.cursor : undefined;
-      } while (cursor);
+    const days = checkDays(range);
+    const rows = sql
+      .exec<{ source: string; count: number; sums: string }>(
+        "SELECT source, count, sums FROM analytics_r2_objects WHERE day >= ? AND day < ?",
+        days.from,
+        days.to,
+      )
+      .toArray();
+    for (const row of rows) {
+      const target = out[row.source];
+      if (!target) continue;
+      target.count += Number(row.count) || 0;
+      let parsed: Record<string, unknown> = {};
+      try {
+        const p = JSON.parse(row.sums);
+        if (p && typeof p === "object" && !Array.isArray(p)) parsed = p as Record<string, unknown>;
+      } catch {
+        parsed = {};
+      }
+      for (const [k, v] of Object.entries(sumsOf(parsed))) target.sums[k] = (target.sums[k] ?? 0) + v;
     }
     return out;
   } catch (error) {
-    console.error("analytics outbox check: R2 read failed", error instanceof Error ? error.name : "error");
+    const name = error instanceof Error ? error.name : "error";
+    const message = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
+    console.error("analytics outbox check: R2 read failed", `${name}: ${message}`);
     return null;
   }
+}
+
+/**
+ * ENG-1266: one-time seed of the R2-side running rows from outbox rows already copied to R2
+ * before analytics_r2_objects existed. One synthetic row per (check day, source): day rows by
+ * props.date, every other source by event time. Idempotent (INSERT OR REPLACE on the synthetic key).
+ */
+export function seedAnalyticsR2Objects(sql: SqlLike): void {
+  const sums = CHECK_SUM_FIELDS.map(
+    (f) => `'${f}', SUM(CASE WHEN json_type(props, '$.${f}') IN ('integer','real') THEN json_extract(props, '$.${f}') ELSE 0 END)`,
+  ).join(", ");
+  sql.exec(
+    `INSERT OR REPLACE INTO analytics_r2_objects (key, day, source, count, sums)
+     SELECT 'legacy:' || day || ':' || source, day, source, COUNT(*), json_object(${sums})
+       FROM (SELECT source,
+                    CASE WHEN source = 'day' THEN COALESCE(json_extract(props, '$.date'), date(ts_ms / 1000, 'unixepoch')) ELSE date(ts_ms / 1000, 'unixepoch') END AS day,
+                    props
+               FROM analytics_outbox WHERE acked_ms IS NOT NULL AND r2_ms IS NOT NULL)
+      GROUP BY day, source`,
+  );
 }

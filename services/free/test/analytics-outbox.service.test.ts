@@ -224,7 +224,7 @@ describe("ENG-1226/ENG-1259 analytics outbox in the Directory", () => {
     } finally { restore(); }
   });
 
-  it("the 10-minute cron drains as a backstop and runs the daily check once after 00:10 UTC, posting only on mismatch", async () => {
+  it("the 10-minute cron drains as a backstop and runs the daily check once after 00:20 UTC (the 00:25 tick), posting only on mismatch", async () => {
     const { service, directory, restore } = await world();
     try {
       const posts: string[] = [];
@@ -235,29 +235,38 @@ describe("ENG-1226/ENG-1259 analytics outbox in the Directory", () => {
       await directory.alarm();
       assert.equal(service.calls.posthog.length, 1, "the alarm drained the row");
       service.clock.now = at;
+      let queries = 0;
       const zeroSums = Array(11).fill(0);
       const agree = async (_url: string, init?: RequestInit) => {
+        queries += 1;
         const body = String(init?.body ?? "");
         const row = body.includes("event = 'request'") ? [1, 0, 0, 0, 5, ...Array(7).fill(0)] : [0, ...zeroSums];
         return new Response(JSON.stringify({ results: [row] }), { status: 200 });
       };
       const ph = { key: "k", project: "857154", host: "https://us.posthog.com/api/projects/857154/query/", queryFetch: agree as unknown as AnalyticsFetch };
-      await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, at + 600_000, 0);
+      await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, at, 0);
+      assert.equal(queries, 0, "no check at 00:12 UTC");
+      assert.deepEqual(posts, []);
+      await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, Date.UTC(2027, 0, 2, 0, 15), 0);
+      assert.equal(queries, 0, "no check at the 00:15 UTC tick");
+      assert.deepEqual(posts, []);
+      await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, Date.UTC(2027, 0, 2, 0, 25), 0);
+      assert.ok(queries > 0, "the check runs at the 00:25 UTC tick");
       assert.deepEqual(posts, [], "agreeing counts post nothing");
-      await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, at + 1_200_000, 0);
+      await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, Date.UTC(2027, 0, 2, 0, 35), 0);
       assert.deepEqual(posts, [], "once per UTC day");
       const early = Date.UTC(2027, 0, 3, 0, 5);
       service.clock.now = early;
       await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, early, 0);
       assert.deepEqual(posts, []);
-      const nextDay = Date.UTC(2027, 0, 3, 0, 12);
+      const nextDay = Date.UTC(2027, 0, 3, 0, 25);
       service.clock.now = nextDay;
       await directory.analyticsOutboxCron(service.handlerFetcher, post, ph, nextDay, 0);
       assert.deepEqual(posts, [], "2 Jan: nothing written, PostHog 0, agrees");
       service.clock.now = Date.UTC(2027, 0, 4, 0, 11);
       await directory.analyticsEnqueue({ source: "req", recordId: "10", event: "request", distinctId: "acct_abc", tsMs: Date.UTC(2027, 0, 4, 0, 10), props: { tokens_counted: 1 } });
       await directory.alarm();
-      const day4 = Date.UTC(2027, 0, 5, 0, 12);
+      const day4 = Date.UTC(2027, 0, 5, 0, 25);
       service.clock.now = day4;
       await directory.analyticsOutboxCron(service.handlerFetcher, post, {}, day4, 0);
       assert.equal(posts.length, 1);
@@ -271,7 +280,7 @@ describe("ENG-1226/ENG-1259 analytics outbox in the Directory", () => {
   it("the daily cron archives yesterday's funnel rows before the check, and the check passes when PostHog and R2 agree", async () => {
     const { service, state, directory, bucket, restore } = await world();
     try {
-      const at = Date.UTC(2027, 0, 2, 0, 12);
+      const at = Date.UTC(2027, 0, 2, 0, 25);
       service.clock.now = at;
       const day1 = Date.UTC(2027, 0, 1, 10);
       const insert = state.db.prepare("INSERT INTO funnel_events (id, at, event, account, props, install, visitor) VALUES (?, ?, ?, ?, ?, ?, ?)");

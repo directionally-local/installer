@@ -108,6 +108,15 @@ export async function funnelR2Page(args: { sql: Sql; bucket: AnalyticsBucket; da
     key = funnelR2Key(args.day, rows[0]!.rowid, rows[rows.length - 1]!.rowid);
     await args.bucket.put(key, await gzipText(ndjsonLines(records)), { httpMetadata: { contentType: "application/gzip" } });
     written = 1;
+    args.sql.exec("DELETE FROM analytics_r2_objects WHERE key = ?", key);
+    args.sql.exec(
+      "INSERT INTO analytics_r2_objects (key, day, source, count, sums) VALUES (?, ?, ?, ?, ?)",
+      key,
+      args.day,
+      "funnel",
+      records.length,
+      "{}",
+    );
   }
   const last = rows[rows.length - 1]!;
   return {
