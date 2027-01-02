@@ -10,6 +10,7 @@ import {
   requestAnalyticsRecordId,
 } from "../src/usage-analytics.js";
 import { PROBE_CRON } from "../src/probes.js";
+import { accountIdOf } from "../src/accounts.js";
 
 /**
  * ENG-1227 (ENG-1222 B): the analytics `request` and `usage_day` events. Payload builders
@@ -411,5 +412,111 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(result.personRequests, 5);
     assert.equal(result.financeRows, 0);
     assert.equal(outbox(service, "usage_day").length, before);
+  });
+});
+
+describe("usage_day per-account aggregation (ENG-1290)", () => {
+  /** One account, both is_admin variants on the same UTC day: person_daily gets two rows (day, github_id, is_admin). */
+  async function seedBothAdminRows(service: Service, dayStart: number): Promise<void> {
+    await service.directory().recordRequest({
+      githubId: 500,
+      isAdmin: true,
+      at: dayStart + 1000,
+      model: MODEL,
+      promptTokens: 2000,
+      cachedTokens: 0,
+      completionTokens: 100,
+      chargedTokens: 2100,
+      costUsd: 0.02,
+      status: "ok",
+      latencyMs: 5,
+      upstream: "deepinfra",
+      creditUsd: 0.002,
+    });
+    await service.directory().recordRequest({
+      githubId: 500,
+      isAdmin: false,
+      at: dayStart + 2000,
+      model: MODEL,
+      promptTokens: 1000,
+      cachedTokens: 900,
+      completionTokens: 50,
+      chargedTokens: 168,
+      costUsd: 0.001,
+      status: "ok",
+      latencyMs: 5,
+      upstream: "deepinfra",
+      creditUsd: 0.00003,
+    });
+  }
+
+  it("backfill sums an account's is_admin=0 and is_admin=1 person_daily rows into ONE usage_day event", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 15, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    const sql = service.directory().ctx.storage.sql;
+    await seedBothAdminRows(service, dayStart);
+    // Two person_daily rows (one per is_admin), both for github_id 500.
+    const personRows = sql.exec("SELECT COUNT(*) AS n FROM person_daily WHERE day = ?", dayNumber).toArray() as unknown as Array<{ n: number }>;
+    assert.equal(personRows[0]?.n, 2);
+
+    const result = service.directory().usageDayBackfill(dayNumber, Date.UTC(2027, 0, 2, 3, 0, 0));
+    assert.equal(result.ok, true);
+    assert.equal(result.day, "2026-12-15");
+    // One event for the account, not one per person_daily row.
+    assert.equal(result.accounts, 1);
+    assert.equal(result.enqueued, 1);
+    assert.equal(result.personRows, 2);
+    assert.equal(result.personRequests, 2);
+    assert.equal(result.financeRows, 2);
+    assert.equal(result.requests, 2);
+    assert.equal(result.tokensReal, 2000 + 100 + 1000 + 50);
+    assert.equal(result.tokensReal, 3150);
+    assert.equal(result.tokensCounted, 2100 + 168);
+    assert.equal(result.costCreditNano, 21_000_000);
+    assert.equal(result.costBilledNano, 2_000_000 + 30_000);
+    assert.equal(result.costListNano, 21_000_000);
+
+    const rows = outbox(service, "usage_day");
+    assert.equal(rows.length, 1);
+    const accountId = accountIdOf(500);
+    assert.equal(accountId, "acct_dw");
+    assert.equal(rows[0]!.source, "day");
+    assert.equal(rows[0]!.distinct_id, "acct_dw");
+    assert.equal(rows[0]!.uuid, uuidv5("day:acct_dw:2026-12-15"));
+    const props = JSON.parse(rows[0]!.props);
+    assert.equal(props.historical_migration, true);
+    assert.equal(props.date, "2026-12-15");
+    // Any is_admin=1 row makes the whole account internal.
+    assert.equal(props.account_type, "internal");
+    assert.equal(props.requests, 2);
+    assert.equal(props.tokens_real, 3150);
+    assert.equal(props.tokens_counted, 2268);
+    assert.equal(props.cost_credit_nano, 21_000_000);
+    assert.equal(props.cost_billed_nano, 2_030_000);
+    assert.equal(props.cost_list_nano, 21_000_000);
+  });
+
+  it("the scheduled usageDayEnqueue path produces the same single summed event", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 16, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    await seedBothAdminRows(service, dayStart);
+
+    assert.equal(service.directory().usageDayEnqueue(dayNumber, false), 1);
+    const rows = outbox(service, "usage_day");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.distinct_id, "acct_dw");
+    assert.equal(rows[0]!.uuid, uuidv5("day:acct_dw:2026-12-16"));
+    const props = JSON.parse(rows[0]!.props);
+    // The scheduled path carries no historical_migration flag.
+    assert.equal(Object.prototype.hasOwnProperty.call(props, "historical_migration"), false);
+    assert.equal(props.account_type, "internal");
+    assert.equal(props.requests, 2);
+    assert.equal(props.tokens_real, 3150);
+    assert.equal(props.tokens_counted, 2268);
+    assert.equal(props.cost_credit_nano, 21_000_000);
+    assert.equal(props.cost_billed_nano, 2_030_000);
+    assert.equal(props.cost_list_nano, 21_000_000);
   });
 });

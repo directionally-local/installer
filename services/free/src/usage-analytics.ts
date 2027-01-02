@@ -170,7 +170,10 @@ export function usageDayAnalyticsEvent(row: UsageDayRow): UsageAnalyticsEvent {
 /** One UTC day's usage_day enqueue result (ENG-1227/ENG-1288), for reconciliation. */
 export interface UsageDayEnqueueSummary {
   day: string;
-  /** Qualifying person_daily rows processed (requests > 0 or charged_tokens > 0). */
+  /**
+   * Qualifying accounts processed (distinct github_id; an account's is_admin=0 and is_admin=1
+   * rows are summed into one event, ENG-1290). Equals the number of usage_day events enqueued.
+   */
   accounts: number;
   /** New outbox rows inserted (a re-run inserts 0: uuid `day:<acct>:<date>` already exists). */
   enqueued: number;

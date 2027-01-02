@@ -8072,7 +8072,11 @@ export class DirectoryObject extends DurableObject {
    * 00:10 UTC tick for yesterday only, claimed once per day (claim() in the same transaction so
    * two ticks can never double-enqueue; duplicate enqueue is a no-op on the uuid anyway).
    * Admins (is_admin) are internal; internal_accounts and synthetic-new-user-* logins are marked
-   * internal/test. Returns the number of accounts enqueued, or -1 when not due / already run.
+   * internal/test. ONE event per account per UTC day (ENG-1290): person_daily is keyed
+   * (day, github_id, is_admin), so an internal account can hold both an is_admin=0 and an
+   * is_admin=1 row for the same day; the two rows are summed into the account's single event, so
+   * they never collide on the outbox uuid `day:<acct>:<date>` (a second INSERT would be dropped).
+   * Returns the number of accounts enqueued, or -1 when not due / already run.
    */
   usageDayEnqueue(dayNumber: number, claim = true): number {
     const sql = this.ctx.storage.sql;
@@ -8090,7 +8094,9 @@ export class DirectoryObject extends DurableObject {
   /**
    * ENG-1288: one-off backfill of `usage_day` for ONE closed UTC day before the scheduled job's
    * first day (USAGE_DAY_SCHEDULED_FROM_DAY = 2027-01-01). Same rows, builder and deterministic
-   * uuid (`day:<acct>:<date>`) as usageDayEnqueue, with `historical_migration: true` in the
+   * uuid (`day:<acct>:<date>`) as usageDayEnqueue — one event per account per day, with that
+   * account's person_daily rows (is_admin=0 and is_admin=1) summed so both never collide on the
+   * uuid (ENG-1290) — with `historical_migration: true` in the
    * props; never reads or writes the `usage_day_run` claim. Server-side <=1 request/s (one
    * indexed person_daily day read + one indexed request_finance day scan, like the daily job).
    * Refuses (without enqueuing) a day whose request_finance rows are fewer than its person_daily
@@ -8119,13 +8125,23 @@ export class DirectoryObject extends DurableObject {
     return { ok: true, ...summary, personRows: person.rows, personRequests: person.requests, financeRows };
   }
 
+  /**
+   * ENG-1227/ENG-1290: the usage_day events for ONE UTC day. ONE event per account per day:
+   * person_daily is keyed (day, github_id, is_admin), so an internal account can hold both an
+   * is_admin=0 and an is_admin=1 row for the same UTC day. Building one event per ROW made both
+   * rows hash to the same outbox uuid `day:<acct>:<date>`, so the second INSERT was silently
+   * ignored and its tokens/requests never reached PostHog. The day's rows for one github_id are
+   * therefore summed into a single aggregate (admin = any row has is_admin != 0) and the
+   * request_finance costs are keyed by account id only, summing both is_admin variants.
+   */
   #enqueueUsageDay(dayNumber: number, backfill: boolean): UsageDayEnqueueSummary {
     const sql = this.ctx.storage.sql;
     const date = utcDayString(dayNumber);
     const msOfDay = dayNumber * DAY_MS;
     // Per-account day cost (the person_daily USD columns are 0 today): one day of request_finance
-    // (indexed by at): the supplier figure = OpenRouter cash, else the recorded credit.
-    const costByAccount = new Map<string, { billedUsd: number; listUsd: number }>();
+    // (indexed by at): the supplier figure = OpenRouter cash, else the recorded credit. Keyed by
+    // account id ONLY: both is_admin variants belong to the account's one usage_day event.
+    const costByAccount = new Map<number, { billedUsd: number; listUsd: number }>();
     for (const r of sql
       .exec<{ account_id: number; is_admin: number; model: string; prompt_tokens: number; completion_tokens: number; charged_usd: number; cash_usd: number | null; credit_usd: number | null }>(
         `SELECT account_id, is_admin, model, prompt_tokens, completion_tokens, charged_usd, supplier_cash_usd AS cash_usd, supplier_credit_usd AS credit_usd
@@ -8134,12 +8150,11 @@ export class DirectoryObject extends DurableObject {
         msOfDay + DAY_MS,
       )
       .toArray()) {
-      const key = `${r.account_id}:${r.is_admin}`;
-      const entry = costByAccount.get(key) ?? { billedUsd: 0, listUsd: 0 };
+      const entry = costByAccount.get(r.account_id) ?? { billedUsd: 0, listUsd: 0 };
       const supplier = r.cash_usd !== null ? r.cash_usd : (r.credit_usd ?? 0);
       entry.billedUsd += supplier;
       entry.listUsd += r.charged_usd ?? 0;
-      costByAccount.set(key, entry);
+      costByAccount.set(r.account_id, entry);
     }
     const rows = sql
       .exec<{ github_id: number; is_admin: number; requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; charged_tokens: number; cost_usd: number; errors: number }>(
@@ -8148,17 +8163,35 @@ export class DirectoryObject extends DurableObject {
         dayNumber,
       )
       .toArray();
-    const summary: UsageDayEnqueueSummary = { day: date, accounts: 0, enqueued: 0, requests: 0, tokensReal: 0, tokensCounted: 0, costListNano: 0, costBilledNano: 0, costCreditNano: 0 };
+    // One aggregate per github_id: the day's is_admin=0 and is_admin=1 rows are summed, so the
+    // account gets exactly one event (and one uuid) per day.
+    const aggregates = new Map<
+      number,
+      { admin: boolean; requests: number; errors: number; promptTokens: number; cachedTokens: number; completionTokens: number; chargedTokens: number; costUsd: number }
+    >();
     for (const row of rows) {
       if ((row.requests ?? 0) <= 0 && (row.charged_tokens ?? 0) <= 0) continue;
-      const accountId = accountIdOf(row.github_id);
-      let accountType: AccountType = row.is_admin !== 0 ? "internal" : "real";
+      const aggregate = aggregates.get(row.github_id) ?? { admin: false, requests: 0, errors: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, chargedTokens: 0, costUsd: 0 };
+      aggregate.admin = aggregate.admin || row.is_admin !== 0;
+      aggregate.requests += row.requests ?? 0;
+      aggregate.errors += row.errors ?? 0;
+      aggregate.promptTokens += row.prompt_tokens ?? 0;
+      aggregate.cachedTokens += row.cached_tokens ?? 0;
+      aggregate.completionTokens += row.completion_tokens ?? 0;
+      aggregate.chargedTokens += row.charged_tokens ?? 0;
+      aggregate.costUsd += row.cost_usd ?? 0;
+      aggregates.set(row.github_id, aggregate);
+    }
+    const summary: UsageDayEnqueueSummary = { day: date, accounts: 0, enqueued: 0, requests: 0, tokensReal: 0, tokensCounted: 0, costListNano: 0, costBilledNano: 0, costCreditNano: 0 };
+    for (const [githubId, aggregate] of aggregates) {
+      const accountId = accountIdOf(githubId);
+      let accountType: AccountType = aggregate.admin ? "internal" : "real";
       if (accountType === "real") {
         try {
           const person = sql
             .exec<{ login: string; internal_name: string | null }>(
               "SELECT p.login AS login, i.name AS internal_name FROM people p LEFT JOIN internal_accounts i ON i.account = p.github_id WHERE p.github_id = ?",
-              row.github_id,
+              githubId,
             )
             .toArray()[0];
           if (person && person.internal_name !== null) accountType = "internal";
@@ -8167,27 +8200,27 @@ export class DirectoryObject extends DurableObject {
           // people/internal_accounts missing: keep real
         }
       }
-      const costs = costByAccount.get(`${row.github_id}:${row.is_admin}`) ?? { billedUsd: 0, listUsd: 0 };
+      const costs = costByAccount.get(githubId) ?? { billedUsd: 0, listUsd: 0 };
       const eventName = usageDayAnalyticsEvent({
         accountId,
         accountType,
         day: date,
-        requests: row.requests,
-        errors: row.errors,
-        promptTokens: row.prompt_tokens,
-        cachedTokens: row.cached_tokens,
-        completionTokens: row.completion_tokens,
-        countedTokens: row.charged_tokens,
+        requests: aggregate.requests,
+        errors: aggregate.errors,
+        promptTokens: aggregate.promptTokens,
+        cachedTokens: aggregate.cachedTokens,
+        completionTokens: aggregate.completionTokens,
+        countedTokens: aggregate.chargedTokens,
         costBilledUsd: costs.billedUsd,
         costListUsd: costs.listUsd,
-        costCreditUsd: row.cost_usd,
+        costCreditUsd: aggregate.costUsd,
         planTier: null,
         byModel: [],
       });
       const props = backfill ? { ...eventName.props, historical_migration: true } : eventName.props;
       // recordId is the bare record id: the outbox hashes UUIDv5("day:<acct>:<date>") (ENG-1226).
       const result = enqueueAnalyticsOutbox(sql, { source: "day", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props, recordId: usageDayAnalyticsRecordId(accountId, date) });
-      summary.accounts += 1;
+      summary.accounts += 1; // one per account (distinct github_id), i.e. one per event
       if (result.inserted) summary.enqueued += 1;
       summary.requests += Number(eventName.props.requests ?? 0);
       summary.tokensReal += Number(eventName.props.tokens_real ?? 0);
