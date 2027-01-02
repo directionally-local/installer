@@ -68,7 +68,7 @@ export const ANALYTICS_ALARM_MS = 30_000;
 export const POSTHOG_BATCH_URL = "https://us.i.posthog.com/batch/";
 
 /** Sources, per shared/analytics-events.md. */
-export type AnalyticsSource = "req" | "stripe" | "day" | "fraud" | "account";
+export type AnalyticsSource = "req" | "stripe" | "day" | "fraud" | "account" | "day_cost";
 
 export interface AnalyticsEnqueueArgs {
   /** Hash to uuid = UUIDv5("<source>:<recordId>"). */
@@ -678,6 +678,7 @@ export const CHECK_SUM_FIELDS = [
 export function sourceOfEvent(event: string): string {
   if (event === "request") return "req";
   if (event === "usage_day") return "day";
+  if (event === "usage_day_cost") return "day_cost";
   if (event === "fraud_level_changed") return "fraud";
   if (event === "block_changed") return "account";
   if (event.startsWith("stripe_")) return "stripe";

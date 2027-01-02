@@ -46,7 +46,7 @@ import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWith
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, providerListPrices, upstreamsOf, type Family, type Provider } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, supplierCostDailyUpstreamRows, type SupplierCostDailyUpstreamRow } from "./supplier-cost-daily.js";
-import { requestAnalyticsEvent, requestAnalyticsRecordId, USAGE_DAY_SCHEDULED_FROM_DAY, usageDayAnalyticsEvent, usageDayAnalyticsRecordId, usageDayDueDay, usageDayReemitTsMs, utcDayString, type AccountType, type UsageDayBackfillResult, type UsageDayEnqueueSummary } from "./usage-analytics.js";
+import { requestAnalyticsEvent, requestAnalyticsRecordId, USAGE_DAY_SCHEDULED_FROM_DAY, usageDayAnalyticsEvent, usageDayAnalyticsRecordId, usageDayCostAnalyticsEvent, usageDayCostAnalyticsRecordId, usageDayDueDay, usageDayReemitTsMs, utcDayString, type AccountType, type UsageDayBackfillResult, type UsageDayCostBackfillResult, type UsageDayCostSummary, type UsageDayEnqueueSummary } from "./usage-analytics.js";
 import { costAtPrices } from "./quota.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
@@ -8204,6 +8204,103 @@ export class DirectoryObject extends DurableObject {
    * Returns per-day counts and sums for reconciliation.
    */
   usageDayBackfill(dayNumber: number, now: number): UsageDayBackfillResult {
+    const gate = this.#usageDayBackfillGate(dayNumber, now);
+    if (!gate.ok) return gate;
+    const summary = this.#enqueueUsageDay(dayNumber, true);
+    if (summary.accounts > 0) this.#armAnalyticsAlarm();
+    return { ok: true, ...summary, personRows: gate.personRows, personRequests: gate.personRequests, financeRows: gate.financeRows };
+  }
+
+  /**
+   * ENG-1292: one-off backfill of the companion `usage_day_cost` events (outbox source day_cost)
+   * for ONE closed UTC day up to and including 2027-01-01: one event per account that has a
+   * usage_day event that day, with the corrected cost_list_nano / cost_billed_nano /
+   * cost_credit_nano (the same formulas as #enqueueUsageDay) and no requests/tokens. Deterministic
+   * uuid UUIDv5("day_cost:<acct>:<date>"), INSERT OR IGNORE (a re-run changes nothing), with
+   * historical_migration: true. Shares the usage_day backfill's range, closed-day, cost-coverage
+   * and <=1 request/s checks. Returns per-day counts and sums.
+   */
+  usageDayCostBackfill(dayNumber: number, now: number): UsageDayCostBackfillResult {
+    const gate = this.#usageDayBackfillGate(dayNumber, now);
+    if (!gate.ok) return gate;
+    const sql = this.ctx.storage.sql;
+    const date = utcDayString(dayNumber);
+    const costs = this.#usageDayCosts(dayNumber);
+    const rows = sql
+      .exec<{ github_id: number; is_admin: number; requests: number; charged_tokens: number }>(
+        "SELECT github_id, is_admin, requests, charged_tokens FROM person_daily WHERE day = ?",
+        dayNumber,
+      )
+      .toArray();
+    // One aggregate per github_id, exactly like #enqueueUsageDay: the day's is_admin=0 and
+    // is_admin=1 rows are summed into the account's single event (admin = any row is_admin != 0).
+    const aggregates = new Map<number, { admin: boolean }>();
+    for (const row of rows) {
+      if ((row.requests ?? 0) <= 0 && (row.charged_tokens ?? 0) <= 0) continue;
+      const aggregate = aggregates.get(row.github_id) ?? { admin: false };
+      aggregate.admin = aggregate.admin || row.is_admin !== 0;
+      aggregates.set(row.github_id, aggregate);
+    }
+    const summary: UsageDayCostSummary = { day: date, accounts: 0, enqueued: 0, costListNano: 0, costBilledNano: 0, costCreditNano: 0 };
+    for (const [githubId, aggregate] of aggregates) {
+      const accountId = accountIdOf(githubId);
+      let accountType: AccountType = aggregate.admin ? "internal" : "real";
+      if (accountType === "real") {
+        try {
+          const person = sql
+            .exec<{ login: string; internal_name: string | null }>(
+              "SELECT p.login AS login, i.name AS internal_name FROM people p LEFT JOIN internal_accounts i ON i.account = p.github_id WHERE p.github_id = ?",
+              githubId,
+            )
+            .toArray()[0];
+          if (person && person.internal_name !== null) accountType = "internal";
+          else if (person && person.login.startsWith("synthetic-new-user-")) accountType = "test";
+        } catch {
+          // people/internal_accounts missing: keep real
+        }
+      }
+      const accountCosts = costs.get(githubId) ?? { billedUsd: 0, listUsd: 0, creditUsd: 0 };
+      const event = usageDayCostAnalyticsEvent({
+        accountId,
+        accountType,
+        day: date,
+        costBilledUsd: accountCosts.billedUsd,
+        costListUsd: accountCosts.listUsd,
+        costCreditUsd: accountCosts.creditUsd,
+      });
+      const props = { ...event.props, historical_migration: true };
+      // recordId is the bare record id: the outbox hashes UUIDv5("day_cost:<acct>:<date>") (ENG-1226).
+      const result = enqueueAnalyticsOutbox(sql, {
+        source: "day_cost",
+        event: event.event,
+        distinctId: event.distinctId,
+        tsMs: event.tsMs,
+        props,
+        recordId: usageDayCostAnalyticsRecordId(accountId, date),
+      });
+      summary.accounts += 1;
+      if (result.inserted) summary.enqueued += 1;
+      summary.costListNano += Number(event.props.cost_list_nano ?? 0);
+      summary.costBilledNano += Number(event.props.cost_billed_nano ?? 0);
+      summary.costCreditNano += Number(event.props.cost_credit_nano ?? 0);
+    }
+    if (summary.enqueued > 0) this.#armAnalyticsAlarm();
+    return { ok: true, ...summary, personRows: gate.personRows, personRequests: gate.personRequests, financeRows: gate.financeRows };
+  }
+
+  /**
+   * ENG-1288/ENG-1292: shared validation for the usage_day and usage_day_cost backfills: day
+   * range up to USAGE_DAY_SCHEDULED_FROM_DAY, closed day, <=1 request/s, and the cost-coverage
+   * check (refuses a day whose request_finance rows are fewer than its person_daily requests).
+   */
+  #usageDayBackfillGate(
+    dayNumber: number,
+    now: number,
+  ):
+    | { ok: true; personRows: number; personRequests: number; financeRows: number }
+    | { ok: false; error: "day_out_of_range" | "day_not_closed" }
+    | { ok: false; error: "rate_limited"; retryAfterMs: number }
+    | { ok: false; error: "cost_coverage_missing"; day: string; personRows: number; personRequests: number; financeRows: number } {
     if (!Number.isSafeInteger(dayNumber) || dayNumber <= 0 || dayNumber > USAGE_DAY_SCHEDULED_FROM_DAY) return { ok: false, error: "day_out_of_range" };
     if (dayNumber >= Math.floor(now / DAY_MS)) return { ok: false, error: "day_not_closed" };
     if (this.#usageDayBackfillLastAt > 0 && now - this.#usageDayBackfillLastAt < USAGE_DAY_BACKFILL_MIN_INTERVAL_MS) {
@@ -8220,30 +8317,20 @@ export class DirectoryObject extends DurableObject {
     if (person.rows > 0 && financeRows < person.requests) {
       return { ok: false, error: "cost_coverage_missing", day: utcDayString(dayNumber), personRows: person.rows, personRequests: person.requests, financeRows };
     }
-    const summary = this.#enqueueUsageDay(dayNumber, true);
-    if (summary.accounts > 0) this.#armAnalyticsAlarm();
-    return { ok: true, ...summary, personRows: person.rows, personRequests: person.requests, financeRows };
+    return { ok: true, personRows: person.rows, personRequests: person.requests, financeRows };
   }
 
   /**
-   * ENG-1227/ENG-1290: the usage_day events for ONE UTC day. ONE event per account per day:
-   * person_daily is keyed (day, github_id, is_admin), so an internal account can hold both an
-   * is_admin=0 and an is_admin=1 row for the same UTC day. Building one event per ROW made both
-   * rows hash to the same outbox uuid `day:<acct>:<date>`, so the second INSERT was silently
-   * ignored and its tokens/requests never reached PostHog. The day's rows for one github_id are
-   * therefore summed into a single aggregate (admin = any row has is_admin != 0) and the
-   * request_finance costs are keyed by account id only, summing both is_admin variants.
+   * ENG-1227/ENG-1292: per-account day cost from one day of request_finance (indexed by at).
+   * billed = supplier ledger figure (OpenRouter cash; every other provider its recorded supplier
+   * credit); credit = the supplier cost paid from provider credits (non-OpenRouter
+   * supplier_credit_usd); list = provider list rates before invoiced discounts
+   * (providerListPrices), the same formula as the request event's cost_list_nano. Keyed by
+   * account id ONLY: both is_admin variants belong to the account's one event.
    */
-  #enqueueUsageDay(dayNumber: number, backfill: boolean): UsageDayEnqueueSummary {
+  #usageDayCosts(dayNumber: number): Map<number, { billedUsd: number; listUsd: number; creditUsd: number }> {
     const sql = this.ctx.storage.sql;
-    const date = utcDayString(dayNumber);
     const msOfDay = dayNumber * DAY_MS;
-    // Per-account day cost (the person_daily USD columns are 0 today): one day of request_finance
-    // (indexed by at). billed = supplier ledger figure (OpenRouter cash; every other provider its
-    // recorded supplier credit); credit = the supplier cost paid from provider credits
-    // (non-OpenRouter supplier_credit_usd); list = provider list rates before invoiced discounts
-    // (providerListPrices), the same formula as the request event's cost_list_nano. Keyed by
-    // account id ONLY: both is_admin variants belong to the account's one usage_day event.
     const costByAccount = new Map<number, { billedUsd: number; listUsd: number; creditUsd: number }>();
     for (const r of sql
       .exec<{ account_id: number; model: string; provider: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; cash_usd: number | null; credit_usd: number | null }>(
@@ -8272,6 +8359,22 @@ export class DirectoryObject extends DurableObject {
         : 0;
       costByAccount.set(r.account_id, entry);
     }
+    return costByAccount;
+  }
+
+  /**
+   * ENG-1227/ENG-1290: the usage_day events for ONE UTC day. ONE event per account per day:
+   * person_daily is keyed (day, github_id, is_admin), so an internal account can hold both an
+   * is_admin=0 and an is_admin=1 row for the same UTC day. Building one event per ROW made both
+   * rows hash to the same outbox uuid `day:<acct>:<date>`, so the second INSERT was silently
+   * ignored and its tokens/requests never reached PostHog. The day's rows for one github_id are
+   * therefore summed into a single aggregate (admin = any row has is_admin != 0) and the
+   * request_finance costs are keyed by account id only, summing both is_admin variants.
+   */
+  #enqueueUsageDay(dayNumber: number, backfill: boolean): UsageDayEnqueueSummary {
+    const sql = this.ctx.storage.sql;
+    const date = utcDayString(dayNumber);
+    const costByAccount = this.#usageDayCosts(dayNumber);
     const rows = sql
       .exec<{ github_id: number; is_admin: number; requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; charged_tokens: number; errors: number }>(
         `SELECT github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, errors
