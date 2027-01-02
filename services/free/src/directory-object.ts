@@ -1,6 +1,6 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
 import { analyticsOutboxRun } from "./analytics-outbox-run.js";
-import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange } from "./analytics-outbox.js";
+import { ANALYTICS_ALARM_MS, ANALYTICS_OUTBOX_SCHEMA, analyticsEnqueue as enqueueAnalyticsOutbox, analyticsOutboxDrain, posthogSourceQuery, readR2SideForCheck, runAnalyticsOutboxCheck, sqlOutboxStore, yesterdayUtc, type AnalyticsBucket, type AnalyticsEnqueueArgs, type AnalyticsFetch, type CheckRange, type SqlLike } from "./analytics-outbox.js";
 import type { RollupUsage, RollupUsageDaily, RollupUsageWeekly } from "./vitals-usage.js";
 import { ERRORS_CHUNK_MS, type ErrorsRollupChunk, type ErrorsRollupCombo } from "./vitals-errors.js";
 import { ACTIVATION_EXPERIMENTS, ACTIVATION_ROLLUP_VERSION, REFERRED_SIGNUPS_START_DAY, type ActivationExperimentDay, type ActivationReferredDay, type ActivationRollupDaily, type RollupActivation } from "./vitals-activation.js";
@@ -4603,16 +4603,112 @@ export class DirectoryObject extends DurableObject {
   /**
    * Sets a person's status; false when there is no such person. With `actor`, a change is
    * logged in the config log (key `person_status:<github id>:<login>`), which the dashboard shows.
+   * ENG-1291: entering or leaving `blocked` also enqueues a `block_changed` analytics event
+   * (source `account`) in the same transaction; it carries `$set: {blocked}` so PostHog's person
+   * property tracks the blocked flag the stats feed's not-blocked weekly actives exclude.
    */
   async setPersonStatus(githubId: number, status: PersonStatus, actor?: { githubId: number; login: string; now: number }): Promise<boolean> {
-    return this.ctx.storage.transactionSync(() => {
+    let enqueued = false;
+    const ok = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const found = sql.exec<{ login: string; status: string }>("SELECT login, status FROM people WHERE github_id = ?", githubId).toArray()[0];
       if (!found) return false;
       sql.exec("UPDATE people SET status = ? WHERE github_id = ?", status, githubId);
-      if (actor && found.status !== status) this.#log(`person_status:${githubId}:${found.login}`, found.status, status, actor);
+      let logId = 0;
+      if (actor && found.status !== status) logId = this.#log(`person_status:${githubId}:${found.login}`, found.status, status, actor);
+      const wasBlocked = found.status === "blocked";
+      const isBlocked = status === "blocked";
+      if (wasBlocked !== isBlocked) enqueued = this.#enqueueBlockChanged(sql, githubId, wasBlocked, isBlocked, actor, logId);
       return true;
     });
+    if (enqueued) this.#armAnalyticsAlarm();
+    return ok;
+  }
+
+  /**
+   * ENG-1291: the `block_changed` analytics event (source `account`) for one person entering or
+   * leaving `blocked`. uuid UUIDv5("account:<config_log id>") on the admin path (deterministic);
+   * a direct flip with no actor/log row falls back to the person + state + time. Never throws:
+   * analytics must not fail the status change. Returns true when a new outbox row was inserted.
+   */
+  #enqueueBlockChanged(sql: SqlLike, githubId: number, prevBlocked: boolean, blocked: boolean, actor: { githubId: number; login: string; now: number } | undefined, logId: number): boolean {
+    try {
+      const at = actor?.now ?? Date.now();
+      const setBy = actor ? (actor.login === "moderation" ? "moderation" : `human:${actor.login}`) : "system";
+      const result = enqueueAnalyticsOutbox(sql, {
+        source: "account",
+        event: "block_changed",
+        distinctId: accountIdOf(githubId),
+        tsMs: at,
+        props: {
+          blocked,
+          prev_blocked: prevBlocked,
+          set_by: setBy,
+          account_type: this.#analyticsAccountType(githubId),
+          // PostHog person property (set with $set, shared/analytics-events.md); $ keys are not in the R2 archive.
+          $set: { blocked },
+        },
+        recordId: logId > 0 ? String(logId) : `direct:${githubId}:${blocked ? "blocked" : "active"}:${at}`,
+      });
+      return result.inserted;
+    } catch (error) {
+      console.error("block_changed outbox enqueue failed", error instanceof Error ? error.name : "error");
+      return false;
+    }
+  }
+
+  /** ENG-1291: account_type for an analytics event of one account, same rule as usage_day/request. */
+  #analyticsAccountType(githubId: number): AccountType {
+    try {
+      const person = this.ctx.storage.sql
+        .exec<{ login: string; internal_name: string | null }>(
+          "SELECT p.login AS login, i.name AS internal_name FROM people p LEFT JOIN internal_accounts i ON i.account = p.github_id WHERE p.github_id = ?",
+          githubId,
+        )
+        .toArray()[0];
+      if (person && person.internal_name !== null) return "internal";
+      if (person && person.login.startsWith("synthetic-new-user-")) return "test";
+    } catch {
+      // tables missing in this context: keep real.
+    }
+    return "real";
+  }
+
+  /**
+   * ENG-1291: one-off backfill of PostHog's `blocked` person property for people blocked before
+   * `block_changed` existed: one `block_changed` outbox event per person currently `blocked`
+   * (uuid UUIDv5("account:backfill:<github id>"), `$set: {blocked: true}`). Idempotent (a
+   * re-run inserts 0) and never changes people.status. Returns how many blocked people there
+   * are and how many new outbox rows were inserted.
+   */
+  blockChangedBackfill(now: number): { accounts: number; enqueued: number } {
+    const sql = this.ctx.storage.sql;
+    const rows = sql.exec<{ github_id: number }>("SELECT github_id FROM people WHERE status = 'blocked'").toArray();
+    let enqueued = 0;
+    for (const row of rows) {
+      try {
+        const result = enqueueAnalyticsOutbox(sql, {
+          source: "account",
+          event: "block_changed",
+          distinctId: accountIdOf(row.github_id),
+          tsMs: now,
+          props: {
+            blocked: true,
+            prev_blocked: false,
+            set_by: "backfill",
+            account_type: this.#analyticsAccountType(row.github_id),
+            $set: { blocked: true },
+            backfill: true,
+          },
+          recordId: `backfill:${row.github_id}`,
+        });
+        if (result.inserted) enqueued += 1;
+      } catch (error) {
+        console.error("block_changed backfill enqueue failed", error instanceof Error ? error.name : "error");
+      }
+    }
+    if (enqueued > 0) this.#armAnalyticsAlarm();
+    return { accounts: rows.length, enqueued };
   }
 
   /**
@@ -6407,17 +6503,20 @@ export class DirectoryObject extends DurableObject {
     return readOverrides(this.ctx.storage.sql.exec<{ key: string; value: string }>("SELECT key, value FROM settings WHERE key LIKE 'override:%'").toArray());
   }
 
-  /** `undefined` (no override, so env) is stored as NULL. */
-  #log(key: string, before: unknown, after: unknown, actor: { githubId: number; login: string; now: number }): void {
-    this.ctx.storage.sql.exec(
-      "INSERT INTO config_log (key, old_value, new_value, changed_by, changed_by_login, changed_at) VALUES (?, ?, ?, ?, ?, ?)",
-      key,
-      before === undefined ? null : JSON.stringify(before),
-      after === undefined ? null : JSON.stringify(after),
-      actor.githubId,
-      actor.login,
-      actor.now,
-    );
+  /** `undefined` (no override, so env) is stored as NULL. Returns the config_log row id. */
+  #log(key: string, before: unknown, after: unknown, actor: { githubId: number; login: string; now: number }): number {
+    const row = this.ctx.storage.sql
+      .exec<{ id: number }>(
+        "INSERT INTO config_log (key, old_value, new_value, changed_by, changed_by_login, changed_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        key,
+        before === undefined ? null : JSON.stringify(before),
+        after === undefined ? null : JSON.stringify(after),
+        actor.githubId,
+        actor.login,
+        actor.now,
+      )
+      .toArray()[0];
+    return row?.id ?? 0;
   }
 
   async spend(now: number): Promise<SpendSummary> {

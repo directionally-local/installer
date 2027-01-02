@@ -11522,6 +11522,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   }
   if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);
   if (rest === "analytics/usage-day-backfill") return adminAnalyticsUsageDayBackfill(c, method, now);
+  if (rest === "analytics/block-backfill") return adminAnalyticsBlockBackfill(c, method, now);
   // ENG-1228: the Stripe customer -> acct_<base36> map from the Directory customers table only
   // (a few hundred rows; not a heavy report read, so it stays up while adminReportsOff is on).
   if (rest === "analytics/customer-map.json") {
@@ -13267,6 +13268,16 @@ async function adminAnalyticsUsageDayBackfill(c: Ctx, method: string, now: numbe
   }
   const { ok: _ok, ...summary } = result;
   return json(summary);
+}
+
+/**
+ * POST /admin/analytics/block-backfill (ENG-1291): one `block_changed` outbox event per person
+ * who is blocked now, so PostHog's person property `blocked` is true for accounts blocked before
+ * the event existed. Idempotent (uuid account:backfill:<github id>); never changes a status.
+ */
+async function adminAnalyticsBlockBackfill(c: Ctx, method: string, now: number): Promise<Response> {
+  if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/analytics/block-backfill.");
+  return json(await directory(c).blockChangedBackfill(now));
 }
 
 /**

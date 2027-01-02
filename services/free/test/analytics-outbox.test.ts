@@ -160,23 +160,26 @@ describe("analyticsEnqueue", () => {
     assert.equal(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM analytics_outbox").toArray()[0]!.n, 1);
   });
 
-  it("accepts the four schema sources with their record shapes (req, stripe, day, fraud)", () => {
+  it("accepts the schema sources with their record shapes (req, stripe, day, fraud, account)", () => {
     const { sql } = sqlite();
     const ids = [
       analyticsEnqueue(sql, { source: "req", recordId: "501", event: "request", distinctId: "acct_a", tsMs: 1, props: {} }).uuid,
       analyticsEnqueue(sql, { source: "stripe", recordId: "evt_1:stripe_invoice_paid", event: "stripe_invoice_paid", distinctId: "acct_a", tsMs: 1, props: {} }).uuid,
       analyticsEnqueue(sql, { source: "day", recordId: "acct_a:2027-01-01", event: "usage_day", distinctId: "acct_a", tsMs: 1, props: {} }).uuid,
       analyticsEnqueue(sql, { source: "fraud", recordId: "chg_9", event: "fraud_level_changed", distinctId: "acct_a", tsMs: 1, props: {} }).uuid,
+      analyticsEnqueue(sql, { source: "account", recordId: "42", event: "block_changed", distinctId: "acct_a", tsMs: 1, props: {} }).uuid,
     ];
-    assert.equal(new Set(ids).size, 4);
+    assert.equal(new Set(ids).size, 5);
     assert.equal(ids[2], uuidv5("day:acct_a:2027-01-01"));
+    assert.equal(ids[4], uuidv5("account:42"));
+    assert.equal(sourceOfEvent("block_changed"), "account");
   });
 });
 
 describe("R2 archive format (ENG-1259)", () => {
-  it("keeps the archive forever and checks all five sources", () => {
+  it("keeps the archive forever and checks all six sources", () => {
     assert.equal(ANALYTICS_R2_KEEP_DAYS, Number.POSITIVE_INFINITY);
-    assert.deepEqual([...ANALYTICS_CHECK_SOURCES], ["req", "stripe", "day", "fraud", "funnel"]);
+    assert.deepEqual([...ANALYTICS_CHECK_SOURCES], ["req", "stripe", "day", "fraud", "account", "funnel"]);
   });
 
   it("utcDayOf is the UTC calendar day", () => {
@@ -706,9 +709,12 @@ describe("daily count+sum check", () => {
     await runner("fraud", range);
     assert.match(calls[3]!, /event = 'fraud_level_changed'/);
     assert.match(calls[3]!, /properties\.\$lib = 'dl-analytics-outbox'/);
+    await runner("account", range);
+    assert.match(calls[4]!, /event = 'block_changed'/);
+    assert.match(calls[4]!, /properties\.\$lib = 'dl-analytics-outbox'/);
     await runner("funnel", range);
-    assert.match(calls[4]!, /event LIKE 'funnel_%'/);
-    assert.doesNotMatch(calls[4]!, /\$lib/);
+    assert.match(calls[5]!, /event LIKE 'funnel_%'/);
+    assert.doesNotMatch(calls[5]!, /\$lib/);
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: undefined, POSTHOG_PROJECT_ID: "857154" }, fetch), null);
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: "k", POSTHOG_PROJECT_ID: undefined }, fetch), null);
   });
