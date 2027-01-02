@@ -305,6 +305,31 @@ describe("Directory hooks (ENG-1227)", () => {
     await scheduled(service, PROBE_CRON);
     assert.equal(outbox(service, "usage_day").length, 2);
   });
+
+  it("OpenRouter rows with both supplier fields count cash only as billed and never as credit", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 30, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    const now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    // recordRequest writes supplier_cash_usd = costUsd and supplier_credit_usd = creditUsd for openrouter.
+    await service.directory().recordRequest({ githubId: 300, isAdmin: false, at: dayStart + 1000, model: MODEL, promptTokens: 500, cachedTokens: 0, completionTokens: 20, chargedTokens: 520, costUsd: 0.0005, status: "ok", latencyMs: 5, upstream: "openrouter", creditUsd: 0.0007 });
+    const result = service.directory().usageDayBackfill(dayNumber, now);
+    assert.equal(result.ok, true);
+    assert.equal(result.enqueued, 1);
+    assert.equal(result.costBilledNano, 500000);
+    assert.equal(result.costCreditNano, 0);
+    assert.equal(result.costListNano, 23800);
+    const rows = outbox(service, "usage_day");
+    assert.equal(rows.length, 1);
+    const props = JSON.parse(rows[0]!.props);
+    assert.equal(props.cost_billed_nano, 500000);
+    assert.equal(props.cost_credit_nano, 0);
+    assert.equal(props.cost_list_nano, 23800);
+    // The matching request event uses the same one supplier figure (OpenRouter cash).
+    const requestRows = outbox(service, "request");
+    assert.equal(requestRows.length, 1);
+    assert.equal(JSON.parse(requestRows[0]!.props).cost_billed_nano, 500000);
+  });
 });
 
 describe("usage_day backfill (ENG-1288)", () => {
@@ -486,6 +511,7 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(outOfRange.ok, false);
     assert.equal(outOfRange.error, "day_out_of_range");
   });
+
 });
 
 describe("usage_day per-account aggregation (ENG-1290)", () => {

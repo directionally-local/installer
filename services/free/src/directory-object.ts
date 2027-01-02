@@ -8140,11 +8140,11 @@ export class DirectoryObject extends DurableObject {
     const date = utcDayString(dayNumber);
     const msOfDay = dayNumber * DAY_MS;
     // Per-account day cost (the person_daily USD columns are 0 today): one day of request_finance
-    // (indexed by at). billed = supplier cash + credit (supplier ledger); credit =
-    // supplier_credit_usd (the part paid from provider credits); list = the day's cost at the
-    // providers' list rates before invoiced discounts (providerListPrices), the same formula as
-    // the request event's cost_list_nano. Keyed by account id ONLY: both is_admin variants belong
-    // to the account's one usage_day event.
+    // (indexed by at). billed = supplier ledger figure (OpenRouter cash; every other provider its
+    // recorded supplier credit); credit = the supplier cost paid from provider credits
+    // (non-OpenRouter supplier_credit_usd); list = provider list rates before invoiced discounts
+    // (providerListPrices), the same formula as the request event's cost_list_nano. Keyed by
+    // account id ONLY: both is_admin variants belong to the account's one usage_day event.
     const costByAccount = new Map<number, { billedUsd: number; listUsd: number; creditUsd: number }>();
     for (const r of sql
       .exec<{ account_id: number; model: string; provider: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; cash_usd: number | null; credit_usd: number | null }>(
@@ -8155,10 +8155,15 @@ export class DirectoryObject extends DurableObject {
       )
       .toArray()) {
       const entry = costByAccount.get(r.account_id) ?? { billedUsd: 0, listUsd: 0, creditUsd: 0 };
-      const cash = r.cash_usd ?? 0;
-      const credit = r.credit_usd ?? 0;
-      entry.billedUsd += cash + credit;
-      entry.creditUsd += credit;
+      if (r.provider === "openrouter") {
+        // OpenRouter is a cash provider: supplier_cash_usd is the billed cost; any
+        // supplier_credit_usd on the row is the provider-reported figure, not provider credit.
+        entry.billedUsd += r.cash_usd ?? 0;
+      } else {
+        const credit = r.credit_usd ?? 0;
+        entry.billedUsd += credit;
+        entry.creditUsd += credit;
+      }
       const model = modelById(r.model);
       entry.listUsd += model
         ? costAtPrices(
