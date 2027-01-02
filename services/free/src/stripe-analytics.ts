@@ -6,9 +6,10 @@ import { invoiceAmount, invoiceChargedPrices, invoiceSubscription, type StripeEv
 /**
  * ENG-1228: Stripe events for analytics (shared/analytics-events.md, the `stripe_*` rows).
  * Ids and amounts only: no email, name, address, login, GitHub id or card data beyond the card
- * brand, country and cvc_check. The de-duplicated webhook handler enqueues one outbox row per
- * live event (same handle as the billing_events write, never the network); the outbox alarm
- * sends them to PostHog and our R2 copy. There is no direct send.
+ * brand, country and cvc_check. The de-duplicated webhook handler enqueues the outbox row(s) for
+ * each live event (same handle as the billing_events write, never the network); the outbox alarm
+ * sends them to PostHog and our R2 copy. There is no direct send. One Stripe event can yield two
+ * rows: a subscription Checkout also emits `stripe_subscription_started` (ENG-1294).
  */
 
 /** A fixed namespace for the stripe_* event uuids (any constant works; never change it). */
@@ -20,7 +21,10 @@ const STRIPE_NAMESPACE = "6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14";
  * row and a retried delivery of the same event collapses to one). The one-off backfill builds
  * its rows from objects (no event ids exist before the cutover) and keys those on the object id;
  * live and backfill rows therefore do NOT collide in PostHog, and the cutover instant (event time)
- * is the only guard that they never overlap.
+ * is the only guard that they never overlap. One exception (ENG-1294): the live
+ * `stripe_subscription_started` derived from a subscription Checkout is keyed per subscription
+ * with `stripeAnalyticsUuid(subscriptionId, "stripe_subscription_started")`, so it is one row per
+ * subscription and a late checkout delivery for a pre-cutover sub collapses with its backfill row.
  */
 export function stripeAnalyticsEventUuid(stripeEventId: string): Promise<string> {
   return uuidV5(STRIPE_NAMESPACE, `stripe:${stripeEventId}`);
@@ -249,7 +253,13 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
     default:
       return undefined;
   }
-  const uuid = await stripeAnalyticsEventUuid(event.id);
+  // ENG-1294: stripe_subscription_started is keyed per subscription (the same object-keyed rule
+  // the backfill uses for started rows), whichever event derives it: a subscription Checkout or,
+  // if the webhook endpoint ever delivers it, customer.subscription.created. Two sources for one
+  // subscription therefore still collapse to one row.
+  const uuid = name === "stripe_subscription_started" && subscriptionId
+    ? await stripeAnalyticsUuid(subscriptionId, "stripe_subscription_started")
+    : await stripeAnalyticsEventUuid(event.id);
   return finish(name, uuid, ids, event, common(plan, subscriptionId, extra), object);
 }
 
@@ -266,26 +276,90 @@ function distinct_idOf(ids: StripeAnalyticsIds, properties: Record<string, unkno
 }
 
 /**
- * ENG-1228: the outbox row for a Stripe webhook event. Returns undefined for events that map to
- * no stripe_* row. The precomputed `uuid` is passed as `uuid` (the outbox uses it verbatim, never
- * rehashes it). A throw from `enqueue` bubbles up; the webhook call site catches, logs and
- * continues, so an analytics failure never rolls back the billing write.
+ * ENG-1294: the `stripe_subscription_started` row for a subscription Checkout. The live Stripe
+ * webhook endpoint does not deliver `customer.subscription.created` (Ash, 2 Jan), so the started
+ * event is derived from `checkout.session.completed` when the session is a subscription with a
+ * subscription id. The uuid is keyed on the subscription id (`stripe:<sub id>:stripe_subscription_started`,
+ * the same object-keyed rule the backfill used for historical subscriptions), so a retried
+ * delivery or any second checkout event for the same subscription collapses to one row.
+ * `status` is null: a Checkout Session does not carry the subscription's status.
+ */
+export async function stripeStartedFromCheckout(ids: StripeAnalyticsIds, event: StripeEvent): Promise<AnalyticsEvent | undefined> {
+  if (event.type !== "checkout.session.completed") return undefined;
+  const object = (event.data?.object ?? {}) as Record<string, any>;
+  if (object.mode !== "subscription") return undefined;
+  const subscriptionId = subscriptionIdOf(object);
+  if (!subscriptionId) return undefined;
+  const product = str(object.metadata?.product);
+  if (product === "topup" || product === "topup_pack") return undefined;
+  const properties = {
+    // Same shape as every stripe_* row (shared/analytics-events.md): ids, plan, interval, currency.
+    stripe_customer: idOf(object.customer) ?? null,
+    stripe_subscription: subscriptionId,
+    plan: planOf(ids, object) ?? null,
+    interval: intervalOf(object),
+    currency: typeof object.currency === "string" ? object.currency.toLowerCase() : "usd",
+    status: null,
+  };
+  const props = ids.accountId ? properties : { ...properties, account_unresolved: true };
+  return {
+    event: "stripe_subscription_started",
+    uuid: await stripeAnalyticsUuid(subscriptionId, "stripe_subscription_started"),
+    distinctId: distinct_idOf(ids, props),
+    timestamp: new Date(num(event.created) * 1000).toISOString(),
+    properties: props,
+  };
+}
+
+/**
+ * ENG-1294: every stripe_* row one Stripe event produces: its own row (`stripeEvent`) plus, for
+ * a subscription Checkout, the `stripe_subscription_started` row (`stripeStartedFromCheckout`).
+ */
+export async function stripeAnalyticsEvents(ids: StripeAnalyticsIds, event: StripeEvent): Promise<AnalyticsEvent[]> {
+  const out: AnalyticsEvent[] = [];
+  const primary = await stripeEvent(ids, event);
+  if (primary) out.push(primary);
+  const started = await stripeStartedFromCheckout(ids, event);
+  if (started) out.push(started);
+  return out;
+}
+
+/**
+ * ENG-1228: the outbox row(s) for a Stripe webhook event. Returns undefined for events that map to
+ * no stripe_* row; a subscription Checkout enqueues two rows (checkout_completed, then
+ * subscription_started), and the returned result is the first row's. The precomputed `uuid` is
+ * passed as `uuid` (the outbox uses it verbatim, never rehashes it). A throw from `enqueue`
+ * bubbles up; the webhook call site catches, logs and continues, so an analytics failure never
+ * rolls back the billing write.
  */
 export async function enqueueStripeAnalytics(
   enqueue: (args: { source: "stripe"; uuid: string; event: string; distinctId: string; tsMs: number; props: Record<string, unknown> }) => { uuid: string; inserted: boolean } | Promise<{ uuid: string; inserted: boolean }>,
   ids: StripeAnalyticsIds,
   event: StripeEvent,
 ): Promise<{ uuid: string; inserted: boolean } | undefined> {
-  const built = await stripeEvent(ids, event);
-  if (!built) return undefined;
-  return await enqueue({
-    source: "stripe",
-    uuid: built.uuid,
-    event: built.event,
-    distinctId: built.distinctId,
-    tsMs: Date.parse(built.timestamp),
-    props: built.properties,
-  });
+  const built = await stripeAnalyticsEvents(ids, event);
+  let first: { uuid: string; inserted: boolean } | undefined;
+  let failure: unknown;
+  for (const row of built) {
+    // Every row is attempted even when an earlier one throws: a failed first enqueue must not
+    // also drop the second row (ENG-1294). The first failure is rethrown afterwards for the
+    // webhook caller's catch/log.
+    try {
+      const result = await enqueue({
+        source: "stripe",
+        uuid: row.uuid,
+        event: row.event,
+        distinctId: row.distinctId,
+        tsMs: Date.parse(row.timestamp),
+        props: row.properties,
+      });
+      if (!first) first = result;
+    } catch (error) {
+      if (failure === undefined) failure = error;
+    }
+  }
+  if (failure !== undefined) throw failure;
+  return first;
 }
 
 /**
