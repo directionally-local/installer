@@ -9,6 +9,7 @@ export interface BackfillArgs {
   from: string;
   to: string;
   forceNow: boolean;
+  cost: boolean;
 }
 export function parseArgs(argv: readonly string[]): BackfillArgs;
 export interface BackfillOptions {
@@ -21,6 +22,7 @@ export interface BackfillOptions {
   sleepMs?: (ms: number) => Promise<void>;
   minIntervalMs?: number;
   forceNow?: boolean;
+  cost?: boolean;
   onProgress?: (line: string) => void;
   offPeakCheck?: (() => boolean) | null;
 }

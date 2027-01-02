@@ -54,6 +54,8 @@ describe("usage-day-backfill: flags and re-exports", () => {
     assert.equal(a.apiBase, "https://free.directionallylocal.com");
     assert.equal(a.tokenFile, "/root/work/secrets/admin-tok.json");
     assert.equal(a.forceNow, false);
+    assert.equal(a.cost, false);
+    assert.equal(parseArgs(["--from=2026-11-18", "--to=2026-11-18", "--cost"]).cost, true);
     const b = parseArgs(["--from=2026-11-18", "--to=2026-11-18", "--api-base=https://free.test/", "--admin-token-file=/tmp/tok.json", "--force-now"]);
     assert.equal(b.apiBase, "https://free.test");
     assert.equal(b.tokenFile, "/tmp/tok.json");
@@ -121,6 +123,17 @@ describe("usage-day-backfill: one pass", () => {
     assert.equal(lines.length, 3);
     assert.equal(lines[0], "day 2026-11-18: ok accounts 2 enqueued 1 person_rows 2 person_requests 5 finance_rows 5 requests 5 tokens_real 1234567 tokens_counted 123456 cost_list_usd 1.2345 cost_billed_usd 0.9876 cost_credit_usd 1.2345");
     assert.equal(lines[2], "day 2026-11-20: ok accounts 2 enqueued 1 person_rows 2 person_requests 5 finance_rows 5 requests 5 tokens_real 1234567 tokens_counted 123456 cost_list_usd 1.2345 cost_billed_usd 0.9876 cost_credit_usd 1.2345");
+  });
+
+  it("--cost posts to the usage-day-cost-backfill route; without it the usage-day-backfill route", async () => {
+    const world = fakeWorld();
+    await runBackfill({ apiBase: "https://free.test", bearer: "adm", from: "2026-11-18", to: "2026-11-18", fetchImpl: world.fetchImpl as never, sleepMs: world.sleepMs, now: world.now, cost: true });
+    assert.equal(world.calls.length, 1);
+    assert.equal(world.calls[0]!.url, "https://free.test/admin/analytics/usage-day-cost-backfill");
+    assert.deepEqual(world.calls[0]!.body, { day: "2026-11-18" });
+    const world2 = fakeWorld();
+    await runBackfill({ apiBase: "https://free.test", bearer: "adm", from: "2026-11-18", to: "2026-11-18", fetchImpl: world2.fetchImpl as never, sleepMs: world2.sleepMs, now: world2.now });
+    assert.equal(world2.calls[0]!.url, "https://free.test/admin/analytics/usage-day-backfill");
   });
 
   it("--force-now adds forceNow: true to the body", async () => {
@@ -290,5 +303,113 @@ describe("usage-day-backfill: admin route", () => {
     assert.equal(body.personRequests, 5);
     assert.equal(body.financeRows, 0);
     assert.equal(outbox(service, "usage_day").length, 0);
+  });
+});
+
+describe("usage-day-cost-backfill: admin route (ENG-1292)", () => {
+  it("POST /admin/analytics/usage-day-cost-backfill: auth, method, day validation, off-peak, forceNow", async () => {
+    const service = await createService();
+    service.clock.now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    const unauth = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { body: { day: "2026-12-30" } });
+    assert.equal(unauth.status, 401);
+    const cookie = await adminCookie(service);
+
+    const get = await service.request("GET", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie } });
+    assert.equal(get.status, 405);
+    assert.equal(((await get.json()) as { error: { code: string } }).error.code, "method_not_allowed");
+
+    const missing = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: {} });
+    assert.equal(missing.status, 400);
+    const bad = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: { day: "2027-02-31" } });
+    assert.equal(bad.status, 400);
+    const open = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: { day: "2027-01-02" } });
+    assert.equal(open.status, 400);
+    assert.match(((await open.json()) as { error: { message: string } }).error.message, /closed UTC day/);
+
+    // 12:00 UTC is outside the off-peak window; forceNow overrides.
+    service.clock.now = Date.UTC(2027, 0, 2, 12, 0, 0);
+    const noonCookie = await adminCookie(service);
+    const offPeak = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie: noonCookie }, body: { day: "2026-12-30" } });
+    assert.equal(offPeak.status, 409);
+    assert.equal(((await offPeak.json()) as { error: { code: string } }).error.code, "off_peak");
+    const forced = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie: noonCookie }, body: { day: "2026-12-30", forceNow: true } });
+    assert.equal(forced.status, 200, await forced.clone().text());
+    const forcedBody = (await forced.json()) as Record<string, unknown>;
+    assert.equal(forcedBody.ok, undefined);
+    assert.equal(forcedBody.day, "2026-12-30");
+    assert.equal(forcedBody.accounts, 0);
+    assert.equal(forcedBody.enqueued, 0);
+
+    // Days after 2027-01-01 are out of range.
+    service.clock.now = Date.UTC(2027, 0, 3, 3, 0, 0);
+    const laterCookie = await adminCookie(service);
+    const outOfRange = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie: laterCookie }, body: { day: "2027-01-02" } });
+    assert.equal(outOfRange.status, 400);
+    assert.match(((await outOfRange.json()) as { error: { message: string } }).error.message, /on or before 2027-01-01/);
+  });
+
+  it("enqueues a closed day's usage_day_cost at 03:00 UTC, shares the 1/s gate with usage-day-backfill, and is idempotent after the interval", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 31, 0, 0, 0);
+    await service.directory().recordRequest({ githubId: 100, isAdmin: false, at: dayStart + 1000, model: MODEL, promptTokens: 1000, cachedTokens: 900, completionTokens: 50, chargedTokens: 168, costUsd: 0.001, status: "ok", latencyMs: 5, upstream: "deepinfra", creditUsd: 0.00003, paid: true, planTier: "plus", speedTier: "paid" });
+    service.clock.now = Date.UTC(2027, 0, 1, 3, 0, 0);
+    const cookie = await adminCookie(service);
+    const first = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: { day: "2026-12-31" } });
+    assert.equal(first.status, 200, await first.clone().text());
+    const body = (await first.json()) as Record<string, unknown>;
+    assert.equal(body.ok, undefined, "the ok field is stripped");
+    assert.equal(body.day, "2026-12-31");
+    assert.equal(body.accounts, 1);
+    assert.equal(body.enqueued, 1);
+    assert.equal(body.personRows, 1);
+    assert.equal(body.personRequests, 1);
+    assert.equal(body.financeRows, 1);
+    assert.equal(body.requests, 1);
+    assert.equal(body.tokensReal, 1050);
+    assert.equal(body.tokensCounted, 168);
+    assert.equal(body.costListNano, 55400);
+    assert.equal(body.costBilledNano, 30_000);
+    assert.equal(body.costCreditNano, 30_000);
+    const rows = outbox(service, "usage_day_cost");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.source, "day_cost");
+    assert.equal(rows[0]!.distinct_id, "acct_2s");
+    assert.equal(rows[0]!.ts_ms, Date.parse("2026-12-31T12:00:00Z"));
+    assert.equal(JSON.parse(rows[0]!.props).historical_migration, true);
+    assert.equal(outbox(service, "usage_day").length, 0);
+
+    const limited = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: { day: "2026-12-31" } });
+    assert.equal(limited.status, 429);
+    assert.equal(((await limited.json()) as { error: { code: string } }).error.code, "rate_limited");
+    // The gate is shared with usage-day-backfill.
+    const shared = await service.request("POST", "/admin/analytics/usage-day-backfill", { headers: { cookie }, body: { day: "2026-12-31" } });
+    assert.equal(shared.status, 429);
+    assert.equal(((await shared.json()) as { error: { code: string } }).error.code, "rate_limited");
+
+    service.clock.now += 1100;
+    const again = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: { day: "2026-12-31" } });
+    assert.equal(again.status, 200, await again.clone().text());
+    const againBody = (await again.json()) as Record<string, unknown>;
+    assert.equal(againBody.accounts, 1);
+    assert.equal(againBody.enqueued, 0);
+    assert.equal(outbox(service, "usage_day_cost").length, 1);
+  });
+
+  it("returns 409 cost_coverage_missing for a day with person_daily rows but no request_finance rows", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    service.directory().ctx.storage.sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, errors) VALUES (?, 999, 0, 5, 10, 0, 1, 11, 0, 0)", dayNumber);
+    service.clock.now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    const cookie = await adminCookie(service);
+    const res = await service.request("POST", "/admin/analytics/usage-day-cost-backfill", { headers: { cookie }, body: { day: "2026-12-01" } });
+    assert.equal(res.status, 409);
+    const body = (await res.json()) as { error: { code: string; message: string }; personRows: number; personRequests: number; financeRows: number };
+    assert.equal(body.error.code, "cost_coverage_missing");
+    assert.match(body.error.message, /usage_day_cost/);
+    assert.equal(body.personRows, 1);
+    assert.equal(body.personRequests, 5);
+    assert.equal(body.financeRows, 0);
+    assert.equal(outbox(service, "usage_day_cost").length, 0);
   });
 });

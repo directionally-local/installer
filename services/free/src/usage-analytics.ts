@@ -55,7 +55,7 @@ export function usageDayReemitTsMs(day: string, defaultTsMs: number): number {
 
 /** One outbox-bound analytics event: the payload the outbox stores and ships to PostHog. */
 export interface UsageAnalyticsEvent {
-  event: "request" | "usage_day";
+  event: "request" | "usage_day" | "usage_day_cost";
   /** `acct_…` account id; never an email or login. The outbox row uuid is UUIDv5("<source>:<record id>") (ENG-1226). */
   distinctId: string;
   /** When it happened, epoch ms (the request time; for usage_day, the day's midpoint, 12:00 UTC). */
@@ -177,6 +177,60 @@ export function usageDayAnalyticsEvent(row: UsageDayRow): UsageAnalyticsEvent {
   };
   return { event: "usage_day", distinctId: row.accountId, tsMs: usageDayTimestampMs(row.day), props };
 }
+
+/** The `usage_day_cost` event's record id for the outbox: `<acct id>:<yyyy-mm-dd>`, uuid UUIDv5("day_cost:<acct>:<date>"). */
+export function usageDayCostAnalyticsRecordId(accountId: string, date: string): string {
+  return `${accountId}:${date}`;
+}
+
+/** What the `usage_day_cost` builder needs (ENG-1292): the day's corrected cost figures for one account. */
+export interface UsageDayCostRow {
+  accountId: string;
+  accountType: AccountType;
+  day: string;
+  /** The day's cost at the providers' list rates before invoiced discounts (providerListPrices), USD. */
+  costListUsd: number;
+  /** The day's supplier cost (supplier ledger: OpenRouter cash, every other provider its recorded supplier credit), USD. */
+  costBilledUsd: number;
+  /** The part of the supplier cost paid from provider credits (non-OpenRouter supplier_credit_usd), USD. */
+  costCreditUsd: number;
+}
+
+/**
+ * The `usage_day_cost` companion event (ENG-1292): the corrected cost fields of one account's
+ * UTC day, for the days whose `usage_day` events were sent before the cost fix (18 Nov 2026–1 Jan
+ * 2027). Same tsMs as `usage_day` (12:00 UTC of the day) and the same deterministic id pattern
+ * (`day_cost:<acct>:<date>`). Carries only the cost fields and the account type.
+ */
+export function usageDayCostAnalyticsEvent(row: UsageDayCostRow): UsageAnalyticsEvent {
+  const props: Record<string, unknown> = {
+    date: row.day,
+    cost_list_nano: usdNano(row.costListUsd),
+    cost_billed_nano: usdNano(row.costBilledUsd),
+    cost_credit_nano: usdNano(row.costCreditUsd),
+    account_type: row.accountType,
+  };
+  return { event: "usage_day_cost", distinctId: row.accountId, tsMs: usageDayTimestampMs(row.day), props };
+}
+
+/** One UTC day's usage_day_cost enqueue result, for reconciliation. */
+export interface UsageDayCostEnqueueSummary {
+  day: string;
+  accounts: number;
+  enqueued: number;
+  requests: number;
+  tokensReal: number;
+  tokensCounted: number;
+  costListNano: number;
+  costBilledNano: number;
+  costCreditNano: number;
+}
+
+export type UsageDayCostBackfillResult =
+  | ({ ok: true; personRows: number; personRequests: number; financeRows: number } & UsageDayCostEnqueueSummary)
+  | { ok: false; error: "day_out_of_range" | "day_not_closed" }
+  | { ok: false; error: "rate_limited"; retryAfterMs: number }
+  | { ok: false; error: "cost_coverage_missing"; day: string; personRows: number; personRequests: number; financeRows: number };
 
 /** One UTC day's usage_day enqueue result (ENG-1227/ENG-1288), for reconciliation. */
 export interface UsageDayEnqueueSummary {

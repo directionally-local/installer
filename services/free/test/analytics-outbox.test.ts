@@ -719,6 +719,28 @@ describe("daily count+sum check", () => {
     assert.equal(posthogSourceQuery({ POSTHOG_API_KEY: "k", POSTHOG_PROJECT_ID: undefined }, fetch), null);
   });
 
+  it("day_cost rows archive under source=day_cost and are ignored by the daily count+sum check", async () => {
+    const { sql } = sqlite();
+    const store = sqlOutboxStore(sql);
+    const bucket = fakeBucket();
+    const ph = posthogFake();
+    const now = Date.UTC(2027, 0, 2, 0, 12);
+    const range = { fromMs: Date.UTC(2027, 0, 1), toMs: Date.UTC(2027, 0, 2), fromIso: "2027-01-01T00:00:00.000Z", toIso: "2027-01-02T00:00:00.000Z" };
+    analyticsEnqueue(sql, { source: "day_cost", recordId: "acct_2s:2027-01-01", event: "usage_day_cost", distinctId: "acct_2s", tsMs: Date.UTC(2027, 0, 1, 12), props: { date: "2027-01-01", cost_list_nano: 100, cost_billed_nano: 50, cost_credit_nano: 0, account_type: "real", historical_migration: true } });
+    await analyticsOutboxDrain({ store, token: "t", bucket, fetch: ph.fetch, now: () => now });
+    const keys = [...bucket.objects.keys()];
+    assert.equal(keys.length, 1);
+    assert.match(keys[0]!, /^events\/dt=2027-01-01\/source=day_cost\/[0-9a-f-]+\.ndjson\.gz$/);
+    const r2Side = await readR2SideForCheck(bucket, range);
+    assert.equal(r2Side?.day_cost, undefined);
+    assert.equal((ANALYTICS_CHECK_SOURCES as readonly string[]).includes("day_cost"), false);
+    const posts: string[] = [];
+    const posthog = async (_source: string): Promise<{ count: number; sums: Record<string, number> }> => ({ count: 0, sums: {} });
+    const res = await runAnalyticsOutboxCheck({ store, posthog, r2Side: () => readR2SideForCheck(bucket, range), range, post: async (t: string) => (posts.push(t), true) });
+    assert.equal(res.posted, false);
+    assert.deepEqual(posts, []);
+  });
+
   it("yesterdayUtc is the whole UTC day before now", () => {
     const r = yesterdayUtc(Date.UTC(2027, 0, 2, 1, 10));
     assert.equal(r.fromIso, "2027-01-01T00:00:00.000Z");

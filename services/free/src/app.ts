@@ -11522,6 +11522,7 @@ async function admin(c: Ctx, rest: string, method: string): Promise<Response> {
   }
   if (rest === "analytics/funnel-r2") return adminAnalyticsFunnelR2(c, method, now);
   if (rest === "analytics/usage-day-backfill") return adminAnalyticsUsageDayBackfill(c, method, now);
+  if (rest === "analytics/usage-day-cost-backfill") return adminAnalyticsUsageDayCostBackfill(c, method, now);
   if (rest === "analytics/block-backfill") return adminAnalyticsBlockBackfill(c, method, now);
   // ENG-1228: the Stripe customer -> acct_<base36> map from the Directory customers table only
   // (a few hundred rows; not a heavy report read, so it stays up while adminReportsOff is on).
@@ -13260,6 +13261,39 @@ async function adminAnalyticsUsageDayBackfill(c: Ctx, method: string, now: numbe
     if (result.error === "cost_coverage_missing") {
       return json(
         { error: { code: "cost_coverage_missing", message: "request_finance rows for this day do not cover its person_daily requests; refusing to enqueue zero-cost usage_day events." }, personRows: result.personRows, personRequests: result.personRequests, financeRows: result.financeRows },
+        409,
+      );
+    }
+    if (result.error === "day_not_closed") return apiError(400, "invalid_request", "day must be a closed UTC day (yesterday or earlier).");
+    return apiError(400, "invalid_request", "day must be on or before 2027-01-01.");
+  }
+  const { ok: _ok, ...summary } = result;
+  return json(summary);
+}
+
+/**
+ * POST /admin/analytics/usage-day-cost-backfill (ENG-1292): enqueue the `usage_day_cost`
+ * companion events for one closed UTC day 18 Nov 2026–1 Jan 2027 into the analytics outbox
+ * (source `day_cost`, outside the daily count+sum check; rows carry historical_migration).
+ * Off-peak only (00:00-06:00 UTC) unless forceNow: true; <=1 request/s server-side (Directory,
+ * shared with usage-day-backfill). Body: { day: "YYYY-MM-DD", forceNow?: boolean }.
+ */
+async function adminAnalyticsUsageDayCostBackfill(c: Ctx, method: string, now: number): Promise<Response> {
+  if (method !== "POST") return apiError(405, "method_not_allowed", "POST /admin/analytics/usage-day-cost-backfill.");
+  const body = (await readJson(c)) ?? {};
+  if (typeof body.day !== "string") return apiError(400, "invalid_request", 'Send {day: "YYYY-MM-DD"} (a UTC day).');
+  const range = parseUtcDay(body.day);
+  if (!range) return apiError(400, "invalid_request", "day must be a UTC date YYYY-MM-DD.");
+  if (range.endMs > now) return apiError(400, "invalid_request", "day must be a closed UTC day (yesterday or earlier).");
+  if (body.forceNow !== undefined && typeof body.forceNow !== "boolean") return apiError(400, "invalid_request", "forceNow must be a boolean.");
+  const forceNow = body.forceNow === true;
+  if (!forceNow && !isFunnelBackfillOffPeak(now)) return apiError(409, "off_peak", "Outside the off-peak window (00:00-06:00 UTC); send forceNow: true to override.");
+  const result = await directory(c).usageDayCostBackfill(Math.floor(range.startMs / DAY_MS), now);
+  if (!result.ok) {
+    if (result.error === "rate_limited") return apiError(429, "rate_limited", "At most 1 day request per second; retry shortly.");
+    if (result.error === "cost_coverage_missing") {
+      return json(
+        { error: { code: "cost_coverage_missing", message: "request_finance rows for this day do not cover its person_daily requests; refusing to enqueue zero-cost usage_day_cost events." }, personRows: result.personRows, personRequests: result.personRequests, financeRows: result.financeRows },
         409,
       );
     }
