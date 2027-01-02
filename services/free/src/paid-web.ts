@@ -3456,7 +3456,17 @@ async function adminRefund(c: Ctx): Promise<Response> {
       currency: typeof refund.currency === "string" ? refund.currency : "usd",
     });
     await noteCancelSource(c, subscriptionId, "admin_refund");
-    await cancelSubscription(c.fetch, key, subscriptionId);
+    try {
+      await cancelSubscription(c.fetch, key, subscriptionId);
+    } catch (error) {
+      // The cancel did not go through: drop the marker so a later user-requested cancel still emails.
+      try {
+        await directory(c).clearBillingEvent(`cancel-source:${subscriptionId}`);
+      } catch {
+        // The marker only suppresses an email; never fail the response over it.
+      }
+      throw error;
+    }
     if (person && accountNumber !== undefined) {
       const eventAt = Math.floor(c.now() / 1000);
       await person.applySubscription({ subscriptionId, state: "canceled", periodEnd: null, eventAt });
