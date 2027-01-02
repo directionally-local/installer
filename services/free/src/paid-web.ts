@@ -3227,6 +3227,8 @@ export async function paidAdmin(c: Ctx, rest: string, method: string): Promise<R
     });
   }
   if (method === "POST" && rest === "refund") return adminRefund(c);
+  // ENG-1236: cancel one subscription now, with no refund.
+  if (method === "POST" && rest === "cancel") return adminCancel(c);
   // ENG-1213: early-fraud-warning auto-refund sweep. GET is a dry run (lists what it would do and
   // writes nothing; admin GETs are auto-allowed reads); POST runs the real sweep (moves money).
   if (method === "GET" && rest === "efw-sweep") return (await import("./efw-refund.js")).efwSweepAdmin(c, true);
@@ -3447,6 +3449,45 @@ async function adminRefund(c: Ctx): Promise<Response> {
     if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
     throw error;
   }
+}
+
+/**
+ * POST /admin/paid/cancel {accountId, subscriptionId}: cancels one subscription on the account
+ * now, with no refund (ENG-1236: a card-test subscription whose charge was already refunded by
+ * the EFW sweep). Only the named subscription ends; the account keeps its other plans and no
+ * refunded mark is written. Idempotent: a subscription already canceled answers 200 with
+ * alreadyCanceled: true.
+ */
+async function adminCancel(c: Ctx): Promise<Response> {
+  if (!billingOn(c)) return billingUnavailable();
+  const body = (await readJson(c)) ?? {};
+  const accountNumber = parseAccountId(body.accountId);
+  const subscriptionId = typeof body.subscriptionId === "string" ? body.subscriptionId.trim() : "";
+  if (accountNumber === undefined || subscriptionId.length === 0) {
+    return apiError(400, "invalid_request", 'Send {"accountId": "acct_…", "subscriptionId": "sub_…"}.');
+  }
+  const person = account(c, accountNumber);
+  const dir = directory(c);
+  const rows = await person.listSubscriptions();
+  const target = rows.find((row) => row.subscriptionId === subscriptionId);
+  if (!target) return apiError(404, "no_subscription", "That subscription is not on this account.");
+  let result: { canceled: boolean };
+  try {
+    result = await cancelSubscription(c.fetch, c.config.stripe.secretKey!, subscriptionId);
+  } catch (error) {
+    if (error instanceof StripeError) return apiError(502, "billing_error", `Stripe refused: ${error.message}`);
+    throw error;
+  }
+  const eventAt = Math.floor(c.now() / 1000);
+  if (result.canceled || target.state !== "canceled") {
+    await person.applySubscription({ subscriptionId, state: "canceled", periodEnd: null, eventAt });
+    const summary = await person.subscriptionSummary();
+    await dir.mirrorSubscription({ githubId: accountNumber, state: summary.state, periodEnd: summary.periodEnd, eventAt });
+  }
+  // Same id as the customer.subscription.deleted webhook row, so a repeated call or the webhook
+  // arriving later never counts the cancellation twice.
+  await recordFunnel(c, { id: `cancel:${subscriptionId}`, at: c.now(), event: "cancelled", account: accountNumber, props: { ...(isPlanId(target.tier) ? { plan: target.tier } : {}) } });
+  return json({ canceled: true, alreadyCanceled: !result.canceled, subscriptionId });
 }
 
 // ─── Webhooks ───────────────────────────────────────────────────────────────
