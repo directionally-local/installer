@@ -59,7 +59,7 @@ function sqlite(): { sql: SqlLike; db: DatabaseSync } {
 
 interface PostHogCall {
   url: string;
-  body: { api_key: string; batch: Array<{ event: string; uuid: string; distinct_id: string; timestamp: string; properties: Record<string, unknown>; historical_migration?: boolean }> };
+  body: { api_key: string; sent_at?: string; batch: Array<{ event: string; uuid: string; distinct_id: string; timestamp: string; properties: Record<string, unknown>; historical_migration?: boolean }> };
 }
 
 /** A PostHog /batch fake that accepts or refuses; accepted events land in `accepted` (like PostHog's store). */
@@ -238,9 +238,12 @@ describe("analyticsOutboxDrain", () => {
     assert.equal(ph.calls.length, 1);
     assert.equal(ph.calls[0]!.url, "https://us.i.posthog.com/batch/");
     assert.equal(ph.calls[0]!.body.api_key, "phc_test");
+    assert.equal(Object.prototype.hasOwnProperty.call(ph.calls[0]!.body, "sent_at"), false, "no batch-level sent_at: PostHog keeps event timestamps as sent (ENG-1288)");
+    assert.equal(ph.calls[0]!.body.sent_at, undefined);
     assert.equal(ph.calls[0]!.body.batch.length, 2);
     assert.equal(ph.calls[0]!.body.batch[0]!.uuid, uuidv5("req:1"));
     assert.equal(ph.calls[0]!.body.batch[0]!.timestamp, new Date(ts1).toISOString(), "event time, not send time");
+    assert.equal(ph.calls[0]!.body.batch[1]!.timestamp, new Date(ts2).toISOString(), "event time, not send time");
     assert.equal(ph.calls[0]!.body.batch[0]!.distinct_id, "acct_abc");
     assert.equal(ph.calls[0]!.body.batch[0]!.properties.$lib, "dl-analytics-outbox");
     assert.equal(ph.calls[0]!.body.batch[0]!.historical_migration, undefined, "live rows carry no historical_migration");

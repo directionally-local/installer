@@ -27,12 +27,27 @@ export function utcDayString(day: number): string {
   return new Date(day * DAY_MS).toISOString().slice(0, 10);
 }
 
+/** ENG-1288: first UTC day the scheduled usage_day job covers (2027-01-01); the one-off backfill only accepts days strictly before it. */
+export const USAGE_DAY_SCHEDULED_FROM_DAY = Math.floor(Date.UTC(2027, 0, 1) / DAY_MS);
+
+/**
+ * usage_day's representative instant inside its UTC day: 12:00 UTC (the day's midpoint), which
+ * keeps the event inside its UTC day regardless of any timestamp shift. NOT 23:59:59.999Z: a
+ * timestamp at the day's last millisecond sits on a day boundary, so any positive shift (or a
+ * clock-skew correction) pushes it into the next UTC day — the wrong day for day-bucketed views
+ * and the daily count check, and Sunday events would fall into the next Mon-Sun week. The outbox
+ * drain no longer sends a batch-level `sent_at` (ENG-1288), so PostHog keeps timestamps as sent.
+ */
+export function usageDayTimestampMs(day: string): number {
+  return Date.parse(`${day}T12:00:00Z`);
+}
+
 /** One outbox-bound analytics event: the payload the outbox stores and ships to PostHog. */
 export interface UsageAnalyticsEvent {
   event: "request" | "usage_day";
   /** `acct_…` account id; never an email or login. The outbox row uuid is UUIDv5("<source>:<record id>") (ENG-1226). */
   distinctId: string;
-  /** When it happened, epoch ms (the request time; for usage_day, the day's end, 00:00 UTC next day). */
+  /** When it happened, epoch ms (the request time; for usage_day, the day's midpoint, 12:00 UTC). */
   tsMs: number;
   props: Record<string, unknown>;
 }
@@ -149,8 +164,29 @@ export function usageDayAnalyticsEvent(row: UsageDayRow): UsageAnalyticsEvent {
     plan_tier: row.planTier,
     account_type: row.accountType,
   };
-  return { event: "usage_day", distinctId: row.accountId, tsMs: Date.parse(`${row.day}T23:59:59.999Z`), props };
+  return { event: "usage_day", distinctId: row.accountId, tsMs: usageDayTimestampMs(row.day), props };
 }
+
+/** One UTC day's usage_day enqueue result (ENG-1227/ENG-1288), for reconciliation. */
+export interface UsageDayEnqueueSummary {
+  day: string;
+  /** Qualifying person_daily rows processed (requests > 0 or charged_tokens > 0). */
+  accounts: number;
+  /** New outbox rows inserted (a re-run inserts 0: uuid `day:<acct>:<date>` already exists). */
+  enqueued: number;
+  requests: number;
+  tokensReal: number;
+  tokensCounted: number;
+  costListNano: number;
+  costBilledNano: number;
+  costCreditNano: number;
+}
+
+export type UsageDayBackfillResult =
+  | ({ ok: true; personRows: number; personRequests: number; financeRows: number } & UsageDayEnqueueSummary)
+  | { ok: false; error: "day_out_of_range" | "day_not_closed" }
+  | { ok: false; error: "rate_limited"; retryAfterMs: number }
+  | { ok: false; error: "cost_coverage_missing"; day: string; personRows: number; personRequests: number; financeRows: number };
 
 /** ENG-1227: the usage_day job's time window: the 10-minute tick at 00:10 UTC (the PROBE_CRON
  * "5-59/10 * * * *" fires at 00:15; accept 00:10-00:20 so a late tick still runs). */

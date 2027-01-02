@@ -46,9 +46,8 @@ import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWith
 import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, attemptListPrices, familyOf, FREE_MODELS, isFirstChoice, modelById, onUpstream, upstreamsOf, type Family, type Provider } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, supplierCostDailyUpstreamRows, type SupplierCostDailyUpstreamRow } from "./supplier-cost-daily.js";
-import { requestAnalyticsEvent, requestAnalyticsRecordId, usageDayAnalyticsEvent, usageDayAnalyticsRecordId, utcDayString, type AccountType } from "./usage-analytics.js";
+import { requestAnalyticsEvent, requestAnalyticsRecordId, USAGE_DAY_SCHEDULED_FROM_DAY, usageDayAnalyticsEvent, usageDayAnalyticsRecordId, usageDayDueDay, utcDayString, type AccountType, type UsageDayBackfillResult, type UsageDayEnqueueSummary } from "./usage-analytics.js";
 import { costAtPrices } from "./quota.js";
-import { usageDayDueDay } from "./usage-analytics.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
 import { bonuses, codeFor, countingPairs, everActiveFriends, trialBonuses, type Pair, type ReferralOutcome } from "./referrals.js";
@@ -2215,6 +2214,9 @@ export function dropGateMemoForTests(dir: object): void {
   gateMemos.delete(dir);
 }
 
+/** ENG-1288: server-side floor between admin usage_day backfill requests (<=1 day/s). */
+const USAGE_DAY_BACKFILL_MIN_INTERVAL_MS = 1000;
+
 export class DirectoryObject extends DurableObject {
   /** ENG-781: the last modelMeasures read, kept a minute so performance routing doesn't scan traffic on every request. */
   #performanceMeasuresCache?: { at: number; measures: Map<string, ModelMeasure> };
@@ -2237,6 +2239,8 @@ export class DirectoryObject extends DurableObject {
   #analyticsDraining = false;
   /** ENG-1259: last admin funnel R2 page request (server-side <=1 page/s). */
   #funnelR2LastAt = 0;
+  /** ENG-1288: last admin usage_day backfill request (server-side <=1 day/s). */
+  #usageDayBackfillLastAt = 0;
   /** Per-minute gate memo tally (hit = gate() call served entirely from the memo) for the canary logs. */
   #gateMemoMinute?: number;
   #gateMemoHits = 0;
@@ -8077,6 +8081,46 @@ export class DirectoryObject extends DurableObject {
       const current = sql.exec<{ value: string }>("SELECT value FROM settings WHERE key = ?", claimKey).toArray()[0];
       if (current && Number(current.value) === dayNumber) return -1;
     }
+    const summary = this.#enqueueUsageDay(dayNumber, false);
+    if (claim) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", claimKey, String(dayNumber));
+    if (summary.accounts > 0) this.#armAnalyticsAlarm();
+    return summary.accounts;
+  }
+
+  /**
+   * ENG-1288: one-off backfill of `usage_day` for ONE closed UTC day before the scheduled job's
+   * first day (USAGE_DAY_SCHEDULED_FROM_DAY = 2027-01-01). Same rows, builder and deterministic
+   * uuid (`day:<acct>:<date>`) as usageDayEnqueue, with `historical_migration: true` in the
+   * props; never reads or writes the `usage_day_run` claim. Server-side <=1 request/s (one
+   * indexed person_daily day read + one indexed request_finance day scan, like the daily job).
+   * Refuses (without enqueuing) a day whose request_finance rows are fewer than its person_daily
+   * requests: the cost fields would silently read as zero. Returns per-day counts and sums for
+   * reconciliation.
+   */
+  usageDayBackfill(dayNumber: number, now: number): UsageDayBackfillResult {
+    if (!Number.isSafeInteger(dayNumber) || dayNumber <= 0 || dayNumber >= USAGE_DAY_SCHEDULED_FROM_DAY) return { ok: false, error: "day_out_of_range" };
+    if (dayNumber >= Math.floor(now / DAY_MS)) return { ok: false, error: "day_not_closed" };
+    if (this.#usageDayBackfillLastAt > 0 && now - this.#usageDayBackfillLastAt < USAGE_DAY_BACKFILL_MIN_INTERVAL_MS) {
+      return { ok: false, error: "rate_limited", retryAfterMs: USAGE_DAY_BACKFILL_MIN_INTERVAL_MS - (now - this.#usageDayBackfillLastAt) };
+    }
+    this.#usageDayBackfillLastAt = now;
+    const sql = this.ctx.storage.sql;
+    const msOfDay = dayNumber * DAY_MS;
+    const person = sql.exec<{ rows: number; requests: number }>(
+      "SELECT COUNT(*) AS rows, COALESCE(SUM(requests), 0) AS requests FROM person_daily WHERE day = ?",
+      dayNumber,
+    ).toArray()[0] ?? { rows: 0, requests: 0 };
+    const financeRows = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM request_finance WHERE at >= ? AND at < ?", msOfDay, msOfDay + DAY_MS).toArray()[0]?.n ?? 0;
+    if (person.rows > 0 && financeRows < person.requests) {
+      return { ok: false, error: "cost_coverage_missing", day: utcDayString(dayNumber), personRows: person.rows, personRequests: person.requests, financeRows };
+    }
+    const summary = this.#enqueueUsageDay(dayNumber, true);
+    if (summary.accounts > 0) this.#armAnalyticsAlarm();
+    return { ok: true, ...summary, personRows: person.rows, personRequests: person.requests, financeRows };
+  }
+
+  #enqueueUsageDay(dayNumber: number, backfill: boolean): UsageDayEnqueueSummary {
+    const sql = this.ctx.storage.sql;
     const date = utcDayString(dayNumber);
     const msOfDay = dayNumber * DAY_MS;
     // Per-account day cost (the person_daily USD columns are 0 today): one day of request_finance
@@ -8104,7 +8148,7 @@ export class DirectoryObject extends DurableObject {
         dayNumber,
       )
       .toArray();
-    let enqueued = 0;
+    const summary: UsageDayEnqueueSummary = { day: date, accounts: 0, enqueued: 0, requests: 0, tokensReal: 0, tokensCounted: 0, costListNano: 0, costBilledNano: 0, costCreditNano: 0 };
     for (const row of rows) {
       if ((row.requests ?? 0) <= 0 && (row.charged_tokens ?? 0) <= 0) continue;
       const accountId = accountIdOf(row.github_id);
@@ -8140,13 +8184,19 @@ export class DirectoryObject extends DurableObject {
         planTier: null,
         byModel: [],
       });
+      const props = backfill ? { ...eventName.props, historical_migration: true } : eventName.props;
       // recordId is the bare record id: the outbox hashes UUIDv5("day:<acct>:<date>") (ENG-1226).
-      enqueueAnalyticsOutbox(sql, { source: "day", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props: eventName.props, recordId: usageDayAnalyticsRecordId(accountId, date) });
-      enqueued++;
+      const result = enqueueAnalyticsOutbox(sql, { source: "day", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props, recordId: usageDayAnalyticsRecordId(accountId, date) });
+      summary.accounts += 1;
+      if (result.inserted) summary.enqueued += 1;
+      summary.requests += Number(eventName.props.requests ?? 0);
+      summary.tokensReal += Number(eventName.props.tokens_real ?? 0);
+      summary.tokensCounted += Number(eventName.props.tokens_counted ?? 0);
+      summary.costListNano += Number(eventName.props.cost_list_nano ?? 0);
+      summary.costBilledNano += Number(eventName.props.cost_billed_nano ?? 0);
+      summary.costCreditNano += Number(eventName.props.cost_credit_nano ?? 0);
     }
-    if (claim) sql.exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", claimKey, String(dayNumber));
-    if (enqueued > 0) this.#armAnalyticsAlarm();
-    return enqueued;
+    return summary;
   }
 
   /**

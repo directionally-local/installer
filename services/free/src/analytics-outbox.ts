@@ -549,11 +549,12 @@ export async function analyticsOutboxDrain(deps: DrainDeps): Promise<DrainResult
     const response = await fetcher(POSTHOG_BATCH_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", "User-Agent": "dl-analytics-outbox/1" },
-      body: JSON.stringify({
-        api_key: token,
-        batch: payload,
-        sent_at: new Date(at).toISOString(),
-      }),
+      // ENG-1288: no batch-level sent_at. Event timestamps are authoritative (when it happened);
+      // PostHog's legacy capture would otherwise compare sent_at with its receive time and
+      // clock-skew-adjust every event's timestamp by (received_at - sent_at), the transit delay,
+      // pushing events near midnight into the next UTC day. Without sent_at PostHog keeps each
+      // event's own timestamp as sent.
+      body: JSON.stringify({ api_key: token, batch: payload }),
       signal: AbortSignal.timeout(10_000),
     }).catch((error: unknown) => ({ ok: false, status: 0, text: async () => String(error) }) as unknown as Response);
     if (!response.ok) {

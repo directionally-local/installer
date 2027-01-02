@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ADMIN_ID, MODEL, NOW, createService, type Service } from "./harness.js";
-import { analyticsEventUuid, uuidv5 } from "../src/analytics-outbox.js";
+import { analyticsEventUuid, posthogEventFor, uuidv5 } from "../src/analytics-outbox.js";
 import {
   requestAnalyticsEvent,
   usageDayAnalyticsEvent,
@@ -121,7 +121,7 @@ describe("usage analytics payloads (ENG-1227)", () => {
     });
     assert.equal(ev.event, "usage_day");
     assert.equal(ev.distinctId, "acct_2s");
-    assert.equal(ev.tsMs, Date.parse("2027-01-01T23:59:59.999Z"));
+    assert.equal(ev.tsMs, Date.parse("2027-01-01T12:00:00Z"));
     assert.deepEqual(Object.keys(ev.props).sort(), [
       "account_type",
       "by_model",
@@ -285,11 +285,131 @@ describe("Directory hooks (ENG-1227)", () => {
     assert.ok(rows.every((r) => r.source === "day"));
     const first = rows.find((r) => r.distinct_id === "acct_2s")!;
     assert.equal(first.uuid, uuidv5("day:acct_2s:2026-12-31"));
-    assert.equal(first.ts_ms, Date.parse("2026-12-31T23:59:59.999Z"));
+    assert.equal(first.ts_ms, Date.parse("2026-12-31T12:00:00Z"));
 
     // A second tick in the window (00:25 is outside; force the claim inside the window via 00:15 again) does not double up.
     service.clock.now = dayStart + DAY + 15 * 60_000;
     await scheduled(service, PROBE_CRON);
     assert.equal(outbox(service, "usage_day").length, 2);
+  });
+});
+
+describe("usage_day backfill (ENG-1288)", () => {
+  it("usageDayBackfill enqueues one historical_migration usage_day per account for a closed day, without touching the claim, paced at 1/s and idempotent", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 30, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    const now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    const sql = service.directory().ctx.storage.sql;
+    await service.directory().recordRequest({ githubId: 100, isAdmin: false, at: dayStart + 1000, model: MODEL, promptTokens: 1000, cachedTokens: 900, completionTokens: 50, chargedTokens: 168, costUsd: 0.001, status: "ok", latencyMs: 5, upstream: "deepinfra", creditUsd: 0.00003, paid: true, planTier: "plus", speedTier: "paid" });
+    await service.directory().recordRequest({ githubId: 100, isAdmin: false, at: dayStart + 2000, model: MODEL, promptTokens: 2000, cachedTokens: 1800, completionTokens: 100, chargedTokens: 336, costUsd: 0.002, status: "ok", latencyMs: 5, upstream: "deepinfra", creditUsd: 0.00006, paid: true, planTier: "plus", speedTier: "paid" });
+    await service.directory().recordRequest({ githubId: 300, isAdmin: false, at: dayStart + 3000, model: MODEL, promptTokens: 500, cachedTokens: 0, completionTokens: 20, chargedTokens: 520, costUsd: 0.0005, status: "ok", latencyMs: 5, upstream: "openrouter" });
+
+    const result = service.directory().usageDayBackfill(dayNumber, now);
+    assert.equal(result.ok, true);
+    assert.equal(result.day, "2026-12-30");
+    assert.equal(result.accounts, 2);
+    assert.equal(result.enqueued, 2);
+    assert.equal(result.personRows, 2);
+    assert.equal(result.personRequests, 3);
+    assert.equal(result.financeRows, 3);
+    assert.equal(result.requests, 3);
+    assert.equal(result.tokensReal, 3000 + 150 + 520);
+    assert.equal(result.tokensCounted, 168 + 336 + 520);
+    assert.equal(result.costBilledNano, 90000 + 500000);
+    assert.equal(result.costListNano, 3_000_000 + 500_000);
+    assert.equal(result.costCreditNano, 3_000_000 + 500_000);
+
+    const rows = outbox(service, "usage_day");
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => r.source === "day"));
+    const byAcct = new Map(rows.map((r) => [r.distinct_id, r]));
+    const a100 = byAcct.get("acct_2s");
+    assert.ok(a100, "account 100 present");
+    assert.equal(a100.uuid, uuidv5("day:acct_2s:2026-12-30"));
+    assert.equal(a100.ts_ms, Date.parse("2026-12-30T12:00:00Z"));
+    const p100 = JSON.parse(a100.props);
+    assert.equal(p100.historical_migration, true);
+    assert.equal(p100.date, "2026-12-30");
+    assert.equal(p100.requests, 2);
+    assert.equal(p100.tokens_real, 3000 + 150);
+    assert.equal(p100.tokens_counted, 168 + 336);
+    assert.equal(p100.cost_list_nano, 3_000_000);
+    assert.equal(p100.cost_billed_nano, 90000);
+    assert.equal(p100.cost_credit_nano, 3_000_000);
+    assert.equal(p100.by_model, "{}");
+    assert.equal(p100.plan_tier, null);
+    assert.equal(p100.account_type, "real");
+    const a300 = byAcct.get("acct_8c");
+    assert.ok(a300, "account 300 present");
+    assert.equal(a300.uuid, uuidv5("day:acct_8c:2026-12-30"));
+    assert.equal(a300.ts_ms, Date.parse("2026-12-30T12:00:00Z"));
+    const p300 = JSON.parse(a300.props);
+    assert.equal(p300.historical_migration, true);
+    assert.equal(p300.date, "2026-12-30");
+    assert.equal(p300.requests, 1);
+    assert.equal(p300.tokens_real, 520);
+    assert.equal(p300.tokens_counted, 520);
+    assert.equal(p300.cost_list_nano, 500_000);
+    assert.equal(p300.cost_billed_nano, 500_000);
+    assert.equal(p300.cost_credit_nano, 500_000);
+    assert.equal(p300.account_type, "real");
+
+    // posthogEventFor lifts historical_migration to the event top level, not properties.
+    const event100 = posthogEventFor(a100);
+    assert.equal(event100.historical_migration, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(event100.properties, "historical_migration"), false);
+    assert.equal((event100.properties as Record<string, unknown>).date, "2026-12-30");
+    assert.equal(event100.timestamp, "2026-12-30T12:00:00.000Z");
+
+    // The scheduled job's claim row is untouched.
+    const claim = sql.exec("SELECT value FROM settings WHERE key = ?", "usage_day_run").toArray();
+    assert.equal(claim.length, 0);
+
+    // Server-side <=1 day/s: a second call within 1000 ms is rate limited.
+    const limited = service.directory().usageDayBackfill(dayNumber, now + 10);
+    assert.equal(limited.ok, false);
+    assert.equal(limited.error, "rate_limited");
+    assert.ok(limited.retryAfterMs > 0);
+
+    // After the interval, a re-run is idempotent: accounts counted, enqueued 0, outbox unchanged.
+    const again = service.directory().usageDayBackfill(dayNumber, now + 1100);
+    assert.equal(again.ok, true);
+    assert.equal(again.accounts, 2);
+    assert.equal(again.enqueued, 0);
+    assert.equal(outbox(service, "usage_day").length, 2);
+  });
+
+  it("usageDayBackfill refuses an open day and days outside the scheduled window", async () => {
+    const service = await createService();
+    const beforeScheduled = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const today = Math.floor(beforeScheduled / DAY);
+    const open = service.directory().usageDayBackfill(today, beforeScheduled);
+    assert.equal(open.ok, false);
+    assert.equal(open.error, "day_not_closed");
+    const scheduledFrom = Math.floor(Date.UTC(2027, 0, 1) / DAY);
+    const scheduled = service.directory().usageDayBackfill(scheduledFrom, Date.UTC(2027, 0, 2, 3, 0, 0));
+    assert.equal(scheduled.ok, false);
+    assert.equal(scheduled.error, "day_out_of_range");
+    const zero = service.directory().usageDayBackfill(0, Date.UTC(2027, 0, 2, 3, 0, 0));
+    assert.equal(zero.ok, false);
+    assert.equal(zero.error, "day_out_of_range");
+  });
+
+  it("usageDayBackfill refuses a day with person_daily rows but no request_finance rows", async () => {
+    const service = await createService();
+    const sql = service.directory().ctx.storage.sql;
+    const dayStart = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    sql.exec("INSERT INTO person_daily (day, github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, errors) VALUES (?, 999, 0, 5, 10, 0, 1, 11, 0, 0)", dayNumber);
+    const before = outbox(service, "usage_day").length;
+    const result = service.directory().usageDayBackfill(dayNumber, Date.UTC(2027, 0, 2, 3, 0, 0));
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "cost_coverage_missing");
+    assert.equal(result.day, "2026-12-01");
+    assert.equal(result.personRows, 1);
+    assert.equal(result.personRequests, 5);
+    assert.equal(result.financeRows, 0);
+    assert.equal(outbox(service, "usage_day").length, before);
   });
 });
