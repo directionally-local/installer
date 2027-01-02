@@ -253,7 +253,13 @@ export async function stripeEvent(ids: StripeAnalyticsIds, event: StripeEvent): 
     default:
       return undefined;
   }
-  const uuid = await stripeAnalyticsEventUuid(event.id);
+  // ENG-1294: stripe_subscription_started is keyed per subscription (the same object-keyed rule
+  // the backfill uses for started rows), whichever event derives it: a subscription Checkout or,
+  // if the webhook endpoint ever delivers it, customer.subscription.created. Two sources for one
+  // subscription therefore still collapse to one row.
+  const uuid = name === "stripe_subscription_started" && subscriptionId
+    ? await stripeAnalyticsUuid(subscriptionId, "stripe_subscription_started")
+    : await stripeAnalyticsEventUuid(event.id);
   return finish(name, uuid, ids, event, common(plan, subscriptionId, extra), object);
 }
 
@@ -333,17 +339,26 @@ export async function enqueueStripeAnalytics(
 ): Promise<{ uuid: string; inserted: boolean } | undefined> {
   const built = await stripeAnalyticsEvents(ids, event);
   let first: { uuid: string; inserted: boolean } | undefined;
+  let failure: unknown;
   for (const row of built) {
-    const result = await enqueue({
-      source: "stripe",
-      uuid: row.uuid,
-      event: row.event,
-      distinctId: row.distinctId,
-      tsMs: Date.parse(row.timestamp),
-      props: row.properties,
-    });
-    if (!first) first = result;
+    // Every row is attempted even when an earlier one throws: a failed first enqueue must not
+    // also drop the second row (ENG-1294). The first failure is rethrown afterwards for the
+    // webhook caller's catch/log.
+    try {
+      const result = await enqueue({
+        source: "stripe",
+        uuid: row.uuid,
+        event: row.event,
+        distinctId: row.distinctId,
+        tsMs: Date.parse(row.timestamp),
+        props: row.properties,
+      });
+      if (!first) first = result;
+    } catch (error) {
+      if (failure === undefined) failure = error;
+    }
   }
+  if (failure !== undefined) throw failure;
   return first;
 }
 

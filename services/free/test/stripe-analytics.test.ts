@@ -94,9 +94,14 @@ describe("stripeEvent builder", () => {
     const started = await stripeStartedFromCheckout(IDS, ev("checkout.session.completed", "evt_chk_sub", session()));
     assert.ok(started);
     assert.equal(started.event, "stripe_subscription_started");
-    // Deterministic per subscription: the same rule the backfill used for historical subs, so a
-    // retry or any second checkout event for the same subscription is one row.
-    assert.equal(started.uuid, await stripeAnalyticsUuid("sub_42", "stripe_subscription_started"));
+    // Deterministic per subscription: the same rule the backfill used for historical subs
+    // (pinned literally, not through the helper), so a retry or any second checkout event for the
+    // same subscription is one row. If the endpoint ever delivers customer.subscription.created,
+    // its started row carries the same uuid.
+    assert.equal(started.uuid, await uuidV5("6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14", "stripe:sub_42:stripe_subscription_started"));
+    const fromSubEvent = await stripeEvent(IDS, ev("customer.subscription.created", "evt_sub_created", { id: "sub_42", customer: "cus_1", currency: "usd", status: "active", items: { data: [{ price: { id: PRICES.plus } }] } }));
+    assert.equal(fromSubEvent?.event, "stripe_subscription_started");
+    assert.equal(fromSubEvent?.uuid, started.uuid);
     assert.equal(started.distinctId, "acct_abc");
     assert.equal(started.timestamp, new Date(1796544000 * 1000).toISOString());
     assert.equal(started.properties.stripe_customer, "cus_1");
@@ -124,6 +129,10 @@ describe("stripeEvent builder", () => {
     assert.deepEqual(rows.map((r) => r.event), ["stripe_checkout_completed", "stripe_subscription_started"]);
     assert.equal(rows[0]!.uuid, await stripeAnalyticsEventUuid("evt_chk_two"));
     assert.equal(rows[1]!.uuid, started.uuid);
+    // No PII: customer email/name/address on the session never reach the started row.
+    const leaky = await stripeStartedFromCheckout(IDS, ev("checkout.session.completed", "evt_chk_leak", session({ customer_email: "leak@example.com", customer_name: "Leak Person", customer_details: { email: "leak@example.com", name: "Leak Person", address: { line1: "1 Leak Street" } } })));
+    const text = JSON.stringify(leaky);
+    for (const forbidden of ["leak@example.com", "Leak Person", "Leak Street"]) assert.ok(!text.includes(forbidden), `leaked ${forbidden}`);
   });
 
   it("payment_failed carries decline_code and cvc_check only", async () => {
@@ -245,7 +254,7 @@ describe("stripeEvent builder", () => {
     assert.equal(calls[0]!.event, "stripe_checkout_completed");
     assert.equal(calls[0]!.uuid, await stripeAnalyticsEventUuid("evt_chk_2"));
     assert.equal(calls[1]!.event, "stripe_subscription_started");
-    assert.equal(calls[1]!.uuid, await stripeAnalyticsUuid("sub_2", "stripe_subscription_started"));
+    assert.equal(calls[1]!.uuid, await uuidV5("6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14", "stripe:sub_2:stripe_subscription_started"));
     assert.equal(calls[1]!.distinctId, "acct_abc");
     assert.equal(calls[1]!.tsMs, 1796544000 * 1000);
     assert.equal((calls[1]!.props as Record<string, unknown>).stripe_subscription, "sub_2");
@@ -323,6 +332,53 @@ describe("webhook writes one outbox row per live stripe_* event (ENG-1228)", () 
     assert.equal(after[0]!.n, 1);
   });
 
+  it("ENG-1294: a payment-mode checkout writes only stripe_checkout_completed; an unmapped customer's subscription checkout writes both rows as stripe:<cus> + account_unresolved", async () => {
+    const service = await createService({ ...PAID_VARS });
+    const dir = service.directory();
+    await dir.updateOverrides([{ key: "stripeAnalyticsLive", value: true }], { githubId: 1, login: "omar", now: service.clock.now });
+    const { signatureHeader } = await import("../src/stripe.js");
+    const created = Math.floor(service.clock.now / 1000);
+    const post = async (id: string, object: Record<string, unknown>) => {
+      const body = JSON.stringify({ id, object: "event", type: "checkout.session.completed", created, data: { object } });
+      const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) } });
+      assert.equal(response.status, 200);
+    };
+    await post("evt_out_pay", { id: "cs_out_pay", object: "checkout.session", mode: "payment", status: "complete", payment_status: "paid", customer: "cus_8", subscription: null, currency: "usd", amount_total: 2000, metadata: { product: "topup_pack", pack: "ds-1b" } });
+    let rows = dir.ctx.storage.sql.exec("SELECT event, distinct_id, props FROM analytics_outbox WHERE source = 'stripe' ORDER BY seq").toArray() as Array<{ event: string; distinct_id: string; props: string }>;
+    assert.deepEqual(rows.map((r) => r.event), ["stripe_topup_paid"]);
+    await post("evt_out_unmapped", { id: "cs_out_unmapped", object: "checkout.session", mode: "subscription", status: "complete", payment_status: "paid", customer: "cus_9", subscription: "sub_9", currency: "usd", amount_total: 1000, metadata: { product: "plan", plan: "starter" } });
+    rows = dir.ctx.storage.sql.exec("SELECT event, distinct_id, props FROM analytics_outbox WHERE source = 'stripe' ORDER BY seq").toArray() as Array<{ event: string; distinct_id: string; props: string }>;
+    assert.deepEqual(rows.map((r) => r.event), ["stripe_topup_paid", "stripe_checkout_completed", "stripe_subscription_started"]);
+    for (const row of rows.slice(1)) {
+      assert.equal(row.distinct_id, "stripe:cus_9");
+      assert.equal((JSON.parse(row.props) as Record<string, unknown>).account_unresolved, true);
+    }
+  });
+
+  it("ENG-1294: an enqueue failure on the second row keeps the first row and never fails the webhook", async () => {
+    const service = await createService({ ...PAID_VARS });
+    const dir = service.directory();
+    await dir.updateOverrides([{ key: "stripeAnalyticsLive", value: true }], { githubId: 1, login: "omar", now: service.clock.now });
+    const original = dir.analyticsEnqueue.bind(dir);
+    let calls = 0;
+    dir.analyticsEnqueue = (args: Parameters<typeof original>[0]) => {
+      calls += 1;
+      if (calls === 2) throw new Error("outbox down on row 2");
+      return original(args);
+    };
+    const { signatureHeader } = await import("../src/stripe.js");
+    const created = Math.floor(service.clock.now / 1000);
+    const session = { id: "cs_out_half", object: "checkout.session", mode: "subscription", status: "complete", payment_status: "paid", customer: "cus_10", subscription: "sub_10", currency: "usd", amount_total: 1000, metadata: { product: "plan", plan: "plus" } };
+    const body = JSON.stringify({ id: "evt_out_half", object: "event", type: "checkout.session.completed", created, data: { object: session } });
+    const response = await service.request("POST", "/v1/billing/webhook", { body, headers: { "stripe-signature": await signatureHeader(WEBHOOK_SECRET, created, body) } });
+    assert.equal(response.status, 200);
+    dir.analyticsEnqueue = original;
+    assert.equal(calls, 2);
+    assert.equal(await dir.billingEventSeen("evt_out_half"), true, "billing event not marked");
+    const rows = dir.ctx.storage.sql.exec("SELECT event FROM analytics_outbox WHERE source = 'stripe' ORDER BY seq").toArray() as Array<{ event: string }>;
+    assert.deepEqual(rows.map((r) => r.event), ["stripe_checkout_completed"]);
+  });
+
   it("ENG-1294: a subscription checkout writes stripe_checkout_completed and stripe_subscription_started; a retry adds none", async () => {
     const service = await createService({ ...PAID_VARS });
     const dir = service.directory();
@@ -338,7 +394,7 @@ describe("webhook writes one outbox row per live stripe_* event (ENG-1228)", () 
     const rows = dir.ctx.storage.sql.exec("SELECT uuid, event, distinct_id, ts_ms, props FROM analytics_outbox WHERE source = 'stripe' ORDER BY seq").toArray() as Array<{ uuid: string; event: string; distinct_id: string; ts_ms: number; props: string }>;
     assert.deepEqual(rows.map((r) => r.event), ["stripe_checkout_completed", "stripe_subscription_started"]);
     assert.equal(rows[0]!.uuid, await stripeAnalyticsEventUuid("evt_out_sub_1"));
-    assert.equal(rows[1]!.uuid, await stripeAnalyticsUuid("sub_7", "stripe_subscription_started"));
+    assert.equal(rows[1]!.uuid, await uuidV5("6f1c2a4e-9b7d-4e3a-8c51-0d2f7a9b6e14", "stripe:sub_7:stripe_subscription_started"));
     assert.equal(rows[1]!.distinct_id, "acct_16");
     assert.equal(rows[1]!.ts_ms, created * 1000);
     const props = JSON.parse(rows[1]!.props) as Record<string, unknown>;

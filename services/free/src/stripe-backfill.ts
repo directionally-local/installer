@@ -6,7 +6,10 @@
  * early fraud warnings (a plan checkout's money is its first invoice, so checkouts are not
  * rebuilt). Backfill rows use object-derived uuids
  * (`stripeAnalyticsUuid(objectId, eventName)` = v5 of `stripe:<object id>:<event name>`); live
- * rows use the Stripe event id, so the two sets do NOT collapse in PostHog. The cutover instant
+ * rows use the Stripe event id, so the two sets do NOT collapse in PostHog. One exception
+ * (ENG-1294): `stripe_subscription_started` is keyed per subscription in both sets
+ * (`stripe:<sub id>:stripe_subscription_started`), so a late live checkout row for a pre-cutover
+ * subscription collapses with its backfill row. The cutover instant
  * is the only guard: only objects whose event time (Ash, 30 Dec: invoices paid_at, subscriptions
  * created/canceled_at, refunds/disputes/EFW created) is strictly before it are included, and live
  * events own everything at or after it.
