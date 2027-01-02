@@ -1,4 +1,5 @@
 import { accountIdOf, parseAccountId } from "./accounts.js";
+import type { CaptureEvent } from "./funnel-posthog.js";
 import { isPlanId, PLANS, planOfPrice, type PlanId } from "./plan-prices.js";
 import { invoiceAmount, invoiceChargedPrices, invoiceSubscription, type StripeEvent } from "./stripe.js";
 
@@ -28,6 +29,24 @@ export function stripeAnalyticsEventUuid(stripeEventId: string): Promise<string>
 /** The uuid of a backfilled row rebuilt from an object: UUIDv5 of `stripe:<object id>:<event name>`. */
 export function stripeAnalyticsUuid(objectId: string, eventName: string): Promise<string> {
   return uuidV5(STRIPE_NAMESPACE, `stripe:${objectId}:${eventName}`);
+}
+
+/**
+ * ENG-1228: the PostHog `$identify` that stitches the `stripe:<customerId>` person to the
+ * account once a Checkout is claimed. A brand-new signup checks out signed-out, so its first two
+ * stripe_* events (checkout_completed, the first invoice_paid) are sent before the account exists
+ * and carry `stripe:<cus>` + account_unresolved. Linking the person at claim (same stitch as the
+ * funnel's visitor→account `$identify`) makes those rows resolve to the acct_ person. The uuid is
+ * deterministic per customer, so a retry or a second claim collapses to one event. Ids only.
+ */
+export async function buildStripeIdentify(customerId: string, accountId: string, atMs: number): Promise<CaptureEvent> {
+  return {
+    uuid: await uuidV5(STRIPE_NAMESPACE, `stripe-identify:${customerId}`),
+    event: "$identify",
+    distinct_id: accountId,
+    timestamp: new Date(atMs).toISOString(),
+    properties: { $anon_distinct_id: `stripe:${customerId}`, $lib: "dl-server", $geoip_disable: true },
+  };
 }
 
 export interface StripeAnalyticsIds {

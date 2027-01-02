@@ -72,6 +72,8 @@ import { renewalPaidEmail, renewalPaymentFailedEmail } from "./renewal-emails.js
 import { CHECKOUT_SESSION_ID, cancelsAtPeriodEnd, checkoutPromo, createPlanCheckout, creditCustomerBalance, githubIdFrom, invoiceAmount, invoicePaidCents, invoicePositivePrices, isTrialCheckout, promoEligible, subscriptionQuantity, subscriptionTrial, updateSubscriptionQuantity, isCouponRefusal, idOf, invoicePayment, invoiceChargedPrices, invoiceDiscountPercent, invoicePeriodEnd, invoicePrices, invoiceSubscription, isTermsConsentRefusal, periodEnd, planState, StripeError, stripeRequest, subscriptionPrice, termsAccepted, type StripeEvent } from "./stripe.js";
 import { inviteeFreeMonth, inviterSkip, referralPathChosen, referralVisit, REFERRAL_PATH_MARKER } from "./referral-months.js";
 import { cleanInstallId, cleanVisitorId, type FunnelEventInput } from "./funnel-events.js";
+import { sendCapture } from "./funnel-posthog.js";
+import { buildStripeIdentify } from "./stripe-analytics.js";
 import { sendPlainEmail } from "./user-email-send.js";
 import { blocklistView, CHECKOUT_BLOCK_MS, CHECKOUT_FAIL_LIMIT, CHECKOUT_FAIL_WINDOW_MS, checkoutFailKeys, cleanBlockEmail } from "./checkout-blocklist.js";
 import { CHECKOUT_SESSIONS_PER_ACCOUNT_DAY, CHECKOUT_SESSIONS_PER_NETWORK_HOUR, checkoutSessionKeys, domainBlocked } from "./checkout-guards.js";
@@ -905,6 +907,29 @@ async function claimCheckout(c: Ctx, accountNumber: number, checkout: VerifiedCh
   if (checkout.customerId) {
     await dir.mapCustomer(checkout.customerId, accountNumber);
     await person.setCustomer(checkout.customerId);
+    // ENG-1228: a brand-new signup checks out signed-out, so its first stripe_* events
+    // (checkout_completed, the first invoice_paid) are sent before the account exists and carry
+    // stripe:<cus>. Now that the customer is mapped, stitch that person to the acct_ person
+    // (PostHog $identify, same as the funnel's visitor→account link) so those rows resolve to the
+    // account. Ids only; fire-and-forget, never blocks or fails the claim.
+    const posthogToken = c.env.POSTHOG_TOKEN;
+    if (typeof posthogToken === "string" && posthogToken.length > 0) {
+      try {
+        if ((await dir.customerOwner(checkout.customerId)) === accountNumber) {
+          const linked = (async () => {
+            try {
+              await sendCapture(posthogToken, await buildStripeIdentify(checkout.customerId!, accountIdOf(accountNumber), c.now()));
+            } catch {
+              // analytics only: a lost $identify must never touch the claim
+            }
+          })();
+          if (c.background) c.background(linked);
+          else void linked;
+        }
+      } catch (error) {
+        console.error("paid: stripe identify link failed", error instanceof Error ? error.message : "error");
+      }
+    }
   }
   const subscription = checkout.subscription;
   let trialOutcome: "started" | "repeat" | undefined;
