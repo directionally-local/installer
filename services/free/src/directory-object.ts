@@ -43,10 +43,10 @@ import { firstChoicePercent, isProviderId, isRegistryProvider, modelWeeklyCap, P
 import { comparePerformance, evaluatePerformanceRouting, PERFORMANCE_EVAL_INTERVAL_MS, PERFORMANCE_MEASURE_TTL_MS, PERFORMANCE_MIN_PROBES, PERFORMANCE_SWITCH_EVALS, PERFORMANCE_SWITCH_SPEED_MARGIN, performanceCandidates, performanceEligible, performanceMeasure, performanceUsable, speedScore, type PerformanceRoutingView } from "./performance-routing.js";
 import { nextTierProviderState, publicSpeedFromPolicy, SPEED_TIERS, tieredSpeedRules, tierFirstChoiceProviders, tierMeasureAboveFloor, tierOrder, tierStateKey, tierTtftQualifies, ultraFastStatus, type PublicSpeed, type SpeedTier, type TieredProviderState, type TieredRoutingView } from "./tiered-speed-routing.js";
 import { APPROXIMATE_QUALITY_NOTE, PER_ATTEMPT_QUALITY_NOTE, compareSelectorWithOrder, evaluateSelectorTier, selectorRules, type SelectorDwellState, type SelectorMeasurementQuality, type SelectorState } from "./routing-selector.js";
-import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, attemptListPrices, familyOf, FREE_MODELS, isFirstChoice, modelById, onUpstream, upstreamsOf, type Family, type Provider } from "./models.js";
+import { DEEPSEEK_MODEL, ULTRAFAST_MODEL, familyOf, FREE_MODELS, isFirstChoice, modelById, providerListPrices, upstreamsOf, type Family, type Provider } from "./models.js";
 import { PROVIDER_LEDGER_SCHEMA, recordProviderAttempt, type ProviderAttempt } from "./provider-ledger.js";
 import { SUPPLIER_COST_KEEP_DAYS, SUPPLIER_COST_SCHEMA, addSupplierCostDailyAttempt, pruneSupplierCostDaily, recordSupplierCostDaily, supplierCostDailyOldestDay, supplierCostDailyRows, supplierCostDailyTotals, supplierCostDailyUpstreamRows, type SupplierCostDailyUpstreamRow } from "./supplier-cost-daily.js";
-import { requestAnalyticsEvent, requestAnalyticsRecordId, USAGE_DAY_SCHEDULED_FROM_DAY, usageDayAnalyticsEvent, usageDayAnalyticsRecordId, usageDayDueDay, utcDayString, type AccountType, type UsageDayBackfillResult, type UsageDayEnqueueSummary } from "./usage-analytics.js";
+import { requestAnalyticsEvent, requestAnalyticsRecordId, USAGE_DAY_SCHEDULED_FROM_DAY, usageDayAnalyticsEvent, usageDayAnalyticsRecordId, usageDayDueDay, usageDayReemitTsMs, utcDayString, type AccountType, type UsageDayBackfillResult, type UsageDayEnqueueSummary } from "./usage-analytics.js";
 import { costAtPrices } from "./quota.js";
 import { autoPauseDecisions, isUpstreamFailure, ROUTING_SAFETY_SCHEMA, USER_ERROR_NOTICE_THROTTLE_MS, USER_ERROR_WINDOW_MS, userErrorDecisions, type AutoPauseDecision, type UserErrorDecision } from "./routing-safety.js";
 import { creditBudget, creditForecast, creditMode, etaAt, forecast, queueOrder, shouldQueue, type Forecast, type Policy, type Waiting } from "./queue.js";
@@ -8092,19 +8092,20 @@ export class DirectoryObject extends DurableObject {
   }
 
   /**
-   * ENG-1288: one-off backfill of `usage_day` for ONE closed UTC day before the scheduled job's
-   * first day (USAGE_DAY_SCHEDULED_FROM_DAY = 2027-01-01). Same rows, builder and deterministic
-   * uuid (`day:<acct>:<date>`) as usageDayEnqueue — one event per account per day, with that
-   * account's person_daily rows (is_admin=0 and is_admin=1) summed so both never collide on the
-   * uuid (ENG-1290) — with `historical_migration: true` in the
-   * props; never reads or writes the `usage_day_run` claim. Server-side <=1 request/s (one
-   * indexed person_daily day read + one indexed request_finance day scan, like the daily job).
-   * Refuses (without enqueuing) a day whose request_finance rows are fewer than its person_daily
-   * requests: the cost fields would silently read as zero. Returns per-day counts and sums for
-   * reconciliation.
+   * ENG-1288/ENG-1292: one-off backfill of `usage_day` for ONE closed UTC day up to and
+   * including the scheduled job's first day (USAGE_DAY_SCHEDULED_FROM_DAY = 2027-01-01). Same
+   * rows, builder and deterministic uuid (`day:<acct>:<date>`) as usageDayEnqueue — one event
+   * per account per day, with that account's person_daily rows (is_admin=0 and is_admin=1)
+   * summed so both never collide on the uuid (ENG-1290) — with `historical_migration: true` in
+   * the props; never reads or writes the `usage_day_run` claim. A backfill run re-emits rows
+   * whose props/ts changed (reemit) and leaves unchanged rows alone, so re-runs are idempotent.
+   * Server-side <=1 request/s (one indexed person_daily day read + one indexed request_finance
+   * day scan, like the daily job). Refuses (without enqueuing) a day whose request_finance rows
+   * are fewer than its person_daily requests: the cost fields would silently read as zero.
+   * Returns per-day counts and sums for reconciliation.
    */
   usageDayBackfill(dayNumber: number, now: number): UsageDayBackfillResult {
-    if (!Number.isSafeInteger(dayNumber) || dayNumber <= 0 || dayNumber >= USAGE_DAY_SCHEDULED_FROM_DAY) return { ok: false, error: "day_out_of_range" };
+    if (!Number.isSafeInteger(dayNumber) || dayNumber <= 0 || dayNumber > USAGE_DAY_SCHEDULED_FROM_DAY) return { ok: false, error: "day_out_of_range" };
     if (dayNumber >= Math.floor(now / DAY_MS)) return { ok: false, error: "day_not_closed" };
     if (this.#usageDayBackfillLastAt > 0 && now - this.#usageDayBackfillLastAt < USAGE_DAY_BACKFILL_MIN_INTERVAL_MS) {
       return { ok: false, error: "rate_limited", retryAfterMs: USAGE_DAY_BACKFILL_MIN_INTERVAL_MS - (now - this.#usageDayBackfillLastAt) };
@@ -8139,26 +8140,37 @@ export class DirectoryObject extends DurableObject {
     const date = utcDayString(dayNumber);
     const msOfDay = dayNumber * DAY_MS;
     // Per-account day cost (the person_daily USD columns are 0 today): one day of request_finance
-    // (indexed by at): the supplier figure = OpenRouter cash, else the recorded credit. Keyed by
-    // account id ONLY: both is_admin variants belong to the account's one usage_day event.
-    const costByAccount = new Map<number, { billedUsd: number; listUsd: number }>();
+    // (indexed by at). billed = supplier cash + credit (supplier ledger); credit =
+    // supplier_credit_usd (the part paid from provider credits); list = the day's cost at the
+    // providers' list rates before invoiced discounts (providerListPrices), the same formula as
+    // the request event's cost_list_nano. Keyed by account id ONLY: both is_admin variants belong
+    // to the account's one usage_day event.
+    const costByAccount = new Map<number, { billedUsd: number; listUsd: number; creditUsd: number }>();
     for (const r of sql
-      .exec<{ account_id: number; is_admin: number; model: string; prompt_tokens: number; completion_tokens: number; charged_usd: number; cash_usd: number | null; credit_usd: number | null }>(
-        `SELECT account_id, is_admin, model, prompt_tokens, completion_tokens, charged_usd, supplier_cash_usd AS cash_usd, supplier_credit_usd AS credit_usd
+      .exec<{ account_id: number; model: string; provider: string; prompt_tokens: number; cached_tokens: number; completion_tokens: number; cash_usd: number | null; credit_usd: number | null }>(
+        `SELECT account_id, model, provider, prompt_tokens, cached_tokens, completion_tokens, supplier_cash_usd AS cash_usd, supplier_credit_usd AS credit_usd
          FROM request_finance WHERE at >= ? AND at < ?`,
         msOfDay,
         msOfDay + DAY_MS,
       )
       .toArray()) {
-      const entry = costByAccount.get(r.account_id) ?? { billedUsd: 0, listUsd: 0 };
-      const supplier = r.cash_usd !== null ? r.cash_usd : (r.credit_usd ?? 0);
-      entry.billedUsd += supplier;
-      entry.listUsd += r.charged_usd ?? 0;
+      const entry = costByAccount.get(r.account_id) ?? { billedUsd: 0, listUsd: 0, creditUsd: 0 };
+      const cash = r.cash_usd ?? 0;
+      const credit = r.credit_usd ?? 0;
+      entry.billedUsd += cash + credit;
+      entry.creditUsd += credit;
+      const model = modelById(r.model);
+      entry.listUsd += model
+        ? costAtPrices(
+            { promptTokens: r.prompt_tokens, cachedTokens: r.cached_tokens, completionTokens: r.completion_tokens, costUsd: undefined },
+            providerListPrices(model, r.provider as Provider),
+          )
+        : 0;
       costByAccount.set(r.account_id, entry);
     }
     const rows = sql
-      .exec<{ github_id: number; is_admin: number; requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; charged_tokens: number; cost_usd: number; errors: number }>(
-        `SELECT github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, cost_usd, errors
+      .exec<{ github_id: number; is_admin: number; requests: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number; charged_tokens: number; errors: number }>(
+        `SELECT github_id, is_admin, requests, prompt_tokens, cached_tokens, completion_tokens, charged_tokens, errors
          FROM person_daily WHERE day = ?`,
         dayNumber,
       )
@@ -8167,11 +8179,11 @@ export class DirectoryObject extends DurableObject {
     // account gets exactly one event (and one uuid) per day.
     const aggregates = new Map<
       number,
-      { admin: boolean; requests: number; errors: number; promptTokens: number; cachedTokens: number; completionTokens: number; chargedTokens: number; costUsd: number }
+      { admin: boolean; requests: number; errors: number; promptTokens: number; cachedTokens: number; completionTokens: number; chargedTokens: number }
     >();
     for (const row of rows) {
       if ((row.requests ?? 0) <= 0 && (row.charged_tokens ?? 0) <= 0) continue;
-      const aggregate = aggregates.get(row.github_id) ?? { admin: false, requests: 0, errors: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, chargedTokens: 0, costUsd: 0 };
+      const aggregate = aggregates.get(row.github_id) ?? { admin: false, requests: 0, errors: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, chargedTokens: 0 };
       aggregate.admin = aggregate.admin || row.is_admin !== 0;
       aggregate.requests += row.requests ?? 0;
       aggregate.errors += row.errors ?? 0;
@@ -8179,7 +8191,6 @@ export class DirectoryObject extends DurableObject {
       aggregate.cachedTokens += row.cached_tokens ?? 0;
       aggregate.completionTokens += row.completion_tokens ?? 0;
       aggregate.chargedTokens += row.charged_tokens ?? 0;
-      aggregate.costUsd += row.cost_usd ?? 0;
       aggregates.set(row.github_id, aggregate);
     }
     const summary: UsageDayEnqueueSummary = { day: date, accounts: 0, enqueued: 0, requests: 0, tokensReal: 0, tokensCounted: 0, costListNano: 0, costBilledNano: 0, costCreditNano: 0 };
@@ -8200,7 +8211,7 @@ export class DirectoryObject extends DurableObject {
           // people/internal_accounts missing: keep real
         }
       }
-      const costs = costByAccount.get(githubId) ?? { billedUsd: 0, listUsd: 0 };
+      const costs = costByAccount.get(githubId) ?? { billedUsd: 0, listUsd: 0, creditUsd: 0 };
       const eventName = usageDayAnalyticsEvent({
         accountId,
         accountType,
@@ -8213,13 +8224,14 @@ export class DirectoryObject extends DurableObject {
         countedTokens: aggregate.chargedTokens,
         costBilledUsd: costs.billedUsd,
         costListUsd: costs.listUsd,
-        costCreditUsd: aggregate.costUsd,
+        costCreditUsd: costs.creditUsd,
         planTier: null,
         byModel: [],
       });
       const props = backfill ? { ...eventName.props, historical_migration: true } : eventName.props;
+      const tsMs = backfill ? usageDayReemitTsMs(date, eventName.tsMs) : eventName.tsMs;
       // recordId is the bare record id: the outbox hashes UUIDv5("day:<acct>:<date>") (ENG-1226).
-      const result = enqueueAnalyticsOutbox(sql, { source: "day", event: eventName.event, distinctId: eventName.distinctId, tsMs: eventName.tsMs, props, recordId: usageDayAnalyticsRecordId(accountId, date) });
+      const result = enqueueAnalyticsOutbox(sql, { source: "day", event: eventName.event, distinctId: eventName.distinctId, tsMs, props, recordId: usageDayAnalyticsRecordId(accountId, date), reemit: backfill });
       summary.accounts += 1; // one per account (distinct github_id), i.e. one per event
       if (result.inserted) summary.enqueued += 1;
       summary.requests += Number(eventName.props.requests ?? 0);
@@ -8293,10 +8305,7 @@ export class DirectoryObject extends DurableObject {
       const cached = Math.max(0, Math.min(Math.floor(record.cachedTokens), prompt));
       const completion = Math.max(0, Math.floor(record.completionTokens));
       const listUsd = model
-        ? costAtPrices(
-            { promptTokens: prompt, cachedTokens: cached, completionTokens: completion, costUsd: undefined },
-            attemptListPrices(onUpstream(model, financeProvider as Provider), financeProvider as Provider),
-          )
+        ? costAtPrices({ promptTokens: prompt, cachedTokens: cached, completionTokens: completion, costUsd: undefined }, providerListPrices(model, financeProvider as Provider))
         : 0;
       const eventName = requestAnalyticsEvent({
         at: record.at,

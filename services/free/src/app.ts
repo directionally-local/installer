@@ -13263,7 +13263,7 @@ async function adminAnalyticsUsageDayBackfill(c: Ctx, method: string, now: numbe
       );
     }
     if (result.error === "day_not_closed") return apiError(400, "invalid_request", "day must be a closed UTC day (yesterday or earlier).");
-    return apiError(400, "invalid_request", "day must be before 2027-01-01 (the scheduled usage_day job covers 2027-01-01 onward).");
+    return apiError(400, "invalid_request", "day must be on or before 2027-01-01.");
   }
   const { ok: _ok, ...summary } = result;
   return json(summary);

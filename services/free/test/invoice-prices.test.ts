@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { DEEPSEEK_MODEL, attemptListPrices, creditPrices, modelById, onUpstream, upstreamsOf, ULTRAFAST_MODEL } from "../src/models.js";
+import { DEEPSEEK_MODEL, attemptListPrices, creditPrices, modelById, onUpstream, providerListPrices, upstreamsOf, ULTRAFAST_MODEL } from "../src/models.js";
 
 /**
  * ENG-1196: provider prices in models.ts reconciled with vendor invoices (2026-12-29).
@@ -63,6 +63,14 @@ describe("ENG-1196: invoiced provider prices", () => {
     assert.equal(kimiDeepinfra!.billedPrices, undefined);
     assert.deepEqual(creditPrices(modelById("z-ai/glm-5.3-flash")!), { input: 0.15, cached: 0.03, output: 0.5 });
     assert.deepEqual(creditPrices(modelById("tencent/hy4.1-flash")!), { input: 0.056, cached: 0.0024, output: 0.2248 });
+  });
+
+  it("providerListPrices returns the provider's list rate before invoiced discounts (ENG-1292)", () => {
+    const deepseek = modelById(DEEPSEEK_MODEL)!;
+    assert.deepEqual(providerListPrices(deepseek, "deepinfra"), DEEPINFRA_LIST);
+    assert.deepEqual(providerListPrices(deepseek, "openrelay"), { input: 0.18, cached: 0.004, output: 0.80 });
+    assert.deepEqual(providerListPrices(deepseek, "openrouter"), deepseek.prices);
+    assert.deepEqual(providerListPrices(deepseek, "luminal"), { input: 0.1425, cached: 0.0029, output: 0.57 });
   });
 
   it("DeepSeek's upstream order is unchanged", () => {
