@@ -204,9 +204,12 @@ describe("usage-day-backfill: admin route", () => {
     const open = await service.request("POST", "/admin/analytics/usage-day-backfill", { headers: { cookie }, body: { day: "2027-01-02" } });
     assert.equal(open.status, 400);
     assert.match(((await open.json()) as { error: { message: string } }).error.message, /closed UTC day/);
+    // ENG-1292: 2027-01-01 is accepted (the scheduled job's first day, re-emitted by backfill).
     const scheduled = await service.request("POST", "/admin/analytics/usage-day-backfill", { headers: { cookie }, body: { day: "2027-01-01" } });
-    assert.equal(scheduled.status, 400);
-    assert.match(((await scheduled.json()) as { error: { message: string } }).error.message, /before 2027-01-01/);
+    assert.equal(scheduled.status, 200, await scheduled.clone().text());
+    const scheduledBody = (await scheduled.json()) as Record<string, unknown>;
+    assert.equal(scheduledBody.day, "2027-01-01");
+    assert.equal(scheduledBody.accounts, 0);
 
     // 12:00 UTC is outside the off-peak window; forceNow overrides.
     service.clock.now = Date.UTC(2027, 0, 2, 12, 0, 0);
@@ -221,6 +224,13 @@ describe("usage-day-backfill: admin route", () => {
     assert.equal(forcedBody.day, "2026-12-30");
     assert.equal(forcedBody.accounts, 0);
     assert.equal(forcedBody.enqueued, 0);
+
+    // Days after 2027-01-01 are out of range.
+    service.clock.now = Date.UTC(2027, 0, 3, 3, 0, 0);
+    const laterCookie = await adminCookie(service);
+    const outOfRange = await service.request("POST", "/admin/analytics/usage-day-backfill", { headers: { cookie: laterCookie }, body: { day: "2027-01-02" } });
+    assert.equal(outOfRange.status, 400);
+    assert.match(((await outOfRange.json()) as { error: { message: string } }).error.message, /on or before 2027-01-01/);
   });
 
   it("enqueues a closed day's usage_day at 03:00 UTC, is rate limited within 1s, and is idempotent after the interval", async () => {
@@ -242,9 +252,9 @@ describe("usage-day-backfill: admin route", () => {
     assert.equal(body.requests, 1);
     assert.equal(body.tokensReal, 1050);
     assert.equal(body.tokensCounted, 168);
-    assert.equal(body.costListNano, 1_000_000);
+    assert.equal(body.costListNano, 55400);
     assert.equal(body.costBilledNano, 30_000);
-    assert.equal(body.costCreditNano, 1_000_000);
+    assert.equal(body.costCreditNano, 30_000);
     const rows = outbox(service, "usage_day");
     assert.equal(rows.length, 1);
     assert.equal(rows[0]!.source, "day");

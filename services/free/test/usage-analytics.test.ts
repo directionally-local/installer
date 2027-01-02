@@ -7,6 +7,7 @@ import {
   usageDayAnalyticsEvent,
   usageDayDueDay,
   usageDayAnalyticsRecordId,
+  usageDayReemitTsMs,
   requestAnalyticsRecordId,
 } from "../src/usage-analytics.js";
 import { PROBE_CRON } from "../src/probes.js";
@@ -152,6 +153,12 @@ describe("usage analytics payloads (ENG-1227)", () => {
     assert.match(uuidv5("req:42"), /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
+  it("usageDayReemitTsMs keeps 2027-01-01 on 2 Jan and every other day on its own timestamp", () => {
+    const own = Date.parse("2026-12-30T12:00:00Z");
+    assert.equal(usageDayReemitTsMs("2026-12-30", own), own);
+    assert.equal(usageDayReemitTsMs("2027-01-01", Date.parse("2027-01-01T12:00:00Z")), Date.parse("2027-01-02T00:00:00Z"));
+  });
+
   it("usage_day job window: due only on the 00:10-00:20 UTC tick, for yesterday", () => {
     assert.equal(usageDayDueDay(Date.UTC(2027, 0, 1, 0, 10, 0)), Math.floor(Date.UTC(2026, 11, 31) / DAY));
     assert.equal(usageDayDueDay(Date.UTC(2027, 0, 1, 0, 15, 0)), Math.floor(Date.UTC(2026, 11, 31) / DAY));
@@ -205,7 +212,9 @@ describe("Directory hooks (ENG-1227)", () => {
     assert.equal(props.tokens_counted, 168);
     // DeepInfra DeepSeek: billed 49% of list in models.ts (billedPrices 0.098/0.00294/0.294); billed = credit_usd.
     assert.equal(props.cost_billed_nano, 30000);
-    const listExpected = Math.round(((100 * 0.098 + 900 * 0.00294 + 50 * 0.294) / 1_000_000) * 1e9);
+    // ENG-1292: cost_list_nano is the provider's list rate before invoiced discounts (creditPrices 0.2/0.006/0.6).
+    const listExpected = Math.round(((100 * 0.2 + 900 * 0.006 + 50 * 0.6) / 1_000_000) * 1e9);
+    assert.equal(listExpected, 55400);
     assert.equal(props.cost_list_nano, listExpected);
     assert.equal(props.account_type, "real");
     assert.equal(props.status, "ok");
@@ -272,17 +281,20 @@ describe("Directory hooks (ENG-1227)", () => {
     assert.equal(a100.tokens_real, 3000 + 150);
     assert.equal(a100.tokens_counted, 168 + 336);
     assert.equal(a100.cost_billed_nano, 90000);
-    assert.equal(a100.cost_credit_nano, 3_000_000);
+    assert.equal(a100.cost_credit_nano, 90000);
     assert.equal(a100.account_type, "real");
     // by_model needs a per-person model rollup the Directory does not keep today; empty for now.
     assert.equal(a100.by_model, "{}");
-    // Allowance charge = requests.cost_usd (charged USD), supplier figure = request_finance cash/credit.
-    assert.equal(a100.cost_list_nano, 3_000_000);
+    // ENG-1292: list = provider list rates (DeepInfra 0.2/0.006/0.6), billed = supplier cash + credit, credit = supplier_credit_usd.
+    assert.equal(a100.cost_list_nano, 55400 + 110800);
     const a300 = byAcct.get("acct_8c");
     assert.ok(a300, "account 300 present");
     assert.equal(a300.requests, 1);
     assert.equal(a300.tokens_real, 520);
     assert.equal(a300.cost_billed_nano, 500_000);
+    assert.equal(a300.cost_credit_nano, 0);
+    // OpenRouter list = model.prices (0.035/0.006/0.315): 500*0.035 + 20*0.315 = 23.8e-6 USD.
+    assert.equal(a300.cost_list_nano, 23800);
     assert.ok(rows.every((r) => r.source === "day"));
     const first = rows.find((r) => r.distinct_id === "acct_2s")!;
     assert.equal(first.uuid, uuidv5("day:acct_2s:2026-12-31"));
@@ -292,6 +304,31 @@ describe("Directory hooks (ENG-1227)", () => {
     service.clock.now = dayStart + DAY + 15 * 60_000;
     await scheduled(service, PROBE_CRON);
     assert.equal(outbox(service, "usage_day").length, 2);
+  });
+
+  it("OpenRouter rows with both supplier fields count cash only as billed and never as credit", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 30, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    const now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    // recordRequest writes supplier_cash_usd = costUsd and supplier_credit_usd = creditUsd for openrouter.
+    await service.directory().recordRequest({ githubId: 300, isAdmin: false, at: dayStart + 1000, model: MODEL, promptTokens: 500, cachedTokens: 0, completionTokens: 20, chargedTokens: 520, costUsd: 0.0005, status: "ok", latencyMs: 5, upstream: "openrouter", creditUsd: 0.0007 });
+    const result = service.directory().usageDayBackfill(dayNumber, now);
+    assert.equal(result.ok, true);
+    assert.equal(result.enqueued, 1);
+    assert.equal(result.costBilledNano, 500000);
+    assert.equal(result.costCreditNano, 0);
+    assert.equal(result.costListNano, 23800);
+    const rows = outbox(service, "usage_day");
+    assert.equal(rows.length, 1);
+    const props = JSON.parse(rows[0]!.props);
+    assert.equal(props.cost_billed_nano, 500000);
+    assert.equal(props.cost_credit_nano, 0);
+    assert.equal(props.cost_list_nano, 23800);
+    // The matching request event uses the same one supplier figure (OpenRouter cash).
+    const requestRows = outbox(service, "request");
+    assert.equal(requestRows.length, 1);
+    assert.equal(JSON.parse(requestRows[0]!.props).cost_billed_nano, 500000);
   });
 });
 
@@ -318,8 +355,8 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(result.tokensReal, 3000 + 150 + 520);
     assert.equal(result.tokensCounted, 168 + 336 + 520);
     assert.equal(result.costBilledNano, 90000 + 500000);
-    assert.equal(result.costListNano, 3_000_000 + 500_000);
-    assert.equal(result.costCreditNano, 3_000_000 + 500_000);
+    assert.equal(result.costListNano, 166200 + 23800);
+    assert.equal(result.costCreditNano, 90000);
 
     const rows = outbox(service, "usage_day");
     assert.equal(rows.length, 2);
@@ -335,9 +372,9 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(p100.requests, 2);
     assert.equal(p100.tokens_real, 3000 + 150);
     assert.equal(p100.tokens_counted, 168 + 336);
-    assert.equal(p100.cost_list_nano, 3_000_000);
+    assert.equal(p100.cost_list_nano, 166200);
     assert.equal(p100.cost_billed_nano, 90000);
-    assert.equal(p100.cost_credit_nano, 3_000_000);
+    assert.equal(p100.cost_credit_nano, 90000);
     assert.equal(p100.by_model, "{}");
     assert.equal(p100.plan_tier, null);
     assert.equal(p100.account_type, "real");
@@ -351,9 +388,9 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(p300.requests, 1);
     assert.equal(p300.tokens_real, 520);
     assert.equal(p300.tokens_counted, 520);
-    assert.equal(p300.cost_list_nano, 500_000);
+    assert.equal(p300.cost_list_nano, 23800);
     assert.equal(p300.cost_billed_nano, 500_000);
-    assert.equal(p300.cost_credit_nano, 500_000);
+    assert.equal(p300.cost_credit_nano, 0);
     assert.equal(p300.account_type, "real");
 
     // posthogEventFor lifts historical_migration to the event top level, not properties.
@@ -389,7 +426,7 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(open.ok, false);
     assert.equal(open.error, "day_not_closed");
     const scheduledFrom = Math.floor(Date.UTC(2027, 0, 1) / DAY);
-    const scheduled = service.directory().usageDayBackfill(scheduledFrom, Date.UTC(2027, 0, 2, 3, 0, 0));
+    const scheduled = service.directory().usageDayBackfill(scheduledFrom + 1, Date.UTC(2027, 0, 2, 3, 0, 0));
     assert.equal(scheduled.ok, false);
     assert.equal(scheduled.error, "day_out_of_range");
     const zero = service.directory().usageDayBackfill(0, Date.UTC(2027, 0, 2, 3, 0, 0));
@@ -413,6 +450,68 @@ describe("usage_day backfill (ENG-1288)", () => {
     assert.equal(result.financeRows, 0);
     assert.equal(outbox(service, "usage_day").length, before);
   });
+
+  it("re-emit updates an existing outbox row when its props change and resets ack/R2 state; unchanged rows are skipped", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2026, 11, 30, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    const now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    const sql = service.directory().ctx.storage.sql;
+    await service.directory().recordRequest({ githubId: 100, isAdmin: false, at: dayStart + 1000, model: MODEL, promptTokens: 1000, cachedTokens: 900, completionTokens: 50, chargedTokens: 168, costUsd: 0.001, status: "ok", latencyMs: 5, upstream: "deepinfra", creditUsd: 0.00003, paid: true, planTier: "plus", speedTier: "paid" });
+    const first = service.directory().usageDayBackfill(dayNumber, now);
+    assert.equal(first.ok, true);
+    assert.equal(first.enqueued, 1);
+    const uuid = uuidv5("day:acct_2s:2026-12-30");
+    const row = () =>
+      (
+        sql.exec("SELECT uuid, ts_ms, props, acked_ms, r2_ms, attempts FROM analytics_outbox WHERE uuid = ?", uuid).toArray() as unknown as Array<{
+          uuid: string;
+          ts_ms: number;
+          props: string;
+          acked_ms: number | null;
+          r2_ms: number | null;
+          attempts: number;
+        }>
+      )[0]!;
+    const correctedProps = row().props;
+    // Simulate the old wrong payload and an already-acked/R2-copied row.
+    const wrong = { ...JSON.parse(correctedProps), cost_list_nano: 123 };
+    sql.exec("UPDATE analytics_outbox SET props = ?, acked_ms = ?, r2_ms = ? WHERE uuid = ?", JSON.stringify(wrong), 1, 1, uuid);
+    const second = service.directory().usageDayBackfill(dayNumber, now + 1100);
+    assert.equal(second.ok, true);
+    assert.equal(second.enqueued, 1);
+    const updated = row();
+    assert.equal(updated.props, correctedProps);
+    assert.equal(updated.ts_ms, Date.parse("2026-12-30T12:00:00Z"));
+    assert.equal(updated.acked_ms, null);
+    assert.equal(updated.r2_ms, null);
+    assert.equal(updated.attempts, 0);
+    // A third run with unchanged props/ts is a no-op.
+    const third = service.directory().usageDayBackfill(dayNumber, now + 2200);
+    assert.equal(third.ok, true);
+    assert.equal(third.enqueued, 0);
+    assert.equal(row().props, correctedProps);
+  });
+
+  it("usageDayBackfill accepts 2027-01-01 and re-emits it at 2027-01-02T00:00:00Z; 2027-01-02 is out of range", async () => {
+    const service = await createService();
+    const dayStart = Date.UTC(2027, 0, 1, 0, 0, 0);
+    const dayNumber = Math.floor(dayStart / DAY);
+    const now = Date.UTC(2027, 0, 2, 3, 0, 0);
+    await service.directory().recordRequest({ githubId: 100, isAdmin: false, at: dayStart + 1000, model: MODEL, promptTokens: 1000, cachedTokens: 900, completionTokens: 50, chargedTokens: 168, costUsd: 0.001, status: "ok", latencyMs: 5, upstream: "deepinfra", creditUsd: 0.00003, paid: true, planTier: "plus", speedTier: "paid" });
+    const result = service.directory().usageDayBackfill(dayNumber, now);
+    assert.equal(result.ok, true);
+    assert.equal(result.day, "2027-01-01");
+    assert.equal(result.enqueued, 1);
+    const rows = outbox(service, "usage_day");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.ts_ms, Date.parse("2027-01-02T00:00:00Z"));
+    assert.equal(JSON.parse(rows[0]!.props).date, "2027-01-01");
+    const outOfRange = service.directory().usageDayBackfill(dayNumber + 1, now + 1100);
+    assert.equal(outOfRange.ok, false);
+    assert.equal(outOfRange.error, "day_out_of_range");
+  });
+
 });
 
 describe("usage_day per-account aggregation (ENG-1290)", () => {
@@ -473,9 +572,9 @@ describe("usage_day per-account aggregation (ENG-1290)", () => {
     assert.equal(result.tokensReal, 2000 + 100 + 1000 + 50);
     assert.equal(result.tokensReal, 3150);
     assert.equal(result.tokensCounted, 2100 + 168);
-    assert.equal(result.costCreditNano, 21_000_000);
+    assert.equal(result.costCreditNano, 2_000_000 + 30_000);
     assert.equal(result.costBilledNano, 2_000_000 + 30_000);
-    assert.equal(result.costListNano, 21_000_000);
+    assert.equal(result.costListNano, 460000 + 55400);
 
     const rows = outbox(service, "usage_day");
     assert.equal(rows.length, 1);
@@ -492,9 +591,9 @@ describe("usage_day per-account aggregation (ENG-1290)", () => {
     assert.equal(props.requests, 2);
     assert.equal(props.tokens_real, 3150);
     assert.equal(props.tokens_counted, 2268);
-    assert.equal(props.cost_credit_nano, 21_000_000);
+    assert.equal(props.cost_credit_nano, 2_030_000);
     assert.equal(props.cost_billed_nano, 2_030_000);
-    assert.equal(props.cost_list_nano, 21_000_000);
+    assert.equal(props.cost_list_nano, 515400);
   });
 
   it("the scheduled usageDayEnqueue path produces the same single summed event", async () => {
@@ -515,8 +614,8 @@ describe("usage_day per-account aggregation (ENG-1290)", () => {
     assert.equal(props.requests, 2);
     assert.equal(props.tokens_real, 3150);
     assert.equal(props.tokens_counted, 2268);
-    assert.equal(props.cost_credit_nano, 21_000_000);
+    assert.equal(props.cost_credit_nano, 2_030_000);
     assert.equal(props.cost_billed_nano, 2_030_000);
-    assert.equal(props.cost_list_nano, 21_000_000);
+    assert.equal(props.cost_list_nano, 515400);
   });
 });

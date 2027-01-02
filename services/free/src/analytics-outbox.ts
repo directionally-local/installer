@@ -83,6 +83,14 @@ export interface AnalyticsEnqueueArgs {
   props: Record<string, unknown>;
   /** Now (ms), for created_ms; default Date.now(). */
   nowMs?: number;
+  /**
+   * ENG-1292: re-emit an existing uuid. When true, an existing outbox row for the uuid is
+   * updated in place (props/ts_ms/source/event/distinct_id, created_ms) and re-queued (acked_ms,
+   * r2_ms, attempts, next_try_ms, last_error reset) ONLY when its props or ts_ms actually
+   * change; an unchanged row is left alone (no re-send, no new R2 object). A new uuid is
+   * inserted as usual. Default false: a duplicate uuid is a no-op.
+   */
+  reemit?: boolean;
 }
 
 /** The SqlStorage surface (cloudflare:workers and the test harness's node:sqlite wrapper alike). */
@@ -204,6 +212,27 @@ export function analyticsEnqueue(sql: SqlLike, args: AnalyticsEnqueueArgs): { uu
   if (args.distinctId.includes("@")) throw new Error("analytics_enqueue: distinctId must not be an email");
   const props = args.props && typeof args.props === "object" ? args.props : {};
   const now = args.nowMs ?? Date.now();
+  if (args.reemit === true) {
+    const rows = sql
+      .exec<{ seq: number }>(
+        `INSERT INTO analytics_outbox (uuid, source, event, distinct_id, ts_ms, props, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(uuid) DO UPDATE SET source = excluded.source, event = excluded.event, distinct_id = excluded.distinct_id,
+           ts_ms = excluded.ts_ms, props = excluded.props, created_ms = excluded.created_ms,
+           acked_ms = NULL, r2_ms = NULL, attempts = 0, next_try_ms = 0, last_error = NULL
+         WHERE analytics_outbox.props IS NOT excluded.props OR analytics_outbox.ts_ms != excluded.ts_ms
+         RETURNING seq`,
+        uuid,
+        args.source,
+        args.event,
+        args.distinctId,
+        Math.round(args.tsMs),
+        JSON.stringify(props),
+        Math.round(now),
+      )
+      .toArray();
+    return { uuid, inserted: rows.length > 0 };
+  }
   const rows = sql
     .exec<{ seq: number }>(
       `INSERT INTO analytics_outbox (uuid, source, event, distinct_id, ts_ms, props, created_ms)

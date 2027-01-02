@@ -486,3 +486,16 @@ export const RATE_VERSION = "2026-12-29b";
 export function attemptListPrices(model: FreeModel, provider: Provider): Prices {
   return provider === "openrouter" ? model.prices : creditPrices(model);
 }
+
+/**
+ * What one provider attempt costs at the provider's list rate, BEFORE any invoiced discount
+ * (`billedPrices`): OpenRouter at the model's own list prices; every other upstream at its
+ * list `creditPrices` (the upstream's own entry from `onUpstream`, not `creditPrices()` which
+ * already prefers the invoiced `billedPrices`). ENG-1292: the analytics events' `cost_list_nano`
+ * (cost before provider-level discounts).
+ */
+export function providerListPrices(model: FreeModel, provider: Provider): Prices {
+  if (provider === "openrouter") return model.prices;
+  const upstream = onUpstream(model, provider);
+  return upstream.creditPrices ?? model.prices;
+}

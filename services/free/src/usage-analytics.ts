@@ -27,7 +27,7 @@ export function utcDayString(day: number): string {
   return new Date(day * DAY_MS).toISOString().slice(0, 10);
 }
 
-/** ENG-1288: first UTC day the scheduled usage_day job covers (2027-01-01); the one-off backfill only accepts days strictly before it. */
+/** ENG-1288: first UTC day the scheduled usage_day job covers (2027-01-01); the one-off backfill accepts days up to and including it (ENG-1292 re-emits 2027-01-01). */
 export const USAGE_DAY_SCHEDULED_FROM_DAY = Math.floor(Date.UTC(2027, 0, 1) / DAY_MS);
 
 /**
@@ -40,6 +40,17 @@ export const USAGE_DAY_SCHEDULED_FROM_DAY = Math.floor(Date.UTC(2027, 0, 1) / DA
  */
 export function usageDayTimestampMs(day: string): number {
   return Date.parse(`${day}T12:00:00Z`);
+}
+
+/**
+ * ENG-1292: the 2027-01-01 usage_day events were sent before the ENG-1288 timestamp fix, so
+ * PostHog stored them at 2027-01-02T00:00:00.xZ (clock-skew shifted from 23:59:59.999Z). PostHog
+ * de-duplicates by uuid + event + distinct_id + UTC date of the timestamp, so a corrected
+ * re-emit of those events must keep a timestamp on 2 Jan to replace the stored copy. Every other
+ * day re-emits with its own timestamp.
+ */
+export function usageDayReemitTsMs(day: string, defaultTsMs: number): number {
+  return day === "2027-01-01" ? Date.parse("2027-01-02T00:00:00Z") : defaultTsMs;
 }
 
 /** One outbox-bound analytics event: the payload the outbox stores and ships to PostHog. */
@@ -134,11 +145,11 @@ export interface UsageDayRow {
   cachedTokens: number;
   completionTokens: number;
   countedTokens: number;
-  /** The day's supplier cost at billed rates (supplier ledger), USD. */
+  /** The day's supplier cost (supplier ledger): OpenRouter cash plus the recorded supplier credit, USD. */
   costBilledUsd: number;
-  /** The day's cost at list rates, USD (the request-side cost_list_nano sum). */
+  /** The day's cost at the providers' list rates, before invoiced discounts (the request-side cost_list_nano sum, `providerListPrices`), USD. */
   costListUsd: number;
-  /** The day's allowance charge (requests.cost_usd), USD. */
+  /** The day's supplier cost paid from provider credits (request_finance supplier_credit_usd), USD. */
   costCreditUsd: number;
   /** The account's plan tier on that day (from the day's last request or the account's plan); null unknown. */
   planTier: string | null;
@@ -175,7 +186,7 @@ export interface UsageDayEnqueueSummary {
    * rows are summed into one event, ENG-1290). Equals the number of usage_day events enqueued.
    */
   accounts: number;
-  /** New outbox rows inserted (a re-run inserts 0: uuid `day:<acct>:<date>` already exists). */
+  /** New outbox rows inserted, plus rows updated in place by a backfill re-emit (ENG-1292); an unchanged re-run counts 0. */
   enqueued: number;
   requests: number;
   tokensReal: number;
